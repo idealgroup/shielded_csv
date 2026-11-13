@@ -10,7 +10,7 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
@@ -24,7 +24,7 @@ import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
-import { PressDepth, usePressDepth } from "./components/interior/press-depth";
+import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
@@ -654,7 +654,7 @@ function useQrSize(room) {
 // from each corner. One that only changes size keeps showing, scaled, until
 // it is drawn at the new size. A canvas let go of is emptied at once: Safari
 // counts it against its canvas memory until then.
-function QrImage({ text, size: side = QR_SIZE, onCount, className = "" }) {
+function QrImage({ text, size: side = QR_SIZE, className = "" }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
   // The text of the QR the card shows (drawn or coming in), or null.
@@ -697,8 +697,7 @@ function QrImage({ text, size: side = QR_SIZE, onCount, className = "" }) {
     renderQr(text, size).then((qr) => {
       if (!live) return;
       showing.current = text;
-      if (!qr) return void onCount?.(drawQr(text, size, canvas).count);
-      onCount?.(qr.count);
+      if (!qr) return void drawQr(text, size, canvas);
       if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
       const cells = qrCells(qr.count);
       let start;
@@ -1805,10 +1804,13 @@ function requestState(entry) {
 // Copy, Share and the code give a link that opens Send with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
 const REQUEST_MODE_KEY = "glass_request_mode";
-// The card's notch: the two 40 px buttons and their depth, the card's
-// padding under them; its width their two columns and the gap to the tag.
-const NOTCH = { width: 96, height: 52 };
+// The card's padding, and its notch: the two buttons (PressDepth's own
+// size, as beside Send's field: 48 px wide, a 36 px face on a depth of 4,
+// as tall together as a field's box) and the gap between them, with that
+// padding left of and under them.
 const CARD_PAD = 8;
+const CARD_DEPTH = 4;
+const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
 function RequestPanel({ request, link, shown, contacts, price, header, foot, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
@@ -2215,7 +2217,6 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
       <PressDepth
         aria-label={mode === "qr" ? "Contacts" : "Show the QR code"}
         onClick={onMode}
-        className="h-10! w-10! px-0!"
       >
         <Swap id={mode}>
           <Icon path={mode === "qr" ? PERSON_ICON : QR_ICON} className="size-[18px]" />
@@ -2225,7 +2226,7 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
         aria-label={gearOn ? "Close settings" : "Request settings"}
         aria-expanded={gearOn}
         onClick={onGear}
-        className={`h-10! w-10! px-0! ${gearOn ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+        className={gearOn ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}
       >
         <Icon path={SETTINGS_ICON} className="size-[18px]" />
       </PressDepth>
@@ -2237,15 +2238,16 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
 // down over the pane (`room`), as wide as the frame; the buttons in a notch
 // at its top right, the tag at its top left, and the code under them, as
 // large as the card's width or the height left allows (a long message in
-// the tag takes its lines from the code). Its outline is one path, drawn
-// here, with the depth under it as a PressDepth has: the card presses, and
-// opens the pad.
+// the tag takes its lines from the code). It is a PressDepth in all but its
+// outline, which is one path with the notch cut out of it: the same border,
+// corners, depth, highlight, press and focus ring as the buttons beside
+// it, on a face that stays white for the code. A press opens the pad.
 function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [tagHeight, setTagHeight] = useState(0);
-  const [count, setCount] = useState(73);
   const tag = useRef(null);
   const card = useRef(null);
+  const id = useId();
   // The card's own width (its parent is the top section, as wide as the
   // frame) and the height from its top to the pane's bottom.
   useLayoutEffect(() => {
@@ -2254,7 +2256,7 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
       const top = card.current?.getBoundingClientRect();
       if (!pane || !top) return;
       setBox({ width: Math.round(top.width), height: Math.round(pane.bottom - top.top) });
-      setTagHeight(Math.round(tag.current?.getBoundingClientRect().height ?? 0));
+      setTagHeight(Math.ceil(tag.current?.getBoundingClientRect().height ?? 0));
     };
     measure();
     const watch = new ResizeObserver(measure);
@@ -2263,22 +2265,26 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
     if (tag.current) watch.observe(tag.current);
     return () => watch.disconnect();
   }, [room, memo, amount]);
-  const depth = 3;
+  const depth = CARD_DEPTH;
   const width = box.width;
-  // The code starts under the notch, or under a taller tag.
-  const band = Math.max(NOTCH.height, CARD_PAD + tagHeight + 4);
+  // The code starts the card's padding under the notch, or under a taller tag.
+  const band = Math.max(NOTCH.height, CARD_PAD + tagHeight);
   const size = Math.max(0, Math.floor(Math.min(width - 2 - 2 * CARD_PAD, box.height - depth - 2 - band - 2 * CARD_PAD) / 4) * 4);
   const ready = width > 0 && size >= 64;
   // The card is as tall as its code needs; room the pane has left over
   // stays under it.
   const height = ready ? band + size + 2 * CARD_PAD + 2 : 0;
-  // The tag's text starts on the code's first module: the code's left edge
-  // and its quiet zone, which is QR_QUIET of the code's `count` modules a side.
-  const inset = ready ? Math.round((width - size) / 2 + (size * QR_QUIET) / count) : CARD_PAD + 10;
+  // The tag's left edge is the code's.
+  const left = ready ? (width - size) / 2 : 1 + CARD_PAD;
   const { pressed, origin, ref, bind } = usePressDepth();
   const reduced = useReducedMotion();
   const lean = pressed && origin && !reduced ? origin : null;
-  const d = notchedPath(width, height, NOTCH.width, NOTCH.height, 9);
+  const spring = reduced ? { duration: 0 } : PRESS;
+  // The outline; the border's line, drawn half its width in from it; and
+  // the face inside the border.
+  const outline = notchedPath(width, height, NOTCH.width, NOTCH.height, 9, 0);
+  const border = notchedPath(width, height, NOTCH.width, NOTCH.height, 9, 0.5);
+  const inside = notchedPath(width, height, NOTCH.width, NOTCH.height, 9, 1);
   return (
     <div data-request-card className="absolute inset-x-0 top-[20px] z-10" style={{ height: box.height || undefined }}>
       <button
@@ -2289,46 +2295,66 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
         type="button"
         onClick={onClick}
         aria-label={`Change the amount or message, ${amount ? formatBtc(amount) : "any amount"}${memo ? `, ${memo}` : ""}`}
-        style={{ height: height + depth, touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
-        className="group relative block w-full select-none text-left outline-none"
+        style={{ paddingBottom: depth, touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
+        className="group relative flex w-full select-none flex-col text-left outline-none"
         {...bind}
       >
         {ready && (
-          <svg aria-hidden className="absolute left-0 top-0 overflow-visible" width={width} height={height + depth} viewBox={`0 0 ${width} ${height + depth}`}>
-            <path d={d} transform={`translate(0 ${depth})`} className="fill-black dark:fill-white" />
+          <svg aria-hidden className="absolute left-0 overflow-visible" style={{ top: depth }} width={width} height={height}>
+            <path d={outline} className="fill-black dark:fill-white" />
           </svg>
         )}
         <motion.div
           initial={false}
-          animate={{ y: pressed ? depth : 0, rotateX: lean ? -lean.y * 2 : 0, rotateY: lean ? lean.x * 2 : 0 }}
-          transition={reduced ? { duration: 0 } : SPRING}
-          style={{ transformPerspective: 900, height }}
+          animate={{ y: pressed ? depth : 0, rotateX: lean ? -lean.y * 3 : 0, rotateY: lean ? lean.x * 3 : 0 }}
+          transition={spring}
+          style={{ transformPerspective: 340, height }}
           className="relative w-full"
         >
           {ready && (
-            <svg aria-hidden className="absolute left-0 top-0 overflow-visible" width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
-              <path d={d} className="fill-white stroke-black dark:stroke-white" strokeWidth="1" />
+            <svg aria-hidden className="absolute left-0 top-0 overflow-visible" width={width} height={height}>
+              <mask id={`${id}-top`}>
+                <path d={inside} fill="#fff" />
+                <path d={inside} transform="translate(0 1.5)" fill="#000" />
+              </mask>
+              <mask id={`${id}-bottom`}>
+                <path d={inside} fill="#fff" />
+                <path d={inside} transform="translate(0 -1)" fill="#000" />
+              </mask>
+              {/* The focus ring, two pixels out from the border. */}
+              <path d={outline} fill="none" strokeWidth="4" className="stroke-black opacity-0 group-focus-visible:opacity-100 dark:stroke-white" />
+              <path d={border} className="fill-white stroke-black dark:stroke-white" strokeWidth="1" />
+              {/* PressDepth's highlight along the top edges and its shade along the bottom, gone while pressed. */}
+              <motion.g initial={false} animate={{ opacity: pressed ? 0 : 1 }} transition={spring}>
+                <path d={inside} mask={`url(#${id}-top)`} fill="rgba(255,255,255,0.95)" />
+                <path d={inside} mask={`url(#${id}-bottom)`} fill="rgba(28,25,23,0.06)" />
+              </motion.g>
             </svg>
           )}
-          {/* The tag: one run of text, the message wrapping under the amount. */}
+          {/* The tag: one run of text in a black box as tall as the buttons
+              with their depth, the card's padding from the border, from the
+              notch and from the code; a long message wraps under the amount
+              and the box grows down. */}
           <div
             ref={tag}
-            className="absolute top-[10px] text-[13.5px] leading-[1.35] text-black"
-            style={{ left: inset, right: NOTCH.width + 4, overflowWrap: "anywhere" }}
+            className="absolute flex min-h-10 items-center rounded-[6px] bg-black px-3 py-2 text-[13.5px] leading-[18px] text-white"
+            style={{ left, right: NOTCH.width + 1 + CARD_PAD, top: 1 + CARD_PAD }}
           >
-            <span className="mr-1.5 whitespace-nowrap text-[17px] font-semibold">{amount ? formatBtc(amount) : "₿ 0"}</span>
-            {memo ? (
-              <>
-                <Icon path={MESSAGE_ICON} className="mr-1 inline size-[13px] align-[-2px]" />
-                <span className="font-semibold">{memo}</span>
-              </>
-            ) : (
-              <span>{amount ? formatUsd(amount, price) || "" : "Any amount"}</span>
-            )}
+            <span className="min-w-0" style={{ overflowWrap: "anywhere" }}>
+              <span className="mr-1.5 whitespace-nowrap text-[17px] leading-[18px] font-semibold">{amount ? formatBtc(amount) : "₿ 0"}</span>
+              {memo ? (
+                <>
+                  <Icon path={MESSAGE_ICON} className="mr-1 inline size-[13px] align-[-2px]" />
+                  <span className="font-semibold">{memo}</span>
+                </>
+              ) : (
+                <span>{amount ? formatUsd(amount, price) || "" : "Any amount"}</span>
+              )}
+            </span>
           </div>
           {ready && (
             <div className="absolute" style={{ left: (width - size) / 2, top: band + CARD_PAD + 1 }}>
-              <QrImage text={uri} size={size} onCount={setCount} />
+              <QrImage text={uri} size={size} />
             </div>
           )}
         </motion.div>
@@ -2339,12 +2365,17 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
 }
 
 // The outline of a card `w` by `h` with corners of radius `r` and a notch
-// `nw` by `nh` cut out of its top right: one closed path, drawn clockwise
-// from the top left, its concave corner at the notch's inner corner.
-function notchedPath(w, h, nw, nh, r) {
+// `nw` by `nh` cut out of its top right, `inset` pixels in from it all
+// round: one closed path, drawn clockwise from the top left, its concave
+// corner at the notch's inner corner.
+function notchedPath(w, h, nw, nh, r, inset) {
+  const i = inset;
+  const out = r - i;
+  const wall = w - nw - i;
+  const floor = nh + i;
   return (
-    `M${r} 0H${w - nw - r}A${r} ${r} 0 0 1 ${w - nw} ${r}V${nh - r}A${r} ${r} 0 0 0 ${w - nw + r} ${nh}H${w - r}` +
-    `A${r} ${r} 0 0 1 ${w} ${nh + r}V${h - r}A${r} ${r} 0 0 1 ${w - r} ${h}H${r}A${r} ${r} 0 0 1 0 ${h - r}V${r}A${r} ${r} 0 0 1 ${r} 0Z`
+    `M${r} ${i}H${wall - out}A${out} ${out} 0 0 1 ${wall} ${r}V${nh - r}A${r + i} ${r + i} 0 0 0 ${w - nw + r} ${floor}H${w - r}` +
+    `A${out} ${out} 0 0 1 ${w - i} ${floor + out}V${h - r}A${out} ${out} 0 0 1 ${w - r} ${h - i}H${r}A${out} ${out} 0 0 1 ${i} ${h - r}V${r}A${out} ${out} 0 0 1 ${r} ${i}Z`
   );
 }
 

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 
-const PRESS = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 } as const;
+export const PRESS = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 } as const;
 
 export type UsePressDepthOptions = {
   disabled?: boolean;
