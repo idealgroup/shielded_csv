@@ -57,7 +57,7 @@ export function formatBtc(amount) {
 // row, the tab bar and the gaps (108 px), and holds its code under a notch
 // of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
 // `h - 178` a side, in a card 18 px wider.
-export const FRAME_HEIGHT = 524;
+const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.max(260, height - 160);
 
 export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
@@ -68,10 +68,11 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   // share or contacts), and at the bottom, where the thumb is, the tab bar,
   // with nothing under it. The frame's fixed height keeps the bar in place
   // whatever the foot takes; a pane scrolls inside if it must.
-  const [maxWidth, setMaxWidth] = useState(480);
+  // The full frame's width until it is measured, as the prerendered page has it.
+  const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
     if (!el) return;
-    const fit = () => setMaxWidth(Math.min(480, widthFor(el.getBoundingClientRect().height)));
+    const fit = () => setMaxWidth(widthFor(el.getBoundingClientRect().height));
     fit();
     const watch = new ResizeObserver(fit);
     watch.observe(el);
