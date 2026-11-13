@@ -210,6 +210,19 @@ fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
         .flatten()
 }
 
+// BIP340 normalizes key parity: k and -k have the same P2TR funding script.
+fn validate_payout_funding_key(da_key: SecretKey, payout_key: SecretKey) -> anyhow::Result<()> {
+    let script = |secret: SecretKey| {
+        let pair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &secret);
+        ::bitcoin::ScriptBuf::new_p2tr(secp256k1::SECP256K1, pair.x_only_public_key().0, None)
+    };
+    anyhow::ensure!(
+        script(da_key) != script(payout_key),
+        "[bridge] payout_secret shares the DA funding address: payouts and publications would spend the same outputs; give the bridge a key of its own"
+    );
+    Ok(())
+}
+
 fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Result<()> {
     if let Some(pinned) = pinned {
         let pinned = secp256k1::XOnlyPublicKey::from_str(pinned)
@@ -581,11 +594,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             .secret
             .as_deref()
             .and_then(|hex| SecretKey::from_str(hex).ok());
-        if da_key == Some(payout_key) {
-            anyhow::bail!(
-                "[bridge] payout_secret is the DA `secret`: payouts and publications would \
-                 spend the same outputs; give the bridge a key of its own"
-            );
+        if let Some(da_key) = da_key {
+            validate_payout_funding_key(da_key, payout_key)?;
         }
     }
     if settings.bridge.is_some() && settings.vrpc.is_none() {
@@ -2092,6 +2102,16 @@ mod publication_recovery_tests;
 mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[test]
+    fn payout_funding_key_rejects_both_parities_of_the_da_key() {
+        let da = SecretKey::from_slice(&[7; 32]).unwrap();
+        let negated = da.negate();
+        assert_ne!(da, negated);
+        assert!(validate_payout_funding_key(da, da).is_err());
+        assert!(validate_payout_funding_key(da, negated).is_err());
+        assert!(validate_payout_funding_key(da, SecretKey::from_slice(&[8; 32]).unwrap()).is_ok());
+    }
 
     #[test]
     fn service_secrets_are_not_read_when_disabled() {

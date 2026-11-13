@@ -58,6 +58,8 @@ pub enum PayoutError {
     /// The value less the fee is below the script's dust limit, so the
     /// transaction would not relay.
     BelowDust { value: u64, fee: u64 },
+    /// The signed transaction would exceed standard relay policy.
+    TooHeavy { weight: u64 },
     /// The chain backend failed: a query or the broadcast.
     Chain(DaError),
     /// The payout could not be logged before its broadcast.
@@ -76,6 +78,11 @@ impl std::fmt::Display for PayoutError {
             Self::BelowDust { value, fee } => write!(
                 f,
                 "{value} sats less the {fee} sat fee is below the script's dust limit"
+            ),
+            Self::TooHeavy { weight } => write!(
+                f,
+                "payout weight {weight} exceeds the standard relay limit {}",
+                ::bitcoin::policy::MAX_STANDARD_TX_WEIGHT
             ),
             Self::Chain(e) => e.fmt(f),
             Self::Log(e) => write!(f, "cannot log the payout: {e}"),
@@ -278,6 +285,9 @@ impl Payer {
         // flag, and a key-path witness per input.
         let weight =
             tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64;
+        if weight > u64::from(::bitcoin::policy::MAX_STANDARD_TX_WEIGHT) {
+            return Err(PayoutError::TooHeavy { weight });
+        }
         let fee = weight.div_ceil(4);
         let paid = value.saturating_sub(fee);
         if paid < payout_script.minimal_non_dust().to_sat() {
@@ -423,6 +433,22 @@ mod tests {
             payer().build(&[utxo(2, minimum)], &p2wpkh(), minimum - 1, &[2; 32]),
             Err(PayoutError::BelowDust { .. })
         ));
+    }
+
+    #[test]
+    fn oversized_payout_is_refused_before_signing_but_consolidated_inputs_work() {
+        let payer = payer();
+        let fragmented: Vec<_> = (0..2_000)
+            .map(|vout| (OutPoint::new(Txid::from_byte_array([1; 32]), vout), 1_000))
+            .collect();
+        assert!(
+            matches!(payer.build(&fragmented, &p2wpkh(), 2_000_000, &[1;32]),
+            Err(PayoutError::TooHeavy { weight }) if weight == 460_346 && weight > u64::from(::bitcoin::policy::MAX_STANDARD_TX_WEIGHT))
+        );
+        let signed = payer
+            .build(&[utxo(2, 2_000_000)], &p2wpkh(), 2_000_000, &[1; 32])
+            .unwrap();
+        assert!(signed.tx.weight().to_wu() <= u64::from(::bitcoin::policy::MAX_STANDARD_TX_WEIGHT));
     }
 
     #[test]

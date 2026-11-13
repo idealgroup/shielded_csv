@@ -179,6 +179,8 @@ an unterminated final record; corrupt complete records still fail startup.
 
 Broadcast mode requires `[bridge] data_dir` so paid keys and signed transactions
 survive restarts. This is checked before backend startup and catch-up.
+The bridge payout key must derive a different P2TR funding script from the DA
+key. Opposite secret scalars are rejected too: they derive the same address.
 
 A bridge with `[bridge] payout_secret` pays from that key's P2TR key-path
 address, which stands in for the spec's bridge script: it is a single hot key,
@@ -201,7 +203,9 @@ spends confirmed outputs and the unconfirmed change of its own payouts. The
 signed transaction is appended to `withdrawals.jsonl` (a `signed` event) before
 its first broadcast. Each pass checks logged payouts in signing order, so a
 parent is rebroadcast before a payout that spends its change. Esplora's address
-mempool and UTXO list are each fetched once per pass. The local input pool is
+mempool and UTXO list are each fetched once per pass. The mempool page is only
+a positive presence hint: a transaction omitted by its 50-entry limit is
+looked up directly before any rebroadcast. The local input pool is
 updated after each signed transaction, adding change only after ingestion.
 Failed retries
 are reported when their error changes and skipped; a successful retry resets
@@ -212,15 +216,20 @@ transaction across failures and restarts.
 Payouts are rechecked until six confirmations. Once that depth is observed,
 the process stops checking that transaction; restarting clears this cache and
 checks every logged payout again. A deeper reorg may require operator recovery.
-New payouts stop when the address cannot fund the next payout or a log write
-fails. First broadcast/ingestion failures are isolated just like retries; their
+A claim the address cannot fund is skipped so smaller claims can proceed; its
+shortfall is reported once per process until the claim is paid, and it is
+retried every pass.
+A log write failure stops new payouts. First broadcast/ingestion failures are isolated just like retries; their
 inputs remain reserved and independent claims can proceed in the same pass.
 A claim whose value cannot cover
 the fee and the script's dust limit stays recorded without a transaction; its
 warning is emitted at most once per process. Claims below the one-input/no-change
 minimum are skipped without chain queries
-for the rest of the process. Other fee-limited claims are rebuilt only when
-the available input layout changes. A block alone does not trigger a rebuild. Payouts are not
+for the rest of the process. Oversized payouts are rejected before signing or
+logging, using Bitcoin standard relay policy's 400,000 WU limit. They and other
+fee-limited claims are rebuilt only when
+the available input layout changes. A block alone does not trigger a rebuild. Dust-cache entries are removed when
+a transaction is signed or the claim is no longer unresolved. Payouts are not
 rolled back: a reorganisation that removes a paid sigil's block leaves the
 transaction standing, and one that conflicts a logged payout's inputs needs an
 operator. On an RPC backend the bridge keeps its own watch-only wallet,

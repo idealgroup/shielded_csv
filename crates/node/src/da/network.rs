@@ -357,10 +357,10 @@ impl BitcoinNetwork {
                                 .block_height
                                 .map_or(1, |height| tip.saturating_sub(height) + 1),
                         )
-                    } else if mempool.is_some() {
-                        None // The address snapshot already ruled out mempool membership.
                     } else {
-                        // Some Esplora instances return confirmed:false for unknown txids.
+                        // The address mempool page is capped at 50 transactions;
+                        // absence from it does not establish eviction. Status alone
+                        // also reports confirmed:false for unknown txids.
                         checked(txid, esplora.client.get_tx(&txid).await?)?.map(|_| 0)
                     }),
                     Err(esplora_client::Error::HttpResponse { status: 404, .. }) => Ok(None),
@@ -699,6 +699,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconfirmed_status_alone_does_not_establish_transaction_presence() {
+        use ::bitcoin::hashes::Hash;
         use ::bitcoin::{TxIn, TxOut};
         use axum::{Router, http::StatusCode, routing::get};
         let tx = Transaction {
@@ -773,6 +774,19 @@ mod tests {
                 .await
                 .unwrap(),
             Some(0)
+        );
+        let truncated = PayoutMempool {
+            txids: (0..50).map(|i| Txid::from_byte_array([i; 32])).collect(),
+            spent: HashSet::new(),
+        };
+        assert!(!truncated.txids.contains(&txid));
+        assert_eq!(
+            backend
+                .payout_depth(txid, &address, "", Some(&truncated), 1)
+                .await
+                .unwrap(),
+            Some(0),
+            "a transaction omitted from the 50-entry page remains ingested"
         );
         let payer = crate::payout::Payer::new(
             ::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),

@@ -428,8 +428,8 @@ pub struct Bridge<S: SigilStore> {
     paying: Mutex<()>,
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
     final_payouts: std::sync::Mutex<HashSet<Digest>>,
-    dust_reported: std::sync::Mutex<HashSet<Digest>>,
-    dust_deferred:
+    build_reported: std::sync::Mutex<HashSet<Digest>>,
+    deferred_inputs:
         std::sync::Mutex<std::collections::HashMap<Digest, Vec<(::bitcoin::OutPoint, u64)>>>,
     dust_impossible: std::sync::Mutex<HashSet<Digest>>,
     retry_failures: std::sync::Mutex<std::collections::HashMap<Digest, String>>,
@@ -455,8 +455,8 @@ impl<S: SigilStore> Bridge<S> {
             payer: None,
             paying: Mutex::new(()),
             final_payouts: Default::default(),
-            dust_reported: Default::default(),
-            dust_deferred: Default::default(),
+            build_reported: Default::default(),
+            deferred_inputs: Default::default(),
             dust_impossible: Default::default(),
             retry_failures: Default::default(),
         })
@@ -780,7 +780,8 @@ impl<S: SigilStore> Bridge<S> {
     /// broadcast leaves a logged transaction the next pass broadcasts; one
     /// before the log leaves nothing outside this process, so building anew
     /// is safe. Failed retries are isolated and retain their input reservations.
-    /// New payouts stop at a log failure or shortfall of funds; first broadcasts
+    /// New payouts stop at a log failure; shortfalls are reported once per
+    /// claim and skip to the next claim. First broadcasts
     /// are isolated like retries. A claim whose
     /// value cannot cover its own fee is skipped and stays unpaid on L1.
     ///
@@ -795,6 +796,24 @@ impl<S: SigilStore> Bridge<S> {
             .into_iter()
             .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
             .collect();
+        // Dust entries describe only unresolved claims, never historical payouts.
+        let active: HashSet<_> = paid
+            .iter()
+            .filter(|r| r.transaction.is_none())
+            .map(|r| r.key)
+            .collect();
+        self.deferred_inputs
+            .lock()
+            .unwrap()
+            .retain(|key, _| active.contains(key));
+        self.build_reported
+            .lock()
+            .unwrap()
+            .retain(|key| active.contains(key));
+        self.dust_impossible
+            .lock()
+            .unwrap()
+            .retain(|key| active.contains(key));
         // The bridge's own transactions: their unconfirmed change is spendable.
         let mut own: HashSet<Txid> = HashSet::new();
         let order = self.store.lock().unwrap().signing_order.clone();
@@ -829,7 +848,7 @@ impl<S: SigilStore> Bridge<S> {
                 }
                 if r.claim.coin().amount.0 < Payer::minimum_value(&r.claim.opening.script) {
                     self.dust_impossible.lock().unwrap().insert(r.key);
-                    if self.dust_reported.lock().unwrap().insert(r.key) {
+                    if self.build_reported.lock().unwrap().insert(r.key) {
                         eprintln!(
                             "bridge: withdrawal {} cannot cover the minimum fee and dust limit",
                             hex::encode(r.key)
@@ -908,7 +927,7 @@ impl<S: SigilStore> Bridge<S> {
         };
         for record in unsigned {
             utxos.sort_unstable();
-            if self.dust_deferred.lock().unwrap().get(&record.key) == Some(&utxos) {
+            if self.deferred_inputs.lock().unwrap().get(&record.key) == Some(&utxos) {
                 continue;
             }
             let signed = match payer.build(
@@ -918,14 +937,24 @@ impl<S: SigilStore> Bridge<S> {
                 &record.key,
             ) {
                 Ok(signed) => signed,
-                Err(e @ PayoutError::BelowDust { .. }) => {
-                    self.dust_deferred
+                Err(e @ (PayoutError::BelowDust { .. } | PayoutError::TooHeavy { .. })) => {
+                    self.deferred_inputs
                         .lock()
                         .unwrap()
                         .insert(record.key, utxos.clone());
-                    if self.dust_reported.lock().unwrap().insert(record.key) {
+                    if self.build_reported.lock().unwrap().insert(record.key) {
                         eprintln!(
                             "bridge: withdrawal {} has no payout: {e}",
+                            hex::encode(record.key)
+                        );
+                    }
+                    continue;
+                }
+                Err(e @ PayoutError::InsufficientFunds { .. }) => {
+                    // Not cached: any new funding may cover it next pass.
+                    if self.build_reported.lock().unwrap().insert(record.key) {
+                        eprintln!(
+                            "bridge: withdrawal {} waits for funds: {e}",
                             hex::encode(record.key)
                         );
                     }
@@ -951,6 +980,9 @@ impl<S: SigilStore> Bridge<S> {
                 held.transaction = Some(signed.clone());
                 store.signing_order.push(record.key);
             }
+            self.deferred_inputs.lock().unwrap().remove(&record.key);
+            self.build_reported.lock().unwrap().remove(&record.key);
+            self.dust_impossible.lock().unwrap().remove(&record.key);
             reserved.extend(signed.tx.input.iter().map(|input| input.previous_output));
             own.insert(txid);
             utxos.retain(|(outpoint, _)| !reserved.contains(outpoint));
@@ -1752,6 +1784,15 @@ mod tests {
 
     #[tokio::test]
     async fn fee_limited_claim_retries_when_inputs_change_without_a_new_block() {
+        exercise_deferred_inputs(false).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_claim_is_not_logged_or_allowed_to_block_smaller_payouts() {
+        exercise_deferred_inputs(true).await;
+    }
+
+    async fn exercise_deferred_inputs(oversized: bool) {
         use crate::da::network::test_esplora;
         use axum::routing::{get, post};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1763,8 +1804,8 @@ mod tests {
             .route("/address/{address}/utxo", get({
                 let consolidated = consolidated.clone();
                 move || { let consolidated = consolidated.clone(); async move {
-                    let (count, value) = if consolidated.load(Ordering::SeqCst) { (1, 2_000) } else { (20, 50) };
-                    Json((0..count).map(|i| serde_json::json!({"txid": hex::encode([i + 1; 32]), "vout": 0, "value": value, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9;32]), "block_time": 1}})).collect::<Vec<_>>())
+                    let (count, value) = if consolidated.load(Ordering::SeqCst) { (1, if oversized { 2_002_000 } else { 2_000 }) } else if oversized { (2_000, 1_000) } else { (20, 50) };
+                    Json((0..count).map(|i| serde_json::json!({"txid": hex::encode(if consolidated.load(Ordering::SeqCst) { [2; 32] } else { [1; 32] }), "vout": i, "value": value, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9;32]), "block_time": 1}})).collect::<Vec<_>>())
                 }}
             }))
             .route("/tx/{txid}/status", get({
@@ -1777,9 +1818,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = temp_dir("fee-input-layout");
+        let dir = temp_dir(if oversized {
+            "oversized-input-layout"
+        } else {
+            "fee-input-layout"
+        });
         let (opening, coin) = withdrawal(p2wpkh(8), 8, 1_000, 8);
-        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let (large_opening, large_coin) =
+            withdrawal(p2wpkh(9), 9, if oversized { 2_000_000 } else { 10_000 }, 9);
+        let coins = [large_coin, coin];
+        let (vrpc, large_pending, sigil_bundle) = sender(&coins, 0);
+        let (_, pending, _) = sender(&coins, 1);
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
@@ -1794,21 +1843,45 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
         };
+        let large_claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(large_pending)),
+            opening: large_opening,
+        };
+        bridge.submit(large_claim.clone()).await.unwrap();
         bridge.submit(claim.clone()).await.unwrap();
+        // Simulate a stale cached layout for a claim no longer held.
+        bridge
+            .deferred_inputs
+            .lock()
+            .unwrap()
+            .insert([0xff; 32], Vec::new());
+        bridge.build_reported.lock().unwrap().insert([0xff; 32]);
         vrpc.lock().await.ingest_block(2, [sigil_bundle]);
         let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
         bridge.settle().await.unwrap();
-        assert!(bridge.pay().await.unwrap().is_empty());
+        assert_eq!(bridge.pay().await.unwrap().len(), usize::from(oversized));
+        assert!(
+            bridge
+                .record(&large_claim.key())
+                .unwrap()
+                .transaction
+                .is_none()
+        );
+        let deferred_key = if oversized {
+            large_claim.key()
+        } else {
+            claim.key()
+        };
         assert_eq!(
             bridge
-                .dust_deferred
+                .deferred_inputs
                 .lock()
                 .unwrap()
-                .get(&claim.key())
+                .get(&deferred_key)
                 .unwrap()
                 .len(),
-            20
+            if oversized { 2_000 } else { 20 }
         );
         assert!(bridge.pay().await.unwrap().is_empty());
         assert!(
@@ -1821,6 +1894,39 @@ mod tests {
         consolidated.store(true, Ordering::SeqCst);
         assert_eq!(bridge.pay().await.unwrap().len(), 1);
         assert!(bridge.record(&claim.key()).unwrap().transaction.is_some());
+        assert_eq!(
+            bridge
+                .record(&large_claim.key())
+                .unwrap()
+                .transaction
+                .is_some(),
+            oversized
+        );
+        let signed_events = std::fs::read_to_string(dir.join(LOG_FILE))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(r#""event":"signed""#))
+            .count();
+        assert_eq!(
+            signed_events,
+            if oversized { 2 } else { 1 },
+            "the oversized attempt must not be logged as signed"
+        );
+        assert!(bridge.deferred_inputs.lock().unwrap().is_empty());
+        // The unfunded large claim was reported once and stays reported.
+        let reported: Vec<_> = bridge
+            .build_reported
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        let expected = if oversized {
+            Vec::new()
+        } else {
+            vec![large_claim.key()]
+        };
+        assert_eq!(reported, expected);
         assert_eq!(vrpc.lock().await.tip_height(), Some(2));
         server.abort();
         drop(bridge);
