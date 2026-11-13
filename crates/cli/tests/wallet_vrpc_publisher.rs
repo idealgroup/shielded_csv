@@ -17,7 +17,6 @@ use glass_core::archive::Archive;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -30,9 +29,38 @@ use glass_wallet::{CoinCode, Wallet, WalletError};
 /// age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
-/// One payment on its own sigil: `send` then `finalise`.
+/// A ledger the exclusion range a sigil is prepared over is drawn from.
+trait Ranges {
+    fn range_as_of(&self, w: &Wallet) -> glass_core::vrpc::RangeNonInclusionResponse;
+    fn window(&self) -> u32;
+}
+
+impl<S: glass_core::ledger::SigilStore> Ranges for glass_core::vrpc::VrpcService<S> {
+    fn range_as_of(&self, w: &Wallet) -> glass_core::vrpc::RangeNonInclusionResponse {
+        self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
+            .expect("the wallet's anchor and ledger state are in the vRPC's history")
+    }
+    fn window(&self) -> u32 {
+        self.uniqueness_window()
+    }
+}
+
+impl Ranges for Archive {
+    fn range_as_of(&self, w: &Wallet) -> glass_core::vrpc::RangeNonInclusionResponse {
+        self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
+            .expect("the wallet's anchor and ledger state are in the archive's history")
+    }
+    fn window(&self) -> u32 {
+        self.ledger().config().consensus.uniqueness_window
+    }
+}
+
+/// One payment on its own sigil: `send` then `finalise`, the sigil prepared
+/// over the range `ranges` serves for the wallet's key from its anchor to
+/// the ledger state it holds.
 fn pay(
     w: &mut Wallet,
+    ranges: &impl Ranges,
     to: glass_core::resource::id::Address,
     amount: Value,
 ) -> (
@@ -40,13 +68,8 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
-    // A stand-in exclusion range — the right key and end root, proving
-    // nothing: the ratchet hands its relation real evidence.
-    let mut range = glass_core::testing::range_vrpc()
-        .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
-        .unwrap();
-    range.root = w.ledger_state();
-    (coin, w.finalise(range).unwrap())
+    let range = ranges.range_as_of(w);
+    (coin, w.finalise(range, ranges.window()).unwrap())
 }
 
 /// `root` as the validator a wallet pins attests it.
@@ -111,7 +134,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let proof = vrpc.non_inclusion(nullifier);
     assert!(proof.verify(&nullifier));
     anchor(&mut wallet, &vrpc, proof.root);
-    let (coin, tx) = pay(&mut wallet, recipient, Value(3));
+    let (coin, tx) = pay(&mut wallet, &vrpc, recipient, Value(3));
     assert_eq!(tx.sigil.nullifier(), nullifier);
 
     // The publisher accepts the bare sigil on its own consensus view.
@@ -152,21 +175,13 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
             &landed,
             &attest(landed.root),
             &chain,
-            ExclusionEvidence {
-                range: vrpc
-                    .range_non_inclusion_as_of(
-                        wallet.next_nullifier(),
-                        &wallet.anchor(),
-                        &wallet.ledger_state(),
-                    )
-                    .unwrap(),
-                chain: chain.clone(),
-            },
             vrpc.uniqueness_window(),
         )
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
-    let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
+    let proof = wallet
+        .coin_proof(&CoinCode::new(&coin), vrpc.uniqueness_window())
+        .unwrap();
     anchor(&mut recipient_wallet, &vrpc, landed.root);
     recipient_wallet
         .receive_proof(&proof, &MmrConsistencyProof::identity())
@@ -178,7 +193,12 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let (_c, phantom) = {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
-        pay(&mut w, Wallet::generate(&mut rng).address(), Value(1))
+        pay(
+            &mut w,
+            &vrpc,
+            Wallet::generate(&mut rng).address(),
+            Value(1),
+        )
     };
     assert!(vrpc.inclusion(phantom.sigil.nullifier()).is_none());
 }
@@ -228,7 +248,12 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     assert_eq!(alice.anchor(), root, "the ID bound the root after block 1");
     // A copy that keeps pointing at the genesis key after it is spent.
     let stale = alice.clone();
-    let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
+    let (_coin, tx) = pay(
+        &mut alice,
+        &vrpc,
+        Wallet::generate(&mut rng).address(),
+        Value(3),
+    );
     assert!(publisher.submit(tx.sigil).is_ok());
     publish_pending(&mut publisher, &mut vrpc, &mut scanner).await;
     // The publication landed: Alice ratchets on it, which rotates her key.
@@ -241,16 +266,6 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
             &landed,
             &attest(landed.root),
             &chain.proof,
-            ExclusionEvidence {
-                range: vrpc
-                    .range_non_inclusion_as_of(
-                        alice.next_nullifier(),
-                        &alice.anchor(),
-                        &alice.ledger_state(),
-                    )
-                    .unwrap(),
-                chain: chain.proof.clone(),
-            },
             vrpc.uniqueness_window(),
         )
         .unwrap();
@@ -297,7 +312,7 @@ async fn filler_block(
     let mut w = Wallet::generate(rng);
     w.mint(Value(2)).unwrap();
     anchor(&mut w, vrpc, tip(vrpc));
-    let (_coin, tx) = pay(&mut w, Wallet::generate(rng).address(), Value(1));
+    let (_coin, tx) = pay(&mut w, &*vrpc, Wallet::generate(rng).address(), Value(1));
     assert!(publisher.submit(tx.sigil).is_ok());
     publish_pending(publisher, vrpc, scanner).await;
 }
@@ -365,7 +380,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     let proof = vrpc.non_inclusion(nullifier);
     assert!(proof.verify(&nullifier));
     anchor(&mut alice, &vrpc, proof.root);
-    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &vrpc, bob.address(), Value(3));
     assert_eq!(alice.last_nullifier(), Some(nullifier));
     assert!(publisher.submit(tx.sigil).is_ok());
     // The handoff string is what actually travels from Alice to Bob.
@@ -395,7 +410,14 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
         anchor(&mut w, &vrpc, tip(&vrpc));
-        let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
+        // The range from the genesis root, which the pruned vRPC no longer
+        // serves whole; the archive does.
+        let (_c, t) = pay(
+            &mut w,
+            &archive,
+            Wallet::generate(&mut rng).address(),
+            Value(1),
+        );
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
@@ -421,7 +443,14 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
         anchor(&mut w, &vrpc, tip(&vrpc));
-        let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
+        // The range from the genesis root, which the pruned vRPC no longer
+        // serves whole; the archive does.
+        let (_c, t) = pay(
+            &mut w,
+            &archive,
+            Wallet::generate(&mut rng).address(),
+            Value(1),
+        );
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
@@ -444,24 +473,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         .root_consistency_between(&alice.ledger_state(), &landed.root)
         .unwrap();
     alice
-        .ratchet(
-            &landed,
-            &attest(landed.root),
-            &chain.proof,
-            ExclusionEvidence {
-                range: archive
-                    .range_non_inclusion_as_of(
-                        alice.next_nullifier(),
-                        &alice.anchor(),
-                        &alice.ledger_state(),
-                    )
-                    .unwrap(),
-                chain: chain.proof.clone(),
-            },
-            B,
-        )
+        .ratchet(&landed, &attest(landed.root), &chain.proof, B)
         .unwrap();
-    let proof = alice.coin_proof(&code).unwrap();
+    let proof = alice.coin_proof(&code, B).unwrap();
     // Bob moves to the root the publication verifies under and credits the
     // coin *as Alice recorded it* — the proof names the payee, so one for
     // someone else would be refused here.
@@ -499,7 +513,12 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     // A fresh archive is at the genesis root, which the wallet already holds.
     assert_eq!(alice.ledger_state(), archive.ledger().root());
     let nullifier = alice.next_nullifier();
-    let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
+    let (_coin, tx) = pay(
+        &mut alice,
+        &archive,
+        Wallet::generate(&mut rng).address(),
+        Value(3),
+    );
     assert!(publisher.submit(tx.sigil).is_ok());
 
     // Flush to DA and scan the block back, as an operator's loop would.

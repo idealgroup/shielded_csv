@@ -1,3 +1,5 @@
+import { activityHistory } from "./activity.js";
+
 // App orchestration over the wallet SDK. Browser initialization supplies the
 // lock, current wallet and network adapters; tests import this same driver.
 // Signed account transitions and persistence remain in WalletService.
@@ -66,8 +68,8 @@ export function createWalletDriver({
       });
     }
     if (await step(() => w.ratchet_pending())) {
-      // Tell the payees, once the publisher's receipt is in hand.
-      await step(() => w.announce()).catch(() => {});
+      // Retry pending handoffs without blocking older settled deliveries.
+      await step(() => w.deliver_pending()).catch(() => {});
     }
     // These service calls still enforce the pending-publication guard. A refused
     // ledger update or receive must not prevent delivering older settled coins.
@@ -75,7 +77,7 @@ export function createWalletDriver({
     // delivered even when the ledger state cannot move up.
     await step(() => w.update_ledger_state()).catch(() => {});
     const history = await step(() => w.history());
-    for (const t of history.filter((t) => t.direction === "sent" && ["confirmed", "delivery_failed"].includes(t.status) && t.courier)) {
+    for (const t of history.filter((t) => t.direction === "sent" && t.confirmation === "confirmed" && !t.proof_delivered && t.courier)) {
       try {
         await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
       } catch {
@@ -85,7 +87,7 @@ export function createWalletDriver({
     }
     const couriers = couriersUsed();
     if (couriers.length) {
-      // Payments announced and requests sent to this wallet, the newest
+      // Payments pending for this wallet and requests sent to it, the newest
       // request too, since the wallet keeps only so many.
       const mail = () => step(() => `${w.incoming().length} ${w.requests().at(-1)?.request}`);
       const before = await mail();
@@ -174,63 +176,11 @@ export function createWalletDriver({
   }
 
   async function getHistory(limit = 20) {
-    const { history, receipt, incoming, requests, publicationFailure } = await serialized(() => {
+    const snapshot = await serialized(() => {
       const w = requireWallet();
       return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(), publicationFailure: publicationRetries.failure(w) };
     });
-    // Announced by their payers once preconfirmed; not in the balance until
-    // their proofs arrive.
-    const announced = incoming.reverse().map((i) => ({
-      id: `incoming-${i.coin}`,
-      direction: "INCOMING",
-      amount: Number(i.amount),
-      counterparty: i.address,
-      status: "PRECONFIRMED",
-      type: "TRANSFER",
-      created: isoTime(i.timestamp) ?? new Date().toISOString(),
-      memo: "Not yet in balance",
-    }));
-    const transfers = history.map((t) => {
-      const incoming = t.direction === "received";
-      return {
-        id: String(t.id),
-        direction: incoming ? "INCOMING" : "OUTGOING",
-        amount: Number(t.amount),
-        status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
-        courier: t.courier ?? null,
-        counterparty: t.counterparty,
-        // The key the sigil finalising a sent payment exposes: public, on
-        // chain, and how the explorer finds this wallet's own sigils.
-        nullifier: t.nullifier ?? null,
-        type: "TRANSFER",
-        created: t.timestamp ? isoTime(t.timestamp) : null,
-        memo: t.status === "delivery_failed"
-          ? "Not delivered, retrying"
-          : t.status === "confirmed" && !t.courier && !incoming
-            ? "Share the proof"
-            : t.status === "l2_confirmed"
-              ? "L2 confirmed"
-              : t.status === "published" && receipt
-                ? "Preconfirmed"
-                : null,
-      };
-    });
-    // Requests sent to this wallet, found in its mailboxes this session.
-    const requested = requests.map((r) => ({
-      request: r.request,
-      address: r.address,
-      signer: r.signer ?? null,
-      amount: r.amount ? Number(r.amount) : null,
-      memo: r.memo ?? "",
-      created: isoTime(r.timestamp) ?? new Date().toISOString(),
-      paid: r.paid,
-    }));
-    return { transfers: [...announced, ...transfers].slice(0, limit), requested, publicationFailure };
-  }
-
-  function isoTime(seconds) {
-    const date = new Date(Number(seconds) * 1000);
-    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
   }
 
   return { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory };

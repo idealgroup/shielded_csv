@@ -2,7 +2,7 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
-explorer `:8130`, and `glass faucet`'s own process `:8140`).
+explorer `:8130`, bridge `:8150`, and `glass faucet`'s own process `:8140`).
 A service closes a connection that takes over 30 s to send the head of a request
 (an idle keep-alive connection included), and answers `503` to a request that
 takes over 60 s: the services share the node's file descriptors, so connections
@@ -32,7 +32,9 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This backend reports consensus version 9. Versions 7 and 8 already identified
+This layer reports consensus version 11: origin-bound replay from version 9,
+prepared sigils from version 10, and withdrawal commitments, claims and bridge
+acknowledgements. Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
 The sidecar remains format 21; older data directories must be re-synced.
@@ -134,6 +136,125 @@ key, even if the server reports `verification: "verified"`. Matching the key
 does not establish that this wallet signed the payload or owns its claimed state.
 The decoder bounds block-count allocation by the supplied payload length.
 
+## Bridge
+
+The party that would hold the deposited BTC and pays withdrawals
+([spec](docs/spec.md#withdrawal-flow)), on default port `:8150`
+(`[bridge] enable`, `addr`; needs `[vrpc]`, whose ledger view it checks claims
+against). This demo has no deposits and no BTC behind the ledger's value, so by
+default the bridge **records** each payout it would make and broadcasts no L1
+transaction; the checks, the paid set and the confirmation depth are the real
+thing. With `[bridge] payout_secret` on a Bitcoin DA it also **broadcasts** each
+payout from that key's own balance (see [payout transactions](#payout-transactions)).
+See [withdrawals](docs/wallet.md#withdrawals) for the wallet's side.
+
+A claim is a `WithdrawalClaim` (bincode, the hex form decoded): the coin's
+`CoinHandoff`, as the sender would hand a payee, plus the opening of its
+`recipient` field — the raw `scriptPubKey` and a 32-byte salt. The bridge
+verifies the handoff as a payee would, that the opening commits to the coin's
+recipient, that the script's type and the value pass its policy, and that a
+pending coin's receipt is the network's receipt key's; a completed proof's
+anchor must be a root the node's own ledger has had. It answers with its
+**acknowledgement**, a BIP340 signature over `H(0x10 ‖ bridge ‖ key)`, where
+`key` is the coin's **withdrawal key**, `H(0x0f ‖ identifier ‖ recipient ‖
+amount_le)`: a hash of the whole leaf, so one coin is paid once however it is
+proved, and no other coin can take its place. A settlement pass every few
+seconds completes each pending claim's proof from the node's own publication
+proof once the sigil is in its ledger, and once the DA block carrying the
+sigil's block has `[bridge] depth` confirmations (read from the publication
+index, so under validator sequencing once the batch landed) records the key as
+paid and the payout. Every record is appended to `withdrawals.jsonl` under
+`[bridge] data_dir` and synced before it takes effect. Startup truncates only
+an unterminated final record; corrupt complete records still fail startup.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
+| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum in satoshis, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction carries, the DA block it was recorded against and its confirmations then. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
+| `GET /payouts` | Every payout recorded, oldest first; each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
+
+### Payout transactions
+
+Broadcast mode requires `[bridge] data_dir` so paid keys and signed transactions
+survive restarts. This is checked before backend startup and catch-up.
+The bridge holds an exclusive lock on `withdrawals.lock` in that directory
+before reading or repairing `withdrawals.jsonl`. A second opener fails at once;
+the lock is released when the store closes, including on startup errors. The
+lock file remains on disk and must not be removed while a bridge is running.
+The bridge payout key must derive a different P2TR funding script from the DA
+key. Opposite secret scalars are rejected too: they derive the same address.
+
+A bridge with `[bridge] payout_secret` pays from that key's P2TR key-path
+address, which stands in for the spec's bridge script: it is a single hot key,
+and its balance is whatever was sent to it, unrelated to the ledger's unbacked
+value. After each settlement pass it makes one transaction per paid claim:
+
+| Output | Script | Value |
+|---|---|---|
+| 0 | the withdrawal's script | the coin's value less the size fee (1 sat/vB) |
+| 1 | `OP_RETURN` and the 32-byte withdrawal key | 0 |
+| 2 | the bridge's address | the change, omitted when it would be dust and left to the fee |
+
+The withdrawal pays only the size fee: `paid + fee == value`. Any omitted dust
+change is paid by the bridge in addition, so `transaction_fee` includes both
+the withdrawal fee and the bridge's discarded change. The signed log retains
+the total mining fee; the API derives the withdrawal fee from its value and
+the signed output, including for existing logs. A payout consumes the coin's
+value plus any discarded bridge change. It
+spends confirmed outputs and the unconfirmed change of its own payouts. The
+signed transaction is appended to `withdrawals.jsonl` (a `signed` event) before
+its first broadcast. Each pass checks logged payouts in signing order, so a
+parent is rebroadcast before a payout that spends its change. Esplora's address
+mempool and UTXO list are each fetched once per pass. The mempool page is only
+a positive presence hint: a transaction omitted by its 50-entry limit is
+looked up directly before any rebroadcast. The local input pool is
+updated after each signed transaction, adding change only after ingestion.
+Failed retries
+are reported when their error changes and skipped; a successful retry resets
+that warning suppression. Their inputs remain reserved, while independent
+payouts can proceed. A payout is never rebuilt, so a withdrawal has at most one
+transaction across failures and restarts.
+
+Payouts are rechecked until six confirmations. Once that depth is observed,
+the process stops checking that transaction; restarting clears this cache and
+checks every logged payout again. A deeper reorg may require operator recovery.
+A claim the address cannot fund is skipped so smaller claims can proceed; its
+shortfall is reported once per process until the claim is paid, and it is
+retried every pass.
+A log write failure stops new payouts. First broadcast/ingestion failures are isolated just like retries; their
+inputs remain reserved and independent claims can proceed in the same pass.
+A claim whose value cannot cover
+the fee and the script's dust limit stays recorded without a transaction; its
+warning is emitted at most once per process. Claims below the one-input/no-change
+minimum are skipped without chain queries
+for the rest of the process. Oversized payouts are rejected before signing or
+logging, using Bitcoin standard relay policy's 400,000 WU limit. They and other
+fee-limited claims are rebuilt only when
+the available input layout changes. A block alone does not trigger a rebuild. Dust-cache entries are removed when
+a transaction is signed or the claim is no longer unresolved. Payouts are not
+rolled back: a reorganisation that removes a paid sigil's block leaves the
+transaction standing, and one that conflicts a logged payout's inputs needs an
+operator. On an RPC backend the bridge keeps its own watch-only wallet,
+`glass-coins-bridge`, for the address.
+
+A pending claim with no retained inclusion after its anchor becomes stale is
+`expired`; on a pruned node this does not establish that the sigil never landed.
+Any unpaid pending claim can be replaced with a verified later pending handoff
+or a completed proof. A completed proof can be replaced only when its anchor
+lacks complete publication evidence and the replacement proof's anchor has it;
+different proof bytes alone do not append another claim record. This also
+covers superseded sigils and completed claims waiting for absent or rewound
+publication evidence. Paid claims are final.
+The default depth of 1 gives no reorg margin. `/status` is unsigned, including
+its policy; the pinned bridge key authenticates acknowledgements only.
+The bridge's acknowledgement is a record of what was claimed, which
+the sender keeps; it promises payment only on finalisation. A withdrawal has no
+refund path, so a bridge that never pays strands the coin: the trust deposits
+would place in the bridge's custody, extended to its liveness, and in this
+demo the bridge's entire operation.
+
 ## Courier
 
 Opaque, persistent mailboxes on default port `:8110`. Addresses and entry ids
@@ -156,7 +277,8 @@ existing ones. Expiry is checked on mailbox access and by an hourly sweep;
 `[courier] data_dir` is required.
 
 An address is the read capability for its mailbox: anyone holding it can list
-and fetch every proof posted to it, and coin proofs are stored in plaintext.
+and fetch every handoff posted to it, and coin proofs and pending coins are
+stored in plaintext.
 Hand each payer its own address (`wallet address --new`). A gift (see [gifts](docs/wallet.md#gifts)) is a payment to the address of a throwaway account whose secret is in a link: the courier holds that mailbox like any other, and whoever has the link reads it. The store's
 directories are created `0700` and its files `0600`, so other accounts on the
 host cannot list or read mailboxes. Posting is open and
@@ -180,18 +302,28 @@ an upload over the backup held, even of the same backup, keeps it another
 year, and once expired it is as though none was held. The courier sees only
 the key and the ciphertext; anyone can read a backup.
 
-Besides proofs, a payer posts an announcement to the payee's mailbox once the
-publisher has accepted its sigil — the payment's coin code (identifier, payee,
-amount), the sigil and the publisher's receipt — so the payee sees the payment
-coming. A wallet also posts a [payment request](docs/protocol.md#payment-requests),
-as its bech32m text, to a contact's mailbox, asking that contact to pay it.
-The wallet tries an entry as a proof first, then as an announcement, then as a
-payment request; it lists only announcements whose receipt verifies under the
-pinned publisher key, and credits nothing from either. Requests are plaintext
-and anyone holding the address can post one, so a mailbox can be filled with
-requests nobody asked for.
+A payment reaches the mailbox as a `CoinHandoff` (tagged bincode): a
+**pending coin** — the payer's prepared sigil, the coin's opening in the sent
+coins it commits to, and the publisher's receipt — posted as soon as the
+publisher has accepted the sigil, or the whole **coin proof**, posted once the
+payer has ratcheted on the sigil. A wallet also posts a
+[payment request](docs/protocol.md#payment-requests), as its bech32m text, to a
+contact's mailbox, asking that contact to pay it. The wallet reads an entry as
+a handoff first, then as a payment request; it keeps a pending coin only if
+its prepared sigil and opening verify and its receipt verifies under the
+network's receipt key, and the pinned validator attests its exclusion endpoint.
+The wallet retains separate replacement candidates within local count and byte
+limits. A landed handoff can be verified and credited directly even when the
+queue is full; an unknown endpoint or unlanded overflow is deferred without
+marking the mailbox entry seen. A wallet awaiting its own ratchet also defers
+credit transitions without stopping the pull or marking those entries seen;
+requests and retainable pending candidates can still be processed. A receipt
+that fails the pinned key is rejected with a receipt-specific diagnostic.
+Once its account can transition, it credits a pending coin whose sigil has
+landed, or a whole proof. Requests are plaintext and anyone holding the address can post
+one, so a mailbox can be filled with requests nobody asked for.
 
-The courier may lose or withhold proofs; receivers verify every proof themselves,
+The courier may lose or withhold handoffs; receivers verify every one themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system
 is still stubbed and does not yet enforce account validity cryptographically.
 
@@ -215,4 +347,4 @@ above, for the wallet app's server on the same host:
 
 | Route | Returns |
 |---|---|
-| `POST /welcome` | Body `{ "request": "<payment request>" }`. `202 { "queued": n, "payment_status": s }` once the welcome is queued (`n` the queue's length), paid `[faucet] welcome_amount` (default ₿ 5) in a later batch, many payees on one sigil; announced to the payee once the publisher accepts it. Retries of a queued recipient address return `202` without another queue entry; retries of an address already in persisted sent history return `202 { "queued": 0 }` without another payment, including pending publication or failed delivery and previous login payouts. A retry of a paid address also schedules re-delivery of proofs for its existing transfers, including already Delivered transfers whose courier entries may have expired; it never creates another coin. Proofs are built from the current account state and may differ from the first delivery, but each prepared proof is retained across failures within that recovery request. Re-delivery requests coalesce by address, with at most 1,000 pending addresses (`503 full` beyond that). A retry during active recovery does not restart it or resend completed transfers; later payouts to the same address use normal delivery. Successful transfers complete independently; preparation, upload or persistence failures remain queued only until twelve upload rounds or two minutes from the first HTTP upload, whichever comes first. A round counts only when at least one HTTP upload begins; proof preparation, wallet-lock waits, and skipped uploads spend no upload budget. Queued requests do not spend attempts or expire before their first turn. Each recovery schedules retries at least five seconds after its own preceding attempt finishes, independently of worker wake-ups for other addresses. Ready recoveries run before the normal backlog; recovery gets a bounded turn starting uploads for at most five seconds per pass, allowing in-flight uploads to finish. Normal delivery yields after five seconds only for a due recovery that is not in preparation-only backoff, and otherwise drains without a turn limit. This readiness decision is made once when the normal turn reaches five seconds and cached for the rest of that turn; a cheap generation check yields to newly admitted requests without rescanning the maps, after any in-flight upload finishes. Preparation-only failures have a separate limit of twelve failed rounds or two minutes from the first actual preparation error; reaching either limit removes the recovery. Wallet-lock waits or skipped turns with no error do not consume either budget. Only already Delivered transfers enter recovery; Pending, Confirmed and DeliveryFailed payouts remain eligible for ordinary delivery regardless of recovery requests. Expiry is checked before each transfer and immediately before its upload, including after waiting for the wallet lock. An upload already in flight may finish after expiry and have its result recorded, but no further uploads start for the expired request. A dedicated worker wakes immediately on a recovery request, releases the wallet lock during courier calls, and otherwise waits five seconds after each completed delivery pass before retrying, without catching up missed timer ticks. Recovery progress is in memory. Submit another `POST /welcome` for the same address if recovery ends without delivery or a restart interrupts it; this retries the existing transfers without another payment. A `202` acknowledges scheduling, not successful delivery. Its additive `payment_status` is the sender's admission state, decided under the queue lock: `new` for a newly queued payment; `pending` for an address already queued, or paid with a sent transfer not yet Delivered (its first delivery is under way); `redelivering` for a paid address whose transfers are all Delivered, now scheduled for proof re-delivery. None establishes receipt or credit by the recipient. The app server forwards it with `welcome: true`; older faucets omit it and the app shows a neutral acceptance notice. No signed or persisted format changes. Re-acknowledging an already Delivered transfer neither rewrites the keyfile nor emits another delivery event. Deduplication survives restart with the same faucet wallet; unpaid queues are in memory and must be requested again after restart. `400 { "error": "request" }` for a request the faucet cannot pay (as `/login`'s), `503 { "error": "empty" }` when the faucet holds less than this welcome and every one queued before it (a `202` reserves its coins), `503 { "error": "full" }` with 1,000 queued. |
+| `POST /welcome` | Body `{ "request": "<payment request>" }`. `202 { "queued": n, "payment_status": s }` once the welcome is queued (`n` the queue's length), paid `[faucet] welcome_amount` (default ₿ 5) in a later batch, many payees on one sigil. Acceptance preconfirms the payout; the background delivery worker uploads its finalised proof after the sigil lands. The faucet defers uploads while preparing or settling payouts and releases its wallet lock for each courier call. Retries of a queued recipient address return `202` without another queue entry; retries of an address already in persisted sent history return `202 { "queued": 0 }` without another payment, including pending publication or failed delivery and previous login payouts. A retry of a paid address also schedules re-delivery of proofs for its existing transfers, including already Delivered transfers whose courier entries may have expired; it never creates another coin. Proofs are built from the current account state and may differ from the first delivery, but each prepared proof is retained across failures within that recovery request. Re-delivery requests coalesce by address, with at most 1,000 pending addresses (`503 full` beyond that). A retry during active recovery does not restart it or resend completed transfers; later payouts to the same address use normal delivery. Successful transfers complete independently; preparation, upload or persistence failures remain queued only until twelve upload rounds or two minutes from the first HTTP upload, whichever comes first. A round counts only when at least one HTTP upload begins; proof preparation, wallet-lock waits, and skipped uploads spend no upload budget. Queued requests do not spend attempts or expire before their first turn. Each recovery schedules retries at least five seconds after its own preceding attempt finishes, independently of worker wake-ups for other addresses. Ready recoveries run before the normal backlog; recovery gets a bounded turn starting uploads for at most five seconds per pass, allowing in-flight uploads to finish. Normal delivery yields after five seconds only for a due recovery that is not in preparation-only backoff, and otherwise drains without a turn limit. This readiness decision is made once when the normal turn reaches five seconds and cached for the rest of that turn; a cheap generation check yields to newly admitted requests without rescanning the maps, after any in-flight upload finishes. Preparation-only failures have a separate limit of twelve failed rounds or two minutes from the first actual preparation error; reaching either limit removes the recovery. Wallet-lock waits or skipped turns with no error do not consume either budget. Only already Delivered transfers enter recovery; Pending, Confirmed and DeliveryFailed payouts remain eligible for ordinary delivery regardless of recovery requests. Expiry is checked before each transfer and immediately before its upload, including after waiting for the wallet lock. An upload already in flight may finish after expiry and have its result recorded, but no further uploads start for the expired request. A dedicated worker wakes immediately on a recovery request, releases the wallet lock during courier calls, and otherwise waits five seconds after each completed delivery pass before retrying, without catching up missed timer ticks. Recovery progress is in memory. Submit another `POST /welcome` for the same address if recovery ends without delivery or a restart interrupts it; this retries the existing transfers without another payment. A `202` acknowledges scheduling, not successful delivery. Its additive `payment_status` is the sender's admission state, decided under the queue lock: `new` for a newly queued payment; `pending` for an address already queued, or paid with a sent transfer not yet Delivered (its first delivery is under way); `redelivering` for a paid address whose transfers are all Delivered, now scheduled for proof re-delivery. None establishes receipt or credit by the recipient. The app server forwards it with `welcome: true`; older faucets omit it and the app shows a neutral acceptance notice. No signed or persisted format changes. Re-acknowledging an already Delivered transfer neither rewrites the keyfile nor emits another delivery event. Deduplication survives restart with the same faucet wallet; unpaid queues are in memory and must be requested again after restart. `400 { "error": "request" }` for a request the faucet cannot pay (as `/login`'s), `503 { "error": "empty" }` when the faucet holds less than this welcome and every one queued before it (a `202` reserves its coins), `503 { "error": "full" }` with 1,000 queued. |

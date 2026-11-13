@@ -6,11 +6,10 @@
 // - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
 //   fresh address, naming this wallet's courier from network.json (which
 //   index.html carries inline);
-// - paying it publishes a coin to that address; once the background cycle
-//   sees the payment on the ledger and ratchets on it, `deliver` hands the
-//   coin proof to the courier the request named (or downloads it), and the
-//   recipient's cycle pulls its addresses' mailboxes from its courier and
-//   credits what verifies;
+// - paying it publishes a coin and hands it over pending the sigil, through
+//   the request's courier or a download. The recipient completes its proof
+//   once the sigil lands; the sender's background cycle retries failed
+//   handoffs and separately ratchets its account on the publication;
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage; the account without the seed is backed
 //   up, encrypted, at the network's courier, so the 12 words alone restore it.
@@ -695,11 +694,12 @@ function sendRequest(to, request) {
   return serialized(() => requireWallet().send_request(to, request));
 }
 
-// Tell the payees of the pending payment, once the publisher's receipt is
-// in hand. The app calls it after a send has shown, since it waits in the
+// Hand the pending payment's coins to their payees' couriers, once the
+// receipt is in hand: `pay` does so itself, and this retries any a courier
+// refused. The app calls it after a send has shown, since it waits in the
 // wallet queue for the courier; the background cycle tries again.
-function announce() {
-  return serialized(() => requireWallet().announce()).catch(() => {});
+function deliverPending() {
+  return serialized(() => requireWallet().deliver_pending()).catch(() => {});
 }
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
@@ -775,8 +775,8 @@ export {
   importProof,
   initialize,
   parseRequest,
-  announce,
   claimGift,
+  deliverPending,
   contactRequest,
   sendRequest,
   pay,

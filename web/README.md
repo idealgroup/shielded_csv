@@ -433,3 +433,29 @@ manual retry. Retry pauses for completed or superseded pending keys are removed
 when history is refreshed. The pause identity comes from the saved pending
 sigil, so imported CLI keyfiles without sent-history rows also pause on a typed
 permanent publisher refusal and retain the same signed transaction for manual retry.
+
+Activity shows one incoming payment per coin identifier, using its most
+recently retained candidate. Replacement candidates remain separate in the
+wallet for verification, and duplicates do not consume the Activity row limit.
+The production snapshot mapping is in `client/src/activity.js`; its regressions
+import that module directly, without extracting or evaluating browser source.
+
+Activity uses each transfer's independent confirmation progress. A coin handed
+to its courier while pending remains Preconfirmed until publication verifies,
+then shows L2 confirmed, and is completed after the sender's ratchet. Courier
+delivery failure is shown alongside that progress and pending deliveries retry
+on each cycle without waiting for the ratchet. After ratcheting, the cycle also
+sends the completed proof, even if the pending handoff was delivered. The
+persisted `proof_delivered` flag stops repeats after success and keeps failed
+proof uploads eligible across reloads. If a pending handoff succeeded, a later
+proof failure after ratcheting says “Proof delivery retrying” rather than claiming
+the payment was never delivered. A failed replacement pending handoff still says
+“Not delivered, retrying”; an expired candidate’s earlier delivery is not delivery
+of its replacement. Each payment emits only one `PaymentDelivered` notification. An offline recipient can later receive
+either handoff, crediting the coin only once. Incoming candidates are bounded
+and their endpoints authenticated by the shared wallet service; an unknown
+endpoint or unlanded overflow is deferred without being marked seen; a landed
+handoff can be credited directly even when the incoming queue is full.
+
+Run the Activity and status mapping regressions with
+`node --test web/client/src/activity.test.mjs web/client/src/transfer-progress.test.js` from the repository root.

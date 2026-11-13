@@ -15,19 +15,24 @@ pub enum Direction {
 }
 
 /// Where a transfer stands. A received coin is `Confirmed` at once: it is
-/// credited only against a verified proof. A sent payment starts `Pending`
-/// (the coin is in `sentCoins`, its finalisation not yet accepted by the
-/// publisher), becomes `Published` once the publisher holds the sigil that
-/// finalises it, `L2Confirmed` once a publication proof for that sigil
-/// verifies under a validator-attested root, and `Confirmed` once the
-/// account has ratcheted on that publication — the coin is timed and
-/// provable from then on. The ratchet runs right after the publication
-/// verifies, so `L2Confirmed` lasts only while the ratchet cannot complete.
-/// A sent, confirmed payment becomes `Delivered` once its proof is handed
-/// over — to a courier, a file or the platform's download — or
-/// `DeliveryFailed` when a courier delivery failed. The service does not
-/// retry a failed one on its own: the caller delivers it again (the web
-/// app's background cycle does) or the user hands the proof over.
+/// credited only against a verified proof (a coin pending its sigil is kept
+/// apart, in [`Wallet::incoming`](crate::Wallet::incoming), until then). A
+/// sent payment starts `Pending` (the coin is in `sentCoins`, its
+/// finalisation not yet accepted by the publisher), becomes `Published` once
+/// the publisher holds the sigil that finalises it, `L2Confirmed` once a
+/// publication proof for that sigil verifies under a validator-attested root,
+/// and `Confirmed` once the account has ratcheted on that publication. It
+/// becomes `Delivered` once its coin is handed over — pending, with the
+/// receipt, as soon as the publisher holds the sigil, or as its proof once
+/// ratcheted on — to a courier, a file or the platform's download, and stays
+/// so through the ratchet. After ratcheting, completed-proof delivery is tracked
+/// separately by [`Transfer::proof_delivered`]; a delivered pending handoff does
+/// not suppress that delivery. It becomes
+/// `DeliveryFailed` when a courier delivery failed; a pending coin's is
+/// retried by `deliver_pending`. Completed proofs remain eligible for
+/// `deliver_completed` until their delivery succeeds; the browser retries each
+/// cycle, and a manual caller can deliver again. [`Transfer::confirmation`] tracks publication
+/// progress independently, even while status is `Delivered` or `DeliveryFailed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
@@ -37,6 +42,15 @@ pub enum Status {
     DeliveryFailed,
     /// Last, so the other variants keep their persisted encodings.
     L2Confirmed,
+}
+
+/// Publication progress, independent of whether the coin was handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Confirmation {
+    Pending,
+    Published,
+    L2Confirmed,
+    Confirmed,
 }
 
 /// One transfer. A sent record carries everything `deliver` needs, so
@@ -64,6 +78,11 @@ pub struct Transfer {
     /// [`Coin::anchor`]: glass_core::claim::coin::Coin::anchor
     pub anchor: Option<StateRoot>,
     pub status: Status,
+    pub confirmation: Confirmation,
+    /// A completed proof was handed over, independently of the pending handoff.
+    pub proof_delivered: bool,
+    /// At least one handoff (pending or completed) was successfully handed over.
+    pub handoff_delivered: bool,
     /// Unix seconds, if the platform supplied a clock.
     pub timestamp: Option<u64>,
     /// The DA transaction carrying the sigil (display hex), once a node has

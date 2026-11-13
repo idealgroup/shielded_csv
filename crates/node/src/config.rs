@@ -30,7 +30,8 @@ pub const DEFAULT_FILE: &str = "glass_coins.toml";
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// DA backend for all services: `memory` or `mutinynet`.
+    /// DA backend for all services: `memory`, `mutinynet` or `regtest` (a
+    /// local `bitcoind -regtest`, reached as `[bitcoind]` says).
     pub da: Option<String>,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
     /// protocol parameter, identical for every service and every wallet.
@@ -73,7 +74,27 @@ pub struct Config {
     #[serde(default)]
     pub explorer: ExplorerSection,
     #[serde(default)]
+    pub bridge: BridgeSection,
+    #[serde(default)]
+    pub bitcoind: BitcoindSection,
+    #[serde(default)]
     pub faucet: FaucetSection,
+}
+
+/// The `bitcoind` JSON-RPC interface the node reaches a regtest chain
+/// through (`da = "regtest"`). The node keeps watch-only wallets on it for
+/// the publisher's address and, when it broadcasts payouts, the bridge's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitcoindSection {
+    /// JSON-RPC URL; default `http://127.0.0.1:18443`, regtest's port.
+    pub url: Option<String>,
+    /// `rpcuser` and `rpcpassword`, when the node authenticates by them.
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// The `.cookie` file of the bitcoind data directory, when it
+    /// authenticates by cookie. Set this or `user` and `password`.
+    pub cookie: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -163,6 +184,43 @@ pub struct ValidatorSection {
     pub block_time_ms: Option<u64>,
 }
 
+/// The bridge ([`crate::bridge`]): takes withdrawal claims against this
+/// node's own ledger, so it runs beside a vRPC. By default it pays nothing:
+/// it records each payout it would make. With `payout_secret` it broadcasts
+/// them from that key's own balance, which no deposit backs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the bridge binds its REST API on.
+    pub addr: Option<String>,
+    /// The bridge's x-only *public* key (hex) — what the wallet pins
+    /// acknowledgements to.
+    pub pubkey: Option<String>,
+    /// The bridge's *signing* key (hex) — what it acknowledges claims with.
+    /// Unset means the fixed demo key.
+    pub secret: Option<String>,
+    /// `D`: the L1 confirmations the DA block carrying a sigil's block needs
+    /// before its withdrawals are paid; default 1.
+    pub depth: Option<u32>,
+    /// The least value of a withdrawal, in satoshis; default 1000.
+    pub min_value: Option<u64>,
+    /// The output script types paid: any of `p2wpkh`, `p2wsh`, `p2tr`,
+    /// `p2pkh`, `p2sh`; default the three native segwit types.
+    pub scripts: Option<Vec<String>>,
+    /// Where the claim log lives; in memory only without one.
+    pub data_dir: Option<PathBuf>,
+    /// The bridge's funded L1 key (hex, 32 bytes). Set, the bridge makes
+    /// each payout as a Bitcoin transaction from this key's P2TR address,
+    /// which needs a Bitcoin DA backend and a persistent `data_dir`; unset,
+    /// payouts are recorded only.
+    /// `GLASS_BRIDGE_PAYOUT_SECRET` in the environment may hold it instead.
+    /// Test keys only, and not the DA `secret`: both would spend the same
+    /// outputs.
+    pub payout_secret: Option<String>,
+}
+
 /// The block explorer's API ([`crate::explorer`]): it serves from the
 /// publication index of a ledger this node keeps, so it runs beside a
 /// publisher, vRPC or archive.
@@ -209,6 +267,8 @@ pub struct WalletSection {
     pub courier: Option<String>,
     /// Validator endpoint override; defaults to `[validator] addr`.
     pub validator: Option<String>,
+    /// Bridge endpoint override; defaults to `[bridge] addr`.
+    pub bridge: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -343,6 +403,16 @@ impl Config {
             &self.courier.addr,
             self.courier.enable.unwrap_or(false),
             "127.0.0.1:8110",
+        )
+    }
+
+    /// The bridge a wallet sends withdrawal claims to.
+    pub fn wallet_bridge(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.bridge,
+            &self.bridge.addr,
+            self.bridge.enable.unwrap_or(false),
+            "127.0.0.1:8150",
         )
     }
 }
@@ -545,6 +615,8 @@ mod tests {
         assert!(shipped.archive.data_dir.is_none());
         assert!(shipped.wallet.keyfile.is_some());
         assert!(shipped.secret.is_none());
+        // Payouts are recorded, not broadcast, unless a key is supplied.
+        assert!(shipped.bridge.payout_secret.is_none());
         // The publisher identity defaults to the built-in demo key.
         assert!(shipped.publisher.secret.is_none());
         // No login, so no secret, is configured.
@@ -575,6 +647,11 @@ mod tests {
         assert!(full.marker.is_some());
         assert_eq!(full.scan_start_height, Some(0));
         assert!(full.da_publish.is_some());
+        assert!(full.bitcoind.url.is_some());
+        assert!(full.bitcoind.cookie.is_some());
+        assert!(full.bitcoind.user.is_some());
+        assert!(full.bitcoind.password.is_some());
+        assert!(full.bridge.payout_secret.is_some());
         assert!(full.validator.pubkey.is_some());
         assert!(full.validator.secret.is_some());
         assert!(full.publisher.enable.is_some());

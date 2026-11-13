@@ -114,18 +114,44 @@ publication awaits `ratchet`, every transition on the account — a new coin,
 `publish`, `receive`, updating the ledger state — is refused, since the sigil
 commits to the state as it stands). It returns a
 `CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
-after publication and ratcheting. The recipient handoff is the **coin proof**
-(`CoinProof`, `crates/core/src/relations/coin.rs`): the untimed outgoing coin,
-its MMR opening and index, and the sender's `AccountValidityProof`. The sender's
-**current anchor** supplies the coin's time (`CoinProof::time`);
-`CoinProof::credited` produces the timed received coin. The coin proof carries
-no separate history consistency proof. The receiver checks the
-account's anchor is a root the pinned validator attested, or one such a root
-extends (`AccountValidityProof::anchor_is_attested` over an `AttestedRoot`, a
-check made outside the relations), moves its own ledger state up to that
-root, and then places the coin's time in its own history
-(`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
-Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
+with `deliver` once the sigil is published. `publish` does not just sign the
+sigil: it proves the spec's **PrepareSigil** over it (`prepare_sigil`,
+`crates/core/src/relations/prepare_sigil.rs`) — the state it commits to is
+valid, the key it exposes is unpublished from the account anchor through the
+root `ℓ_t` the exclusion range ends at — and keeps the statement, a
+`PreparedSigil { sigil, end: ℓ_t, end_ordinal: t, sent_root: R, sent_count: N,
+proof }`. Two handoffs build on it (`crates/core/src/relations/coin.rs`):
+
+- A **pending coin** (`PendingCoin`): the prepared sigil, the untimed outgoing
+  coin, its MMR opening and index under `R`, and the publisher's receipt. The
+  sender hands it over as soon as the receipt is held, before the sigil
+  lands, and can go offline. The payee checks it (`PendingCoin::verify`, and
+  the receipt under the network's receipt key), keeps it, and once the sigil
+  is published completes it (`PendingCoin::complete`) with the publication
+  proof and the consistency proof from `ℓ_t` to the publication root.
+- The **coin proof** (`CoinProof`): the untimed coin, its opening and index,
+  `R`, `N` and the **publication root** `ℓ_pub`, which is the coin's time
+  (`CoinProof::time`); `CoinProof::credited` produces the timed received coin.
+  `CoinProof::prove` is the spec's account coin case: verify the prepared
+  sigil, `verify_sigil` (the publication proof places the exact sigil under
+  `ℓ_pub`, `ℓ_pub` extends `ℓ_t`, `1 ≤ n − t ≤ B`), and open the coin below
+  `N`. Whoever holds the prepared sigil and the publication proof can prove
+  it: the payee from its pending coin, or the sender after its own ratchet
+  (`Wallet::coin_proof`, from the `Finalisation` the ratchet keeps). The two
+  are the same proof; it never depends on the sender's ratchet.
+
+Both go over the wire as a `CoinHandoff`, a tagged bincode enum (`Proof` or
+`Pending`), so neither reads as the other, and as a hex string for a manual
+handoff. Every coin one sigil finalises shares `R`, `N` and the time, so the
+payees of one finalisation can see they were paid together; nothing else about
+the sender shows — not its account anchor, the previous sigil's publication
+root, which would link them to the previous finalisation's payees. The receiver
+checks the time is a root the pinned validator attested, or one such a root
+extends (`CoinProof::anchor_is_attested` over an `AttestedRoot`, a check made
+outside the relations), moves its own ledger state up to that root, and then
+places the coin's time in its own history (`Wallet::receive_proof`, the
+incoming-coin relation's tie, hash-only). Nothing less than a proof credits a
+coin: a pending coin is kept, not credited, and the bare `CoinCode` a
 `create-coin` prints is the sender's own handle for `deliver`, carrying no time
 and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
 the account's client-side PCD (stubbed here), not in a DA publication.
@@ -174,11 +200,12 @@ takes the coin's non-inclusion proof and recomputes the SMT root with the
 leaf inserted (`SmtAccumulator::root_after_insert`), so the relation moves
 the root from the same proof that showed the coin unreceived. `Wallet::build`
 refuses a keyfile whose lists do not reproduce the state's roots.
-A coin's *time* is supplied by the coin proof, not the leaf: the sender's
-current anchor, a root containing the finalisation of every coin below its
-finalised index (`CoinProof::time`, `CoinProof::credited`). It may be later
-than the root the coin actually landed under, which makes a fork rollback
-conservative and never unsafe. A coin is the same coin by its `identifier`:
+A coin's *time* is supplied by the coin proof, not the leaf: the root the
+finalising sigil's publication verified under, a root containing the
+finalisation of every coin below the sent count the proof states
+(`CoinProof::time`, `CoinProof::credited`). A coin re-proved under a later
+sigil of the same account carries that later time, since sent leaves never
+change; that makes a fork rollback conservative and never unsafe. A coin is the same coin by its `identifier`:
 the incoming-coin relation takes a non-inclusion proof of
 `key_of(identifier)` under the received root
 (`AccountState::received_absence`), so a repeated identifier is refused
@@ -186,10 +213,11 @@ whatever payee or time it is presented with. Re-deriving the identifier needs
 the sending account's state hash and the coin's index within it, which a
 receiver never has; what a receiver credits is the coin the proof carries
 (`CoinProof::coin`), as the sender recorded it, opened by an MMR path
-(`CoinProof::opening` at `CoinProof::index`) against the sender's sent root,
-below the sender's finalised index — both public inputs of the validity
-proof — so the terms credited, and the fact of finalisation, are bound to the
-attested state rather than to the sender's word.
+(`CoinProof::opening` at `CoinProof::index`) against the sent root the
+prepared sigil exposed, below its count (`CoinProof::sent_root`,
+`CoinProof::sent_count`) — so the terms credited, and the fact of
+finalisation, are bound to the state the published sigil committed to rather
+than to the sender's word.
 
 The abstract `Claim`/`Resource`/`State` model in `crates/core/src/lib.rs` (the seam in
 `crates/core/src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -215,7 +243,9 @@ pinned in its tests). `0x07` sits next to the `0x01`–`0x06` preimage tags. The
 receipt promises the sigil will be ingested, which the publisher can keep
 because it controls every condition ingest applies (see the publisher in
 [architecture](architecture.md)); the key inside the preimage keeps a receipt
-from being lifted onto another publisher.
+from being lifted onto another publisher. The sender hands the receipt to each
+payee inside its pending coin, so the payee holds the same promise, and checks
+it under the same key.
 
 The preimage binds no network. The protocol has no per-network identifier that
 both publisher and wallet hold: the genesis root is a constant shared by every
@@ -331,6 +361,34 @@ The stored backup is a 24-byte nonce and the XChaCha20-Poly1305 ciphertext,
 with the key as associated data, of the bincode `{ format, account }`: the
 keyfile format and the keyfile's account record, without the seed or its
 entropy. No node or relation reads any of it.
+
+## Withdrawals
+
+A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
+uses three more tags (`glass_core::claim::withdrawal`; pinned in tests):
+
+```
+withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
+withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
+acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
+```
+
+The commitment is a hiding, binding commitment to a raw `scriptPubKey` (at
+most 10 000 bytes, length-prefixed) under a 32-byte salt, in a domain apart
+from `H(0x04 ‖ identity ‖ blind)`, so no value opens as both. The key hashes
+the same bytes as the coin's outgoing leaf under its own tag: a function of
+the leaf alone, it names one coin however many sigils finalise it, and links
+the payout that carries it to nothing on the ledger. The acknowledgement is
+the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
+key and the withdrawal key.
+
+A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening: { script,
+salt } }` (bincode, hex on the command line), and the bridge's answers are
+JSON ([API](../API.md#bridge)). The implementation's coin identifier already
+binds the post-debit state, index, recipient and amount
+([status](status.md)), so keying the bridge's paid set by the leaf rather
+than by the identifier changes nothing here; it is the spec's choice, where
+`coinTag` is the sender's.
 
 ## Hashing
 

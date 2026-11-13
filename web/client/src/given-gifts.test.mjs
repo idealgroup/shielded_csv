@@ -50,7 +50,7 @@ test("a delayed status update cannot erase a gift funded by another tab", async 
   const staleTab = tab(storage, { giftStatus: async () => status });
   const checking = staleTab.check();
   // No storage event is dispatched: tab A's React state still only knows A.
-  const payerTab = tab(storage, { giveGift: async (_amount, keep) => { keep(B.secret); return B.secret; }, announce: () => {} });
+  const payerTab = tab(storage, { giveGift: async (_amount, keep) => { keep(B.secret); return B.secret; }, deliverPending: () => {} });
   await payerTab.send(B.amount);
   finishStatus({ status: "ready" });
   await checking;

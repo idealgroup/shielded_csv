@@ -18,7 +18,6 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
-use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -127,9 +126,12 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
     .unwrap()
 }
 
-/// One payment on its own sigil: `send` then `finalise`.
+/// One payment on its own sigil: `send` then `finalise`, the sigil prepared
+/// over the range `vrpc` serves for the wallet's key from its anchor to the
+/// ledger state it holds.
 fn pay(
     w: &mut Wallet,
+    vrpc: &FullVrpc,
     to: glass_core::resource::id::Address,
     amount: Value,
 ) -> (
@@ -137,13 +139,10 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
-    // A stand-in exclusion range — the right key and end root, proving
-    // nothing: the ratchet hands its relation real evidence.
-    let mut range = glass_core::testing::range_vrpc()
-        .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
+    let range = vrpc
+        .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
         .unwrap();
-    range.root = w.ledger_state();
-    (coin, w.finalise(range).unwrap())
+    (coin, w.finalise(range, vrpc.uniqueness_window()).unwrap())
 }
 
 fn save(path: &Path, wallet: &Wallet) {
@@ -171,7 +170,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     alice.mint(Value(10)).unwrap();
 
     // Payment 1, confirmed at root 1.
-    let (coin, tx1) = pay(&mut alice, bob.address(), Value(3));
+    let (coin, tx1) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
     let code = CoinCode::new(&coin).to_string();
     let root1 = {
         let mut v = vrpc.lock().await;
@@ -185,23 +184,13 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
                 &publication,
                 &attest(publication.root),
                 &chain.proof,
-                ExclusionEvidence {
-                    range: v
-                        .range_non_inclusion_as_of(
-                            alice.next_nullifier(),
-                            &alice.anchor(),
-                            &alice.ledger_state(),
-                        )
-                        .unwrap(),
-                    chain: chain.proof.clone(),
-                },
                 v.uniqueness_window(),
             )
             .unwrap();
         publication.root
     };
     // Payment 2, confirmed at root 2: Alice's anchor moves past the coin's.
-    let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
+    let (_, tx2) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(1));
     let root2 = {
         let mut v = vrpc.lock().await;
         let payload = bundle(vec![tx2.sigil]);
@@ -226,16 +215,6 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
                 &publication,
                 &attest(publication.root),
                 &chain.proof,
-                ExclusionEvidence {
-                    range: v
-                        .range_non_inclusion_as_of(
-                            alice.next_nullifier(),
-                            &alice.anchor(),
-                            &alice.ledger_state(),
-                        )
-                        .unwrap(),
-                    chain: chain.proof.clone(),
-                },
                 v.uniqueness_window(),
             )
             .unwrap();
@@ -345,7 +324,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, mut bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
     alice.mint(Value(10)).unwrap();
-    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
     let code = CoinCode::new(&coin).to_string();
     {
         let mut v = vrpc.lock().await;
@@ -359,16 +338,6 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
                 &publication,
                 &attest(publication.root),
                 &chain.proof,
-                ExclusionEvidence {
-                    range: v
-                        .range_non_inclusion_as_of(
-                            alice.next_nullifier(),
-                            &alice.anchor(),
-                            &alice.ledger_state(),
-                        )
-                        .unwrap(),
-                    chain: chain.proof.clone(),
-                },
                 v.uniqueness_window(),
             )
             .unwrap();
@@ -426,7 +395,7 @@ async fn a_bare_coin_code_is_refused() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
     alice.mint(Value(10)).unwrap();
-    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
@@ -439,16 +408,6 @@ async fn a_bare_coin_code_is_refused() {
                 &publication,
                 &attest(publication.root),
                 &chain.proof,
-                ExclusionEvidence {
-                    range: v
-                        .range_non_inclusion_as_of(
-                            alice.next_nullifier(),
-                            &alice.anchor(),
-                            &alice.ledger_state(),
-                        )
-                        .unwrap(),
-                    chain: chain.proof.clone(),
-                },
                 v.uniqueness_window(),
             )
             .unwrap();
@@ -498,4 +457,92 @@ async fn a_bare_coin_code_is_refused() {
     assert!(out.contains("received 3; balance is now 3"), "{out}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
+    use glass_core::relations::coin::CoinHandoff;
+    use glass_node::courier::{CourierLimits, CourierStore};
+    let (vrpc, _, url, validator, validator_url) = spawn_vrpc().await;
+    let dir = scratch("receive-pending-ratchet");
+    let bob_key = dir.join("bob.bin");
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, mut bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    bob.mint(Value(1)).unwrap();
+    let (_, own_tx) = pay(&mut bob, &*vrpc.lock().await, alice.address(), Value(1));
+    alice.mint(Value(3)).unwrap();
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
+    {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(1, [bundle(vec![tx.sigil])]);
+        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&alice.ledger_state(), &publication.root)
+            .unwrap();
+        alice
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                WINDOW,
+            )
+            .unwrap();
+    }
+    let proof = alice.coin_proof(&CoinCode::new(&coin), WINDOW).unwrap();
+    let courier =
+        Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
+    courier
+        .post(
+            &bob.address(),
+            &glass_core::wire::encode(&CoinHandoff::Proof(Box::new(proof))),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    let courier_url = serve(glass_node::courier::router(courier)).await;
+    save(&bob_key, &bob);
+    let args = [
+        "--courier",
+        &courier_url,
+        "--vrpc",
+        &url,
+        "--validator",
+        &validator,
+        "--validator-url",
+        &validator_url,
+        "receive",
+    ];
+    let (ok, out, err) = glass(&dir, &bob_key, &args).await;
+    assert!(ok, "{err}");
+    assert!(err.contains("this wallet's pending sigil"), "{err}");
+    assert!(err.contains("glass wallet ratchet"), "{err}");
+    assert!(err.contains("deferred 1 entries for a later pull"), "{err}");
+    assert!(!err.contains("no proof service"), "{err}");
+    assert!(!out.contains("nothing new at the courier"), "{out}");
+    bob = load(&bob_key);
+    assert_eq!(bob.balance(), Value(0));
+    assert_eq!(bob.pending_transaction(), Some(own_tx.clone()));
+    {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(2, [bundle(vec![own_tx.sigil])]);
+        let publication = v.inclusion(own_tx.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&bob.ledger_state(), &publication.root)
+            .unwrap();
+        bob.ratchet(
+            &publication,
+            &attest(publication.root),
+            &chain.proof,
+            WINDOW,
+        )
+        .unwrap();
+    }
+    save(&bob_key, &bob);
+    let (ok, out, err) = glass(&dir, &bob_key, &args).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("received 3; balance is now 3"), "{out}");
+    assert!(!err.contains("this wallet's pending sigil"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -14,6 +14,7 @@
 
 pub mod coin;
 pub mod sigil;
+pub mod withdrawal;
 
 use crate::{resource::Resource, state::State};
 

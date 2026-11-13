@@ -39,12 +39,14 @@ use tokio::task::JoinSet;
 use crate::archive::{self as archive_server, SharedArchive};
 use glass_core::archive::Archive;
 
+use crate::bridge::{self, Bridge, BridgeConfig};
 use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
+use crate::payout::Payer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
@@ -71,7 +73,8 @@ pub struct NodeArgs {
     /// override the shared top-level settings.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
-    /// DA backend: `memory` (offline, default) or `mutinynet`.
+    /// DA backend: `memory` (offline, default), `mutinynet`, or `regtest`
+    /// (a local `bitcoind -regtest`; see `[bitcoind]` in the config).
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
@@ -137,6 +140,19 @@ struct Settings {
     validator_url: Option<String>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
+    bridge: Option<BridgeSettings>,
+    /// How `da = "regtest"` reaches its bitcoind.
+    bitcoind: crate::da::network::RpcConfig,
+}
+
+struct BridgeSettings {
+    addr: String,
+    data_dir: Option<PathBuf>,
+    key: glass_core::claim::withdrawal::BridgeKey,
+    depth: u32,
+    policy: glass_core::claim::withdrawal::WithdrawalPolicy,
+    /// The funded L1 key payouts are broadcast from; recorded only without.
+    payout_key: Option<SecretKey>,
 }
 
 struct PublisherSettings {
@@ -184,6 +200,7 @@ struct CourierSettings {
 const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
 const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
 const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
+const BRIDGE_PAYOUT_SECRET_ENV: &str = "GLASS_BRIDGE_PAYOUT_SECRET";
 
 /// The secret in environment variable `name`, for a service that is enabled.
 fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
@@ -191,6 +208,19 @@ fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
         .unwrap_or(false)
         .then(|| std::env::var(name).ok())
         .flatten()
+}
+
+// BIP340 normalizes key parity: k and -k have the same P2TR funding script.
+fn validate_payout_funding_key(da_key: SecretKey, payout_key: SecretKey) -> anyhow::Result<()> {
+    let script = |secret: SecretKey| {
+        let pair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &secret);
+        ::bitcoin::ScriptBuf::new_p2tr(secp256k1::SECP256K1, pair.x_only_public_key().0, None)
+    };
+    anyhow::ensure!(
+        script(da_key) != script(payout_key),
+        "[bridge] payout_secret shares the DA funding address: payouts and publications would spend the same outputs; give the bridge a key of its own"
+    );
+    Ok(())
 }
 
 fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Result<()> {
@@ -396,6 +426,93 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         }
     };
 
+    let bridge = if file.bridge.enable.unwrap_or(false) {
+        use glass_core::claim::withdrawal::{BridgeKey, ScriptType, WithdrawalPolicy};
+        let secret = match file.bridge.secret.clone() {
+            Some(hex) => {
+                SecretKey::from_str(&hex).context("parsing [bridge] secret as a hex key")?
+            }
+            None => {
+                eprintln!(
+                    "warning: [bridge] secret is not set, so the bridge acknowledges claims with \
+                     the public demo key; anyone with the repository can forge its \
+                     acknowledgements. Set [bridge] secret to a private key."
+                );
+                SecretKey::from_slice(&[0x33; 32]).expect("fixed demo key is valid")
+            }
+        };
+        let key = BridgeKey::new(secret);
+        if let Some(hex) = file.bridge.pubkey.as_deref() {
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .map(PublicKey)
+                .context("parsing [bridge] pubkey as an x-only key")?;
+            if pinned != key.public() {
+                anyhow::bail!("[bridge] pubkey does not match [bridge] secret");
+            }
+        }
+        let defaults = WithdrawalPolicy::default();
+        let scripts = match &file.bridge.scripts {
+            Some(names) => names
+                .iter()
+                .map(|name| name.parse::<ScriptType>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!("[bridge] scripts: {e}"))?,
+            None => defaults.scripts,
+        };
+        if scripts.is_empty() {
+            anyhow::bail!("[bridge] scripts names no script type the bridge would pay");
+        }
+        Some(BridgeSettings {
+            addr: file
+                .bridge
+                .addr
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1:8150".into()),
+            data_dir: file.bridge.data_dir.clone(),
+            key,
+            depth: file.bridge.depth.unwrap_or(1).max(1),
+            policy: WithdrawalPolicy {
+                scripts,
+                min_value: file
+                    .bridge
+                    .min_value
+                    .map(glass_core::resource::value::Value)
+                    .unwrap_or(defaults.min_value),
+            },
+            payout_key: file
+                .bridge
+                .payout_secret
+                .clone()
+                .or_else(|| secret_from_env(BRIDGE_PAYOUT_SECRET_ENV, file.bridge.enable))
+                .map(|hex| {
+                    SecretKey::from_str(&hex).context("parsing [bridge] payout_secret as a hex key")
+                })
+                .transpose()?,
+        })
+    } else {
+        None
+    };
+
+    let bitcoind = {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        let section = file.bitcoind;
+        let auth = match (section.cookie, section.user, section.password) {
+            (Some(cookie), None, None) => RpcAuth::CookieFile(cookie),
+            (None, Some(user), Some(password)) => RpcAuth::UserPass(user, password),
+            (None, None, None) => RpcAuth::None,
+            _ => anyhow::bail!("[bitcoind] takes either `cookie`, or `user` and `password`"),
+        };
+        // A full rescan, so funds sent before the node's first start are
+        // seen: instant on a regtest chain.
+        RpcConfig::new(
+            section
+                .url
+                .unwrap_or_else(|| "http://127.0.0.1:18443".into()),
+        )
+        .with_auth(auth)
+        .with_rescan(ImportRescan::Full)
+    };
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
@@ -460,7 +577,33 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 .addr
                 .unwrap_or_else(|| "127.0.0.1:8130".into())
         }),
+        bridge,
+        bitcoind,
     };
+    if let Some(payout_key) = settings.bridge.as_ref().and_then(|b| b.payout_key) {
+        if settings.bridge.as_ref().unwrap().data_dir.is_none() {
+            anyhow::bail!("[bridge] payout_secret requires a persistent data_dir");
+        }
+        if settings.da == "memory" {
+            anyhow::bail!(
+                "[bridge] payout_secret broadcasts payouts on the DA chain, and da = \"memory\" \
+                 has none: unset it to record payouts, or run on a Bitcoin DA"
+            );
+        }
+        let da_key = settings
+            .secret
+            .as_deref()
+            .and_then(|hex| SecretKey::from_str(hex).ok());
+        if let Some(da_key) = da_key {
+            validate_payout_funding_key(da_key, payout_key)?;
+        }
+    }
+    if settings.bridge.is_some() && settings.vrpc.is_none() {
+        anyhow::bail!(
+            "[bridge] checks claims against this node's own ledger view and completes their \
+             proofs from it — enable [vrpc] with it"
+        );
+    }
     if let Some(vrpc) = &settings.vrpc {
         check_retention(vrpc.retention, uniqueness_window)?;
     }
@@ -495,8 +638,17 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
 
     let result = match settings.da.clone().as_str() {
         "memory" => run_memory(settings).await,
-        "mutinynet" => run_mutinynet(settings).await,
-        other => anyhow::bail!("unknown da `{other}`, expected `memory` or `mutinynet`"),
+        "mutinynet" => {
+            let backend = crate::da::network::BitcoinNetwork::mutinynet_esplora()?;
+            run_bitcoin(settings, backend).await
+        }
+        "regtest" => {
+            let backend = crate::da::network::BitcoinNetwork::regtest(settings.bitcoind.clone());
+            run_bitcoin(settings, backend).await
+        }
+        other => {
+            anyhow::bail!("unknown da `{other}`, expected `memory`, `mutinynet` or `regtest`")
+        }
     };
     finish_startup(result)
 }
@@ -1580,6 +1732,7 @@ fn spawn_servers<D>(
     services: &Services<D>,
     s: &Settings,
     chain_bundles: Option<explorer::BundleSource>,
+    payer: Option<Payer>,
 ) -> std::io::Result<()>
 where
     D: NullifierDa + Send + 'static,
@@ -1650,6 +1803,62 @@ where
     }
     if let Some(cfg) = &s.courier {
         spawn_courier(set, cfg)?;
+    }
+    if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
+        // Whoever orders sigils signs their receipts: the publisher under L1
+        // sequencing, the validator under validator sequencing.
+        let receipt_key = match s.consensus.sequencing {
+            Sequencing::L1 => s.publisher_key,
+            Sequencing::Validator => {
+                PublicKey(s.validator_pubkey.expect("set under validator sequencing"))
+            }
+        };
+        let config = BridgeConfig {
+            key: cfg.key.clone(),
+            receipt_key,
+            depth: cfg.depth,
+            policy: cfg.policy.clone(),
+        };
+        let addr = cfg.addr.clone();
+        println!(
+            "bridge listening on http://{addr} (pubkey {}, depth {}, {})",
+            hex::encode(cfg.key.public().to_bytes()),
+            cfg.depth,
+            match &payer {
+                Some(payer) => format!(
+                    "payouts broadcast from {}: fund it; nothing backs it",
+                    payer.address()
+                ),
+                None => "payouts recorded, not broadcast".into(),
+            }
+        );
+        fn paying<S: glass_core::ledger::SigilStore>(
+            bridge: Bridge<S>,
+            payer: Option<Payer>,
+        ) -> std::io::Result<Arc<Bridge<S>>> {
+            Ok(Arc::new(match payer {
+                Some(payer) => bridge.with_payer(payer)?,
+                None => bridge,
+            }))
+        }
+        match handle.clone() {
+            WindowHandle::Pruned(v) => {
+                let bridge = paying(
+                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    payer,
+                )?;
+                bridge::spawn_settler(bridge.clone());
+                set.spawn(async move { bridge::serve(bridge, &addr).await });
+            }
+            WindowHandle::Full(v) => {
+                let bridge = paying(
+                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    payer,
+                )?;
+                bridge::spawn_settler(bridge.clone());
+                set.spawn(async move { bridge::serve(bridge, &addr).await });
+            }
+        }
     }
     if let Some(addr) = &s.explorer {
         let committer = services.committer.clone();
@@ -1825,20 +2034,27 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings, None)?;
+    spawn_servers(&mut set, &services, &settings, None, None)?;
     join_servers(set).await
 }
 
-async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
+/// Run on a Bitcoin chain reached through `backend`: Mutinynet or regtest.
+async fn run_bitcoin(
+    settings: Settings,
+    backend: crate::da::network::BitcoinNetwork,
+) -> anyhow::Result<()> {
     use crate::da::annex::AnnexDa;
-    use crate::da::network::BitcoinNetwork;
 
     let secret = settings
         .secret
         .as_deref()
-        .context("`secret` (hex) is required for da = \"mutinynet\"")?;
+        .with_context(|| format!("`secret` (hex) is required for da = \"{}\"", settings.da))?;
     let secret_key = SecretKey::from_str(secret).context("parsing secret as a hex key")?;
-    let backend = BitcoinNetwork::mutinynet_esplora()?;
+    let payer = settings
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.payout_key)
+        .map(|key| Payer::new(key, &backend));
     let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
         secret_key,
         backend,
@@ -1873,6 +2089,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
         &services,
         &settings,
         Some(explorer::bundles_from_chain(da)),
+        payer,
     )?;
     join_servers(set).await
 }
@@ -1885,6 +2102,70 @@ mod publication_recovery_tests;
 mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[test]
+    fn payout_funding_key_rejects_both_parities_of_the_da_key() {
+        let da = SecretKey::from_slice(&[7; 32]).unwrap();
+        let negated = da.negate();
+        assert_ne!(da, negated);
+        assert!(validate_payout_funding_key(da, da).is_err());
+        assert!(validate_payout_funding_key(da, negated).is_err());
+        assert!(validate_payout_funding_key(da, SecretKey::from_slice(&[8; 32]).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn service_secrets_are_not_read_when_disabled() {
+        assert_eq!(secret_from_env("PATH", Some(false)), None);
+        assert_eq!(secret_from_env("PATH", None), None);
+        assert_eq!(
+            secret_from_env("PATH", Some(true)),
+            std::env::var("PATH").ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_payout_key_without_storage_is_refused_before_backend_startup() {
+        let path = std::env::temp_dir().join(format!(
+            "glass-payout-no-storage-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+da = "regtest"
+[bitcoind]
+url = "http://127.0.0.1:1"
+[publisher]
+enable = true
+[bridge]
+enable = true
+payout_secret = "{}"
+"#,
+                "07".repeat(32)
+            ),
+        )
+        .unwrap();
+        let error = run(NodeArgs {
+            config: Some(path.clone()),
+            da: None,
+            da_publish: None,
+            uniqueness_window: None,
+            max_anchor_age: None,
+            secret: None,
+            marker: None,
+            scan_start_height: None,
+            validator_secret: None,
+            sequencing: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[bridge] payout_secret requires a persistent data_dir"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// Under validator sequencing the validator orders what the publisher
     /// admits, so a node that publishes must run it; and a node that does
@@ -2108,6 +2389,8 @@ mod tests {
             validator: None,
             validator_url: None,
             explorer: None,
+            bridge: None,
+            bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();

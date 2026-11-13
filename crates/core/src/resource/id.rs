@@ -93,6 +93,21 @@ pub(crate) mod tag {
     /// An MMR root: the bagged peaks bound to the leaf count
     /// (`crate::ledger::mmr`).
     pub const MMR_ROOT: u8 = 0x0d;
+    /// [`WithdrawalOpening::commitment`] — a withdrawal commitment, the
+    /// recipient field of a coin paid to an L1 script rather than an account
+    /// (`claim::withdrawal`).
+    ///
+    /// [`WithdrawalOpening::commitment`]: crate::claim::withdrawal::WithdrawalOpening::commitment
+    pub const WITHDRAWAL: u8 = 0x0e;
+    /// [`withdrawal_key`] — the key the bridge records a paid withdrawal
+    /// under: a hash of the coin's whole outgoing leaf.
+    ///
+    /// [`withdrawal_key`]: crate::claim::withdrawal::withdrawal_key
+    pub const WITHDRAWAL_KEY: u8 = 0x0f;
+    /// The message a bridge's acknowledgement of a withdrawal claim is
+    /// signed over: its key and the claim's withdrawal key
+    /// (`claim::withdrawal`).
+    pub const ACKNOWLEDGEMENT_MESSAGE: u8 = 0x10;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

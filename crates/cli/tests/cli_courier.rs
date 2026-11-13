@@ -239,7 +239,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(ok, "{err}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("proof delivered to the courier"), "{err}");
+    assert!(err.contains("the courier already holds it"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
@@ -247,13 +247,15 @@ async fn courier_delivery_and_receive_through_the_binary() {
     let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let mut forged: CoinProof = proof.parse().unwrap();
-    forged.account.anchor = StateRoot([0xab; 32]);
+    forged.anchor = StateRoot([0xab; 32]);
     let first = nodes.courier.list(&bob.address(), 0).unwrap()[0].posted_at;
     nodes
         .courier
         .post(
             &bob.address(),
-            &glass_core::wire::encode(&forged),
+            &glass_core::wire::encode(&glass_core::relations::coin::CoinHandoff::Proof(Box::new(
+                forged,
+            ))),
             first - 1,
         )
         .unwrap();

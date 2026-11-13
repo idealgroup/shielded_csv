@@ -24,8 +24,8 @@ function storage(map = new Map(), broken = false) {
 
 function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError, historyRows } = {}) {
   const state = { pending, receipt: false, nullifier: NULLIFIER, identity, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
-  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, announce: 0 };
-  const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
+  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, pendingDeliveries: 0 };
+  const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", confirmation: "confirmed", proof_delivered: false, courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
   const addPending = () => {
     state.pending = true;
     state.bytes = SECRET_BYTES;
@@ -52,13 +52,13 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
       if (!state.landed) throw new Error("not (yet) on the ledger");
       state.pending = false;
       state.receipt = false;
-      for (const row of rows) if (row.status === "pending") row.status = "confirmed";
+      for (const row of rows) if (row.status === "pending") { row.status = "confirmed"; row.confirmation = "confirmed"; }
       return { landed: true };
     },
     async update_ledger_state() { calls.update++; if (state.pending) throw new Error("PublicationPending"); },
-    async deliver() { calls.deliver++; rows[0].status = "delivered"; },
+    async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
-    async announce() { calls.announce++; },
+    async deliver_pending() { calls.pendingDeliveries++; },
     incoming: () => [], requests: () => [], set_courier: () => {},
   };
   return w;
@@ -310,4 +310,33 @@ test("a wallet replaced between locked cycle steps cannot receive the old cycle'
     assert.equal(w.calls.deliver, 0);
     assert.equal(w.calls.receive, 0);
   }
+});
+
+
+test("failed pending handoffs do not block settled delivery during a publication pause", async () => {
+  const b = browser();
+  b.w.deliver_pending = async () => {
+    b.w.calls.pendingDeliveries++;
+    throw new Error("courier unavailable");
+  };
+  await b.context.cycle();
+  await b.context.cycle();
+  assert.equal(b.w.calls.publish, 1);
+  assert.equal(b.w.calls.pendingDeliveries, 2);
+  assert.equal(b.w.calls.deliver, 1);
+  assert.equal(b.w.history()[0].status, "delivered");
+  assert.equal(b.w.state.bytes, SECRET_BYTES);
+  assert.equal(typeof (await b.context.getHistory()).publicationFailure, "string");
+});
+
+
+test("a ratcheted pending handoff gets a completed proof once, including after reopening", async () => {
+  const rows = [{ id: 0, direction: "sent", status: "delivered", confirmation: "confirmed", proof_delivered: false, courier: NETWORK.courier }];
+  const w = wasmWallet({ pending: false, historyRows: rows });
+  const b = browser({ w });
+  await b.context.cycle();
+  assert.equal(w.calls.deliver, 1);
+  assert.equal(rows[0].proof_delivered, true);
+  await browser({ w, map: b.map }).context.cycle();
+  assert.equal(w.calls.deliver, 1);
 });

@@ -65,5 +65,5 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          node --test tests/*.test.js client/src/*.test.mjs
+          node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
           npm run build

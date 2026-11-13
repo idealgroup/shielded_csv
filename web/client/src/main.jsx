@@ -269,7 +269,7 @@ function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   const recipient = contacts?.[tx.counterparty]?.name;
-  if (tx.status === "PRECONFIRMED") return recipient ? `Announced from ${recipient}` : "Announced";
+  if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
@@ -3089,7 +3089,7 @@ function App() {
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       remember(address);
       // The payee hears of it once the pending row is on screen.
-      refresh().then(() => wallet.announce());
+      refresh().then(() => wallet.deliverPending());
       return;
     } catch (e) {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
@@ -3145,7 +3145,7 @@ function App() {
       givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
       syncGifts();
     });
-    refresh().then(() => wallet.announce());
+    refresh().then(() => wallet.deliverPending());
     return giftUrl(secret);
   };
 
@@ -3159,7 +3159,7 @@ function App() {
       before = await wallet.transferCount();
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
       batch.forEach((b) => remember(b.address));
-      refresh().then(() => wallet.announce());
+      refresh().then(() => wallet.deliverPending());
       return;
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
