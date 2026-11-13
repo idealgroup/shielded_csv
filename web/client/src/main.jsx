@@ -2302,6 +2302,9 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
         {ready && (
           <svg aria-hidden className="absolute left-0 overflow-visible" style={{ top: depth }} width={width} height={height}>
             <path d={outline} className="fill-black dark:fill-white" />
+            {/* In the dark the face is as white as the slab: a black line
+                under the face's edge keeps the depth on show. */}
+            <path d={outline} transform={`translate(0 ${1 - depth})`} className="fill-transparent dark:fill-black" />
           </svg>
         )}
         <motion.div
