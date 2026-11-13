@@ -218,7 +218,7 @@ mod tests {
         let mut publisher =
             Publisher::with_ledger(MemoryDa::default(), config, test_publisher(), share(ledger))
                 .sequencing_with(test_validator());
-        publisher.mode.memory_mut().unwrap().limit =
+        publisher.history_limit =
             glass_core::claim::sigil::SIGIL_BYTES + glass_core::ledger::batch::BLOCK_OVERHEAD;
         let shared = Arc::new(Mutex::new(publisher));
         let admitted = Transaction::new(sigil(1), TxProof);

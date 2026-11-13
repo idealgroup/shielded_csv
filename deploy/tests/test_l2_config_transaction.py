@@ -74,7 +74,7 @@ path=archive/'publisher-index.sqlite'
 if not path.exists():
     with sqlite3.connect(path) as db:
         db.executescript(SCHEMA)
-        db.execute('PRAGMA user_version=4')
+        db.execute('PRAGMA user_version=5')
 PYINIT
 [ "$READY" = 1 ]
 '''.replace('SCHEMA', repr(INDEX_SCHEMA)))

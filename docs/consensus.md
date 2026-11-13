@@ -529,31 +529,45 @@ recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bou
 
 ### Sequencer recovery, indexing and service limits
 
-A persisted validator-sequenced publisher keeps its signed block bodies,
-batches and exact sigils in `publisher-index.sqlite`, a transactional disk index
-of `bundles.jsonl`. Each applied event checkpoints its log offset atomically
+Both sequencing modes run one publishing pipeline over one record. Every
+publisher event is appended to `bundles.jsonl` and applied to an index of it
+with these tables: the payloads published (bundles under L1 sequencing,
+batches under validator sequencing) with their handles, landings and whether
+they were ingested, and, under validator sequencing, the signed block bodies
+with the batch that posted each. The flush loop, landing notes, reorganisation
+handling, carrier lookups and startup read that index in either mode.
+A persisted publisher keeps it in `publisher-index.sqlite`, a transactional
+disk index of `bundles.jsonl`; an ephemeral one keeps the same tables in
+memory. Each applied event checkpoints its log offset atomically
 with its index changes, after the audit log has been synced. Normal startup
-seeks to that offset and streams only subsequent complete events. It checks the
-ledger's tip against the indexed signed root, applies missing consecutive
-blocks, and reconciles only the bounded pending queue through indexed exact
-sigil lookups. A missing derived index is rebuilt by streaming the full event
-log. The derived SQLite cache accepts only schema 3; older or unknown schemas
+seeks to that offset and streams only subsequent complete events. A missing
+derived index is rebuilt by streaming the full event
+log. The derived SQLite cache accepts only schema 5; older or unknown schemas
 are refused without changing the cache, signed audit log or queue. An unreadable
 SQLite header also refuses startup. Stop the node before removing only `publisher-index.sqlite` and its SQLite WAL/SHM
 companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
 `queue.bin` and the audit log throughout; the cache cannot replace either.
-There are no migrations from older cache schemas. A rebuilt ledger still
-replays all missing signed blocks: rebuilding history necessarily costs work
-proportional to that history. An unterminated
+There are no migrations from older cache schemas. An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
 refuses startup. Keep the audit log and queue during any reset.
 
-Publisher mode owns the applicable storage and signing state: L1 publication
-history, an explicit validator setup phase, or a configured validator with
-either bounded volatile history or a durable index. Durable mode has no
-inactive memory history maps. A validator setup cannot admit transactions or
-persist before its pinned signing key is configured. The audit-log, queue and
-index encodings and their sync ordering remain unchanged.
+Startup then brings the ledger, the log and the queue back in step. The modes
+differ only in what the ledger already holds. Under validator sequencing a
+block is in the ledger from the moment it is sequenced, so startup checks the
+ledger's tip against the indexed signed root and applies missing consecutive
+blocks. A rebuilt ledger still replays all missing signed blocks: rebuilding
+history necessarily costs work proportional to that history. Under L1
+sequencing a bundle reaches the ledger only when it is scanned back, so the
+ledger decides whether the newest bundle is still in flight, and the publisher
+keeps that bundle's sigils in memory to answer resubmissions and conflicts.
+In both modes the queue then loses the sigils of the newest logged block or
+bundle: the log is written before the queue file, so a crash in between
+leaves exactly those in both. An older sequenced sigil left in a queue file
+is refused as spent when it is next sequenced.
+
+A validator setup cannot admit transactions or
+persist before its pinned signing key is configured. The audit-log and queue
+encodings and their sync ordering remain unchanged.
 
 Before applying a carried L2 block, a follower previews the post-expiry SMT root
 with a multiproof for only the changed keys. The same proof primitive used for
@@ -562,8 +576,8 @@ accepted nullifiers inserted. This leaves the live tree untouched while checking
 the signed root, without copying its complete uniqueness window for each
 candidate. A rejected body changes neither the tree nor append-only history.
 
-Historical bodies and publication metadata stay on disk rather than in the
-publisher's in-memory maps. SQLite has a bounded page cache. Explorer pages
+A persisted publisher's historical bodies and publication metadata stay on
+disk, in either mode. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
 most the requested count, releasing the publisher mutex between requests.
 Constructing and resending an active batch still reads its complete bytes.
@@ -580,6 +594,8 @@ across tabs and reopen, surfaces the operator-action error, and allows an
 explicit retry of that same pending transaction. Already admitted work can still
 sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
+An ephemeral L1 publisher has no such cap: its bundles stay in the in-memory
+index for as long as the process runs.
 The index, audit log and history grow on disk. Watched-batch queries use a partial
 index containing only active batches, and carrier lookups use a unique serialized
 handle index. Startup reconciliation uses indexed landing-height metadata; none
@@ -593,8 +609,10 @@ retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
 truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
 older data. Version 12 changed the batch format to carry each block as a signed
-bundle without its root; the publisher index is format 4, and publisher logs
-written before it cannot be replayed. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+bundle without its root, and publisher logs written before it cannot be
+replayed. The publisher index is format 5, which indexes L1 bundles as well
+and no longer keeps a table of sequenced sigils; the log format is unchanged,
+so an older index is removed and rebuilt from the log. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.
@@ -637,7 +655,7 @@ scan errors exit 1. The L2 deploy stops the node, confirms it is inactive, and
 rebuilds its shared `archive/` ledger in place while retaining `bundles.jsonl`
 and `queue.bin`. Other ledger and derived-index files move into a dated backup
 matched by the existing seven-day prune job. Courier data stays untouched.
-Startup also writes a durable landing-reconciliation event: claims beyond the
+In either sequencing mode startup also writes a durable landing-reconciliation event: claims beyond the
 checkpointed DA cursor are cleared, and a reset with no cursor clears every
 old landing. The original signed blocks and batches remain available and lost
 carriers are reposted byte-for-byte. This covers a crash after landing events

@@ -45,7 +45,7 @@ INDEX_FILES = {
     'archive/publisher-index.sqlite-wal',
     'archive/publisher-index.sqlite-shm',
 }
-TABLES = {'progress', 'blocks', 'sigils', 'batches', 'carriers'}
+TABLES = {'progress', 'blocks', 'batches', 'carriers'}
 
 
 def regular_directory(path):
@@ -65,7 +65,7 @@ def empty_index(path):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() != (4,):
+            if db.execute('PRAGMA user_version').fetchone() != (5,):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False

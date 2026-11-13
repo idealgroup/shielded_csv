@@ -14,12 +14,11 @@ def startup_index(path):
     db = sqlite3.connect(path)
     db.executescript('''
         PRAGMA journal_mode=WAL;
-        PRAGMA user_version=4;
+        PRAGMA user_version=5;
         CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
         INSERT INTO progress VALUES (1,0);
         CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
         CREATE INDEX unposted ON blocks(batch,ordinal);
-        CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB,
             handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]',
             ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
@@ -99,7 +98,7 @@ class UncommittedState(unittest.TestCase):
 
     def test_nonempty_unknown_and_corrupt_sqlite_are_preserved(self):
         for change in ["INSERT INTO blocks VALUES(1,X'01',NULL)",
-                       "INSERT INTO sigils VALUES(X'01')", "INSERT INTO batches(id) VALUES(1)",
+                       "INSERT INTO batches(id) VALUES(1)",
                        "INSERT INTO carriers VALUES('handle',1)", "UPDATE progress SET offset=1",
                        "PRAGMA user_version=99", "CREATE TABLE unknown(body BLOB)"]:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:

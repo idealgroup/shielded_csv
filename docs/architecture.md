@@ -69,8 +69,12 @@ style. The ledger takes the most capable shape any enabled role needs:
   `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in
   memory only, so a restart forgets accepted sigils and the guarantee holds
   only while the process runs. The log is append-only and never compacted:
-  it grows with every bundle, and startup reads all of it and keeps every
-  bundle's bytes in memory. After a restart the ledger, not the
+  it grows with every bundle. Beside it the publisher keeps
+  `publisher-index.sqlite`, an index derived from the log that holds every
+  bundle's bytes and where it stands, so startup reads only the log events
+  the index has not applied and no bundle history stays in memory
+  (see [sequencer recovery](consensus.md#sequencer-recovery-indexing-and-service-limits)).
+  After a restart the ledger, not the
   log, decides whether the newest bundle was ingested. A bundle the DA layer
   loses — in flight, or disconnected by a reorganisation until a copy lands
   again — is published again, byte for byte. Rejects a
