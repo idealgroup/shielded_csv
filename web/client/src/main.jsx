@@ -2302,9 +2302,6 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
         {ready && (
           <svg aria-hidden className="absolute left-0 overflow-visible" style={{ top: depth }} width={width} height={height}>
             <path d={outline} className="fill-black dark:fill-white" />
-            {/* In the dark the face is as white as the slab: a black line
-                under the face's edge keeps the depth on show. */}
-            <path d={outline} transform={`translate(0 ${1 - depth})`} className="fill-transparent dark:fill-black" />
           </svg>
         )}
         <motion.div
@@ -2326,21 +2323,22 @@ function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
               </mask>
               {/* The focus ring, two pixels out from the border. */}
               <path d={outline} fill="none" strokeWidth="4" className="stroke-black opacity-0 group-focus-visible:opacity-100 dark:stroke-white" />
-              <path d={border} className="fill-white stroke-black dark:stroke-white" strokeWidth="1" />
+              <path d={border} className="fill-white stroke-black dark:fill-black dark:stroke-white" strokeWidth="1" />
               {/* PressDepth's highlight along the top edges and its shade along the bottom, gone while pressed. */}
               <motion.g initial={false} animate={{ opacity: pressed ? 0 : 1 }} transition={spring}>
-                <path d={inside} mask={`url(#${id}-top)`} fill="rgba(255,255,255,0.95)" />
-                <path d={inside} mask={`url(#${id}-bottom)`} fill="rgba(28,25,23,0.06)" />
+                <path d={inside} mask={`url(#${id}-top)`} className="fill-[rgba(255,255,255,0.95)] dark:fill-[rgba(255,255,255,0.09)]" />
+                <path d={inside} mask={`url(#${id}-bottom)`} className="fill-[rgba(28,25,23,0.06)] dark:fill-transparent" />
               </motion.g>
             </svg>
           )}
-          {/* The tag: one run of text in a black box as tall as the buttons
+          {/* The tag: one run of text in a box of the opposite colour (as the
+              tab bar's selected segment is), as tall as the buttons
               with their depth, the card's padding from the border, from the
               notch and from the code; a long message wraps under the amount
               and the box grows down. */}
           <div
             ref={tag}
-            className="absolute flex min-h-10 items-center rounded-[6px] bg-black px-3 py-2 text-[13.5px] leading-[18px] text-white"
+            className="absolute flex min-h-10 items-center rounded-[6px] bg-black px-3 py-2 text-[13.5px] leading-[18px] text-white dark:bg-white dark:text-black"
             style={{ left, right: NOTCH.width + 1 + CARD_PAD, top: 1 + CARD_PAD }}
           >
             <span className="min-w-0" style={{ overflowWrap: "anywhere" }}>
