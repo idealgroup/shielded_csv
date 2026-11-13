@@ -593,8 +593,12 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile format 13 persists the link-refresh cursor, so short sessions
-rotate through old and new transfers fairly.
+Wallet keyfile and backup format 14 persist the
+link-refresh cursor, retry attempt counts and next eligible lookup times.
+Unlinked transfers retry with exponential backoff, then once every six hours;
+successful links discard their retry records. Retry-only saves preserve local
+progress without making a backup upload due. Formats 13 and earlier are
+refused without migration; this changes wallet metadata, not protocol encodings.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

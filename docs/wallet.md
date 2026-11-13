@@ -155,7 +155,7 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. `ratchet` marks the payments
+`WalletService::holds_receipt` is true. Under validator sequencing, `ratchet` marks the payments
 `L2Confirmed`, and persists them, as soon as the publication proof matches the
 exact pending sigil and verifies under a validator-attested root, before it
 fetches the consistency proof and runs the ratchet relation; they become
@@ -166,25 +166,31 @@ reaches the DA layer only after the ratchet, in a batch, so the lookup finds
 nothing then, and a coin's proof usually arrives before its sender's block
 is posted, so the lookup at receipt (by the coin's time, kept on the row as
 `Transfer::anchor`) finds nothing either: each `update_ledger_state` asks
-again for four distinct publication keys per update, rotating fairly through
-settled sent payments (including failed courier handoffs) by nullifier and
-received coins by time. Its cursor is saved in the keyfile, so one-update CLI
-sessions also rotate through every key, including keys already linked before a
-reorganisation. If only the cursor advances, the wallet saves that local
-metadata and increments its revision for backup ordering, without making a new
-backup upload due. Restoring an older backup can repeat some lookups but loses
-no payment state. It refreshes existing links as well as missing ones:
-a reposted batch replaces an orphaned transaction. The configured vRPC is
-authoritative for this display metadata: a successful answer reporting no
-carrier clears the link immediately, even if a lagging archive still reports
-the orphaned carrier. A receive or ratchet also respects that absence rather
-than introducing an archive link. The archive supplies a fallback only when
-the vRPC lookup fails or returns unusable data; if both lookups fail, the saved
-link remains for a later retry. A primary index with less historical coverage
-can therefore hide an archive's older links. Link changes are saved even when
-the ledger root is unchanged and remain cleared after reopening the wallet.
-Transaction links are convenience metadata, not evidence of finality;
-refreshing them does not change the payment's verification or account state.
+again for up to four eligible unlinked publication keys per update, rotating
+through settled sent payments (including failed courier handoffs) by nullifier
+and received coins by time. Retry delays grow from 5, 10, 20, … seconds;
+the attempt count saturates at twelve, after which the lookup is retried once
+every six hours. A delayed posting can therefore still acquire its link.
+Misses, unavailable indexes and ambiguous multi-transaction blocks all follow
+this schedule. Cooling-down keys do not consume the four-key slot limit,
+and linked transfers leave the lookup queue and delete their retry records.
+Attempts and the next eligible time are saved with the cursor, surviving
+reopen, another tab's updates, backup restore, and ledger-root changes.
+A batch that only records unsuccessful attempts saves this local metadata
+and increments its revision for backup ordering without marking a backup due.
+A link written, or a ledger-state change, uses the normal save and marks the
+backup due. An update that only skips cooling-down keys does not save or bump
+revision. The native service has a clock and the browser supplies one. Without
+a clock, a previously untried key gets one attempt, then waits until a clock
+is supplied rather than retrying on every update. The initial best-effort
+ratchet/receive lookup is separate from this periodic schedule. Lookup failures
+never affect the payment or its proofs: links are display metadata.
+A vRPC index miss may mean the node started scanning late, so the archive is
+also tried. Missing or unavailable indexes never clear a saved link.
+Transaction links are convenience metadata, not evidence of finality. A saved
+link can remain stale after a DA reorganisation; resolving current carriers is
+the explorer's responsibility. These lookups do not change payment verification
+or account state.
 A ratchet that fails after recording `L2Confirmed` leaves that status and
 the signed pending sigil intact. A manual `publish` preserves `L2Confirmed`
 and settled or delivered statuses; the next `ratchet` finishes the job.
@@ -549,8 +555,11 @@ seed has one backup.
 24-byte nonce per backup, and the backup's public key as associated data; the
 stored bytes are the nonce and the ciphertext.
 
-**Upload.** Each save counts a revision and marks the backup due, as does
-the start of each session.
+**Upload.** Each save counts a revision. Account, ledger-state and link
+changes mark the backup due, as does the start of each session. A save that
+only records unsuccessful publication lookups updates local retry progress
+without making another backup upload due. Its revision preserves ordering
+when a later account or link change is backed up.
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
@@ -813,9 +822,11 @@ Get coins status notices do not create Activity transactions. Only wallet
 payment announcements and verified receipts populate payment history; a
 request acceptance or duplicate proof does not create another received entry.
 
-Wallet keyfile and backup format 13 add the persisted publication-refresh
-cursor to the account record. This is convenience metadata: it changes no
-account proof, signed pending sigil, receipt or coin witness. Formats 12 and
-earlier are recognised as older and refused; there is no migration. The
-format-12 refusal regression and deterministic format-11 history fixture in
-`crates/wallet/tests/fixtures` cover these boundaries.
+Wallet keyfile and backup format 14 add the per-publication attempt count and
+next eligible lookup time beside the publication-refresh cursor. Successful
+linking removes the corresponding retry record. This changes
+wallet recovery metadata only: account proofs, signed pending sigils, receipts,
+coin witnesses and protocol encodings are unchanged. Formats 13 and earlier are
+recognised as older and refused; there is no migration. The format-13 refusal
+and pending-state round-trip regressions and the deterministic format-11 history
+fixture in `crates/wallet/tests/fixtures` cover these boundaries.

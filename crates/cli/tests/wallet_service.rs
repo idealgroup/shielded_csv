@@ -792,11 +792,11 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     assert_eq!(restored.pending_sigil(), before.pending_sigil());
 }
 
-/// A genuine publication is persisted as L2-confirmed before a retryable
+/// An L1 publication stays published after a retryable
 /// consistency fetch, while the signed pending state remains available for
 /// a manual republish and the next ratchet, including after the keyfile is reopened.
 #[tokio::test]
-async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
+async fn l1_payment_stays_published_after_failed_consistency_fetch_and_reopen() {
     use axum::response::IntoResponse;
     use glass_wallet::storage::FileStorage;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -855,7 +855,7 @@ async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
     .unwrap();
     assert!(matches!(alice.ratchet().await, Err(Error::Rpc(_))));
     assert!(!fail_consistency.load(Ordering::SeqCst));
-    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    assert_eq!(alice.history()[0].status, Status::Published);
     assert_eq!(alice.wallet().pending_sigil(), Some(&pending));
     assert_eq!(alice.wallet().anchor(), anchor);
     drop(alice);
@@ -867,13 +867,13 @@ async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
     )
     .await
     .unwrap();
-    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.history()[0].status, Status::Published);
     assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
     assert_eq!(reopened.wallet().anchor(), anchor);
     let published = reopened.publish().await.unwrap();
     assert!(published.already_published);
     assert!(published.resubmitted);
-    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.history()[0].status, Status::Published);
     assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
     assert_eq!(reopened.wallet().anchor(), anchor);
     drop(reopened);
@@ -884,7 +884,7 @@ async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
     )
     .await
     .unwrap();
-    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.history()[0].status, Status::Published);
     assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
     assert_eq!(reopened.wallet().anchor(), anchor);
     assert!(matches!(

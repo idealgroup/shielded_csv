@@ -81,7 +81,8 @@ for (const method of ["pay", "payMany", "giveGift"]) {
   test(`initial ${method} 507 is visible and is not resent by cycles or a reopened tab`, async () => {
     const b = browser({ w: wasmWallet({ pending: false }) });
     const args = method === "pay" ? ["request", 1] : method === "payMany" ? [[{ to: "request", amount: 1 }]] : [1, () => {}];
-    await assert.rejects(b.context[method](...args), (error) => error.publisherCode === "PersistenceRequired");
+    if (method === "giveGift") assert.equal(await b.context[method](...args), "44".repeat(16));
+    else await assert.rejects(b.context[method](...args), (error) => error.publisherCode === "PersistenceRequired");
     const failed = (await b.context.getHistory()).publicationFailure;
     assert.equal(typeof failed, "string", "the UI receives the operator-action failure");
     assert.ok(failed.length > 0);
@@ -191,7 +192,8 @@ test("suppression belongs only to the same wallet, network and pending nullifier
     const retries = createPublicationRetries({ storage: storage(b.map), network: { ...NETWORK, ...change } });
     assert.equal(retries.failure(b.w), null);
   }
-  assert.ok(b.publicationRetries.failure(b.w));
+  assert.equal(b.publicationRetries.failure(b.w), null, "a later pending key removes the obsolete pause");
+  assert.equal(b.map.size, 0);
 });
 
 test("unavailable browser storage still suppresses retries for this session", async () => {

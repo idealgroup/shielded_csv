@@ -1,48 +1,112 @@
-// Refresh the whole range the reader opened, not just its first page.
-export async function refreshBlockPages(get, pageSize, loaded) {
-  const blocks = [];
-  let before;
-  const oldest = loaded.at(-1)?.number;
-  do {
-    const page = await get(`/blocks?limit=${pageSize}${before == null ? "" : `&before=${before}`}`);
-    blocks.push(...page);
-    if (!page.length || (oldest == null || page.at(-1).number <= oldest)) break;
-    const next = page.at(-1).number;
-    if (before != null && next >= before) break;
-    before = next;
-  } while (true);
-  return blocks;
+// A successful stateful block refresh must be applied even when status or
+// pending fails: its history cursor or catch-up range has already advanced.
+// Keep all reads settled before the hook releases its poll guard.
+export async function refreshExplorer({ get, refreshBlocks, loaded, onStatus, onBlocks, onPending }) {
+  const results = await Promise.allSettled([get("/status"), refreshBlocks(loaded), get("/pending")]);
+  const [status, blocks, pending] = results;
+  if (status.status === "fulfilled") onStatus(status.value);
+  if (blocks.status === "fulfilled") onBlocks(blocks.value);
+  if (pending.status === "fulfilled") onPending(pending.value);
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+// A poll reads at most two pages, regardless of how much history was opened.
+// Older rows stay visible and are refreshed in rotation. If the tip jumped
+// past a page, stage the new range until pagination connects it to the loaded
+// tip; don't silently skip blocks or drain the gap in one unbounded poll.
+export function createBlockRefresh(get, pageSize) {
+  let historyBefore;
+  let catchup;
+  const read = (before) => get(`/blocks?limit=${pageSize}${before == null ? "" : `&before=${before}`}`);
+  const merge = (loaded, page, before, oldest) => {
+    const bottom = page.at(-1)?.number ?? oldest;
+    return [
+      ...loaded.filter((b) => b.number < bottom || (before != null && b.number >= before)),
+      ...page.filter((b) => b.number >= oldest),
+    ].sort((a, b) => b.number - a.number);
+  };
+  return async (loaded) => {
+    let requests = 0;
+    const oldest = loaded.at(-1)?.number;
+    let blocks = loaded;
+    let head;
+    if (!catchup) {
+      head = await read();
+      requests++;
+      if (!loaded.length || !head.length) {
+        historyBefore = head.at(-1)?.number;
+        return { blocks: head, catchingUp: false };
+      }
+      if (head.at(-1).number > loaded[0].number) {
+        catchup = { rows: head, before: head.at(-1).number, boundary: loaded[0].number };
+      } else {
+        blocks = merge(loaded, head, undefined, oldest);
+      }
+    }
+    if (catchup) {
+      while (requests < 2) {
+        const page = await read(catchup.before);
+        requests++;
+        if (!page.length || page.at(-1).number >= catchup.before) {
+          catchup = undefined;
+          throw new Error("Newer block history could not be connected; retrying");
+        }
+        catchup.rows.push(...page);
+        catchup.before = page.at(-1).number;
+        if (catchup.before <= catchup.boundary) {
+          blocks = merge(loaded, catchup.rows, undefined, oldest);
+          catchup = undefined;
+          return { blocks, catchingUp: false };
+        }
+      }
+      return { blocks: loaded, catchingUp: true };
+    }
+    // A short page may have hit the byte budget, not the end of history.
+    // Rotate from its returned cursor and clamp additions at the opened floor.
+    const headBottom = head.at(-1).number;
+    if (historyBefore == null || historyBefore <= oldest || historyBefore > headBottom) historyBefore = headBottom;
+    if (historyBefore > oldest) {
+      const before = historyBefore;
+      const page = await read(before);
+      if (page.length && page.at(-1).number >= before) throw new Error("Block pagination did not advance");
+      blocks = merge(blocks, page, before, oldest);
+      historyBefore = page.at(-1)?.number;
+    }
+    return { blocks, catchingUp: false };
+  };
 }
 
 // /publication's number counts DA landings. It is never an L2 ordinal.
-export function publicationPosition(location) {
-  return location && { txid: location.txid, height: location.height };
+export function publicationPosition(location, validator = true) {
+  return location && { txid: location.txid, height: location.height, ...(!validator ? { number: location.number } : {}) };
 }
 
-export function rawBatchNotice(payload) {
-  return ["batch", "bundle"].includes(payload?.kind) && payload.verification !== "verified"
-    ? "Decoded DA payload. Signatures and ledger acceptance have not been verified."
+export function publicationNotice(payload) {
+  return ["block", "batch", "bundle"].includes(payload?.kind)
+    ? "Server-supplied publication. This browser has not verified its signatures or ledger acceptance."
     : null;
 }
 
-// Nullifier membership identifies a local key only. The other bytes from a
-// raw DA payload remain claims until an accepted source verifies them.
-export function sigilTokens(sigil, mine, anchored, verified) {
+// A matching local nullifier identifies a wallet key, not the accompanying
+// server-supplied commitment, signature, or anchor. This explorer has no local
+// publication verifier; even a server's `verification` label is only a claim.
+export function sigilTokens(sigil, mine, anchored) {
   if (!mine.has(sigil.nullifier)) {
     const whole = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + sigil.signature;
     return [{ key: `o-${sigil.nullifier}`, hex: whole, head: 6, tail: 0, title: "Encoded sigil", meaning: "A key, state commitment and signature encoded in the payload." }];
   }
   return [
     { key: `n-${sigil.nullifier}`, hex: sigil.nullifier,
-      title: verified ? "Your sigil's nullifier" : "Matching wallet key (unverified)",
-      meaning: verified ? "The key your account spent." : "The encoded key matches a key in this browser's wallet history. This does not authenticate the other fields." },
+      title: "Matching wallet key (unverified)",
+      meaning: "The encoded key matches a key in this browser's wallet history. This does not authenticate the other fields." },
     { key: `c-${sigil.nullifier}`, hex: sigil.commitment,
-      title: verified ? "Your state commitment" : "Claimed state commitment",
-      meaning: verified ? "Hides your account's new state." : "Unverified commitment bytes from the payload; not evidence of this wallet's state." },
+      title: "Claimed state commitment",
+      meaning: "Unverified commitment bytes from the payload; not evidence of this wallet's state." },
     ...(anchored ? [{ key: `a-${sigil.nullifier}`, hex: sigil.anchor, title: "Encoded anchor", meaning: "The ledger root named by these bytes." }] : []),
     { key: `s-${sigil.nullifier}`, hex: sigil.signature,
-      title: verified ? "Your sigil's signature" : "Claimed sigil signature",
-      meaning: verified ? "Your account's signature with the spent key." : "Unverified signature bytes; a matching key does not establish that this wallet signed them." },
+      title: "Claimed sigil signature",
+      meaning: "Unverified signature bytes; a matching key does not establish that this wallet signed them." },
   ];
 }
 
@@ -57,19 +121,18 @@ export function sigilParts(nullifier, payload) {
   const key = { key: "key", hex: nullifier, title: "Wallet signing key", meaning: "A key recorded in this browser's wallet history." };
   const sigil = payloadSigils(payload).find((s) => s.nullifier === nullifier);
   if (!sigil) return [key];
-  const verified = payload.kind === "block" || payload.verification === "verified";
   return [
     { key: "anchor", hex: sigil.anchor, title: "Encoded anchor", meaning: "The ledger root named by these bytes." },
     key,
     { key: "commitment", hex: sigil.commitment,
-      title: verified ? "Your state commitment" : "Claimed state commitment",
-      meaning: verified ? "Hides your account's new state." : "Unverified commitment bytes; a matching key does not establish this wallet's state." },
+      title: "Claimed state commitment",
+      meaning: "Unverified commitment bytes; a matching key does not establish this wallet's state." },
     { key: "nonce", hex: sigil.signature.slice(0, 64),
-      title: verified ? "Signature nonce (R)" : "Claimed signature nonce (R)",
-      meaning: verified ? "The first half of the signature." : "Unverified bytes from the claimed signature." },
+      title: "Claimed signature nonce (R)",
+      meaning: "Unverified bytes from the claimed signature." },
     { key: "s", hex: sigil.signature.slice(64),
-      title: verified ? "Signature (s)" : "Claimed signature (s)",
-      meaning: verified ? "The second half of the signature." : "Unverified bytes; not evidence that this wallet signed the commitment." },
+      title: "Claimed signature (s)",
+      meaning: "Unverified bytes; not evidence that this wallet signed the commitment." },
   ];
 }
 
@@ -77,20 +140,20 @@ export function sigilParts(nullifier, payload) {
 const le = (n, bytes) => BigInt(n).toString(16).padStart(bytes * 2, "0").match(/../g).reverse().join("");
 
 // The payload's own parts, in order. Another account's sigil shows its first
-// bytes; this browser's own are shown field by field. A bundle (L1
+// bytes; matching wallet keys are shown field by field. A bundle (L1
 // sequencing) is the publisher's key and signature, then its anchor groups; a
 // batch (validator sequencing) is its tag and count, then each block as
-// `blockParts` lays it out; a block alone is one the validator signed that
-// no batch carries yet, with no framing around it.
+// `blockParts` lays it out; a block alone is the server's encoded ledger
+// block with no carrier framing. No response is authenticated here.
 export function bundleParts(payload, mine, formatDigits = (n) => Number(n).toLocaleString("en-US").replace(/,/g, "\u2009")) {
   if (payload.kind === "batch") {
     return [
       { key: "batch", text: payload.tag, title: "Batch tag", meaning: "Marks a batch of the validator's blocks, so it can never be read as a bundle." },
       { key: "count", text: le(payload.count, 2), title: "Block count", meaning: "How many consecutive blocks this batch carries." },
-      ...payload.blocks.flatMap((block) => blockParts(block, mine, payload.verification === "verified", formatDigits)),
+      ...payload.blocks.flatMap((block) => blockParts(block, mine, formatDigits)),
     ];
   }
-  if (payload.kind === "block") return blockParts(payload, mine, true, formatDigits);
+  if (payload.kind === "block") return blockParts(payload, mine, formatDigits);
   const bundle = payload;
   const parts = [
     { key: "publisher", hex: bundle.publisher, title: "Publisher key", meaning: "The publisher key encoded in this payload; raw decoding does not verify ownership." },
@@ -99,7 +162,7 @@ export function bundleParts(payload, mine, formatDigits = (n) => Number(n).toLoc
   bundle.groups.forEach((group, g) => {
     parts.push({ key: `anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
     parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
-    group.sigils.forEach((sigil) => parts.push(...sigilTokens(sigil, mine, false, payload.verification === "verified")));
+    group.sigils.forEach((sigil) => parts.push(...sigilTokens(sigil, mine, false)));
   });
   return parts;
 }
@@ -107,14 +170,14 @@ export function bundleParts(payload, mine, formatDigits = (n) => Number(n).toLoc
 // A validator-sequenced block as it is encoded in a batch: ordinal,
 // publisher, sigil count, the sigils (each key, commitment, anchor and
 // signature), the root and the validator's signature over it.
-function blockParts(block, mine, verified, formatDigits) {
+function blockParts(block, mine, formatDigits) {
   const o = block.ordinal;
   return [
     { key: `ord-${o}`, text: le(block.ordinal, 8), title: `Block ${formatDigits(block.ordinal)}`, meaning: "The ordinal encoded in the block. Raw DA decoding alone does not establish acceptance." },
-    { key: `pub-${o}`, hex: block.publisher, title: "Publisher key", meaning: verified ? "The publisher that submitted this accepted block's sigils." : "The publisher key encoded in this block; raw decoding does not authenticate it." },
+    { key: `pub-${o}`, hex: block.publisher, title: "Publisher key", meaning: "The publisher key encoded in this block; this browser has not authenticated it." },
     { key: `cnt-${o}`, text: le(block.count, 2), title: "Sigil count", meaning: "How many sigils this block holds." },
-    ...block.sigils.flatMap((sigil) => sigilTokens(sigil, mine, true, verified)),
-    { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: verified ? "The ledger root after this accepted block." : "The claimed ledger root after this block. Raw DA decoding does not verify its signature or acceptance." },
-    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: verified ? "The validator signature checked for this accepted block." : "Claimed validator signature bytes. Raw DA decoding does not verify them." },
+    ...block.sigils.flatMap((sigil) => sigilTokens(sigil, mine, true)),
+    { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
+    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature bytes. This browser has not verified them." },
   ];
 }

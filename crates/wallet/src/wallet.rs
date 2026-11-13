@@ -95,6 +95,8 @@
 //! payment by its identifier, which the account's received-coins accumulator
 //! records, so it is credited once whatever time it is handed over with.
 
+use std::collections::BTreeMap;
+
 use bip39::Mnemonic;
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
@@ -179,6 +181,8 @@ pub struct Wallet {
     revision: u64,
     /// Next publication-key position to refresh, across wallet reopen.
     publication_cursor: u64,
+    /// Display-lookup backoff, shared by reopened wallets and tabs.
+    publication_retries: BTreeMap<PublicationKey, PublicationRetry>,
 }
 
 /// Redacted: the seed, its entropy and the state blind are never printed.
@@ -196,7 +200,23 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-const KEYFILE_FORMAT: u32 = 13;
+const KEYFILE_FORMAT: u32 = 14;
+
+/// Retried display lookups never affect payment or proof validity.
+const PUBLICATION_BACKOFF_STEPS: u8 = 12;
+const PUBLICATION_SLOW_RETRY_SECONDS: u64 = 6 * 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum PublicationKey {
+    Sent(Nullifier),
+    Received(Digest),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PublicationRetry {
+    attempts: u8,
+    retry_after: u64,
+}
 
 /// The nonce an encrypted backup starts with (XChaCha20-Poly1305).
 const BACKUP_NONCE_BYTES: usize = 24;
@@ -254,6 +274,8 @@ struct AccountRecord {
     revision: u64,
     /// Next publication-key position to refresh, across wallet reopen.
     publication_cursor: u64,
+    /// Display-lookup backoff, shared by reopened wallets and tabs.
+    publication_retries: BTreeMap<PublicationKey, PublicationRetry>,
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
@@ -360,6 +382,7 @@ impl Wallet {
             account: AccountRecord {
                 revision: 0,
                 publication_cursor: 0,
+                publication_retries: BTreeMap::new(),
                 index: 0,
                 state_blind: rng.random(),
                 state,
@@ -430,6 +453,7 @@ impl Wallet {
             sent_coins: p.sent_coins,
             revision: p.revision,
             publication_cursor: p.publication_cursor,
+            publication_retries: p.publication_retries,
         };
         // The identity and every key in the state are functions of the seed,
         // the ID accumulator and the rotation counter, so re-derive them: a
@@ -782,66 +806,75 @@ impl Wallet {
     pub fn link_last_transfer(&mut self, txid: String) {
         if let Some(last) = self.history.last_mut() {
             last.txid = Some(txid);
+            let key = match last.direction {
+                Direction::Sent => last.nullifier.map(PublicationKey::Sent),
+                Direction::Received => last.anchor.map(|a| PublicationKey::Received(a.0)),
+            };
+            if let Some(key) = key {
+                self.publication_retries.remove(&key);
+            }
         }
     }
 
     /// Link every payment the sigil `nullifier` exposes finalises to the DA
     /// transaction that carried it.
     pub fn link_publication(&mut self, nullifier: &Nullifier, txid: &str) {
-        for t in &mut self.history {
-            if t.direction == Direction::Sent && t.nullifier == Some(*nullifier) {
-                t.txid = Some(txid.to_string());
-            }
-        }
+        self.link_transfers(
+            |t| t.direction == Direction::Sent && t.nullifier == Some(*nullifier),
+            txid,
+        );
+        self.publication_retries
+            .remove(&PublicationKey::Sent(*nullifier));
     }
 
     /// Link every coin received at the time `anchor` to the DA transaction
     /// that carried its sender's finalising sigil.
     pub fn link_received(&mut self, anchor: &StateRoot, txid: &str) {
-        for t in &mut self.history {
-            if t.direction == Direction::Received && t.anchor == Some(*anchor) {
-                t.txid = Some(txid.to_string());
-            }
-        }
+        self.link_transfers(
+            |t| t.direction == Direction::Received && t.anchor == Some(*anchor),
+            txid,
+        );
+        self.publication_retries
+            .remove(&PublicationKey::Received(anchor.0));
     }
 
     pub(crate) fn publication_cursor(&self) -> u64 {
         self.publication_cursor
     }
 
-    pub(crate) fn set_publication_cursor(&mut self, cursor: u64) -> bool {
-        let changed = self.publication_cursor != cursor;
+    pub(crate) fn set_publication_cursor(&mut self, cursor: u64) {
         self.publication_cursor = cursor;
-        changed
     }
 
-    pub(crate) fn refresh_publication(
-        &mut self,
-        nullifier: &Nullifier,
-        txid: Option<&str>,
-    ) -> bool {
-        self.refresh_links(
-            |t| t.direction == Direction::Sent && t.nullifier == Some(*nullifier),
-            txid,
-        )
+    pub(crate) fn publication_lookup_due(&self, key: PublicationKey, now: Option<u64>) -> bool {
+        self.publication_retries
+            .get(&key)
+            .is_none_or(|retry| now.is_some_and(|now| now >= retry.retry_after))
     }
 
-    pub(crate) fn refresh_received(&mut self, anchor: &StateRoot, txid: Option<&str>) -> bool {
-        self.refresh_links(
-            |t| t.direction == Direction::Received && t.anchor == Some(*anchor),
-            txid,
-        )
+    pub(crate) fn record_publication_lookup(&mut self, key: PublicationKey, now: Option<u64>) {
+        let retry = self.publication_retries.entry(key).or_default();
+        retry.attempts = retry
+            .attempts
+            .saturating_add(1)
+            .min(PUBLICATION_BACKOFF_STEPS);
+        // Keep a slow retry for delayed DA posting, even after the fast phase.
+        // Without a clock, a recorded key waits until the caller supplies one.
+        let delay = if retry.attempts == PUBLICATION_BACKOFF_STEPS {
+            PUBLICATION_SLOW_RETRY_SECONDS
+        } else {
+            5 << (retry.attempts - 1)
+        };
+        retry.retry_after = now.unwrap_or(0).saturating_add(delay);
     }
 
-    fn refresh_links(&mut self, matches: impl Fn(&Transfer) -> bool, txid: Option<&str>) -> bool {
-        let mut changed = false;
+    // A lookup can supply only a link, never an instruction to erase one.
+    fn link_transfers(&mut self, matches: impl Fn(&Transfer) -> bool, txid: &str) {
         for transfer in self.history.iter_mut().filter(|t| matches(t)) {
-            if transfer.txid.as_deref() != txid {
-                transfer.txid = txid.map(str::to_owned);
-                changed = true;
+            if transfer.txid.as_deref() != Some(txid) {
+                transfer.txid = Some(txid.to_owned());
             }
         }
-        changed
     }
 
     /// Record that the publisher holds the sigil `nullifier` exposes: every
@@ -1354,6 +1387,7 @@ impl Wallet {
         AccountRecord {
             revision: self.revision,
             publication_cursor: self.publication_cursor,
+            publication_retries: self.publication_retries.clone(),
             index: self.index,
             state_blind: self.state_blind,
             state: self.state.clone(),
@@ -1912,6 +1946,7 @@ mod tests {
             account: AccountRecord {
                 revision: 0,
                 publication_cursor: 0,
+                publication_retries: BTreeMap::new(),
                 index: 0,
                 state_blind,
                 state,
@@ -4111,7 +4146,7 @@ mod tests {
         assert_eq!(w.state.ledger_state, root3);
     }
     #[test]
-    fn publication_cursor_round_trips_without_changing_pending_signed_state() {
+    fn publication_retry_metadata_round_trips_without_changing_pending_signed_state() {
         let mut wallet = build_at([3; 32], 1, StateRoot::genesis().digest());
         wallet.mint(Value(5)).unwrap();
         wallet
@@ -4121,13 +4156,85 @@ mod tests {
         wallet.set_receipt(glass_core::testing::test_validator().receipt(&signed.sigil));
         let pending = wallet.pending.clone();
         wallet.set_publication_cursor(5);
+        let key = PublicationKey::Sent(signed.sigil.nullifier());
+        wallet.record_publication_lookup(key, Some(100));
         let restored = Wallet::from_keyfile(&wallet.to_keyfile()).unwrap();
         assert_eq!(restored.publication_cursor(), 5);
+        assert!(!restored.publication_lookup_due(key, Some(104)));
+        assert!(restored.publication_lookup_due(key, Some(105)));
         assert_eq!(restored.pending, pending);
         assert_eq!(restored, wallet);
         let mut old = wallet.to_keyfile();
-        old[0] = 12;
+        old[0] = 13;
         assert!(Wallet::keyfile_is_older(&old));
         assert!(Wallet::from_keyfile(&old).is_err());
+    }
+
+    #[test]
+    fn publication_slow_retry_survives_reopen_and_does_not_delay_new_keys() {
+        let mut w = wallet(1);
+        let key = PublicationKey::Received(StateRoot::genesis().digest());
+        let mut now = 100;
+        for attempt in 0..PUBLICATION_BACKOFF_STEPS + 3 {
+            assert!(w.publication_lookup_due(key, Some(now)));
+            w.record_publication_lookup(key, Some(now));
+            let wait = if attempt + 1 >= PUBLICATION_BACKOFF_STEPS {
+                PUBLICATION_SLOW_RETRY_SECONDS
+            } else {
+                5 << attempt
+            };
+            assert!(!w.publication_lookup_due(key, Some(now + wait - 1)));
+            now += wait;
+            w = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+            assert_eq!(
+                w.publication_retries[&key].attempts,
+                (attempt + 1).min(PUBLICATION_BACKOFF_STEPS)
+            );
+        }
+        assert!(w.publication_lookup_due(key, Some(now)));
+        assert!(!w.publication_lookup_due(key, None));
+        assert!(w.publication_lookup_due(PublicationKey::Sent(w.next_nullifier()), Some(now)));
+    }
+
+    #[test]
+    fn publication_retry_without_a_clock_waits_for_one_after_the_first_attempt() {
+        let mut w = wallet(1);
+        let key = PublicationKey::Sent(w.next_nullifier());
+        assert!(w.publication_lookup_due(key, None));
+        w.record_publication_lookup(key, None);
+        assert!(!w.publication_lookup_due(key, None));
+        assert!(w.publication_lookup_due(key, Some(5)));
+    }
+
+    #[test]
+    fn successful_links_remove_only_their_retry_records() {
+        let mut w = wallet(1);
+        w.mint(Value(5)).unwrap();
+        w.send(wallet(2).address(), Value(2)).unwrap();
+        let sent = PublicationKey::Sent(w.sign().unwrap().sigil.nullifier());
+        let anchor = w.anchor();
+        let received = PublicationKey::Received(anchor.0);
+        let unrelated = PublicationKey::Sent(wallet(3).next_nullifier());
+        let mut incoming = w.history.last().unwrap().clone();
+        incoming.direction = Direction::Received;
+        incoming.anchor = Some(anchor);
+        incoming.txid = None;
+        w.history.push(incoming);
+        for key in [sent, received, unrelated] {
+            w.record_publication_lookup(key, Some(100));
+        }
+        let PublicationKey::Sent(nullifier) = sent else {
+            unreachable!()
+        };
+        w.link_publication(&nullifier, &"ab".repeat(32));
+        assert!(!w.publication_retries.contains_key(&sent));
+        assert!(w.publication_retries.contains_key(&received));
+        w.link_received(&anchor, &"cd".repeat(32));
+        assert!(!w.publication_retries.contains_key(&received));
+        assert!(w.publication_retries.contains_key(&unrelated));
+        // The legacy single-transfer setter has the same cleanup invariant.
+        w.record_publication_lookup(received, Some(200));
+        w.link_last_transfer("ef".repeat(32));
+        assert!(!w.publication_retries.contains_key(&received));
     }
 }

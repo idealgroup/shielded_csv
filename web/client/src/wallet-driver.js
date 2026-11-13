@@ -156,9 +156,9 @@ export function createWalletDriver({
       try {
         await w.give(secret, defaultCourier, BigInt(amount), 0);
       } catch (e) {
-        // The link remains saved, but the permanent refusal must reach the
-        // serialized turn so it records the pause and the UI shows the reason.
-        if (e?.publisherCode === "PersistenceRequired") throw e;
+        // Record the pause while locked, retaining the gift link when the
+        // coin was created. Activity still exposes the publication failure.
+        if (e?.publisherCode === "PersistenceRequired") publicationRetries.record(w, e);
         let after;
         try {
           after = sent();

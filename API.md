@@ -126,9 +126,12 @@ ordinals and the same byte-budgeted L2 listing shape as the sequencer.
 
 Raw `/bundle/{txid}` bundle and batch responses include `verification: "not_checked"`.
 This route decodes DA bytes, including malformed-signature data, and never
-attests validator acceptance. The browser labels those bytes as unverified claims, including commitments
-and signatures beside a matching local wallet key. Matching the key does not
-establish that this wallet signed the payload or owns its claimed state.
+attests validator acceptance. Neither this route nor `/block/{ordinal}`
+authenticates the bytes to the browser: the explorer has no local publication
+verifier. It labels all returned block, bundle, and batch bytes as unverified
+claims, including commitments and signatures beside a matching local wallet
+key, even if the server reports `verification: "verified"`. Matching the key
+does not establish that this wallet signed the payload or owns its claimed state.
 The decoder bounds block-count allocation by the supplied payload length.
 
 ## Courier

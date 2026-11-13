@@ -21,6 +21,19 @@ export function createPublicationRetries({ storage, network, changed = () => {} 
     try { storage.removeItem(id); } catch {}
     changed();
   };
+  const cleanup = (w, current) => {
+    // Remove obsolete pauses for this wallet and network, including after ratchet.
+    const scope = [w.identity(), network.chain, network.publisher, network.publisher_key, network.validator, network.sequencing];
+    const ids = new Set(unsaved);
+    try { for (let i = 0; i < storage.length; i++) ids.add(storage.key(i)); } catch {}
+    for (const id of ids) {
+      if (!id?.startsWith(PREFIX) || id === current) continue;
+      try {
+        const parts = JSON.parse(id.slice(PREFIX.length));
+        if (scope.every((value, i) => (value ?? null) === parts[i])) remove(id);
+      } catch {}
+    }
+  };
   return {
     record(w, error) {
       if (error?.publisherCode !== "PersistenceRequired") return false;
@@ -36,6 +49,7 @@ export function createPublicationRetries({ storage, network, changed = () => {} 
     },
     failure(w) {
       const id = key(w);
+      cleanup(w, id);
       if (!read(id)) return null;
       if (w.holds_receipt()) {
         remove(id);

@@ -44,6 +44,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
+use crate::wallet::PublicationKey;
 use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
@@ -679,6 +680,14 @@ struct Proofs {
     vrpc: VrpcClient,
     archive: Option<ArchiveClient>,
     validator: ValidatorClient,
+}
+
+/// Whether publication maintenance changed only retry metadata or a visible link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationRefresh {
+    Unchanged,
+    Attempted,
+    Linked,
 }
 
 /// A wallet and the network it operates on.
@@ -2011,15 +2020,11 @@ impl WalletService {
             .attest_relayed(&probe.response.root, probe.attestation.as_ref())
             .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
-        let (linked, cursor_advanced) = self.link_landed_publications(proofs).await;
-        if advance != LedgerStateAdvance::Unchanged || linked {
+        let refreshed = self.link_landed_publications(proofs).await;
+        if advance != LedgerStateAdvance::Unchanged || refreshed == PublicationRefresh::Linked {
             self.persist().await?;
-        } else if cursor_advanced {
-            // Scheduler progress must survive one-update CLI sessions even
-            // when every lookup is unchanged or unavailable. Count this local
-            // save for backup ordering, without making an idle backup due.
-            self.wallet.count_revision();
-            self.storage.save(&self.wallet.to_keyfile()).await?;
+        } else if refreshed == PublicationRefresh::Attempted {
+            self.persist_metadata().await?;
         }
         Ok(advance)
     }
@@ -2032,27 +2037,21 @@ impl WalletService {
     /// transfers, sent payments by their sigil's nullifier and received coins by
     /// their time ([`Transfer::anchor`]), and links them once the batch
     /// carrying the block has landed and the node indexed it. Best effort,
-    /// like the lookups at the ratchet and at receipt; true when a saved link
-    /// changed. A successful vRPC answer is authoritative for this display
-    /// metadata, including absence; the archive is used only when the vRPC
-    /// lookup fails or returns unusable data. Both lookups failing preserves
-    /// a saved link.
+    /// like the lookups at the ratchet and at receipt. Retry-only progress is
+    /// saved locally without scheduling a backup. Only unlinked transfers
+    /// whose backoff permits another attempt are queried. An index miss is not
+    /// evidence of orphaning; the archive is also tried and saved links survive.
     /// The node already learnt the nullifiers at the ratchet.
-    async fn link_landed_publications(&mut self, proofs: &Proofs) -> (bool, bool) {
+    async fn link_landed_publications(&mut self, proofs: &Proofs) -> PublicationRefresh {
         if self.network.consensus.sequencing != Sequencing::Validator {
-            return (false, false);
+            return PublicationRefresh::Unchanged;
         }
-        #[derive(Clone)]
-        enum Key {
-            Sent(Nullifier),
-            Received(StateRoot),
-        }
-        let candidates: Vec<Key> = {
-            let mut seen_sent = HashSet::new();
-            let mut seen_received = HashSet::new();
+        let candidates: Vec<PublicationKey> = {
+            let mut seen = HashSet::new();
             self.wallet
                 .history()
                 .iter()
+                .filter(|t| t.txid.is_none())
                 .filter_map(|t| match t.direction {
                     Direction::Sent
                         if matches!(
@@ -2060,15 +2059,12 @@ impl WalletService {
                             Status::Confirmed | Status::Delivered | Status::DeliveryFailed
                         ) =>
                     {
-                        t.nullifier.map(Key::Sent)
+                        t.nullifier.map(PublicationKey::Sent)
                     }
                     Direction::Sent => None,
-                    Direction::Received => t.anchor.map(Key::Received),
+                    Direction::Received => t.anchor.map(|a| PublicationKey::Received(a.0)),
                 })
-                .filter(|key| match key {
-                    Key::Sent(n) => seen_sent.insert(*n),
-                    Key::Received(a) => seen_received.insert(a.0),
-                })
+                .filter(|key| seen.insert(*key))
                 .collect()
         };
         let count = candidates.len();
@@ -2077,27 +2073,46 @@ impl WalletService {
             .publication_cursor()
             .checked_rem(count as u64)
             .unwrap_or(0) as usize;
-        let take = count.min(LINKS_PER_UPDATE);
-        let next = (start as u64 + take as u64)
-            .checked_rem(count as u64)
-            .unwrap_or(0);
-        let cursor_advanced = self.wallet.set_publication_cursor(next);
-        let mut linked = false;
-        for key in candidates.into_iter().cycle().skip(start).take(take) {
+        let now = self.now();
+        let mut attempted = 0;
+        let mut refreshed = PublicationRefresh::Unchanged;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            let key = candidates[index];
+            if !self.wallet.publication_lookup_due(key, now) {
+                continue;
+            }
+            // Keep failed attempts too: index misses and ambiguous carriers
+            // must not produce indefinite per-second requests, including
+            // after another tab saves a newer ledger root and we reopen.
+            self.wallet.record_publication_lookup(key, now);
+            if refreshed == PublicationRefresh::Unchanged {
+                refreshed = PublicationRefresh::Attempted;
+            }
+            self.wallet
+                .set_publication_cursor(((index + 1) % count) as u64);
             match key {
-                Key::Sent(nullifier) => {
-                    if let Some(txid) = Self::publication_link(proofs, &nullifier).await {
-                        linked |= self.wallet.refresh_publication(&nullifier, txid.as_deref());
+                PublicationKey::Sent(nullifier) => {
+                    if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+                        self.wallet.link_publication(&nullifier, &txid);
+                        refreshed = PublicationRefresh::Linked;
                     }
                 }
-                Key::Received(anchor) => {
-                    if let Some(txid) = Self::sender_publication_link(proofs, &anchor).await {
-                        linked |= self.wallet.refresh_received(&anchor, txid.as_deref());
+                PublicationKey::Received(anchor) => {
+                    if let Some(txid) =
+                        Self::sender_publication_link(proofs, &StateRoot(anchor)).await
+                    {
+                        self.wallet.link_received(&StateRoot(anchor), &txid);
+                        refreshed = PublicationRefresh::Linked;
                     }
                 }
             }
+            attempted += 1;
+            if attempted == LINKS_PER_UPDATE {
+                break;
+            }
         }
-        (linked, cursor_advanced)
+        refreshed
     }
 
     async fn ratchet_with(&mut self, proofs: &Proofs) -> Result<Ratcheted, Error> {
@@ -2123,7 +2138,9 @@ impl WalletService {
         }
         // The sigil is under a root the pinned validator attested: its
         // payments are L2-confirmed. Kept even if the ratchet below fails.
-        if self.wallet.mark_l2_confirmed(&nullifier) {
+        if self.network.consensus.sequencing == Sequencing::Validator
+            && self.wallet.mark_l2_confirmed(&nullifier)
+        {
             self.persist().await?;
         }
         let published_at = attested.root();
@@ -2574,28 +2591,22 @@ impl WalletService {
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from the
-    /// vRPC's index, falling back to the archive only when that lookup fails
-    /// or returns unusable data. A link is a convenience, so a node that
-    /// cannot answer leaves it unset rather than failing the flow.
+    /// vRPC's index, falling back to the archive on a miss or failure.
+    /// A link is a convenience: inability to answer never fails the flow.
     async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
-        Self::publication_link(proofs, nullifier).await.flatten()
-    }
-
-    // Outer None means the lookup failed: preserve any saved location.
-    // Some(None) means the index answered that no current carrier exists.
-    async fn publication_link(proofs: &Proofs, nullifier: &Nullifier) -> Option<Option<String>> {
-        let primary = proofs
+        let usable = |location: Option<rpc::PublicationLocation>| {
+            location
+                .filter(|location| is_txid(&location.txid))
+                .map(|location| location.txid)
+        };
+        if let Some(txid) = proofs
             .vrpc
             .publication(nullifier)
             .await
             .ok()
-            .and_then(|location| match location {
-                Some(location) if is_txid(&location.txid) => Some(Some(location.txid)),
-                Some(_) => None,
-                None => Some(None),
-            });
-        if primary.is_some() {
-            return primary;
+            .and_then(usable)
+        {
+            return Some(txid);
         }
         proofs
             .archive
@@ -2603,41 +2614,31 @@ impl WalletService {
             .publication(nullifier)
             .await
             .ok()
-            .and_then(|location| match location {
-                Some(location) if is_txid(&location.txid) => Some(Some(location.txid)),
-                Some(_) => None,
-                None => Some(None),
-            })
+            .and_then(usable)
     }
 
     /// The DA transaction carrying the sender's block, when unambiguous.
     async fn locate_sender_publication(&self, anchor: &StateRoot) -> Option<String> {
         let proofs = self.proofs().ok()??;
-        Self::sender_publication_link(&proofs, anchor)
-            .await
-            .flatten()
+        Self::sender_publication_link(&proofs, anchor).await
     }
 
-    async fn sender_publication_link(
-        proofs: &Proofs,
-        anchor: &StateRoot,
-    ) -> Option<Option<String>> {
-        let usable = |block: Option<rpc::BlockPublications>| match block {
-            Some(block) => match block.txids.as_slice() {
-                [txid] if is_txid(txid) => Some(Some(txid.clone())),
-                [..] if block.txids.iter().all(|txid| is_txid(txid)) => Some(None),
+    async fn sender_publication_link(proofs: &Proofs, anchor: &StateRoot) -> Option<String> {
+        let usable = |block: Option<rpc::BlockPublications>| {
+            let block = block?;
+            match block.txids.as_slice() {
+                [txid] if is_txid(txid) => Some(txid.clone()),
                 _ => None,
-            },
-            None => Some(None),
+            }
         };
-        let primary = proofs
+        if let Some(txid) = proofs
             .vrpc
             .publications_at(anchor)
             .await
             .ok()
-            .and_then(usable);
-        if primary.is_some() {
-            return primary;
+            .and_then(usable)
+        {
+            return Some(txid);
         }
         proofs
             .archive
@@ -2740,7 +2741,7 @@ impl WalletService {
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
-            self.wallet.link_last_transfer(txid);
+            self.wallet.link_received(&proof.time(), &txid);
         }
         self.persist().await?;
         self.emit_ledger_state(ledger_state);
@@ -2870,6 +2871,14 @@ impl WalletService {
         self.storage.save(snapshot).await?;
         self.backup_due = true;
         self.backup_too_large = false;
+        Ok(())
+    }
+
+    /// Save local display metadata without scheduling a backup upload.
+    /// Revision still advances so the next real change can replace an older backup.
+    async fn persist_metadata(&mut self) -> Result<(), Error> {
+        self.wallet.count_revision();
+        self.storage.save(&self.wallet.to_keyfile()).await?;
         Ok(())
     }
 }

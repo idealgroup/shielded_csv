@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use secp256k1::SecretKey;
@@ -82,6 +82,7 @@ struct ValidatorNode {
     network: Network,
     servers: Vec<JoinHandle<()>>,
     links_offline: Arc<AtomicBool>,
+    link_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ValidatorNode {
@@ -113,12 +114,18 @@ impl ValidatorNode {
         let validators_ledger = ValidatorLedger::Full(ledger.clone());
         let attestations = || Attestations::local(validator_key(), validators_ledger.clone());
         let links_offline = Arc::new(AtomicBool::new(false));
+        let link_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let link_availability = |router: axum::Router| {
+            let queries = link_queries.clone();
             let offline = links_offline.clone();
             router.layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let offline = offline.clone();
+                    let queries = queries.clone();
                     async move {
+                        if request.uri().path().starts_with("/publication") {
+                            queries.fetch_add(1, Ordering::SeqCst);
+                        }
                         if request.uri().path().starts_with("/publication")
                             && offline.load(Ordering::SeqCst)
                         {
@@ -178,6 +185,7 @@ impl ValidatorNode {
             network,
             servers,
             links_offline,
+            link_queries,
         }
     }
 
@@ -460,8 +468,11 @@ async fn validator_sequencing_end_to_end() {
     node.index.rewind_after(0).unwrap();
     for (wallet, id) in [(&mut alice, alice_paid), (&mut bob, bob_paid)] {
         wallet.update_ledger_state().await.unwrap();
-        assert_eq!(wallet.history()[id as usize].txid, None);
-        assert_eq!(received_row(wallet).txid, None);
+        assert_eq!(
+            wallet.history()[id as usize].txid,
+            Some(fake_txid(batch_height))
+        );
+        assert_eq!(received_row(wallet).txid, Some(fake_txid(batch_height)));
     }
 
     assert_eq!(node.flush().await, 1, "the lost batch goes out again");
@@ -479,21 +490,20 @@ async fn validator_sequencing_end_to_end() {
         assert!(matches!(posting, Posting::Landed { height, .. } if height == reposted_height));
     }
 
-    // Previously linked transfers (including failed handoffs) follow the repost,
-    // and the replacement survives wallet reopen.
+    // Saved display links survive index misses and reopen. They are not finality evidence.
     for (wallet, id) in [(&mut alice, alice_paid), (&mut bob, bob_paid)] {
         wallet.update_ledger_state().await.unwrap();
         assert_eq!(
             wallet.history()[id as usize].txid,
-            Some(fake_txid(reposted_height))
+            Some(fake_txid(batch_height))
         );
-        assert_eq!(received_row(wallet).txid, Some(fake_txid(reposted_height)));
+        assert_eq!(received_row(wallet).txid, Some(fake_txid(batch_height)));
     }
     drop(alice);
     alice = open_wallet(&node.network, &alice_key).await;
     assert_eq!(
         alice.history()[alice_paid as usize].txid,
-        Some(fake_txid(reposted_height))
+        Some(fake_txid(batch_height))
     );
 
     // --- Life goes on: a third payment, sequenced, posted and scanned -----
@@ -571,7 +581,7 @@ async fn update_across_sessions(
 }
 
 #[tokio::test]
-async fn link_refresh_remains_fair_across_reopen_and_reorganisation() {
+async fn unlinked_refresh_finishes_across_reopen_then_stops_saving() {
     let dir =
         std::env::temp_dir().join(format!("glass-reopen-link-fairness-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -603,33 +613,27 @@ async fn link_refresh_remains_fair_across_reopen_and_reorganisation() {
         assert_eq!(transfers.len(), 6);
         assert!(transfers.iter().all(|t| t.txid == Some(fake_txid(1))));
     }
-    // Previously linked keys must also rotate across sessions. Prioritizing
-    // only missing links would leave later orphaned locations unchanged.
-    da.reorg(0);
-    da.mine(vec![]);
-    node.index.rewind_after(0).unwrap();
-    node.publisher.lock().await.reorganised(0);
-    for keyfile in [&alice_key, &bob_key] {
-        let wallet = update_across_sessions(&node.network, keyfile, 8).await;
-        assert!(wallet.history().iter().all(|t| t.txid.is_none()));
+    // Once linked, repeated idle updates do not save metadata or bump revisions.
+    let mut wallet = open_wallet(&node.network, &alice_key).await;
+    let revision = wallet.wallet().revision();
+    let saved = std::fs::read(&alice_key).unwrap();
+    let queries = node.link_queries.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        wallet.update_ledger_state().await.unwrap();
     }
-    assert_eq!(node.flush().await, 1);
-    node.scan(&da, 0, &mut []).await;
-    for keyfile in [&alice_key, &bob_key] {
-        let wallet = update_across_sessions(&node.network, keyfile, 8).await;
-        assert!(
-            wallet
-                .history()
-                .iter()
-                .all(|t| t.txid == Some(fake_txid(2)))
-        );
-    }
+    assert_eq!(wallet.wallet().revision(), revision);
+    assert_eq!(node.link_queries.load(Ordering::SeqCst), queries);
+    assert!(
+        std::fs::read(&alice_key).unwrap() == saved,
+        "idle update rewrote the keyfile"
+    );
+    drop(wallet);
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen() {
+async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     let dir = std::env::temp_dir().join(format!(
         "glass-archive-link-fallback-{}",
         std::process::id()
@@ -639,8 +643,8 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
     da.mine(vec![]);
     let mut node = ValidatorNode::start(&da, &dir).await;
     // The independent vRPC supplies valid proofs and an empty location index.
-    // While its link endpoints are unavailable, the archive supplies links.
-    let primary_offline = Arc::new(AtomicBool::new(true));
+    // Its 404 cannot distinguish old history from orphaning; the archive supplies links.
+    let primary_offline = Arc::new(AtomicBool::new(false));
     let primary_availability = primary_offline.clone();
     let ledger = node.ledger.clone();
     let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
@@ -699,7 +703,7 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
     node.links_offline.store(false, Ordering::SeqCst);
     // The DA carrier is orphaned. The vRPC now answers absence, while the
     // lagging archive still has its old positive location. The primary's
-    // explicit answer must clear both the sender and receiver display links.
+    // miss must preserve both sender and receiver display links.
     da.reorg(0);
     node.publisher.lock().await.reorganised(0);
     primary_offline.store(false, Ordering::SeqCst);
@@ -715,7 +719,7 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
         .collect();
     for wallet in [&mut alice, &mut bob] {
         wallet.update_ledger_state().await.unwrap();
-        assert!(wallet.history()[0].txid.is_none());
+        assert_eq!(wallet.history()[0].txid, Some(fake_txid(1)));
     }
     assert!(
         node.index.publication(&nullifier.0).is_some(),
@@ -725,19 +729,19 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
     let mut alice = open_wallet(&node.network, &alice_key).await;
     let mut bob = open_wallet(&node.network, &bob_key).await;
     for (wallet, (balance, status, anchor)) in [&mut alice, &mut bob].into_iter().zip(states) {
-        assert!(wallet.history()[0].txid.is_none(), "clear was persisted");
+        assert_eq!(wallet.history()[0].txid, Some(fake_txid(1)));
         wallet.update_ledger_state().await.unwrap();
         assert!(
-            wallet.history()[0].txid.is_none(),
-            "archive cannot reintroduce it"
+            wallet.history()[0].txid.is_some(),
+            "index misses preserve saved links"
         );
         assert_eq!(wallet.history()[0].status, status);
         assert_eq!(wallet.balance(), balance);
         assert_eq!(wallet.wallet().anchor(), anchor);
     }
 
-    // Initial ratchet/receive lookups use the same authority rule. Even a
-    // positive archive location must not override a successful primary 404.
+    // Initial ratchet/receive lookups also use a positive archive location
+    // when the primary index has no entry.
     let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
@@ -751,7 +755,7 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
         glass_wallet::service::RatchetOutcome::Landed(_)
     ));
     let sent = alice.history().last().unwrap();
-    assert!(sent.txid.is_none());
+    assert!(sent.txid.is_some());
     let id = sent.id;
     let Delivered::Download(proof) = alice.deliver(id, Destination::FileDownload).await.unwrap()
     else {
@@ -762,14 +766,14 @@ async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen(
     ))
     .await
     .unwrap();
-    assert!(bob.history().last().unwrap().txid.is_none());
+    assert!(bob.history().last().unwrap().txid.is_some());
     drop((alice, bob));
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn refreshing_only_the_cursor_saves_local_progress_without_uploading_an_idle_backup() {
+async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
     use glass_node::courier::{CourierLimits, CourierStore};
     use glass_wallet::courier::CourierClient;
     let dir =
@@ -785,6 +789,9 @@ async fn refreshing_only_the_cursor_saves_local_progress_without_uploading_an_id
     let keyfile = dir.join("alice.bin");
     let mut alice = create_wallet(&node.network, &keyfile).await;
     let mut bob = create_wallet(&node.network, &dir.join("bob.bin")).await;
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    alice.set_clock(Box::new(move || clock.load(Ordering::SeqCst)));
     alice.mint(Value(100)).await.unwrap();
     for _ in 0..6 {
         pay(&mut alice, &mut bob, 1, &node).await;
@@ -794,19 +801,349 @@ async fn refreshing_only_the_cursor_saves_local_progress_without_uploading_an_id
     let backup_key = alice.wallet().backup_key();
     let before = client.backup(&backup_key).await.unwrap().unwrap();
     let revision = alice.wallet().revision();
-    alice.update_ledger_state().await.unwrap();
+    // Six unlinked keys take two batches. Both batches save their deadlines
+    // locally without making the next browser-cycle backup upload anything.
+    for _ in 0..2 {
+        alice.update_ledger_state().await.unwrap();
+        alice.back_up().await.unwrap();
+        assert!(
+            client.backup(&backup_key).await.unwrap().unwrap() == before,
+            "retry metadata uploaded a replacement backup"
+        );
+    }
     assert!(alice.wallet().revision() > revision);
-    alice.back_up().await.unwrap();
-    assert_eq!(client.backup(&backup_key).await.unwrap().unwrap(), before);
-    // The older backup remains compatible after a metadata-only revision;
-    // a new session can replace it rather than reporting BackupConflict.
+    let revision = alice.wallet().revision();
+    let saved = std::fs::read(&keyfile).unwrap();
+    alice.update_ledger_state().await.unwrap();
+    assert_eq!(alice.wallet().revision(), revision);
+    assert!(
+        std::fs::read(&keyfile).unwrap() == saved,
+        "cooldown rewrote the keyfile"
+    );
+    // Later misses advance the durable schedule, still without an upload.
+    now.store(1_005, Ordering::SeqCst);
+    for _ in 0..2 {
+        alice.update_ledger_state().await.unwrap();
+        alice.back_up().await.unwrap();
+        assert!(
+            client.backup(&backup_key).await.unwrap().unwrap() == before,
+            "another failed lookup uploaded a replacement backup"
+        );
+    }
+    // These local revisions still order backups after reopen. An actual link
+    // also makes the encrypted backup due, even without a new ledger root.
     let earlier = alice.wallet().open_backup(&before).unwrap();
     assert!(earlier.precedes(alice.wallet()));
+    node.flush().await;
+    node.scan(&da, 0, &mut []).await;
+    now.store(100_000, Ordering::SeqCst);
+    for _ in 0..2 {
+        alice.update_ledger_state().await.unwrap();
+    }
+    assert!(
+        alice
+            .history()
+            .iter()
+            .all(|transfer| transfer.txid.is_some())
+    );
+    alice.back_up().await.unwrap();
+    let linked_backup = client.backup(&backup_key).await.unwrap().unwrap();
+    assert!(
+        linked_backup != before,
+        "found links did not make the backup due"
+    );
     drop(alice);
     let mut reopened = open_wallet(&node.network, &keyfile).await;
     reopened.back_up().await.unwrap();
-    assert_ne!(client.backup(&backup_key).await.unwrap().unwrap(), before);
     drop((reopened, bob));
+    node.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn l2_confirmation_survives_failed_consistency_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("glass-l2-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let da = MemoryDa::default();
+    let mut node = ValidatorNode::start(&da, &dir).await;
+    let keyfile = dir.join("alice.bin");
+    let mut alice = create_wallet(&node.network, &keyfile).await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.new_address().await.unwrap());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    alice.publish().await.unwrap();
+    let pending = *alice.wallet().pending_sigil().unwrap();
+    node.publisher.lock().await.sequence();
+    drop(alice);
+    let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
+        VrpcConfig {
+            uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: B,
+        },
+        node.ledger.clone(),
+    )));
+    let router = glass_node::vrpc::router(
+        vrpc,
+        node.index.clone(),
+        Attestations::local(validator_key(), ValidatorLedger::Full(node.ledger.clone())),
+    )
+    .layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if request.uri().path().starts_with("/consistency-roots/") {
+                return axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
+            next.run(request).await
+        },
+    ));
+    let (url, task) = serve(router).await;
+    node.servers.push(task);
+    let mut network = node.network.clone();
+    network.vrpc = Some(url);
+    let mut alice = open_wallet(&network, &keyfile).await;
+    assert!(alice.ratchet().await.is_err());
+    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&pending));
+    drop(alice);
+    let mut alice = open_wallet(&node.network, &keyfile).await;
+    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    alice.ratchet().await.unwrap();
+    assert_eq!(alice.history()[0].status, Status::Confirmed);
+    drop(alice);
+    node.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Neither an absent sigil index nor a received block split across carriers
+/// can produce a link. Slow retries survive another tab's reopen and newer
+/// ledger roots without delaying fresh linkable payments or giving up forever.
+#[tokio::test]
+async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_outages() {
+    use glass_node::publications::PublishedTx;
+
+    let dir = std::env::temp_dir().join(format!("glass-link-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let da = MemoryDa::default();
+    let node = ValidatorNode::start(&da, &dir).await;
+    let alice_key = dir.join("alice.bin");
+    let bob_key = dir.join("bob.bin");
+    let mut alice = create_wallet(&node.network, &alice_key).await;
+    let mut bob = create_wallet(&node.network, &bob_key).await;
+    let mut carol = create_wallet(&node.network, &dir.join("carol.bin")).await;
+    let mut dave = create_wallet(&node.network, &dir.join("dave.bin")).await;
+    alice.mint(Value(100)).await.unwrap();
+    carol.mint(Value(100)).await.unwrap();
+    let id = pay(&mut alice, &mut bob, 1, &node).await;
+    let sent_key = alice.history()[id as usize].nullifier.unwrap();
+    let received_anchor = received_row(&bob).anchor.unwrap();
+    // This fixture models an index whose old sigil carrier is unavailable,
+    // while the complete received block is known to have multiple carriers.
+    node.index
+        .record(PublishedBlock {
+            height: 0,
+            block_hash: "00".repeat(32),
+            root: hex::encode(received_anchor.digest()),
+            complete: true,
+            ordinal: Some(1),
+            txs: vec![
+                PublishedTx {
+                    txid: "aa".repeat(32),
+                    nullifiers: vec!["11".repeat(32)],
+                },
+                PublishedTx {
+                    txid: "bb".repeat(32),
+                    nullifiers: vec!["22".repeat(32)],
+                },
+            ],
+        })
+        .unwrap();
+    assert!(node.index.publication(&sent_key.0).is_none());
+    assert_eq!(
+        node.index
+            .publications_at(&received_anchor)
+            .unwrap()
+            .txids
+            .len(),
+        2
+    );
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    drop((alice, bob));
+    // Keep trying beyond the old twelve-attempt limit, each in a fresh
+    // service and under a newer root. Thirty thousand seconds exceeds even
+    // the six-hour maximum cooldown, while retries within it stay quiet.
+    for attempt in 0..14 {
+        now.store(1_000_000 + attempt * 30_000, Ordering::SeqCst);
+        pay(&mut carol, &mut dave, 1, &node).await;
+        let before = node.link_queries.load(Ordering::SeqCst);
+        for keyfile in [&alice_key, &bob_key] {
+            let mut wallet = open_wallet(&node.network, keyfile).await;
+            let clock = now.clone();
+            wallet.set_clock(Box::new(move || clock.load(Ordering::SeqCst)));
+            wallet.update_ledger_state().await.unwrap();
+            assert!(wallet.history()[0].txid.is_none());
+        }
+        assert_eq!(
+            node.link_queries.load(Ordering::SeqCst) - before,
+            4,
+            "one vRPC and archive lookup per unresolved key, attempt {attempt}"
+        );
+    }
+    now.store(1_390_001, Ordering::SeqCst);
+    pay(&mut carol, &mut dave, 1, &node).await;
+    let before = node.link_queries.load(Ordering::SeqCst);
+    let mut alice = open_wallet(&node.network, &alice_key).await;
+    let mut bob = open_wallet(&node.network, &bob_key).await;
+    for wallet in [&mut alice, &mut bob] {
+        let clock = now.clone();
+        wallet.set_clock(Box::new(move || clock.load(Ordering::SeqCst)));
+        wallet.update_ledger_state().await.unwrap();
+    }
+    assert_eq!(
+        node.link_queries.load(Ordering::SeqCst),
+        before,
+        "neither reopen nor a new root resets a saturated retry cooldown"
+    );
+    for (wallet, keyfile) in [(&mut alice, &alice_key), (&mut bob, &bob_key)] {
+        let revision = wallet.wallet().revision();
+        let saved = std::fs::read(keyfile).unwrap();
+        for _ in 0..5 {
+            wallet.update_ledger_state().await.unwrap();
+        }
+        assert_eq!(wallet.wallet().revision(), revision);
+        assert!(
+            std::fs::read(keyfile).unwrap() == saved,
+            "a cooling retry rewrote the keyfile"
+        );
+    }
+    assert_eq!(node.link_queries.load(Ordering::SeqCst), before);
+
+    // Older keys in slow cooldown consume no slots when a newer one resolves.
+    let newer_id = pay(&mut alice, &mut bob, 1, &node).await;
+    let newer_key = alice.history()[newer_id as usize].nullifier.unwrap();
+    let newer_anchor = received_row(&bob).anchor.unwrap();
+    let txid = "cc".repeat(32);
+    node.index
+        .record(PublishedBlock {
+            height: 1,
+            block_hash: "01".repeat(32),
+            root: hex::encode(newer_anchor.digest()),
+            complete: true,
+            ordinal: Some(17),
+            txs: vec![PublishedTx {
+                txid: txid.clone(),
+                nullifiers: vec![newer_key.to_string()],
+            }],
+        })
+        .unwrap();
+    let before = node.link_queries.load(Ordering::SeqCst);
+    alice.update_ledger_state().await.unwrap();
+    bob.update_ledger_state().await.unwrap();
+    assert_eq!(
+        alice.history()[newer_id as usize].txid.as_deref(),
+        Some(txid.as_str())
+    );
+    assert_eq!(received_row(&bob).txid.as_deref(), Some(txid.as_str()));
+    assert_eq!(node.link_queries.load(Ordering::SeqCst) - before, 2);
+    assert!(alice.history()[id as usize].txid.is_none());
+    assert!(bob.history()[0].txid.is_none());
+
+    // The old carrier becomes available after a long poster outage, with
+    // no subsequent ledger advance. A saturated schedule must still recover.
+    let root = node.root();
+    let old_txid = "dd".repeat(32);
+    node.index
+        .record(PublishedBlock {
+            height: 2,
+            block_hash: "02".repeat(32),
+            root: hex::encode(received_anchor.digest()),
+            complete: true,
+            ordinal: Some(1),
+            txs: vec![PublishedTx {
+                txid: old_txid.clone(),
+                nullifiers: vec![sent_key.to_string()],
+            }],
+        })
+        .unwrap();
+    // The saturated retry is due six hours after the last failed lookup.
+    now.store(1_411_599, Ordering::SeqCst);
+    let before = node.link_queries.load(Ordering::SeqCst);
+    alice.update_ledger_state().await.unwrap();
+    bob.update_ledger_state().await.unwrap();
+    assert_eq!(node.link_queries.load(Ordering::SeqCst), before);
+    now.store(1_411_600, Ordering::SeqCst);
+    alice.update_ledger_state().await.unwrap();
+    bob.update_ledger_state().await.unwrap();
+    assert_eq!(node.link_queries.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(node.root(), root);
+    assert_eq!(
+        alice.history()[id as usize].txid.as_deref(),
+        Some(old_txid.as_str())
+    );
+    assert_eq!(bob.history()[0].txid.as_deref(), Some(old_txid.as_str()));
+    drop((alice, bob, carol, dave));
+    node.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// DA publication can arrive without any new L2 payment. Cooldown must not
+/// depend on a changed ledger root, and reopening must preserve its deadline.
+#[tokio::test]
+async fn late_da_link_is_retried_after_cooldown_at_an_unchanged_ledger_root() {
+    let dir = std::env::temp_dir().join(format!("glass-late-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let da = MemoryDa::default();
+    let node = ValidatorNode::start(&da, &dir).await;
+    let alice_key = dir.join("alice.bin");
+    let bob_key = dir.join("bob.bin");
+    let mut alice = create_wallet(&node.network, &alice_key).await;
+    let mut bob = create_wallet(&node.network, &bob_key).await;
+    alice.mint(Value(10)).await.unwrap();
+    pay(&mut alice, &mut bob, 1, &node).await;
+    let now = Arc::new(AtomicU64::new(1_000));
+    for wallet in [&mut alice, &mut bob] {
+        let clock = now.clone();
+        wallet.set_clock(Box::new(move || clock.load(Ordering::SeqCst)));
+        wallet.update_ledger_state().await.unwrap();
+        assert!(wallet.history()[0].txid.is_none());
+    }
+    let root = node.root();
+    let before = node.link_queries.load(Ordering::SeqCst);
+    let saved = std::fs::read(&alice_key).unwrap();
+    drop((alice, bob));
+    let mut alice = open_wallet(&node.network, &alice_key).await;
+    let mut bob = open_wallet(&node.network, &bob_key).await;
+    for wallet in [&mut alice, &mut bob] {
+        let clock = now.clone();
+        wallet.set_clock(Box::new(move || clock.load(Ordering::SeqCst)));
+    }
+    now.store(1_004, Ordering::SeqCst);
+    node.flush().await;
+    node.scan(&da, 0, &mut []).await;
+    assert_eq!(
+        node.root(),
+        root,
+        "posting does not sequence a new L2 block"
+    );
+    alice.update_ledger_state().await.unwrap();
+    bob.update_ledger_state().await.unwrap();
+    assert_eq!(
+        node.link_queries.load(Ordering::SeqCst),
+        before,
+        "reopen respects the cooldown"
+    );
+    assert!(
+        std::fs::read(&alice_key).unwrap() == saved,
+        "cooldown rewrote the keyfile"
+    );
+    now.store(1_005, Ordering::SeqCst);
+    alice.update_ledger_state().await.unwrap();
+    bob.update_ledger_state().await.unwrap();
+    assert_eq!(node.link_queries.load(Ordering::SeqCst) - before, 2);
+    assert!(alice.history()[0].txid.is_some());
+    assert!(bob.history()[0].txid.is_some());
+    drop((alice, bob));
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

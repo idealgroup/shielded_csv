@@ -5,9 +5,9 @@
 // lists the DA blocks whose transactions carried sigils (each transaction a
 // link to the DA chain's own explorer, Mutinynet's); Pending, what the
 // publisher accepted that no block holds yet, in the mempool or still queued
-// with its receipt. A sigil this browser's wallet signed is marked Yours:
-// the wallet keeps its sent payments' nullifiers with its cached history,
-// on this device only.
+// with its receipt. A key in this browser's wallet history is marked Yours:
+// the marker matches cached sent-payment nullifiers on this device. The
+// accompanying payload bytes remain unverified server claims.
 //
 // Under validator sequencing (`status.sequencing`) the blocks are the
 // ledger's own, which exist before any DA block carries them: Blocks lists
@@ -16,7 +16,7 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { refreshBlockPages, publicationPosition, rawBatchNotice, bundleParts, sigilParts } from "./explorer-data.js";
+import { createBlockRefresh, refreshExplorer, publicationPosition, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
@@ -144,28 +144,40 @@ const blockKey = (block) => (block.state ? block.root : `${block.block_hash}:${b
 
 function useExplorer() {
   const loadedRef = useRef([]);
+  const refreshBlocks = useRef(null);
+  if (!refreshBlocks.current) refreshBlocks.current = createBlockRefresh(get, PAGE);
   const polling = useRef(false);
+  const queuedMore = useRef(false);
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
   const [pending, setPending] = useState({ queued: [], in_flight: null });
   const [more, setMore] = useState(true);
+  const [catchingUp, setCatchingUp] = useState(false);
   const [error, setError] = useState("");
 
   const poll = useCallback(async () => {
     if (polling.current || loading.current) return;
     polling.current = true;
     try {
-      const [s, b, p] = await Promise.all([get("/status"), refreshBlockPages(get, PAGE, loadedRef.current), get("/pending")]);
-      setStatus(unlessSame(s));
-      // Without a publisher here, nothing is pending.
-      setPending(unlessSame(p ?? { queued: [], in_flight: null }));
-      loadedRef.current = b;
-      setBlocks(unlessSame(b));
+      await refreshExplorer({
+        get, refreshBlocks: refreshBlocks.current, loaded: loadedRef.current,
+        onStatus: (s) => setStatus(unlessSame(s)),
+        onBlocks: ({ blocks: b, catchingUp }) => {
+          setCatchingUp(catchingUp);
+          const firstPage = loadedRef.current.length === 0;
+          setMore((current) => (firstPage || current) && b.length > 0 && b.at(-1).number > 1);
+          loadedRef.current = b;
+          setBlocks(unlessSame(b));
+        },
+        // Without a publisher here, nothing is pending.
+        onPending: (p) => setPending(unlessSame(p ?? { queued: [], in_flight: null })),
+      });
       setError("");
     } catch (e) {
       setError(`The explorer service did not answer (${e.message})`);
     } finally {
       polling.current = false;
+      if (queuedMore.current) { queuedMore.current = false; loadMore(); }
     }
   }, []);
 
@@ -178,17 +190,19 @@ function useExplorer() {
   // One page at a time.
   const loading = useRef(false);
   const loadMore = async () => {
-    if (loading.current || polling.current) return;
+    if (polling.current) { queuedMore.current = true; return; }
+    if (loading.current) return;
     loading.current = true;
     try {
-      const before = blocks[blocks.length - 1]?.number;
+      const before = loadedRef.current.at(-1)?.number;
       const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
-      setBlocks((loaded) => {
-        const merged = [...loaded, ...page.filter((b) => !loaded.some((l) => blockKey(l) === blockKey(b)))];
-        loadedRef.current = merged;
-        return merged;
-      });
-      if (page.length === 0) setMore(false);
+      const loaded = loadedRef.current;
+      const merged = [...loaded, ...page.filter((b) => !loaded.some((l) => blockKey(l) === blockKey(b)))];
+      // Publish the new floor before releasing the guard; React may defer
+      // its state update until after the next poll or Older blocks press.
+      loadedRef.current = merged;
+      setBlocks(unlessSame(merged));
+      setMore(page.length > 0 && page.at(-1).number > 1);
     } catch (e) {
       setError(`The explorer service did not answer (${e.message})`);
     } finally {
@@ -196,7 +210,7 @@ function useExplorer() {
     }
   };
 
-  return { status, blocks, pending, error, more, loadMore };
+  return { status, blocks, pending, error, more, loadMore, catchingUp };
 }
 
 // The whole transaction id, which wraps: it is what a reader compares. As a
@@ -228,11 +242,11 @@ function TxLink({ txid }) {
   );
 }
 
-// How many of `nullifiers` this wallet signed, if any.
+// Only a key match: the server's other sigil bytes remain unverified.
 function YoursMark({ nullifiers, mine }) {
   const count = nullifiers.filter((n) => mine.has(n)).length;
   if (!count) return null;
-  return <span className="text-[12px] font-semibold">{nullifiers.length === 1 ? "Yours" : `${count} yours`}</span>;
+  return <span className="text-[12px] font-semibold">{count === 1 ? "Wallet key match" : `${count} wallet key matches`}</span>;
 }
 
 // A framed list that scrolls inside, like the wallet's history.
@@ -382,7 +396,7 @@ function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open }
       <AnimatePresence initial={false}>
         {open && bundle !== undefined && (
           <Collapse key="publication">
-            {rawBatchNotice(bundle) && <p className="mt-2 text-[12px]">{rawBatchNotice(bundle)}</p>}
+            {publicationNotice(bundle) && <p className="mt-2 text-[12px]">{publicationNotice(bundle)}</p>}
             <Publication bundle={bundle} mine={mine} />
           </Collapse>
         )}
@@ -409,11 +423,12 @@ function Opener({ open, onToggle, children }) {
 // Tapping a block opens its publications and closes the one open before.
 // Under validator sequencing the blocks are the ledger's, each with where it
 // stands, and one no batch carries yet opens as the block itself.
-function Landed({ blocks, mine, more, onMore, validator }) {
+function Landed({ blocks, mine, more, onMore, validator, catchingUp }) {
   const [open, setOpen] = useState(null);
   if (!blocks.length) return <Frame><Empty>{validator ? "No blocks yet" : "No sigils have landed yet"}</Empty></Frame>;
   return (
     <Frame>
+      {catchingUp && <p className="py-2 text-[12px]" role="status">Loading newer blocks…</p>}
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
@@ -503,7 +518,7 @@ function Pending({ pending, mine }) {
 // mempool, or in a block this page loaded, all of which every viewer gets
 // alike. Only a sigil in none of them is looked up, once, in the
 // publication index, and that lookup does tell the service the nullifier.
-function Yours({ mine, blocks, pending, focus }) {
+function Yours({ mine, blocks, pending, focus, validator }) {
   const [found, setFound] = useState({});
   // The row open (the one the wallet linked to, at first), and the payloads
   // read for them, by the path read.
@@ -531,10 +546,10 @@ function Yours({ mine, blocks, pending, focus }) {
         if (where(n) || queued.has(n) || flying.has(n) || asked.current.has(n)) continue;
         asked.current.add(n);
         const location = await get(`/publication/${n}`).catch(() => null);
-        if (location) setFound((all) => ({ ...all, [n]: publicationPosition(location) }));
+        if (location) setFound((all) => ({ ...all, [n]: publicationPosition(location, validator) }));
       }
     })();
-  }, [list.join(), loaded, pending]);
+  }, [list.join(), loaded, pending, validator]);
   const state = (n) =>
     where(n)
       ? [where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`, where(n).label].filter(Boolean).join(" · ")
@@ -589,7 +604,7 @@ function Yours({ mine, blocks, pending, focus }) {
               <AnimatePresence initial={false}>
                 {open === n && ready(n) && (
                   <Collapse key="sigil">
-                    {rawBatchNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{rawBatchNotice(bundles[pathOf(n)])}</p>}
+                    {publicationNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{publicationNotice(bundles[pathOf(n)])}</p>}
                     <Parts parts={sigilParts(n, bundles[pathOf(n)])} />
                   </Collapse>
                 )}
@@ -603,7 +618,7 @@ function Yours({ mine, blocks, pending, focus }) {
 }
 
 function Explorer() {
-  const { status, blocks, pending, error, more, loadMore } = useExplorer();
+  const { status, blocks, pending, error, more, loadMore, catchingUp } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil.
   const focus = useMemo(() => {
@@ -653,10 +668,10 @@ function Explorer() {
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
               {tab === "landed" && (
-                <Landed blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} />
+                <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
-              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} />}
+              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} validator={validator} />}
             </Pane>
           </AnimatePresence>
         </div>

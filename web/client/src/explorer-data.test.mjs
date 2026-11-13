@@ -1,69 +1,291 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {refreshBlockPages, publicationPosition, rawBatchNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
-test('poll replaces older loaded states after posting, confirmation and reorg', async () => {
-  const loaded = [4,3,2,1].map(number => ({number,state:'sequenced'}));
-  for (const state of ['posted','l1_confirmed','sequenced']) {
+const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
+const pageFrom = (chain, url, byteLimit = Infinity) => {
+  const q = new URL(url, 'https://test').searchParams;
+  return chain.filter(b => !q.has('before') || b.number < Number(q.get('before'))).slice(0, Math.min(Number(q.get('limit')), byteLimit));
+};
+
+test('bounded polls eventually refresh older opened states after posting, confirmation and reorg', async () => {
+  let loaded = rows(8);
+  for (const state of ['posted', 'l1_confirmed', 'sequenced']) {
     const calls = [];
-    const actual = await refreshBlockPages(async url => {
+    const refresh = createBlockRefresh(async url => {
       calls.push(url);
-      return (url.includes('before=3') ? [2,1] : [4,3]).map(number => ({number,state}));
-    },2,loaded);
-    assert.deepEqual(actual.map(b=>b.state),[state,state,state,state]);
-    assert.deepEqual(calls,['/blocks?limit=2','/blocks?limit=2&before=3']);
+      return pageFrom(rows(8, 1, state), url);
+    }, 2);
+    for (let i = 0; i < 3; i++) {
+      const before = calls.length;
+      loaded = (await refresh(loaded)).blocks;
+      assert.equal(calls.length - before, 2);
+    }
+    assert.deepEqual(loaded.map(b => b.state), Array(8).fill(state));
+    assert.deepEqual(calls, [
+      '/blocks?limit=2', '/blocks?limit=2&before=7',
+      '/blocks?limit=2', '/blocks?limit=2&before=5',
+      '/blocks?limit=2', '/blocks?limit=2&before=3',
+    ]);
   }
 });
-test('a DA landing counter is never labelled as an L2 block ordinal', () => {
-  assert.deepEqual(publicationPosition({number:7,height:900,txid:'tx'}),{height:900,txid:'tx'});
+
+test('poll request count stays fixed for hundreds of opened pages', async () => {
+  let calls = 0;
+  const refresh = createBlockRefresh(async url => { calls++; return pageFrom(rows(5000), url); }, 20);
+  let loaded = rows(5000);
+  for (let poll = 0; poll < 100; poll++) {
+    const before = calls;
+    loaded = (await refresh(loaded)).blocks;
+    assert.equal(calls - before, 2);
+    assert.equal(loaded.length, 5000);
+  }
 });
-test('short byte-budgeted pages do not discard older loaded rows', async () => {
-  const rows=await refreshBlockPages(async url=> url.includes('before=8') ? [{number:7}] : url.includes('before=7') ? [] : [{number:8}],20,[{number:8},{number:7}]);
-  assert.deepEqual(rows.map(b=>b.number),[8,7]);
+
+test('short byte-budgeted history pages advance by their returned cursor', async () => {
+  const calls = [];
+  const refresh = createBlockRefresh(async url => { calls.push(url); return pageFrom(rows(8, 1, 'posted'), url, 1); }, 20);
+  let loaded = rows(8);
+  for (let i = 0; i < 7; i++) loaded = (await refresh(loaded)).blocks;
+  assert.deepEqual(loaded, rows(8, 1, 'posted'));
+  assert.equal(calls.at(-1), '/blocks?limit=20&before=2');
 });
 
 test('new blocks do not discard the oldest opened boundary after history was exhausted', async () => {
-  const loaded=Array.from({length:40},(_,i)=>({number:40-i}));
-  const chain=Array.from({length:42},(_,i)=>({number:42-i}));
-  const result=await refreshBlockPages(async url=> {
-    const q=new URL(url,'https://test').searchParams;
-    return chain.filter(b=>!q.has('before') || b.number<Number(q.get('before'))).slice(0,Number(q.get('limit')));
-  },20,loaded);
-  assert.equal(result[0].number,42);
-  assert.equal(result.at(-1).number,1);
-  assert.equal(result.length,42);
+  const refresh = createBlockRefresh(async url => pageFrom(rows(42), url), 20);
+  const {blocks} = await refresh(rows(40));
+  assert.deepEqual(blocks, rows(42));
 });
-test('raw batch bytes never imply verified validator acceptance', () => {
-  assert.match(rawBatchNotice({kind:'batch',verification:'not_checked'}), /have not been verified/);
-  assert.match(rawBatchNotice({kind:'batch'}), /have not been verified/);
-  assert.equal(rawBatchNotice({kind:'block'}),null);
+
+test('a large tip jump catches up over bounded polls without showing a disconnected range', async () => {
+  let loaded = rows(40);
+  let calls = 0;
+  const refresh = createBlockRefresh(async url => { calls++; return pageFrom(rows(140), url); }, 20);
+  for (let i = 0; i < 3; i++) {
+    const before = calls;
+    const result = await refresh(loaded);
+    assert.equal(calls - before, 2);
+    if (i < 2) {
+      assert.equal(result.catchingUp, true);
+      assert.equal(result.blocks, loaded, 'keep the previous contiguous range while catching up');
+    } else {
+      assert.equal(result.catchingUp, false);
+      loaded = result.blocks;
+    }
+  }
+  assert.deepEqual(loaded, rows(140));
+});
+
+test('a disappearing catch-up range is surfaced and retried without discarding opened history', async () => {
+  let available = true;
+  const loaded = rows(3);
+  const refresh = createBlockRefresh(async url => {
+    if (!url.includes('before=')) return rows(20, 19);
+    return available ? rows(18, 17) : [];
+  }, 2);
+  assert.equal((await refresh(loaded)).catchingUp, true);
+  available = false;
+  await assert.rejects(refresh(loaded), /could not be connected/);
+  available = true;
+  assert.equal((await refresh(loaded)).catchingUp, true);
+  assert.deepEqual(loaded, rows(3));
+});
+
+test('reorgs replace covered ordinals and remove rolled-back tips without duplicate rows', async () => {
+  const refresh = createBlockRefresh(async url => pageFrom(rows(6, 1, 'replaced'), url), 2);
+  let loaded = rows(8);
+  for (let i = 0; i < 2; i++) loaded = (await refresh(loaded)).blocks;
+  assert.deepEqual(loaded, rows(6, 1, 'replaced'));
 });
 
 test('initial byte-limited page is shown without fetching the whole count budget', async () => {
-  let calls=0;
-  const rows=await refreshBlockPages(async()=>{calls++;return [{number:20},{number:19}];},20,[]);
-  assert.equal(calls,1);
-  assert.equal(rows.length,2);
+  let calls = 0;
+  const refresh = createBlockRefresh(async () => { calls++; return [{number:20},{number:19}]; }, 20);
+  const result = await refresh([]);
+  assert.equal(calls, 1);
+  assert.deepEqual(result, {blocks: [{number:20},{number:19}], catchingUp:false});
 });
 
-test('a copied wallet key cannot turn unverified commitment and signature bytes into wallet facts', () => {
-  const nullifier='11'.repeat(32);
-  const forged={nullifier,commitment:'22'.repeat(32),anchor:'33'.repeat(32),signature:'44'.repeat(64)};
-  for (const payload of [
-    {kind:'batch',verification:'not_checked',count:1,blocks:[{ordinal:1,count:1,sigils:[forged]}]},
-    {kind:'bundle',verification:'not_checked',groups:[{count:1,sigils:[forged]}]},
-  ]) {
-    const tokens=bundleParts(payload,new Set([nullifier]));
-    assert.equal(tokens.find(t=>t.key.startsWith('c-')).title,'Claimed state commitment');
-    assert.equal(tokens.find(t=>t.key.startsWith('s-')).title,'Claimed sigil signature');
-    assert.match(tokens.find(t=>t.key.startsWith('n-')).meaning,/does not authenticate/);
-    const parts=sigilParts(nullifier,payload);
-    assert.equal(parts.find(p=>p.key==='commitment').title,'Claimed state commitment');
-    assert.equal(parts.find(p=>p.key==='s').title,'Claimed signature (s)');
-    assert.match(rawBatchNotice(payload),/have not been verified/);
-    assert.ok(!parts.some(p=>p.title.startsWith('Your')));
+test('advancing tip never pulls unopened older rows into the loaded window', async () => {
+  let loaded = rows(100, 98);
+  let chain = loaded;
+  let calls = 0;
+  const refresh = createBlockRefresh(async url => { calls++; return pageFrom(chain, url); }, 3);
+  for (let tip = 101; tip <= 160; tip++) {
+    chain = rows(tip);
+    const before = calls;
+    loaded = (await refresh(loaded)).blocks;
+    assert.ok(calls - before <= 2);
+    assert.equal(loaded.at(-1).number, 98);
+    assert.equal(loaded.length, tip - 97);
   }
-  const accepted={kind:'block',ordinal:1,count:1,sigils:[forged]};
-  assert.equal(bundleParts(accepted,new Set([nullifier])).find(t=>t.key.startsWith('c-')).title,'Your state commitment');
-  assert.equal(sigilParts(nullifier,accepted).find(p=>p.key==='commitment').title,'Your state commitment');
+});
+
+test('a DA landing counter is never labelled as an L2 block ordinal', () => {
+  assert.deepEqual(publicationPosition({number:7,height:900,txid:'tx'}), {height:900,txid:'tx'});
+});
+
+test('L1 lookup retains its block number', () => {
+  assert.deepEqual(publicationPosition({number:7,height:900,txid:'tx'},false), {number:7,height:900,txid:'tx'});
+});
+
+test('no server payload kind or self-reported verification authenticates a copied wallet key', () => {
+  const nullifier = '11'.repeat(32);
+  const forged = {nullifier,commitment:'22'.repeat(32),anchor:'33'.repeat(32),signature:'44'.repeat(64)};
+  const block = {ordinal:1,count:1,publisher:'55'.repeat(32),root:'66'.repeat(32),signature:'77'.repeat(64),sigils:[forged]};
+  // /block is untrusted HTTP JSON just like /bundle. A forged verification
+  // field must not promote any of these bytes into wallet-authenticated state.
+  for (const verification of [undefined, 'not_checked', 'verified']) {
+    for (const payload of [
+      {kind:'block', ...block, verification},
+      {kind:'batch',verification,count:1,blocks:[block]},
+      {kind:'bundle',verification,groups:[{count:1,sigils:[forged]}]},
+    ]) {
+      const tokens = bundleParts(payload, new Set([nullifier]));
+      assert.equal(tokens.find(t => t.key.startsWith('c-')).title, 'Claimed state commitment');
+      assert.equal(tokens.find(t => t.key.startsWith('s-')).title, 'Claimed sigil signature');
+      assert.match(tokens.find(t => t.key.startsWith('n-')).meaning, /does not authenticate/);
+      const parts = sigilParts(nullifier,payload);
+      assert.equal(parts.find(p => p.key === 'commitment').title, 'Claimed state commitment');
+      assert.equal(parts.find(p => p.key === 's').title, 'Claimed signature (s)');
+      assert.match(publicationNotice(payload), /has not verified/);
+      for (const part of [...tokens, ...parts]) {
+        assert.ok(!part.title.startsWith('Your'));
+        assert.ok(!part.meaning.includes('accepted block'));
+      }
+    }
+  }
+  assert.equal(publicationNotice(null), null);
+  assert.equal(publicationNotice(undefined), null);
+});
+
+test('Load more during staged catch-up preserves its expanded historical floor', async () => {
+  const chain = rows(40);
+  const refresh = createBlockRefresh(async url => pageFrom(chain, url), 2);
+  let loaded = rows(20, 19);
+  assert.equal((await refresh(loaded)).catchingUp, true);
+  // The hook serializes a queued Older blocks press after the poll finishes.
+  loaded.push(...rows(18, 17));
+  let result;
+  for (let i = 0; i < 5; i++) {
+    result = await refresh(loaded);
+    loaded = result.blocks;
+    if (!result.catchingUp) break;
+  }
+  assert.equal(result.catchingUp, false);
+  assert.deepEqual(loaded, rows(40, 17));
+});
+
+test('a reorg during catch-up is corrected by the next head refresh', async () => {
+  let chain = rows(30);
+  const refresh = createBlockRefresh(async url => pageFrom(chain, url), 2);
+  let loaded = rows(20);
+  assert.equal((await refresh(loaded)).catchingUp, true);
+  chain = rows(20, 1, 'replacement');
+  const caughtUp = await refresh(loaded);
+  assert.equal(caughtUp.catchingUp, false);
+  loaded = caughtUp.blocks;
+  loaded = (await refresh(loaded)).blocks;
+  assert.equal(loaded[0].number, 20);
+  assert.equal(loaded[0].state, 'replacement');
+  assert.equal(loaded.at(-1).number, 1);
+});
+
+
+for (const failedPath of ['/status', '/pending']) {
+  test(`a failed ${failedPath} does not discard a history page or skip its cursor`, async () => {
+    let loaded = rows(8);
+    let status = null;
+    let pending = null;
+    const calls = [];
+    const failure = new Error(`${failedPath} unavailable`);
+    const get = async (path) => {
+      calls.push(path);
+      if (path === failedPath) throw failure;
+      if (path === '/status') return {shielded_blocks:8};
+      if (path === '/pending') return {queued:['key'],in_flight:null};
+      return pageFrom(rows(8,1,'posted'), path);
+    };
+    const refreshBlocks = createBlockRefresh(get,2);
+    const poll = () => refreshExplorer({
+      get, refreshBlocks, loaded,
+      onBlocks: (result) => { loaded = result.blocks; },
+      onStatus: (value) => { status = value; },
+      onPending: (value) => { pending = value; },
+    });
+    await assert.rejects(poll(), (error) => error === failure);
+    assert.deepEqual(loaded.slice(0,4), rows(8,5,'posted'), 'apply the refreshed head and history immediately');
+    assert.deepEqual(loaded.slice(4), rows(4));
+    await assert.rejects(poll(), (error) => error === failure);
+    assert.deepEqual(loaded.slice(0,6), rows(8,3,'posted'));
+    assert.ok(calls.includes('/blocks?limit=2&before=5'), 'rotation continues after the already-applied historical page');
+    assert.deepEqual(status, failedPath === '/status' ? null : {shielded_blocks:8});
+    assert.deepEqual(pending, failedPath === '/pending' ? null : {queued:['key'],in_flight:null});
+  });
+
+  test(`a completed catch-up survives a failed ${failedPath}`, async () => {
+    let loaded = rows(40);
+    let catchingUp = false;
+    const failure = new Error(`${failedPath} unavailable`);
+    const get = async (path) => {
+      if (path === failedPath) throw failure;
+      if (path === '/status') return {shielded_blocks:140};
+      if (path === '/pending') return null;
+      return pageFrom(rows(140),path);
+    };
+    const refreshBlocks = createBlockRefresh(get,20);
+    const poll = () => refreshExplorer({
+      get, refreshBlocks, loaded,
+      onBlocks: (result) => { loaded = result.blocks; catchingUp = result.catchingUp; },
+      onStatus: () => {}, onPending: () => {},
+    });
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(poll(), (error) => error === failure);
+      assert.equal(catchingUp, i < 2);
+    }
+    assert.deepEqual(loaded, rows(140));
+    await assert.rejects(poll(), (error) => error === failure);
+    assert.equal(catchingUp, false, 'a failed sibling request cannot restart the completed range');
+    assert.deepEqual(loaded, rows(140));
+  });
+}
+
+test('status and pending update when the block refresh fails', async () => {
+  let status;
+  let pending;
+  let appliedBlocks = false;
+  const failure = new Error('blocks unavailable');
+  await assert.rejects(refreshExplorer({
+    get: async (path) => path === '/status' ? {shielded_blocks:3} : {queued:['key']},
+    refreshBlocks: async () => { throw failure; }, loaded:rows(3),
+    onStatus: (value) => { status = value; },
+    onPending: (value) => { pending = value; },
+    onBlocks: () => { appliedBlocks = true; },
+  }), (error) => error === failure);
+  assert.deepEqual(status,{shielded_blocks:3});
+  assert.deepEqual(pending,{queued:['key']});
+  assert.equal(appliedBlocks,false);
+});
+
+test('an early status failure does not release the poll before a delayed block refresh is applied', async () => {
+  let release;
+  const delayed = new Promise((resolve) => { release = resolve; });
+  let appliedBlocks;
+  let finished = false;
+  const failure = new Error('status unavailable');
+  const poll = refreshExplorer({
+    get: async (path) => { if (path === '/status') throw failure; return null; },
+    refreshBlocks: () => delayed, loaded:rows(3),
+    onStatus: () => {}, onPending: () => {},
+    onBlocks: (value) => { appliedBlocks = value; },
+  });
+  const rejected = assert.rejects(poll, (error) => error === failure).then(() => { finished = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(finished,false);
+  assert.equal(appliedBlocks,undefined);
+  const refreshed = {blocks:rows(4),catchingUp:false};
+  release(refreshed);
+  await rejected;
+  assert.equal(appliedBlocks,refreshed);
 });
