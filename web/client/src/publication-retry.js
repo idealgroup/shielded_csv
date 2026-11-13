@@ -1,14 +1,15 @@
 // Retry policy is browser metadata, separate from the signed wallet keyfile.
 // A permanent refusal applies to one pending key at one pinned publisher.
 const PREFIX = "glass_publication_pause:";
-const MESSAGE = "This network's publisher needs durable storage. Your signed payment is saved and automatic publication retries are paused. Contact the network operator, then retry this publication.";
+const MESSAGE = "This network's publisher needs durable storage. Your signed publication is saved and automatic publication retries are paused. Contact the network operator, then retry this publication.";
 
 export function createPublicationRetries({ storage, network, changed = () => {} }) {
   const unsaved = new Set();
   const key = (w) => {
-    if (!w.ratchet_pending()) return null;
-    const pending = w.history().findLast((t) => t.direction === "sent" && ["pending", "published", "l2_confirmed"].includes(t.status) && t.nullifier);
-    return pending ? PREFIX + JSON.stringify([w.identity(), network.chain, network.publisher, network.publisher_key, network.validator, network.sequencing, pending.nullifier]) : null;
+    // A pending sigil can finalize a mint or receipt without sending a coin.
+    // Its saved nullifier, rather than transfer history, identifies the pause.
+    const nullifier = w.pending_nullifier();
+    return nullifier ? PREFIX + JSON.stringify([w.identity(), network.chain, network.publisher, network.publisher_key, network.validator, network.sequencing, nullifier]) : null;
   };
   const read = (id) => {
     if (!id) return false;

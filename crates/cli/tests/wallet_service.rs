@@ -2174,6 +2174,79 @@ async fn pay_does_not_retry_a_publisher_that_requires_persistent_storage() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// CLI publication can sign a mint-only account without any outgoing coin.
+/// Its saved keyfile remains a pending publication on reopen; browser retry
+/// policy must identify that pending sigil directly, not through sent rows.
+#[tokio::test]
+async fn imported_pending_keyfile_without_sent_history_keeps_its_publication_identity() {
+    use glass_wallet::storage::FileStorage;
+    use std::sync::atomic::Ordering;
+
+    let nodes = Nodes::start().await;
+    let (mut wallet, _) = nodes.wallet().await;
+    wallet.mint(Value(10)).await.unwrap();
+    assert!(wallet.history().is_empty());
+    let expected = wallet.wallet().next_nullifier();
+    let (url, hits) = stub_publisher(
+        CONSENSUS,
+        axum::http::StatusCode::INSUFFICIENT_STORAGE,
+        "persistence-required: configure durable publisher storage",
+    )
+    .await;
+    let network = Network {
+        publisher: url,
+        ..nodes.network.clone()
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "glass-imported-pending-no-history-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("wallet");
+    let storage = FileStorage::open(path.clone()).unwrap();
+    storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+    drop(wallet);
+    let mut wallet = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wallet.pending_nullifier(), None);
+    assert!(
+        matches!(wallet.publish().await, Err(Error::Publisher(e)) if e.is_persistence_required())
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.pending_nullifier(), Some(expected));
+    assert!(wallet.history().is_empty());
+    let signed = wallet.wallet().pending_transaction().unwrap().to_bytes();
+    drop(wallet);
+
+    let mut imported = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(path).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(imported.ratchet_pending());
+    assert!(imported.history().is_empty());
+    assert_eq!(imported.pending_nullifier(), Some(expected));
+    assert!(
+        matches!(imported.publish().await, Err(Error::Publisher(e)) if e.is_persistence_required())
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(imported.pending_nullifier(), Some(expected));
+    assert!(
+        imported.wallet().pending_transaction().unwrap().to_bytes() == signed,
+        "retry changed the saved pending publication"
+    );
+    assert!(imported.history().is_empty());
+    drop(imported);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A vRPC's invalid consistency proof says nothing about a valid courier
 /// payment. Both sender-anchor and receiver-history failures must leave that
 /// entry available when the proof service recovers, without reopening a wallet.

@@ -290,11 +290,11 @@ Gift recovery regression checks (no services or browser required):
 node --test web/client/src/gifts.test.mjs web/client/src/given-gifts.test.mjs # from the repository root
 ```
 
-After building the WASM package, verify the actual gift error and automatic
-reload boundaries as CI does:
+After building the WASM package, verify the actual gift error, automatic
+reload, and imported pending-publication boundaries as CI does:
 
 ```sh
-node --test web/client/src/gift-wasm.test.mjs web/client/src/reload-wasm.test.mjs
+node --test web/client/src/gift-wasm.test.mjs web/client/src/reload-wasm.test.mjs web/client/src/pending-import-wasm.test.mjs
 ```
 
 The app server's `GET /welcome-retry` capability endpoint hides welcome submission when `FAUCET_WELCOME_URL` is absent; missing `captcha` configuration also hides that action. `GET <faucet>/status` independently discovers login providers. Neither check creates a wallet payment request, polls periodically, clears a payment notice, nor applies a balance gate to proof recovery. Checks run on mounting, reconnect and returning to the visible page. `POST /welcome-retry` uses the same challenge exchange as `/create`; every explicit submission remains challenged and leaves the daily free-create count unchanged.
@@ -306,4 +306,6 @@ Get coins reports the faucet admission status: `new` queues a first welcome paym
 If a gift coin was created before a durable-storage publisher refusal, its
 link still opens and remains saved. Activity shows the paused publication and
 manual retry. Retry pauses for completed or superseded pending keys are removed
-when history is refreshed.
+when history is refreshed. The pause identity comes from the saved pending
+sigil, so imported CLI keyfiles without sent-history rows also pause on a typed
+permanent publisher refusal and retain the same signed transaction for manual retry.

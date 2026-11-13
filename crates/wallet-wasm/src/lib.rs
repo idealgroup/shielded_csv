@@ -1030,6 +1030,15 @@ impl GlassWallet {
         Ok(self.service()?.ratchet_pending())
     }
 
+    /// The saved pending sigil's public nullifier, or undefined when none
+    /// is pending. This does not depend on outgoing transfer history.
+    pub fn pending_nullifier(&self) -> Result<Option<String>, JsValue> {
+        Ok(self
+            .service()?
+            .pending_nullifier()
+            .map(|key| hex::encode(key.0)))
+    }
+
     /// Pay every recipient on one sigil. `recipients` is an array of
     /// `{ to, amount?, courier?, download? }`: `to` a payment request or bare
     /// address; `amount` required when the request names none; `courier`

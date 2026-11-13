@@ -22,20 +22,21 @@ function storage(map = new Map(), broken = false) {
   };
 }
 
-function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError } = {}) {
+function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError, historyRows } = {}) {
   const state = { pending, receipt: false, nullifier: NULLIFIER, identity, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
   const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, announce: 0 };
-  const rows = [{ id: 0, direction: "sent", status: "confirmed", courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
+  const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
   const addPending = () => {
     state.pending = true;
     state.bytes = SECRET_BYTES;
     rows.push({ id: rows.length, direction: "sent", status: "pending", amount: 1, nullifier: state.nullifier, coin: "new-coin" });
   };
-  if (pending) addPending();
+  if (pending && historyRows == null) addPending();
   const w = {
     state, calls,
     identity: () => state.identity,
     ratchet_pending: () => state.pending,
+    pending_nullifier: () => state.pending ? state.nullifier : undefined,
     holds_receipt: () => state.receipt,
     history: () => rows.map((row) => row.status === "pending" ? { ...row, nullifier: state.nullifier } : { ...row }),
     async publish() {
@@ -102,6 +103,54 @@ for (const method of ["pay", "payMany", "giveGift"]) {
     assert.ok(!saved.includes("peer-controlled"));
   });
 }
+
+// Imported CLI publications can finalize a mint or received coin without
+// creating any sent-history row. The pending sigil remains signed and saved.
+for (const historyRows of [[], [{ id: 0, direction: "received", status: "confirmed", amount: 2, coin: "received-coin" }]]) {
+  test(`an imported pending wallet with ${historyRows.length ? "received-only" : "empty"} history pauses and manually retries its saved publication`, async () => {
+    const b = browser({ w: wasmWallet({ historyRows }) });
+    const pending = b.w.pending_nullifier();
+    assert.ok(b.w.ratchet_pending());
+    assert.ok(b.w.history().every((row) => row.direction !== "sent"));
+    for (let i = 0; i < 3; i++) await b.context.cycle();
+    assert.equal(b.w.calls.publish, 1, "a permanent refusal stops automatic resubmission without a sent row");
+    const failed = (await b.context.getHistory()).publicationFailure;
+    assert.match(failed, /publisher needs durable storage/);
+    assert.equal(b.map.size, 1);
+
+    const reopened = browser({ w: b.w, map: b.map });
+    await reopened.context.cycle();
+    assert.equal(b.w.calls.publish, 1, "another tab reads the same publication pause");
+    assert.equal((await reopened.context.getHistory()).publicationFailure, failed);
+    await assert.rejects(reopened.context.retryPublication(), (e) => e.publisherCode === "PersistenceRequired");
+    assert.equal(b.w.calls.publish, 2);
+    await reopened.context.cycle();
+    assert.equal(b.w.calls.publish, 2, "a failed manual retry keeps automatic resubmission paused");
+    b.w.state.reject = null;
+    await reopened.context.retryPublication();
+    assert.equal(b.w.calls.publish, 3);
+    assert.equal(b.w.pending_nullifier(), pending);
+    assert.equal(b.w.state.bytes, SECRET_BYTES);
+    assert.equal(b.w.calls.pay, 0);
+    assert.equal(b.w.calls.give, 0);
+    assert.equal((await reopened.context.getHistory()).publicationFailure, null);
+    assert.equal(b.map.size, 0);
+  });
+}
+
+test("a ratcheted imported publication without sent history removes its saved pause", async () => {
+  const b = browser({ w: wasmWallet({ historyRows: [] }) });
+  await b.context.cycle();
+  assert.equal(b.map.size, 1);
+  b.w.state.landed = true;
+  // The proof may arrive independently after the refusal, without a new submit.
+  await b.context.cycle();
+  assert.equal(b.w.ratchet_pending(), false);
+  assert.equal(b.w.pending_nullifier(), undefined);
+  assert.equal((await b.context.getHistory()).publicationFailure, null);
+  assert.equal(b.map.size, 0);
+  assert.equal(b.w.calls.publish, 1);
+});
 
 test("a background 507 is submitted once, then remains visible while maintenance continues", async () => {
   const b = browser();

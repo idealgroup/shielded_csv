@@ -194,6 +194,10 @@ or account state.
 A ratchet that fails after recording `L2Confirmed` leaves that status and
 the signed pending sigil intact. A manual `publish` preserves `L2Confirmed`
 and settled or delivered statuses; the next `ratchet` finishes the job.
+The SDK exposes the saved pending sigil's public nullifier independently of
+transfer history (`WalletService::pending_nullifier`; `GlassWallet.pending_nullifier`).
+Browser publication pauses use that key even for an imported CLI account whose
+pending finalisation follows minting or receipt and has no outgoing transfers.
 With a receipt in hand,
 `WalletService::announce` posts each payee an announcement — the coin code
 (identifier, payee, amount), the sigil and the receipt — to the courier its

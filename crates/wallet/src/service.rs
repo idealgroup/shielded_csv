@@ -1191,6 +1191,12 @@ impl WalletService {
         self.wallet.ratchet_pending()
     }
 
+    /// The public nullifier of the saved pending sigil, including a
+    /// publication that finalises no outgoing transfers.
+    pub fn pending_nullifier(&self) -> Option<Nullifier> {
+        self.wallet.pending_sigil().map(|sigil| sigil.nullifier())
+    }
+
     /// Pay `amount` to the [`Gift`] account as an ordinary payment, its proof
     /// going to `courier`, where the gift account pulls it from (the courier
     /// the recipient's app opens the gift at, which may not be this
