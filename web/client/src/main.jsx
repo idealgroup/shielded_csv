@@ -1235,8 +1235,6 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
         setRequested(fixed);
         amount.set(fixed);
       }
-      const named = contacts[request.address]?.name;
-      setStatus(named ? `To ${named}` : "");
       setRecipientError("");
       setRecipient(request);
       go("pad");
@@ -1535,7 +1533,7 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <div className="grid grid-cols-3 gap-2">
+            <div className={`grid gap-2 ${listed.length ? "grid-cols-2" : "grid-cols-3"}`}>
               <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
                 <Icon path={SCAN_ICON} className="size-[26px]" />
                 Scan
