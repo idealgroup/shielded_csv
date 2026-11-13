@@ -40,6 +40,7 @@
 //! and quiet periods never leave the window stale.
 
 pub mod accumulator;
+pub mod batch;
 mod block_log;
 pub mod block_tree;
 mod compact_store;
@@ -57,17 +58,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
+use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{Bundle, decode_bundle};
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
+use crate::ledger::batch::{Batch, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
 use crate::ledger::block_tree::BlockTreeProof;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
-use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE};
+use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, Sequencing};
 use crate::resource::id::PublicKey;
+use crate::validator::ValidatorKey;
+use secp256k1::XOnlyPublicKey;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
 
@@ -116,6 +121,10 @@ pub struct LedgerConfig {
     /// a bundle signed by any other key is rejected whole. `None` accepts
     /// every validly signed bundle, which only tests rely on.
     pub publisher: Option<PublicKey>,
+    /// The validator whose signed roots a carried block must reproduce,
+    /// under [`Sequencing::Validator`]; a ledger that sequences blocks
+    /// itself signs with this key. Unused under L1 sequencing.
+    pub validator: Option<XOnlyPublicKey>,
 }
 
 impl LedgerConfig {
@@ -135,6 +144,7 @@ impl LedgerConfig {
             retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
+            validator: None,
         }
     }
 
@@ -152,6 +162,7 @@ impl LedgerConfig {
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
+            validator: None,
         }
     }
 
@@ -381,7 +392,54 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 17;
+const SIDECAR_FORMAT: u32 = 21;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ReplayPoint {
+    from_height: u32,
+    /// Kept separately from the short scan trail, which may age past it.
+    predecessor: Option<Cursor>,
+}
+
+/// The old live chain stays independently authenticated while the scan cursor
+/// visits an older deferred source. Its bounded trail detects forks crossed by
+/// replay; the source predecessor supplies a conservative earlier fork point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplayChain {
+    trail: VecDeque<Cursor>,
+    predecessor: Option<Cursor>,
+    context: VecDeque<Cursor>,
+}
+
+enum LeafOpenings {
+    Memory(Vec<[u8; 68]>),
+    Disk(store::FileStore<68>),
+}
+impl LeafOpenings {
+    fn append(&mut self, height: u32, smt: Digest, sigils: Digest) {
+        let mut bytes = [0; 68];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        bytes[4..36].copy_from_slice(&smt);
+        bytes[36..].copy_from_slice(&sigils);
+        match self {
+            Self::Memory(items) => items.push(bytes),
+            Self::Disk(file) => file
+                .write_at(file.count(), &[bytes])
+                .expect("persist history opening"),
+        }
+    }
+    fn get(&self, ordinal: u64) -> Option<(u32, Digest, Digest)> {
+        let bytes = match self {
+            Self::Memory(items) => *items.get(usize::try_from(ordinal).ok()?)?,
+            Self::Disk(file) => file.read_at(ordinal).ok()??,
+        };
+        Some((
+            u32::from_le_bytes(bytes[..4].try_into().ok()?),
+            bytes[4..36].try_into().ok()?,
+            bytes[36..].try_into().ok()?,
+        ))
+    }
+}
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +504,13 @@ struct Sidecar {
     /// blocks the configured one would never accept; [`Ledger::open`] rejects
     /// a mismatch. Meaningful only once `consensus` is set.
     publisher: Option<PublicKey>,
+    /// The pinned validator this checkpoint was written under
+    /// ([`LedgerConfig::validator`]); [`Ledger::open`] rejects a mismatch.
+    validator: Option<XOnlyPublicKey>,
+    deferred_from: Option<ReplayPoint>,
+    replay_start: Option<ReplayPoint>,
+    replay_until: Option<u32>,
+    replay_chain: Option<ReplayChain>,
 }
 
 impl Default for Sidecar {
@@ -461,6 +526,11 @@ impl Default for Sidecar {
             marker: String::new(),
             scan_start_height: None,
             publisher: None,
+            validator: None,
+            deferred_from: None,
+            replay_start: None,
+            replay_until: None,
+            replay_chain: None,
         }
     }
 }
@@ -535,6 +605,7 @@ pub struct Ledger<I: SigilStore> {
     config: LedgerConfig,
     /// The accumulators every shape maintains.
     window: WindowState,
+    openings: LeafOpenings,
     /// The sigil records, in whichever shape this node keeps.
     sigils: I,
     /// Retained nullifier-bearing blocks, oldest first. An entry is expired
@@ -565,6 +636,16 @@ pub struct Ledger<I: SigilStore> {
     /// Write-once grid snapshot files (see [`SnapshotStore`]); `None` for an
     /// in-memory node.
     snapshot_store: Option<SnapshotStore>,
+    /// Earliest DA source to revisit after predecessor progress. Bodies are
+    /// never accepted from an ephemeral cache: restart cannot change selection.
+    deferred_from: Option<ReplayPoint>,
+    /// Persisted until the first block of a replay is read. In particular,
+    /// a crash while rewound before DA height zero must not seed at the tip.
+    replay_start: Option<ReplayPoint>,
+    /// Finish a pass through its old live tip before starting another pass.
+    replay_until: Option<u32>,
+    replay_chain: Option<ReplayChain>,
+    replay_ready: bool,
 }
 
 impl<I: SigilStore> Ledger<I> {
@@ -600,6 +681,7 @@ impl<I: SigilStore> Ledger<I> {
         let mut ledger = Self {
             config,
             window: WindowState::default(),
+            openings: LeafOpenings::Memory(Vec::new()),
             sigils: I::default(),
             blocks: VecDeque::new(),
             expired_prefix: 0,
@@ -610,6 +692,11 @@ impl<I: SigilStore> Ledger<I> {
             block_log: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
+            deferred_from: None,
+            replay_start: None,
+            replay_until: None,
+            replay_chain: None,
+            replay_ready: false,
         };
         ledger.seed_genesis();
         ledger
@@ -632,6 +719,7 @@ impl<I: SigilStore> Ledger<I> {
             smt_root,
             records: Vec::new(),
         });
+        self.openings.append(0, smt_root, sigil_root);
         self.window.record_history(0, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis());
@@ -723,6 +811,17 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        if sidecar.consensus.is_some() && sidecar.validator != config.validator {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another pinned validator than the one \
+                     configured; the history would keep blocks the configured validator never \
+                     signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
         let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
         WindowState::check_history_files(&dir, history_leaves, history_nodes)?;
         if let Some(SigilCheckpoint::Log { records, blocks }) = sidecar.sigils.as_ref() {
@@ -735,6 +834,10 @@ impl<I: SigilStore> Ledger<I> {
             }
             sigil_log::SigilLog::check_files(&dir, *records, *blocks)?;
         }
+        store::FileStore::<68>::check_file_prefix(&dir.join("history-openings"), history_leaves)?;
+        std::fs::create_dir_all(&dir)?;
+        let openings = store::FileStore::<68>::open(&dir.join("history-openings"))?;
+        openings.truncate(history_leaves)?;
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
         // Crash-consistency: roll the accumulators back to the last checkpoint
@@ -761,6 +864,7 @@ impl<I: SigilStore> Ledger<I> {
         let mut ledger = Self {
             config,
             window,
+            openings: LeafOpenings::Disk(openings),
             sigils,
             blocks,
             expired_prefix,
@@ -774,6 +878,11 @@ impl<I: SigilStore> Ledger<I> {
             dir: Some(dir),
             block_log: Some(block_log),
             snapshots: std::sync::Mutex::default(),
+            deferred_from: sidecar.deferred_from,
+            replay_start: sidecar.replay_start,
+            replay_until: sidecar.replay_until,
+            replay_chain: sidecar.replay_chain,
+            replay_ready: sidecar.deferred_from.is_some(),
         };
         // A directory with no checkpoint yet starts its history here.
         ledger.seed_genesis();
@@ -821,7 +930,197 @@ impl<I: SigilStore> Ledger<I> {
     /// bundles it already holds, which changes nothing.
     pub fn rewind_trail(&mut self, height: u32) -> io::Result<()> {
         self.trail.retain(|scanned| scanned.height <= height);
+        self.replay_start = None;
+        self.replay_until = None;
+        self.replay_chain = None;
+        if self
+            .deferred_from
+            .is_some_and(|point| point.from_height > height)
+        {
+            self.deferred_from = None;
+        }
+        self.replay_ready = self.deferred_from.is_some();
         self.checkpoint()
+    }
+
+    /// Original chain anchors that must remain on DA while a historical
+    /// replay is in progress, oldest first. The live cursor alone is behind
+    /// these locations and cannot notice a reorg above itself.
+    pub fn replay_chain_trail(&self) -> Vec<Cursor> {
+        let Some(chain) = &self.replay_chain else {
+            return Vec::new();
+        };
+        let mut points: Vec<_> = chain
+            .trail
+            .iter()
+            .chain(chain.context.iter())
+            .copied()
+            .chain(chain.predecessor)
+            .collect();
+        points.sort_unstable_by_key(|point| point.height);
+        points.dedup_by_key(|point| point.height);
+        points
+    }
+
+    /// Reconcile a reorg of the saved live chain without skipping the older
+    /// replay source. The caller invalidates publisher/index landings first.
+    /// Already accepted ledger history remains append-only.
+    pub fn reconcile_replay_reorg(&mut self, fork: Cursor, tip: u32) -> io::Result<u32> {
+        let Some(chain) = &mut self.replay_chain else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no historical replay is active",
+            ));
+        };
+        chain.trail.retain(|point| point.height <= fork.height);
+        chain.context.retain(|point| point.height <= fork.height);
+        if chain
+            .trail
+            .back()
+            .is_none_or(|point| point.height != fork.height)
+        {
+            chain.trail.push_back(fork);
+        }
+        if chain
+            .predecessor
+            .is_some_and(|point| point.height > fork.height)
+        {
+            chain.predecessor = Some(fork);
+        }
+        // If replay is still below the fork, retain its current cursor. If it
+        // crossed the fork, rewind to the last known old-chain point instead.
+        if self
+            .cursor()
+            .is_some_and(|point| point.height > fork.height)
+        {
+            self.trail.retain(|point| point.height <= fork.height);
+            if self
+                .trail
+                .back()
+                .is_none_or(|point| point.height != fork.height)
+            {
+                self.trail.push_back(fork);
+            }
+        }
+        let from = match self.cursor() {
+            Some(cursor) => cursor
+                .height
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("the DA height is exhausted"))?,
+            None => self.replay_start.map_or(0, |point| point.from_height),
+        };
+        let until = self.replay_until.unwrap_or(tip).min(tip);
+        self.replay_start = self
+            .cursor()
+            .is_none_or(|cursor| cursor.height < until)
+            .then_some(ReplayPoint {
+                from_height: from,
+                predecessor: self.cursor(),
+            });
+        self.replay_until = Some(until);
+        if self
+            .deferred_from
+            .is_some_and(|point| point.from_height > fork.height)
+        {
+            self.deferred_from = None;
+        }
+        self.replay_ready = self.deferred_from.is_some();
+        self.last_height = self.cursor().map(|point| point.height);
+        self.checkpoint()?;
+        Ok(from)
+    }
+
+    /// A future signed block was seen, but the network's first block is absent.
+    /// At the DA tip this diagnoses an incomplete bootstrap origin/source.
+    pub fn missing_bootstrap_block(&self) -> bool {
+        self.config.consensus.sequencing == Sequencing::Validator
+            && self.history_leaf_count() == 1
+            && self.deferred_from.is_some()
+    }
+
+    /// Whether startup must recover deferred DA data rather than choose a
+    /// new scan starting point, including a replay starting at height zero.
+    pub fn has_replay(&self) -> bool {
+        self.replay_start.is_some() || self.replay_until.is_some() || self.replay_ready
+    }
+
+    /// Restore bounded predecessor context fetched from DA, without
+    /// changing the saved cursor or any consensus state. No disk layout changes.
+    pub fn restore_scan_trail(&mut self, trail: &[Cursor]) -> io::Result<()> {
+        if trail.len() > SCAN_TRAIL_LEN
+            || trail.last().copied() != self.cursor()
+            || trail
+                .windows(2)
+                .any(|pair| pair[0].height.checked_add(1) != Some(pair[1].height))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replay trail does not end at the saved cursor",
+            ));
+        }
+        if let Some(chain) = &mut self.replay_chain
+            && chain
+                .predecessor
+                .is_some_and(|point| trail.last().is_some_and(|last| last.height <= point.height))
+        {
+            // Keep the original predecessor context, not hashes collected
+            // later after replay may already have crossed a replacement fork.
+            chain.context = trail.iter().copied().collect();
+        }
+        self.trail = trail.iter().copied().collect();
+        self.checkpoint()
+    }
+
+    /// Start or resume a DA replay after ledger progress made deferred data
+    /// checkable. Only the scan trail moves; accepted L2 history is retained.
+    /// The saved predecessor does not expire with the short reorg trail.
+    pub fn replay_from(&mut self) -> io::Result<Option<u32>> {
+        if let Some(start) = self.replay_start {
+            return Ok(Some(start.from_height));
+        }
+        let completed_pass = if let Some(until) = self.replay_until {
+            if self.cursor().is_none_or(|cursor| cursor.height < until) {
+                return Ok(None);
+            }
+            self.replay_until = None;
+            self.replay_chain = None;
+            true
+        } else {
+            false
+        };
+        if !self.replay_ready {
+            if completed_pass {
+                self.checkpoint()?;
+            }
+            return Ok(None);
+        }
+        self.replay_ready = false;
+        let Some(start) = self.deferred_from.take() else {
+            if completed_pass {
+                self.checkpoint()?;
+            }
+            return Ok(None);
+        };
+        self.replay_chain = Some(ReplayChain {
+            trail: self.trail.clone(),
+            predecessor: start.predecessor,
+            context: VecDeque::new(),
+        });
+        self.replay_until = Some(self.cursor().map_or(start.from_height, |cursor| {
+            cursor.height.max(start.from_height)
+        }));
+        self.trail.retain(|cursor| {
+            start
+                .predecessor
+                .is_some_and(|last| cursor.height <= last.height)
+        });
+        if self.trail.is_empty() {
+            self.trail.extend(start.predecessor);
+        }
+        self.last_height = start.predecessor.map(|cursor| cursor.height);
+        self.replay_start = Some(start);
+        self.checkpoint()?;
+        Ok(Some(start.from_height))
     }
 
     /// Ingest a block and, for a disk-backed node, record its hash and
@@ -839,13 +1138,27 @@ impl<I: SigilStore> Ledger<I> {
         block_hash: [u8; 32],
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
+        if let Some(start) = self.replay_start
+            && height != start.from_height
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("DA replay must resume at height {}", start.from_height),
+            ));
+        }
+        let replay_changed = self.replay_start.take().is_some();
+        let deferred_before = self.deferred_from;
         let outcome = self.ingest_block(height, payloads);
         self.persist_grid_snapshot()?;
         self.trail.push_back(Cursor { height, block_hash });
         if self.trail.len() > SCAN_TRAIL_LEN {
             self.trail.pop_front();
         }
-        if outcome.accepted > 0 || height.is_multiple_of(SCAN_TRAIL_LEN as u32) {
+        if outcome.accepted > 0
+            || replay_changed
+            || deferred_before != self.deferred_from
+            || height.is_multiple_of(SCAN_TRAIL_LEN as u32)
+        {
             self.checkpoint()?;
         }
         Ok(outcome)
@@ -916,6 +1229,11 @@ impl<I: SigilStore> Ledger<I> {
             marker: self.config.marker.to_string(),
             scan_start_height: self.config.scan_start_height,
             publisher: self.config.publisher,
+            validator: self.config.validator,
+            deferred_from: self.deferred_from,
+            replay_start: self.replay_start,
+            replay_until: self.replay_until,
+            replay_chain: self.replay_chain.clone(),
         }
     }
 
@@ -1026,7 +1344,7 @@ impl<I: SigilStore> Ledger<I> {
     /// Whether `records` are the complete ordered contents of the block
     /// whose publication root is `root`. Matching individual records does
     /// not establish that every committed sigil is available at a DA location.
-    /// Returns false when this node no longer retains the block commitment.
+    /// Uses authenticated leaf openings independent of sigil retention.
     pub fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
         let Some(ordinal) = self
             .window
@@ -1038,11 +1356,16 @@ impl<I: SigilStore> Ledger<I> {
         if ordinal == 0 || records.is_empty() {
             return false;
         }
-        let Some(block) = self.retained_block_commitment(ordinal) else {
+        let Some((height, smt_root, sigil_root)) = self.openings.get(ordinal) else {
             return false;
         };
+        if self.window.history().retrieve(&ordinal)
+            != Some(history_leaf(height, &smt_root, &sigil_root))
+        {
+            return false;
+        }
         let leaves: Vec<_> = records.iter().map(SigilRecord::inclusion_leaf).collect();
-        block_tree::root(&leaves) == block.sigil_root
+        block_tree::root(&leaves) == sigil_root
     }
 
     pub fn last_height(&self) -> Option<u32> {
@@ -1052,8 +1375,10 @@ impl<I: SigilStore> Ledger<I> {
     /// Validate and ingest one DA block's publications.
     ///
     /// `payloads` are the recovered annex payloads of the block (e.g.
-    /// `Publication::data` from the Mutinynet scanner), each a bundle of
-    /// wire-encoded sigils.
+    /// `Publication::data` from the Mutinynet scanner). Under L1 sequencing
+    /// each is a bundle of wire-encoded sigils, and the accepted ones form
+    /// one ledger block. Under validator sequencing each is a [`Batch`] of
+    /// validator-sequenced blocks, replayed by [`Self::apply_block`].
     ///
     /// The scan loop presents every DA block, with or without publications,
     /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
@@ -1068,95 +1393,360 @@ impl<I: SigilStore> Ledger<I> {
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        let mut accepted: Vec<SigilRecord> = Vec::new();
-        let mut nullifiers: Vec<Nullifier> = Vec::new();
-        let mut seen: HashSet<Nullifier> = HashSet::new();
-        let mut publishers: Vec<PublicKey> = Vec::new();
-        let mut rejected = 0usize;
-        // Computed once per block, against the history as it stood entering
-        // this block.
-        let fresh_anchors = self.fresh_anchors();
-        let leaving = self.leaving_window();
+        if self.config.consensus.sequencing == Sequencing::Validator {
+            return self.ingest_batches(height, payloads);
+        }
+        let mut candidates: Vec<(Sigil, PublicKey)> = Vec::new();
+        let mut malformed = 0usize;
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
             let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref())
             else {
-                rejected += 1;
+                malformed += 1;
                 continue;
             };
-            for sigil in &bundle.sigils {
-                let nullifier = sigil.nullifier();
-                // The all-zero nullifier is reserved for absent accumulator
-                // leaves and can never be spent.
-                let valid = nullifier != Nullifier::RESERVED
-                    && sigil.verify(&sigil.sig)
-                    && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
-                    && !seen.contains(&nullifier)
-                    && fresh_anchors.contains(&sigil.anchor);
-                if valid {
-                    seen.insert(nullifier);
-                    nullifiers.push(nullifier);
-                    accepted.push(SigilRecord::of(sigil, bundle.publisher));
-                    if !publishers.contains(&bundle.publisher) {
-                        publishers.push(bundle.publisher);
-                    }
-                } else {
-                    rejected += 1;
-                }
-            }
+            candidates.extend(
+                bundle
+                    .sigils
+                    .into_iter()
+                    .map(|sigil| (sigil, bundle.publisher)),
+            );
         }
-
-        let accepted_count = accepted.len();
-        // Only blocks that contributed a nullifier occupy a window slot, so
-        // empty or fully rejected blocks never advance the window. The block
-        // leaving the window is expired before this block's nullifiers are
-        // applied: a nullifier accepted here exactly `B` blocks after its
-        // last occurrence must survive that occurrence's expiry.
-        if !nullifiers.is_empty() {
-            // The block's sigil tree: one leaf per accepted sigil, in order.
-            let leaves: Vec<Digest> = accepted.iter().map(SigilRecord::inclusion_leaf).collect();
-            let sigil_root = block_tree::root(&leaves);
-            self.blocks.push_back(BlockEntry {
-                height,
-                sigil_root,
-                // Final only after expiry below; patched before the leaf is
-                // recorded.
-                smt_root: crate::hash::ZERO_DIGEST,
-                records: accepted.clone(),
-            });
-            // Consensus expiry: entries sliding past B leave the SMT (but stay
-            // retained in the deque, marked by `expired_prefix`).
-            while self.blocks.len() - self.expired_prefix
-                > self.config.consensus.uniqueness_window as usize
-            {
-                let expired = self.blocks[self.expired_prefix].nullifiers();
-                self.window.expire(&expired);
-                self.expired_prefix += 1;
-            }
-            self.window.apply(&nullifiers);
-            // Retention: drop history-only entries beyond `retention`.
-            while self.blocks.len() > self.config.retention as usize {
-                self.blocks.pop_front().expect("blocks is non-empty");
-                self.expired_prefix -= 1;
-            }
-            // The post-expiry SMT root: the block's history-leaf snapshot.
-            let smt_root = self.window.smt().get_root();
-            self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
-            self.window.record_history(height, &sigil_root);
-            self.sigils.append_block(height, &smt_root, &accepted);
+        let accepted = self.accept(&candidates);
+        let accepted_count = accepted.records.len();
+        if accepted_count > 0 {
+            self.append_block(height, accepted.records);
         }
         self.last_height = Some(height);
 
         BlockOutcome {
             height,
             accepted: accepted_count,
-            rejected,
-            publishers,
+            rejected: malformed + accepted.rejected,
+            publishers: accepted.publishers,
             root: self.root(),
         }
     }
+
+    /// The candidates the next block would accept, in order, under the
+    /// consensus rules: a valid signature, a nullifier neither reserved,
+    /// spent in the window nor repeated in this block, and a fresh anchor.
+    /// Computed against the history as it stands entering the block.
+    fn accept(&self, candidates: &[(Sigil, PublicKey)]) -> Accepted {
+        let fresh_anchors = self.fresh_anchors();
+        let leaving = self.leaving_window();
+        let mut seen: HashSet<Nullifier> = HashSet::new();
+        let mut accepted = Accepted::default();
+        for (sigil, publisher) in candidates {
+            let nullifier = sigil.nullifier();
+            // The all-zero nullifier is reserved for absent accumulator
+            // leaves and can never be spent.
+            let valid = nullifier != Nullifier::RESERVED
+                && sigil.verify(&sigil.sig)
+                && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
+                && !seen.contains(&nullifier)
+                && fresh_anchors.contains(&sigil.anchor);
+            if valid {
+                seen.insert(nullifier);
+                accepted.records.push(SigilRecord::of(sigil, *publisher));
+                accepted.sigils.push(*sigil);
+                if !accepted.publishers.contains(publisher) {
+                    accepted.publishers.push(*publisher);
+                }
+            } else {
+                accepted.rejected += 1;
+            }
+        }
+        accepted
+    }
+
+    /// Append one nullifier-bearing block of accepted `records`, its history
+    /// leaf at `height`. The block leaving the window is expired before this
+    /// block's nullifiers are applied: a nullifier accepted here exactly `B`
+    /// blocks after its last occurrence must survive that occurrence's
+    /// expiry.
+    fn append_block(&mut self, height: u32, records: Vec<SigilRecord>) {
+        debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
+        let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
+        // The block's sigil tree: one leaf per accepted sigil, in order.
+        let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
+        let sigil_root = block_tree::root(&leaves);
+        self.blocks.push_back(BlockEntry {
+            height,
+            sigil_root,
+            // Final only after expiry below; patched before the leaf is
+            // recorded.
+            smt_root: crate::hash::ZERO_DIGEST,
+            records: records.clone(),
+        });
+        // Consensus expiry: entries sliding past B leave the SMT (but stay
+        // retained in the deque, marked by `expired_prefix`).
+        while self.blocks.len() - self.expired_prefix
+            > self.config.consensus.uniqueness_window as usize
+        {
+            let expired = self.blocks[self.expired_prefix].nullifiers();
+            self.window.expire(&expired);
+            self.expired_prefix += 1;
+        }
+        self.window.apply(&nullifiers);
+        // Retention: drop history-only entries beyond `retention`.
+        while self.blocks.len() > self.config.retention as usize {
+            self.blocks.pop_front().expect("blocks is non-empty");
+            self.expired_prefix -= 1;
+        }
+        // The post-expiry SMT root: the block's history-leaf snapshot.
+        let smt_root = self.window.smt().get_root();
+        self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
+        self.openings.append(height, smt_root, sigil_root);
+        self.window.record_history(height, &sigil_root);
+        self.sigils.append_block(height, &smt_root, &records);
+        // A formerly deferred body may now be the next block. Re-read its
+        // public DA source; no ephemeral body cache chooses the alternative.
+        self.replay_ready |= self.deferred_from.is_some();
+    }
+
+    fn prospective_root(&self, height: u32, records: &[SigilRecord]) -> StateRoot {
+        let removals = self
+            .leaving_window()
+            .into_iter()
+            .map(|nullifier| (key_of(&nullifier.0), crate::hash::ZERO_DIGEST));
+        let additions = records
+            .iter()
+            .map(|record| (key_of(&record.nullifier.0), record.nullifier.0));
+        let smt_root = self
+            .window
+            .smt()
+            .root_after_updates(removals.chain(additions));
+        let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
+        let leaf = history_leaf(height, &smt_root, &block_tree::root(&leaves));
+        StateRoot(self.window.history().peaks().append(&leaf).root())
+    }
+
+    /// Checks available without the predecessor state. A root signature
+    /// alone does not authenticate a supplied future body or block number.
+    fn check_block_header(&self, block: &L2Block) -> Result<(), BlockViolation> {
+        let refuse = |why: &str| BlockViolation::Refused(format!("block {}: {why}", block.ordinal));
+        if self.config.consensus.sequencing != Sequencing::Validator
+            || block.ordinal == 0
+            || u32::try_from(block.ordinal).is_err()
+        {
+            return Err(refuse("not an admissible validator-sequenced block number"));
+        }
+        let Some(validator) = self.config.validator else {
+            return Err(refuse("no validator is pinned to check it against"));
+        };
+        if block.signed_root(&validator).is_none() {
+            return Err(refuse("its root is not signed by the pinned validator"));
+        }
+        if self
+            .config
+            .publisher
+            .is_some_and(|pinned| pinned != block.publisher)
+        {
+            return Err(refuse("it names another publisher than the pinned one"));
+        }
+        if let Some(leaves) = self.window.leaf_count_of(&block.root.0)
+            && leaves - 1 != block.ordinal
+        {
+            return Err(refuse("its signed root belongs to another block number"));
+        }
+        if block.sigils.is_empty()
+            || block.sigils.len() > batch::MAX_BLOCK_SIGILS
+            || block
+                .sigils
+                .iter()
+                .any(|sigil| sigil.nullifier() == Nullifier::RESERVED || !sigil.verify(&sigil.sig))
+        {
+            return Err(refuse(
+                "its sigils are empty, oversized, or invalidly signed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Under validator sequencing, order `sigils` from `publisher` into the
+    /// next ledger block and sign its root with `key`: the validator's side
+    /// of [`Self::apply_block`]. The sigils the rules accept, in order, form
+    /// the block; `None` if none does. The block's height, the height
+    /// component of its history leaf, is its ordinal: under this mode the
+    /// ledger's clock is its own block count, not the DA layer's.
+    ///
+    /// The block is appended in memory only. The caller records it durably
+    /// and then [`checkpoint`](Self::checkpoint)s while still holding the
+    /// ledger, so no service shows a root that a crash could take back.
+    ///
+    /// # Panics
+    /// Under L1 sequencing, or if `key` is not the pinned validator.
+    pub fn sequence_block(
+        &mut self,
+        publisher: PublicKey,
+        sigils: &[Sigil],
+        key: &ValidatorKey,
+    ) -> Option<L2Block> {
+        assert_eq!(
+            self.config.consensus.sequencing,
+            Sequencing::Validator,
+            "only a validator-sequenced ledger sequences blocks"
+        );
+        assert_eq!(
+            self.config.validator,
+            Some(key.public()),
+            "blocks are signed by the pinned validator"
+        );
+        let candidates: Vec<(Sigil, PublicKey)> =
+            sigils.iter().map(|sigil| (*sigil, publisher)).collect();
+        let accepted = self.accept(&candidates);
+        if accepted.records.is_empty() {
+            return None;
+        }
+        let ordinal = self.history_leaf_count();
+        self.append_block(block_height(ordinal), accepted.records);
+        let root = self.root();
+        Some(L2Block {
+            ordinal,
+            publisher,
+            sigils: accepted.sigils,
+            root,
+            signature: key.sign(root).signature,
+        })
+    }
+
+    /// Under validator sequencing, append the validator-sequenced `block`,
+    /// which must be the next one. It counts only if the pinned validator
+    /// signed its root, its publisher is the pinned one, the rules accept
+    /// every sigil in it, and
+    /// appending it reproduces the signed root.
+    ///
+    /// All checks run against staged state before any live accumulator or
+    /// append-only file changes. A mismatching body is untrusted input,
+    /// even when its copied root signature is genuine.
+    pub fn apply_block(&mut self, block: &L2Block) -> Result<(), BlockViolation> {
+        let refuse = |why: &str| BlockViolation::Refused(format!("block {}: {why}", block.ordinal));
+        if block.ordinal != self.history_leaf_count() {
+            return Err(refuse("not the next block"));
+        }
+        self.check_block_header(block)?;
+        let candidates: Vec<(Sigil, PublicKey)> = block
+            .sigils
+            .iter()
+            .map(|sigil| (*sigil, block.publisher))
+            .collect();
+        let accepted = self.accept(&candidates);
+        if accepted.rejected > 0 || accepted.records.is_empty() {
+            return Err(refuse("the rules reject a sigil in it"));
+        }
+        if self.prospective_root(block_height(block.ordinal), &accepted.records) != block.root {
+            return Err(BlockViolation::WrongRoot(format!(
+                "block {}: the supplied body does not reproduce its signed root",
+                block.ordinal
+            )));
+        }
+        self.append_block(block_height(block.ordinal), accepted.records);
+        Ok(())
+    }
+
+    /// Record the durable DA source only. A candidate is considered when the
+    /// scan visits its payload, never ahead of another candidate from a cache.
+    fn defer_block(&mut self, height: u32, _block: L2Block) {
+        if self
+            .deferred_from
+            .is_none_or(|point| height < point.from_height)
+        {
+            self.deferred_from = Some(ReplayPoint {
+                from_height: height,
+                predecessor: self.cursor().filter(|cursor| cursor.height < height),
+            });
+        }
+    }
+
+    /// Process eligible blocks in payload order; replay deferred sources only
+    /// after the complete DA block. Persistent state alone chooses the chain.
+    fn ingest_batches(
+        &mut self,
+        height: u32,
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        let mut outcome = BlockOutcome {
+            height,
+            accepted: 0,
+            rejected: 0,
+            publishers: Vec::new(),
+            root: self.root(),
+        };
+        for payload in payloads {
+            let Some(batch) = Batch::decode(payload.as_ref()) else {
+                outcome.rejected += 1;
+                continue;
+            };
+            for block in batch.blocks {
+                if block.ordinal < self.history_leaf_count() {
+                    continue;
+                }
+                if self.check_block_header(&block).is_err() {
+                    outcome.rejected += block.sigils.len();
+                    continue;
+                }
+                if block.ordinal > self.history_leaf_count() {
+                    self.defer_block(height, block);
+                    continue;
+                }
+                match self.apply_block(&block) {
+                    Ok(()) => {
+                        note_applied(&mut outcome, &block);
+                    }
+                    Err(_) => outcome.rejected += block.sigils.len(),
+                }
+            }
+        }
+        self.last_height = Some(height);
+        outcome.root = self.root();
+        outcome
+    }
 }
+
+fn note_applied(outcome: &mut BlockOutcome, block: &L2Block) {
+    outcome.accepted += block.sigils.len();
+    if !outcome.publishers.contains(&block.publisher) {
+        outcome.publishers.push(block.publisher);
+    }
+}
+
+/// The candidates a block accepts: see [`Ledger::accept`].
+#[derive(Default)]
+struct Accepted {
+    records: Vec<SigilRecord>,
+    sigils: Vec<Sigil>,
+    publishers: Vec<PublicKey>,
+    rejected: usize,
+}
+
+/// Under validator sequencing a block's height is its ordinal, which the
+/// history leaf stores as a `u32` height like a DA height under L1
+/// sequencing. The ledger would take more than 4 billion blocks to overflow.
+fn block_height(ordinal: u64) -> u32 {
+    u32::try_from(ordinal).expect("block ordinals fit the history leaf's height")
+}
+
+/// Why [`Ledger::apply_block`] did not take a validator-sequenced block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockViolation {
+    /// Refused before anything changed.
+    Refused(String),
+    /// The supplied body would not reproduce its signed root. Nothing has
+    /// changed; this is an ordinary rejection of unauthenticated contents.
+    WrongRoot(String),
+}
+
+impl std::fmt::Display for BlockViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlockViolation::Refused(why) | BlockViolation::WrongRoot(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for BlockViolation {}
 
 /// A historical non-inclusion proof: `nullifier` was absent from the
 /// consensus window *as of* the nullifier-bearing block in `block`. The
@@ -2495,35 +3085,39 @@ mod tests {
     /// must reject old-root data before restoration can trim its crash tail.
     #[test]
     fn old_root_consensus_is_refused_before_restoring_same_format_files() {
-        let dir = std::env::temp_dir().join("scsv_old_root_consensus_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig::new(4);
-        let old_config = LedgerConfig {
-            consensus: Consensus {
-                version: 2,
-                ..config.consensus
-            },
-            ..config
-        };
-        Ledger::<Archival>::open_for_testing(old_config, dir.clone())
-            .unwrap()
-            .commit_block(1, [1; 32], [block(&[1])])
-            .unwrap();
-        let path = dir.join("history/mmr_nodes");
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(&[0xaa; 17])
-            .unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
-            panic!("consensus-2 data must not reopen under count-bound roots");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("under consensus"));
-        assert_eq!(std::fs::read(path).unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
+        // Published versions 7 and 8 share this store shape; the version
+        // guard must run before opening files can trim a crash tail.
+        for version in [2, 7, 8] {
+            let dir = std::env::temp_dir().join(format!("scsv_old_root_consensus_test_{version}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = LedgerConfig::new(4);
+            let old_config = LedgerConfig {
+                consensus: Consensus {
+                    version,
+                    ..config.consensus
+                },
+                ..config
+            };
+            Ledger::<Archival>::open_for_testing(old_config, dir.clone())
+                .unwrap()
+                .commit_block(1, [1; 32], [block(&[1])])
+                .unwrap();
+            let path = dir.join("history/mmr_nodes");
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&[0xaa; 17])
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                panic!("older consensus data must not reopen under the current rules");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("under consensus"));
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -2738,6 +3332,484 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A validator-sequenced ledger pinned to the test validator and
+    /// publisher, with a window of `B`.
+    fn sequenced_config(uniqueness_window: u32) -> LedgerConfig {
+        use crate::testing::{test_publisher, test_validator};
+        LedgerConfig {
+            consensus: Consensus::new(MAX_ANCHOR_AGE.min(uniqueness_window), uniqueness_window)
+                .with_sequencing(Sequencing::Validator),
+            publisher: Some(test_publisher().public()),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(uniqueness_window)
+        }
+    }
+
+    /// Sequence `sigils` into the validator's ledger, returning the block.
+    fn sequence(node: &mut Ledger<Archival>, sigils: &[crate::claim::sigil::Sigil]) -> L2Block {
+        use crate::testing::{test_publisher, test_validator};
+        node.sequence_block(test_publisher().public(), sigils, &test_validator())
+            .expect("an admissible block")
+    }
+
+    /// The validator's blocks, posted in batches, rebuild the same ledger on
+    /// a node that only scans: every root it signed is reproduced, a batch
+    /// re-presenting held blocks changes nothing, and a block arriving
+    /// ahead of its predecessor waits for it.
+    #[test]
+    fn carried_blocks_replay_to_the_validator_s_roots() {
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let first = sequence(&mut validator, &[sigil(1), sigil(2)]);
+        let second = sequence(&mut validator, &[sigil(3)]);
+        let third = sequence(&mut validator, &[sigil(4)]);
+        assert_eq!((first.ordinal, second.ordinal, third.ordinal), (1, 2, 3));
+        // Sequencing signs at once; it does not move the DA scan.
+        assert_eq!(validator.last_height(), None);
+        assert_eq!(third.root, validator.root());
+
+        let mut follower = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let later = Batch {
+            blocks: vec![third.clone()],
+        }
+        .encode();
+        let outcome = follower.ingest_block(5, [&later]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
+        assert_eq!(
+            follower.history_leaf_count(),
+            1,
+            "block 3 waits for 1 and 2"
+        );
+        let earlier = Batch {
+            blocks: vec![first.clone(), second.clone()],
+        }
+        .encode();
+        let outcome = follower.ingest_block(6, [earlier.clone()]);
+        assert_eq!(outcome.accepted, 3);
+        assert_eq!(follower.replay_from().unwrap(), Some(5));
+        follower.ingest_block(5, [later]);
+        assert_eq!(follower.root(), validator.root());
+        assert_eq!(follower.root_after(1), Some(first.root));
+        // Bundles mean nothing under validator sequencing, and a batch
+        // seen again is a no-op.
+        let outcome = follower.ingest_block(7, [earlier, block(&[9])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(follower.root(), validator.root());
+    }
+
+    /// A carried block counts only if the pinned validator signed it, its
+    /// publisher is the pinned one, and the rules accept all of it. A copied
+    /// signature does not authenticate a mismatching body; reject it unchanged.
+    #[test]
+    fn a_carried_block_must_follow_the_rules_and_its_signature() {
+        use crate::testing::{publisher_key, validator_key};
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let good = sequence(&mut validator, &[sigil(1)]);
+        let resign = |mut block: L2Block, key: &ValidatorKey| {
+            block.signature = key.sign(block.root).signature;
+            block
+        };
+        let follower = || Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let refused = |block: &L2Block| {
+            let mut node = follower();
+            matches!(node.apply_block(block), Err(BlockViolation::Refused(_)))
+                && node.history_leaf_count() == 1
+        };
+        assert!(refused(&resign(good.clone(), &validator_key(6))));
+        assert!(refused(&L2Block {
+            publisher: publisher_key(9).public(),
+            ..good.clone()
+        }));
+        assert!(refused(&L2Block {
+            sigils: vec![sigil(1), sigil(1)],
+            ..good.clone()
+        }));
+        assert!(refused(&L2Block {
+            ordinal: 2,
+            ..good.clone()
+        }));
+        let mut node = follower();
+        node.apply_block(&good).unwrap();
+        // A validly signed root the rules do not produce.
+        let wrong = resign(
+            L2Block {
+                root: StateRoot([7; 32]),
+                ..good.clone()
+            },
+            &crate::testing::test_validator(),
+        );
+        let outcome = follower().ingest_block(
+            1,
+            [Batch {
+                blocks: vec![wrong],
+            }
+            .encode()],
+        );
+        assert_eq!(outcome.rejected, 1);
+    }
+
+    /// A copied root signature does not authenticate a different body. The
+    /// rejected candidate changes neither the live state nor the disk files,
+    /// and a later genuine copy remains applicable.
+    #[test]
+    fn a_mismatching_carried_body_never_changes_the_ledger() {
+        let dir = std::env::temp_dir().join("scsv_carried_body_stage_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let good = sequence(&mut source, &[sigil(1)]);
+        let bad = L2Block {
+            sigils: vec![sigil(99)],
+            ..good.clone()
+        };
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        follower.checkpoint().unwrap();
+        let root = follower.root();
+        let history = follower.window.history_counts();
+        let sigils = follower.sigils.checkpoint();
+        assert!(matches!(
+            follower.apply_block(&bad),
+            Err(BlockViolation::WrongRoot(_))
+        ));
+        assert_eq!(follower.root(), root);
+        assert_eq!(follower.window.history_counts(), history);
+        assert_eq!(follower.sigils.checkpoint(), sigils);
+        let rejected = follower
+            .commit_block(1, [1; 32], [Batch { blocks: vec![bad] }.encode()])
+            .unwrap();
+        assert_eq!((rejected.accepted, rejected.rejected), (0, 1));
+        drop(follower);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(follower.root(), root);
+        assert_eq!(follower.window.history_counts(), history);
+        follower
+            .commit_block(2, [2; 32], [Batch { blocks: vec![good] }.encode()])
+            .unwrap();
+        assert_eq!(follower.root(), source.root());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn carried_root_preview_matches_expiry_and_the_real_append() {
+        use crate::testing::sigil_anchored;
+        let config = sequenced_config(2);
+        let mut source = Ledger::<Archival>::new(config);
+        let mut follower = Ledger::<Archival>::new(config);
+        for i in 1..=6 {
+            let sigil = sigil_anchored(i, source.root());
+            let block = sequence(&mut source, &[sigil]);
+            follower.apply_block(&block).unwrap();
+            assert_eq!(follower.root(), source.root());
+        }
+    }
+
+    #[test]
+    fn carried_root_preview_reinserts_nullifiers_expiring_in_the_same_block() {
+        use crate::testing::sigil_anchored;
+        let config = sequenced_config(2);
+        let mut source = Ledger::<Archival>::new(config);
+        let mut follower = Ledger::<Archival>::new(config);
+        for i in 0..8 {
+            let sigil = sigil_anchored(i % 2 + 1, source.root());
+            let block = sequence(&mut source, &[sigil]);
+            follower.apply_block(&block).unwrap();
+            assert_eq!(follower.root(), source.root());
+            assert!(follower.window.is_spent(&sigil.nullifier()));
+        }
+    }
+
+    #[test]
+    fn equivocating_future_candidates_choose_the_same_chain_across_restart() {
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let a = sequence(&mut source, &[sigil(2)]);
+        let mut alternate = Ledger::<Archival>::new(config);
+        alternate.apply_block(&first).unwrap();
+        let b = sequence(&mut alternate, &[sigil(3)]);
+        assert_ne!(a.root, b.root);
+        let at_five = Batch { blocks: vec![a] }.encode();
+        let at_six = Batch {
+            blocks: vec![first, b.clone()],
+        }
+        .encode();
+        let dir =
+            std::env::temp_dir().join(format!("glass-equivocation-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut live = Ledger::<Archival>::new(config);
+        let mut restarted = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        for node in [&mut live, &mut restarted] {
+            node.commit_block(5, [5; 32], [&at_five]).unwrap();
+        }
+        drop(restarted);
+        let mut restarted = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        // Restart recovery may revisit height 5 before discovering height 6.
+        if restarted.replay_from().unwrap().is_some() {
+            restarted.commit_block(5, [5; 32], [&at_five]).unwrap();
+        }
+        for node in [&mut live, &mut restarted] {
+            node.commit_block(6, [6; 32], [&at_six]).unwrap();
+            if node.replay_from().unwrap().is_some() {
+                node.commit_block(5, [5; 32], [&at_five]).unwrap();
+                node.commit_block(6, [6; 32], [&at_six]).unwrap();
+                node.replay_from().unwrap();
+            }
+            assert_eq!(node.root(), b.root);
+        }
+        assert_eq!(live.root(), restarted.root());
+        drop(restarted);
+        let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(reopened.root(), live.root());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn future_alternatives_are_checked_instead_of_first_wins() {
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let second = sequence(&mut source, &[sigil(2)]);
+        let bad = L2Block {
+            sigils: vec![sigil(99)],
+            ..second.clone()
+        };
+        let mut follower = Ledger::<Archival>::new(config);
+        for candidate in [bad.clone(), second.clone()] {
+            follower.ingest_block(
+                1,
+                [Batch {
+                    blocks: vec![candidate],
+                }
+                .encode()],
+            );
+        }
+        let outcome = follower.ingest_block(
+            2,
+            [Batch {
+                blocks: vec![first],
+            }
+            .encode()],
+        );
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+        assert_eq!(follower.replay_from().unwrap(), Some(1));
+        let replayed = follower.ingest_block(
+            1,
+            [
+                Batch { blocks: vec![bad] }.encode(),
+                Batch {
+                    blocks: vec![second],
+                }
+                .encode(),
+            ],
+        );
+        assert_eq!((replayed.accepted, replayed.rejected), (1, 1));
+        assert_eq!(follower.root(), source.root());
+    }
+
+    #[test]
+    fn evicted_future_alternative_is_recovered_from_the_da_replay() {
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let second = sequence(&mut source, &[sigil(2)]);
+        let mut payloads: Vec<Vec<u8>> = (0..128)
+            .map(|i| {
+                Batch {
+                    blocks: vec![L2Block {
+                        sigils: vec![sigil(100 + i as u128)],
+                        ..second.clone()
+                    }],
+                }
+                .encode()
+            })
+            .collect();
+        payloads.push(
+            Batch {
+                blocks: vec![second],
+            }
+            .encode(),
+        );
+        let mut follower = Ledger::<Archival>::new(config);
+        follower.commit_block(10, [10; 32], &payloads).unwrap();
+        assert!(follower.deferred_from.is_some());
+        let first_payload = Batch {
+            blocks: vec![first.clone()],
+        }
+        .encode();
+        follower
+            .commit_block(11, [11; 32], [&first_payload])
+            .unwrap();
+        assert_eq!(
+            follower.root(),
+            first.root,
+            "the genuine future copy was not cached"
+        );
+        assert_eq!(follower.replay_from().unwrap(), Some(10));
+        follower.commit_block(10, [10; 32], payloads).unwrap();
+        assert_eq!(follower.root(), source.root());
+        assert_eq!(
+            follower.replay_from().unwrap(),
+            None,
+            "finish the old scan tip first"
+        );
+        follower
+            .commit_block(11, [11; 32], [first_payload])
+            .unwrap();
+        assert_eq!(follower.replay_from().unwrap(), None);
+        assert!(follower.deferred_from.is_none());
+    }
+
+    #[test]
+    fn deferred_replay_survives_restart_and_scan_trail_expiry() {
+        let dir = std::env::temp_dir().join("scsv_deferred_replay_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let second = sequence(&mut source, &[sigil(2)]);
+        let future = Batch {
+            blocks: vec![second],
+        }
+        .encode();
+        let earlier = Batch {
+            blocks: vec![first],
+        }
+        .encode();
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        follower
+            .commit_block(9, [9; 32], std::iter::empty::<Vec<u8>>())
+            .unwrap();
+        follower.commit_block(10, [10; 32], [&future]).unwrap();
+        for height in 11..=50 {
+            follower
+                .commit_block(height, [height as u8; 32], std::iter::empty::<Vec<u8>>())
+                .unwrap();
+        }
+        assert!(follower.trail.front().unwrap().height > 10);
+        drop(follower);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(follower.cursor().unwrap().height, 50);
+        assert_eq!(follower.replay_from().unwrap(), Some(10));
+        assert_eq!(follower.cursor().unwrap().height, 9);
+        // A second crash before the first reread retains the exact restart.
+        drop(follower);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(follower.replay_from().unwrap(), Some(10));
+        follower.commit_block(10, [10; 32], [&future]).unwrap();
+        for height in 11..=50 {
+            follower
+                .commit_block(height, [height as u8; 32], std::iter::empty::<Vec<u8>>())
+                .unwrap();
+        }
+        assert_eq!(
+            follower.replay_from().unwrap(),
+            None,
+            "no progress, so no replay spin"
+        );
+        follower.commit_block(51, [51; 32], [&earlier]).unwrap();
+        assert_ne!(follower.root(), source.root());
+        assert_eq!(follower.replay_from().unwrap(), Some(10));
+        follower.commit_block(10, [10; 32], [&future]).unwrap();
+        for height in 11..51 {
+            follower
+                .commit_block(height, [height as u8; 32], std::iter::empty::<Vec<u8>>())
+                .unwrap();
+        }
+        follower.commit_block(51, [51; 32], [&earlier]).unwrap();
+        assert_eq!(follower.replay_from().unwrap(), None);
+        drop(follower);
+        assert!(
+            !Ledger::<Archival>::open(config, dir.clone())
+                .unwrap()
+                .has_replay()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replay_before_da_height_zero_survives_another_restart() {
+        let dir = std::env::temp_dir().join("scsv_replay_zero_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        sequence(&mut source, &[sigil(1)]);
+        let second = sequence(&mut source, &[sigil(2)]);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        follower
+            .commit_block(
+                0,
+                [0; 32],
+                [Batch {
+                    blocks: vec![second],
+                }
+                .encode()],
+            )
+            .unwrap();
+        drop(follower);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(follower.replay_from().unwrap(), Some(0));
+        assert_eq!(follower.cursor(), None);
+        drop(follower);
+        let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert!(follower.has_replay());
+        assert_eq!(follower.replay_from().unwrap(), Some(0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_known_signed_root_cannot_be_relabelled_as_a_future_block() {
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let mut follower = Ledger::<Archival>::new(config);
+        follower.apply_block(&first).unwrap();
+        let relabelled = L2Block {
+            ordinal: u32::MAX.into(),
+            ..first
+        };
+        let outcome = follower.ingest_block(
+            10,
+            [Batch {
+                blocks: vec![relabelled],
+            }
+            .encode()],
+        );
+        assert_eq!(outcome.rejected, 1);
+        assert!(follower.deferred_from.is_none());
+    }
+
+    /// The sequencing mode and the pinned validator are part of a data
+    /// directory's identity.
+    #[test]
+    fn reopening_under_another_mode_or_validator_is_refused() {
+        use crate::testing::validator_key;
+        let dir = std::env::temp_dir().join("scsv_sequencing_pin_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(4);
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        sequence(&mut node, &[sigil(1)]);
+        node.checkpoint().unwrap();
+        drop(node);
+        for other in [
+            LedgerConfig {
+                validator: Some(validator_key(6).public()),
+                ..config
+            },
+            LedgerConfig {
+                consensus: config.consensus.with_sequencing(Sequencing::L1),
+                ..config
+            },
+        ] {
+            let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+                panic!("reopening under another mode or validator must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(reopened.history_leaf_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn disk_node_reloads_state_and_cursor_on_reopen() {
         let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
@@ -2923,6 +3995,27 @@ mod tests {
         assert!(!range.verify(&history_root, &spent, &StateRoot::genesis(), 2));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counted_mmr_version_three_is_not_the_sequencing_consensus() {
+        let dir = std::env::temp_dir().join("scsv_presequencing_version_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut old = LedgerConfig::new(8);
+        old.consensus.version = 3;
+        {
+            // Keep the current sidecar shape to isolate the version guard
+            // from unrelated sidecar-layout rejection.
+            let mut ledger = Ledger::<Archival>::open_for_testing(old, dir.clone()).unwrap();
+            ledger.commit_block(1, [1; 32], [block(&[1])]).unwrap();
+        }
+        let Err(error) = Ledger::<Archival>::open_for_testing(LedgerConfig::new(8), dir.clone())
+        else {
+            panic!("the pre-sequencing consensus must require a fresh directory");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("consensus"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

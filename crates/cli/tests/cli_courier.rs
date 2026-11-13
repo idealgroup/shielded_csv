@@ -5,6 +5,7 @@ use glass_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use secp256k1::SecretKey;
 
@@ -141,7 +142,13 @@ async fn serve(router: axum::Router) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("glass-cli-courier-{}-{name}", std::process::id()));
+    // Concurrent test cases share the PID and may request the same store tag.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "glass-cli-courier-{}-{id}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -232,7 +239,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(ok, "{err}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("proof delivered to the courier"), "{err}");
+    assert!(err.contains("the courier already holds it"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
@@ -240,13 +247,15 @@ async fn courier_delivery_and_receive_through_the_binary() {
     let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let mut forged: CoinProof = proof.parse().unwrap();
-    forged.account.anchor = StateRoot([0xab; 32]);
+    forged.anchor = StateRoot([0xab; 32]);
     let first = nodes.courier.list(&bob.address(), 0).unwrap()[0].posted_at;
     nodes
         .courier
         .post(
             &bob.address(),
-            &glass_core::wire::encode(&forged),
+            &glass_core::wire::encode(&glass_core::relations::coin::CoinHandoff::Proof(Box::new(
+                forged,
+            ))),
             first - 1,
         )
         .unwrap();

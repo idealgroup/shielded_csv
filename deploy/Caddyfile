@@ -4,18 +4,17 @@
 # services and the faucet from one origin, so the HTTPS page can reach them
 # without mixed content. DEPLOY_HOST is substituted by .github/workflows/deploy.yml.
 #
-# The admin API is off: it listens on localhost:2019 without authentication,
-# so any local process could reconfigure the TLS terminator. Without it
-# `caddy reload` has nothing to talk to, so caddy.service has no ExecReload
-# and the deploy restarts Caddy.
+# The admin endpoint is a Unix socket inside the service's private runtime
+# directory (mode 0700). It permits graceful reloads without exposing a TCP
+# control endpoint to other local services.
 #
 # Other deployments on the same host (a demo network on another port, say)
 # add their own sites as /etc/caddy/sites/*.caddy, which this file imports,
 # so a deploy from main, which rewrites this file, keeps them. A glob that
 # matches nothing is a warning, not an error, so a host with no such sites
-# validates; deploy.yml creates the directory.
+# validates; caddy-transaction.sh creates the directory.
 {
-	admin off
+	admin unix//run/caddy/admin.sock
 }
 
 import /etc/caddy/sites/*.caddy

@@ -8,35 +8,45 @@ Read for relation or witness changes alongside the corresponding section of the
 The spec's relations as executable checkers. Each takes the witnesses a prover
 would present — the claimed output state included — and constrains them against
 each other, returning the first violated constraint as a `RelationError`
-(`StaleExclusion` when the sigil landed more than `B` blocks after the last
-block its exclusion range covered, which fresher evidence can fix; `Violated`
-naming any other), so a
-wallet can run them on its own transitions. `state_transition` holds
+naming it, so a wallet can run them on its own transitions. `state_transition` holds
 the five account transitions (genesis, update ledgerState, ratchet, incoming
-coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
-evidence checks they share.
+coin, outgoing coin); `prepare_sigil` holds the spec's PrepareSigil and
+`verifySigil`, `coin` the coin proof and the pending coin a payee completes
+it from, and `exclusion` and `publication` the evidence checks they share.
 
 Publication-gap arithmetic uses checked subtraction throughout: an exclusion
 endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
-The full ratchet already derives that endpoint from an authenticated, bounded
-history ordinal; the arithmetic check also protects standalone helper callers.
+`prepare_sigil` derives that endpoint from an authenticated, bounded history
+ordinal and carries it in its statement; the arithmetic check also protects
+standalone helper callers.
 
-**The consensus window `B` is a public input to the relations.** `ratchet`
-takes `uniqueness_window`, which `check_exclusion` and
-`check_publication` check the evidence against: the verifier holds it as the
-rule of the ledger the account lives on, the same value the ledger, publisher
-and wallet are configured with, and never reads it off a witness. Nothing in
-`crates/core/src/relations` consults `parameters::UNIQUENESS_WINDOW` directly.
+**The consensus window `B` is a public input to the relations.**
+`prepare_sigil`, `ratchet` and `CoinProof::prove` take `uniqueness_window`,
+which `check_exclusion` and `check_publication` check the evidence against:
+the verifier holds it as the rule of the ledger the account lives on, the same
+value the ledger, publisher and wallet are configured with, and never reads it
+off a witness. Nothing in `crates/core/src/relations` consults
+`parameters::UNIQUENESS_WINDOW` directly.
+
+`prepare_sigil` also requires the sigil's signed anchor to equal `ℓ_t`,
+the exclusion endpoint. The prepared statement's public verification repeats
+this equality even while recursive verification is stubbed. Thus `A ≤ B`
+guarantees that an admitted publication can use the original preparation,
+and receiver expiry uses the same anchor as sender recovery. Older or newer
+sigil anchors are rejected; the account anchor remains private.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a
 relation is one the account already commits
-to, or a witness pinned by a hash-only proof: `check_publication` verifies the
-inclusion proof *under the anchor the claimed state names*; `check_exclusion`
-verifies tiles under whatever root the prover ended the range at and chains
-that root to the claimed anchor (`ExclusionEvidence`), so the sigil's own
-`anchor` field plays no part; and `check_ledger_state_advance` proves the
-target root an append-only extension of what the account already held. The vRPC response types carry a `verify_against_root` for this; their
+to, or a witness pinned by a hash-only proof: `check_exclusion` verifies
+tiles under whatever root the prover ended the range at, `ℓ_t`, which the
+prepared sigil's statement carries; `verify_sigil` verifies the inclusion
+proof *under the publication root the claim names* and chains `ℓ_t` to it by
+a consistency proof, and preparation binds the sigil's own `anchor` to `ℓ_t`;
+`prepare_sigil` checks a private `ledger_consistency` proof that the committed
+state's `ledger_state` is a prefix of `ℓ_t`; and
+`check_ledger_state_advance` proves the target root an append-only extension
+of what the account already held. The vRPC response types carry a `verify_against_root` for this; their
 `verify` is the same check under the root the response names, and neither
 involves a signature. Whether a root was ever signed is the wallet's
 question, settled out of circuit with the validator (`crates/core/src/validator.rs`). The genesis leaf gives a new wallet
@@ -49,10 +59,27 @@ inputs are the state's `anchor`, its sent-coins root and its finalised index;
 every relation carries all three (`genesis` sets them, `ratchet` moves the
 anchor and the index, `outgoing_coin` moves the root, the rest pass
 them through) and `Account::verify` holds each equal to the state's field,
-the stand-in for the in-circuit constraint. Where a relation
-needs the anchor's place in history — the start of the next exclusion range —
-it takes a proof locating the root (its newest block, opened under it), never
-a number.
+the stand-in for the in-circuit constraint. They are public to the next
+proof only — a transition, or `prepare_sigil`, which verifies the account
+proof of the state a sigil commits to, checks the sigil's key and commitment
+and the exclusion range, ties the state's ledger history to that range's
+endpoint, and exposes a `PreparedSigil`: the sigil, the
+exclusion root `ℓ_t` and its ordinal, and the state's sent root and count.
+That statement is the predecessor of the sender's `ratchet`, whose
+`check_advance` opens the sigil's commitment against the input state, runs
+`verify_sigil` and constrains the output state, and of `CoinProof::prove`,
+which runs `verify_sigil` and opens a sent coin below the count — so a payee
+holding a `PendingCoin` completes the coin proof once the sigil lands, and
+never holds an account proof. Where a relation needs the anchor's place in
+history — the start of the next exclusion range — it takes a proof locating
+the root (its newest block, opened under it), never a number.
+
+The private history proof in `prepare_sigil` closes the account-to-publication
+chain: `state.ledger_state ≼ ℓ_t ≼ ℓ_pub`. A state that received value on a
+different history cannot prepare a payment for publication on this one.
+The prepared statement is unchanged and reveals no additional account fields;
+this check still relies on complete-state recursive binding, which remains a
+stub in the implementation.
 
 `genesis` checks an account's identity against its anchor and genesis
 `pubkey` (with the salt as witness), and `check_advance` carries `identity`
@@ -67,11 +94,12 @@ next, and ends by asserting the chain's account equals the wallet's own state.
 
 ## Proof boundary
 
-`TxProof` and the relation proof markers have stub verification. Hash derivations,
-Merkle/MMR openings, and output-state assertions execute; recursive
-proof soundness is not implemented. Validator signatures are checked by callers
-outside the relations. The [spec's complete-state binding](spec.md)
-is a stronger requirement than the three exposed fields in the current stub.
+`TxProof`, the relation proof markers, `PrepareSigilProof` and
+`CoinRelationProof` have stub verification. Hash derivations, Merkle/MMR
+openings, and output-state assertions execute; recursive proof soundness is
+not implemented. Validator signatures are checked by callers outside the
+relations. The [spec's complete-state binding](spec.md) is a stronger
+requirement than the three exposed fields in the current stub.
 
 When adding a constraint, keep a valid transition and a rejected violating
 witness in the existing module tests. Use the

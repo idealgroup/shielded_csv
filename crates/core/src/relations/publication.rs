@@ -2,28 +2,27 @@
 //!
 //! [`InclusionResponse::verify_against_root`] does the local merkle/MMR work,
 //! hash-only, against the `ledger_state` its caller supplies — the root the
-//! finalising account claims to anchor at, which
-//! [`super::state_transition::check_advance`] separately proves an
-//! append-only extension of that account's own prior ledger state. That
-//! check proves the sigil's block the *newest* leaf of the root, so the
-//! anchor is the root the ledger had right after the sigil landed. The
-//! response's own root is never read, and no validator signature is
-//! verified. This module adds the checks neither makes: that
-//! the accepted transition it proves is exactly `sigil` itself — same
-//! commitment, same signature — and not merely another transition sharing its
-//! nullifier (nullifiers can legitimately recur once they age out of the
-//! uniqueness window `B`; see [`crate::ledger::sigil_log::SigilLog::find`]);
-//! that it landed strictly after the exclusion evidence's own range; and that
-//! the exclusion evidence ends at most `B` blocks before
-//! publication, `B` being the consensus window the verifier holds as a
-//! public input.
+//! publication is claimed under, `ℓ_pub`, which the caller
+//! ([`super::prepare_sigil::verify_sigil`]) separately proves an append-only
+//! extension of the root the exclusion evidence ended at. That check proves
+//! the sigil's block the *newest* leaf of the root, so `ℓ_pub` is the root
+//! the ledger had right after the sigil landed. The response's own root is
+//! never read, and no validator signature is verified. This module adds the
+//! checks neither makes: that the accepted transition it proves is exactly
+//! `sigil` itself — same commitment, same signature — and not merely another
+//! transition sharing its nullifier (nullifiers can legitimately recur once
+//! they age out of the uniqueness window `B`; see
+//! [`crate::ledger::sigil_log::SigilLog::find`]); that it landed strictly
+//! after the exclusion evidence's own range; and that the exclusion evidence
+//! ends at most `B` blocks before publication, `B` being the consensus
+//! window the verifier holds as a public input.
 //!
 //! The other freshness bound — `sigil.anchor` within `A` blocks of the tip —
 //! is consensus's, enforced at ingest by [`crate::ledger::Ledger`], so a
 //! sigil with a stale anchor never lands and no publication proof for one
-//! exists to check here.
-//!
-//! [`super::state_transition::check_advance`]: crate::relations::state_transition
+//! exists to check here. A wallet anchors its sigil at the root its
+//! exclusion evidence ends at, and `A <= B`, so a sigil that landed always
+//! passes the bound here: no fresher evidence is ever needed.
 
 use super::{RelationError, ensure};
 use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
@@ -74,10 +73,10 @@ pub fn check_publication(
     let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
         RelationError::Violated("publication block is not later than the exclusion proof's range"),
     )?;
-    if gap >= u64::from(uniqueness_window) {
-        return Err(RelationError::StaleExclusion);
-    }
-    Ok(())
+    ensure(
+        gap < u64::from(uniqueness_window),
+        "publication landed more than B blocks after the exclusion proof's range",
+    )
 }
 
 #[cfg(test)]
@@ -249,7 +248,8 @@ mod tests {
     /// sound against evidence covering through block `t` only while fewer than
     /// `B` blocks separate them, so consensus itself ruled out an intervening
     /// publication of the key. The real publication here lands `B + 4` blocks
-    /// past the evidence, so honestly it is [`RelationError::StaleExclusion`].
+    /// past the evidence, so honestly it is refused as landing more than `B`
+    /// blocks after the exclusion proof's range.
     ///
     /// Relabelling the publication block's ordinal shrinks the apparent gap.
     /// A history MMR with `k` leaves and one with `k'` leaves can bag to the
@@ -294,7 +294,9 @@ mod tests {
         let covered_through = 0;
         assert!(matches!(
             check_publication(&target, covered_through, &honest, &ledger_state, b),
-            Err(RelationError::StaleExclusion),
+            Err(RelationError::Violated(
+                "publication landed more than B blocks after the exclusion proof's range"
+            )),
         ));
 
         // Forge the block from the tip of nine leaves to the tip of three

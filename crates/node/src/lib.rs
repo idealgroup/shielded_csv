@@ -2,11 +2,13 @@
 //! for the proof services, plus the `glass node` command.
 
 pub mod archive;
+pub mod bridge;
 pub mod cli;
 pub mod config;
 pub mod courier;
 pub mod da;
 pub mod explorer;
+pub mod payout;
 pub mod publications;
 pub mod publisher;
 pub mod rpc;

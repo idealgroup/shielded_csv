@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
-    ledger::{StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
-    relations::{RelationError, ensure, exclusion::ExclusionEvidence},
-    validator::AttestedRoot,
+    claim::coin::CoinAccumulatorRoot,
+    ledger::{StateRoot, mmr::MmrConsistencyProof},
+    relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
     vrpc::InclusionResponse,
 };
 
@@ -46,13 +45,12 @@ impl RelationProof {
 /// ([`AccountState::sent_root`]) and its finalised index
 /// ([`AccountState::finalised_index`]).
 ///
-/// They are public because a verifier holding only the proof has to read
-/// them: a coin proof ([`crate::relations::coin::CoinProof`]) carries the
-/// sender's account validity proof, and the receiver opens the coin against
-/// `sent_root`, checks its index is below `finalised_index`, takes `anchor`
-/// as the coin's time, and checks `anchor` is a root the validator stands
-/// behind *outside* the circuit, by [`Self::anchor_is_attested`] — a
-/// signature check no relation can make.
+/// They are public to the next proof only: a transition, which reads them as
+/// its predecessor's, or [`prepare_sigil`](crate::relations::prepare_sigil),
+/// which exposes the sent root and count in its own statement. A payee never
+/// holds an account validity proof: it gets a prepared sigil and, once the
+/// sigil lands, a coin proof ([`crate::relations::coin::CoinProof`]), whose
+/// statement carries the publication root as the coin's time.
 ///
 /// Inside the circuit each public input is constrained equal to the field of
 /// the state being attested; [`Account::verify`] is that constraint, made on
@@ -97,22 +95,6 @@ impl AccountValidityProof {
             ..self
         }
     }
-
-    /// Whether `anchor` is a root the ledger's validator stands behind:
-    /// `consistency` must prove the attested `tip` an append-only extension
-    /// of `anchor` — the identity proof when the two are the same root.
-    ///
-    /// This is a receiver's own check on an account validity proof, made
-    /// outside the relations: it rests on a validator's attestation, which
-    /// none of them do. The relations tie the anchor to the receiving
-    /// account's own ledger state instead ([`incoming_coin`]).
-    pub fn anchor_is_attested(
-        &self,
-        tip: &AttestedRoot,
-        consistency: &MmrConsistencyProof,
-    ) -> bool {
-        MmrAccumulator::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
-    }
 }
 
 /// An account state together with the proof of its own validity — the unit
@@ -156,26 +138,22 @@ impl Account {
 /// sigil (ξ) finalising `finalised` (Σ) has published, with `blind` opening
 /// ξ's commitment.
 ///
-/// The evidence about ξ comes first, in the order the two pieces compose:
-/// [`exclusion::check_exclusion`](crate::relations::exclusion::check_exclusion)
-/// proves `finalised.pubkey` — the nullifier ξ exposes — absent since Σ's own
-/// anchor up to a root of the account's history the prover chose, chained to
-/// `claimed.anchor`, and returns the authenticated end of that range;
-/// [`publication::check_publication`](crate::relations::publication::check_publication)
-/// then proves ξ itself landed under `claimed.anchor`, close enough after
-/// that range for the two to compose. Both live here so neither can run
-/// without the other, or against a different history.
+/// The predecessor proof is the prepared sigil
+/// ([`prepare_sigil`](crate::relations::prepare_sigil::prepare_sigil)), not
+/// Σ's own validity proof: it verified that proof, and its statement carries
+/// ξ. Σ has to open ξ's commitment — `ξ.pubkey == Σ.pubkey` and
+/// `ξ.msg == cm(Σ, blind)` — which is what makes Σ the state the prepared
+/// sigil is about; the two are independently suppliable witnesses, so the
+/// equalities need checking.
 ///
-/// The state constraints follow:
+/// Then the publication: [`verify_sigil`](crate::relations::prepare_sigil::verify_sigil)
+/// proves ξ itself landed under `claimed.anchor`, that root an extension of
+/// the one the exclusion evidence ended at, close enough after it for the two
+/// to compose. The exclusion evidence itself was checked when the sigil was
+/// prepared.
 ///
-/// - `ξ.pubkey == Σ.pubkey` — ξ nullifies exactly this state. The two are
-///   independently suppliable witnesses, so the equality needs checking.
-/// - `ξ.msg == cm(Σ, blind)` — ξ's commitment opens to Σ's plaintext fields,
-///   which is what ties every field of Σ, not just its pubkey, to what was
-///   published on-chain. (ξ commits to the state it nullifies; `claimed`'s
-///   own commitment is opened by the *next* sigil.)
-/// - key schedule shifted down one slot, state anchored where ξ actually
-///   landed, every sent coin finalised.
+/// The state constraints follow: key schedule shifted down one slot, state
+/// anchored where ξ actually landed, every sent coin finalised.
 ///
 /// `claimed.nullifier_pubkey` is picked at random and so has no formula to
 /// check against: it is copied from `claimed` into the expected state before
@@ -188,20 +166,22 @@ impl Account {
 /// demonstrably learns of a later root, so `ledgerState` moves with it rather
 /// than lagging at what the account knew when it signed.
 ///
-/// `claimed.anchor` is a witness; two hash-only checks pin it. The caller's
-/// [`publication::check_publication`](crate::relations::publication) verifies
-/// ξ's inclusion proof *under* it with ξ's block as the root's newest leaf,
-/// so it has to be the root the ledger had right after ξ landed; and the
-/// move onto it goes through
+/// `claimed.anchor` is a witness; two hash-only checks pin it. `verify_sigil`
+/// verifies ξ's inclusion proof *under* it with ξ's block as the root's
+/// newest leaf, so it has to be the root the ledger had right after ξ
+/// landed; and the move onto it goes through
 /// [`update_ledger_state::check_ledger_state_advance`], which proves it an
 /// append-only extension of `finalised.ledgerState` — the identity proof if
 /// it does not move. Every account holds a real root from birth, the genesis
 /// root at the least, so there is no first move exempt from that proof.
+/// `sigil_chain` is the same kind of proof from the exclusion evidence's
+/// root; a wallet signs against the ledger state it holds, so the two are
+/// one proof.
 ///
 /// Finalising the sent coins is one assignment: `finalisedIndex` becomes
 /// the sent count, read off the accumulator's peaks. The accumulator does
 /// not move — a coin's leaf is fixed when it is sent — and the coins take the
-/// account's anchor as their time from the proof that hands them over.
+/// publication root as their time from the proof that hands them over.
 ///
 /// `uniqueness_window` is the consensus uniqueness window `B`, the one public
 /// input the evidence checks need: the ledger's rule, held by the verifier,
@@ -213,16 +193,18 @@ impl Account {
 fn check_advance(
     finalised: &AccountState,
     claimed: &AccountState,
-    sigil: &Sigil,
-    exclusion: &ExclusionEvidence,
+    prepared: &PreparedSigil,
     publication: &InclusionResponse,
     blind: u128,
+    sigil_chain: &MmrConsistencyProof,
     ledger_consistency: &MmrConsistencyProof,
     uniqueness_window: u32,
     relation: RelationProof,
 ) -> Result<AccountValidityProof, RelationError> {
-    // Established first, so the evidence below is about this state's own key
-    // rather than whatever key the sigil happens to name.
+    ensure(prepared.verify(), "prepared sigil proof does not verify")?;
+    // Σ is the state the prepared sigil is about: it opens the commitment
+    // the sigil carries.
+    let sigil = &prepared.sigil;
     ensure(
         sigil.pubkey == finalised.pubkey,
         "sigil does not nullify this state",
@@ -232,18 +214,11 @@ fn check_advance(
         "sigil's commitment does not open to the finalised state",
     )?;
 
-    let covered_through = crate::relations::exclusion::check_exclusion(
-        finalised.pubkey,
-        finalised.anchor,
-        claimed.anchor,
-        exclusion,
-        uniqueness_window,
-    )?;
-    crate::relations::publication::check_publication(
-        sigil,
-        covered_through,
+    crate::relations::prepare_sigil::verify_sigil(
+        prepared,
         publication,
         &claimed.anchor,
+        sigil_chain,
         uniqueness_window,
     )?;
 
@@ -256,8 +231,8 @@ fn check_advance(
     expected.nullifier_pubkey = claimed.nullifier_pubkey;
     // Both ledger fields end at the root the claim anchors at. That root is
     // a witness like any other: what constrains it is the publication proof
-    // verifying under it (`check_publication`, run by the caller) and the
-    // append-only advance below.
+    // verifying under it (`verify_sigil`, above) and the append-only advance
+    // below.
     let published_at = claimed.anchor;
     let ledger_state = update_ledger_state::check_ledger_state_advance(
         finalised.ledger_state,

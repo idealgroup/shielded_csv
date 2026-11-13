@@ -412,6 +412,11 @@ impl PrivateKey {
 /// [`canonical_bytes`](Sigil::canonical_bytes) form. A receipt promises the
 /// sigil will be ingested; the key inside the preimage keeps it from being
 /// lifted onto another publisher. **Protocol format.**
+///
+/// The publisher signs bundles with the same key, so a receipt must never
+/// pass for a signed bundle: this message hashes 193 bytes, a
+/// [`bundle_signing_message`] `36 + 160·n`, and [`hash_bytes`] absorbs the
+/// length, so the two can only coincide through a hash collision.
 pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
     let mut preimage = [0u8; 1 + 32 + SIGIL_BYTES];
     preimage[0] = tag::RECEIPT_MESSAGE;

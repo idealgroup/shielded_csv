@@ -13,38 +13,24 @@
 //! it to trivialise it, and ends at the newest block of the root the tiles
 //! are checked under.
 //!
-//! The root the tiles are checked under is the prover's choice — the tip
-//! when the sigil was signed, or any later root, as far as needed for the
-//! landing block to fall within `B` of the range's end
-//! ([`super::publication::check_publication`]) — and is tied to the
-//! account's history by a consistency proof to the anchor the claimed state
-//! names ([`ExclusionEvidence::chain`]), which the publication proof pins:
-//! no root outside this history can carry evidence about it. The response's
-//! own signature is ignored, and the sigil's `anchor` field plays no part.
+//! The root the tiles are checked under, `ℓ_t`, is the prover's choice: the
+//! tip when the sigil was signed. [`super::prepare_sigil::prepare_sigil`]
+//! checks the range here before the sigil is published and exposes `ℓ_t` in
+//! its statement; [`super::prepare_sigil::verify_sigil`] later ties `ℓ_t` to
+//! the root the sigil's publication verifies under by a consistency proof,
+//! so no root outside the account's history can carry evidence about it.
+//! The response's own signature is ignored, and the sigil's `anchor` field
+//! plays no part here.
 
 use super::{RelationError, ensure};
 use crate::{
-    claim::sigil::Nullifier,
-    ledger::{
-        StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
-    },
-    resource::id::PublicKey,
+    claim::sigil::Nullifier, ledger::StateRoot, resource::id::PublicKey,
     vrpc::RangeNonInclusionResponse,
 };
 
-/// The exclusion witness: a range ending at some root of the account's
-/// history, and the consistency proof tying that root to the anchor the
-/// claimed state names — the identity proof when the two are the same root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExclusionEvidence {
-    pub range: RangeNonInclusionResponse,
-    pub chain: MmrConsistencyProof,
-}
-
-/// Check that `exclusion` proves `nullifier` — the key the sigil exposes —
+/// Check that `range` proves `nullifier` — the key the sigil exposes —
 /// absent from `finalised_anchor`'s newest block through the newest block of
-/// the range's own root, and that root an ancestor of `claimed_anchor`.
+/// the range's own root.
 ///
 /// `uniqueness_window` is the consensus uniqueness window `B` the tiles were
 /// cut to — a public input, held by the verifier as a consensus rule of the
@@ -52,29 +38,22 @@ pub struct ExclusionEvidence {
 /// soundness precondition on
 /// [`RangeNonInclusion::verify`](crate::ledger::RangeNonInclusion::verify)).
 ///
-/// Returns the ordinal of the last covered block, which
+/// Returns the ordinal of the last covered block, `t`, which
 /// [`super::publication::check_publication`] measures freshness against.
 pub fn check_exclusion(
     nullifier: PublicKey,
     finalised_anchor: StateRoot,
-    claimed_anchor: StateRoot,
-    exclusion: &ExclusionEvidence,
+    range: &RangeNonInclusionResponse,
     uniqueness_window: u32,
 ) -> Result<u64, RelationError> {
-    let ExclusionEvidence { range, chain } = exclusion;
-    let end = range.root;
     ensure(
         range.verify_against_root(
-            &end,
+            &range.root,
             &Nullifier::from(nullifier),
             &finalised_anchor,
             uniqueness_window,
         ),
         "exclusion proof does not verify under its own root",
-    )?;
-    ensure(
-        MmrAccumulator::verify_consistency(&claimed_anchor.digest(), &end.digest(), chain),
-        "exclusion range's root does not chain to the claimed anchor",
     )?;
     Ok(range
         .range
@@ -85,20 +64,6 @@ pub fn check_exclusion(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The account's anchor and the range's root in one ledger, with the
-    /// range's root chained to a later one the claim would anchor at.
-    fn evidence(
-        vrpc: &crate::vrpc::FullVrpc,
-        range: RangeNonInclusionResponse,
-        claimed_anchor: &StateRoot,
-    ) -> ExclusionEvidence {
-        let chain = vrpc
-            .root_consistency_between(&range.root, claimed_anchor)
-            .expect("the range's root precedes the claimed anchor")
-            .proof;
-        ExclusionEvidence { range, chain }
-    }
 
     #[test]
     fn accepts_a_range_since_the_accounts_own_anchor() {
@@ -111,17 +76,11 @@ mod tests {
         let range = vrpc
             .range_non_inclusion(Nullifier::from(account.pubkey), &finalised_anchor)
             .expect("a real range within retention");
-        // The claim anchors two blocks on.
-        vrpc.ingest_block(3, [crate::testing::bundle(&[crate::testing::sigil(3)])]);
-        vrpc.ingest_block(4, [crate::testing::bundle(&[crate::testing::sigil(4)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
-        let exclusion = evidence(&vrpc, range, &claimed_anchor);
 
         let covered_through = check_exclusion(
             account.pubkey,
             finalised_anchor,
-            claimed_anchor,
-            &exclusion,
+            &range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -129,10 +88,10 @@ mod tests {
         assert_eq!(covered_through, 2);
     }
 
-    /// A range fetched after the sigil landed, ending at a later root, is
-    /// as good: the prover ranges as far as it needs.
+    /// A range ending at a later root is as good: the prover ranges as far
+    /// as it needs.
     #[test]
-    fn accepts_a_range_ending_at_the_claimed_anchor_itself() {
+    fn accepts_a_range_ending_at_a_later_root() {
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
         let finalised_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
@@ -143,24 +102,15 @@ mod tests {
                 [crate::testing::bundle(&[crate::testing::sigil(i)])],
             );
         }
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
+        let end = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let range = vrpc
-            .range_non_inclusion_as_of(
-                Nullifier::from(account.pubkey),
-                &finalised_anchor,
-                &claimed_anchor,
-            )
+            .range_non_inclusion_as_of(Nullifier::from(account.pubkey), &finalised_anchor, &end)
             .expect("a real range within retention");
-        let exclusion = ExclusionEvidence {
-            range,
-            chain: MmrConsistencyProof::identity(),
-        };
 
         let covered_through = check_exclusion(
             account.pubkey,
             finalised_anchor,
-            claimed_anchor,
-            &exclusion,
+            &range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -175,55 +125,19 @@ mod tests {
         let account = crate::testing::genesis_account_state();
         assert_eq!(account.anchor, StateRoot::genesis());
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let range = vrpc
             .range_non_inclusion(Nullifier::from(account.pubkey), &StateRoot::genesis())
             .expect("a range from birth");
         assert_eq!(range.range.anchor_block.ordinal, 0);
-        let exclusion = ExclusionEvidence {
-            range,
-            chain: MmrConsistencyProof::identity(),
-        };
 
         let covered_through = check_exclusion(
             account.pubkey,
             StateRoot::genesis(),
-            claimed_anchor,
-            &exclusion,
+            &range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert_eq!(covered_through, 1);
-    }
-
-    /// A range from another ledger's history does not chain to the claimed
-    /// anchor, however well its tiles verify under their own root.
-    #[test]
-    #[should_panic(expected = "does not chain to the claimed anchor")]
-    fn rejects_a_range_from_a_foreign_ledger() {
-        let mut vrpc = crate::testing::range_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
-        let account = crate::testing::genesis_account_state();
-
-        let mut elsewhere = crate::testing::range_vrpc();
-        elsewhere.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(99)])]);
-        let range = elsewhere
-            .range_non_inclusion(Nullifier::from(account.pubkey), &StateRoot::genesis())
-            .expect("a real range within retention");
-        let exclusion = ExclusionEvidence {
-            range,
-            chain: MmrConsistencyProof::identity(),
-        };
-
-        check_exclusion(
-            account.pubkey,
-            StateRoot::genesis(),
-            claimed_anchor,
-            &exclusion,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
     }
 
     #[test]
@@ -241,16 +155,11 @@ mod tests {
         let range = vrpc
             .range_non_inclusion(Nullifier::from(account.pubkey), &later)
             .expect("a real range within retention");
-        let exclusion = ExclusionEvidence {
-            range,
-            chain: MmrConsistencyProof::identity(),
-        };
 
         check_exclusion(
             account.pubkey,
             anchor,
-            later,
-            &exclusion,
+            &range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -268,16 +177,11 @@ mod tests {
             .range_non_inclusion(Nullifier::from(account.pubkey), &StateRoot::genesis())
             .expect("a real range within retention");
         range.root = StateRoot([9u8; 32]);
-        let exclusion = ExclusionEvidence {
-            range,
-            chain: MmrConsistencyProof::identity(),
-        };
 
         check_exclusion(
             account.pubkey,
             StateRoot::genesis(),
-            StateRoot([9u8; 32]),
-            &exclusion,
+            &range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();

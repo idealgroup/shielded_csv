@@ -53,7 +53,10 @@ binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
-- **Publisher** (`crates/node/src/publisher`) — accepts client transactions, enforces uniqueness
+- **Publisher** (`crates/node/src/publisher`) — under validator sequencing it also sequences
+  its queue into ledger blocks the validator signs and posts them in batches
+  (see [sequencing modes](consensus.md#sequencing-modes)); the paragraph below
+  is the default L1 sequencing. Accepts client transactions, enforces uniqueness
   and anchor freshness (a sigil no block would take is refused at submit),
   bundles sigils to DA, and commits scanned blocks into its ledger view. A sigil
   it accepts is certain to be ingested, and its answer is a signed receipt
@@ -112,6 +115,23 @@ style. The ledger takes the most capable shape any enabled role needs:
   `state::ledger::Validator` signs its own roots inside `glass-core`. An `AttestedRoot` records that
   a signature was checked against the key its maker used; it cannot itself know that key is the
   pinned one.
+
+- **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
+  withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
+  the opening of its recipient field to an L1 script), checks it as a payee would against the
+  node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
+  acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
+  sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
+  confirmations records the withdrawal key as paid together with the payout it would make.
+  Every record goes to `withdrawals.jsonl` under `[bridge] data_dir` before it takes effect.
+  A lifetime exclusive lock on `withdrawals.lock` prevents another store from replaying or
+  repairing the log while this bridge owns its in-memory paid set. The
+  demo has no deposits and no BTC behind its value, so by default no L1 transaction is broadcast:
+  the payout is recorded, and that is where a real bridge's signers would take over. With
+  `[bridge] payout_secret` on a Bitcoin DA (`mutinynet` or `regtest`) one hot key stands in for
+  them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
+  balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
+  ([API](../API.md#payout-transactions)).
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

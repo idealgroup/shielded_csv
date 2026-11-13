@@ -57,7 +57,8 @@ working directory unless `--config` points elsewhere, with CLI flags taking
 precedence. See [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
 Switching `da = "memory"` to `da = "mutinynet"` and supplying a funded key
 publishes to a real chain. [`config/mutinynet.toml`](config/mutinynet.toml) is a
-ready-made [Mutinynet](https://mutinynet.com/) setup.
+ready-made [Mutinynet](https://mutinynet.com/) setup. `da = "regtest"` uses a
+local `bitcoind -regtest` instead.
 
 The HTTP endpoints every role exposes are documented in [API.md](API.md).
 

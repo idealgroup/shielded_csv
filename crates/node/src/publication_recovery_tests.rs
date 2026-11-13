@@ -6,6 +6,7 @@ fn settings(dir: PathBuf) -> Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8),
         publisher_key: test_publisher().public(),
+        validator_pubkey: None,
         secret: None,
         marker: "",
         scan_start_height: Some(0),
@@ -21,6 +22,8 @@ fn settings(dir: PathBuf) -> Settings {
         validator: None,
         validator_url: None,
         explorer: None,
+        bridge: None,
+        bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
     }
 }
 

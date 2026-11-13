@@ -9,27 +9,22 @@ pub mod coin;
 
 pub mod exclusion;
 
+pub mod prepare_sigil;
+
 pub mod publication;
 
 pub mod state_transition;
 
-/// A relation's constraint does not hold for the witnesses it was given.
+/// A relation's constraint does not hold for the witnesses it was given,
+/// named by its message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RelationError {
-    /// The sigil landed more than `B` blocks after the last block its exclusion
-    /// evidence covered. Evidence ending at a later root, closer to where the
-    /// sigil landed, can still compose with the publication.
-    StaleExclusion,
-    /// Any other constraint, named by its message.
     Violated(&'static str),
 }
 
 impl std::fmt::Display for RelationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::StaleExclusion => f.write_str(
-                "publication landed more than B blocks after the exclusion proof's range",
-            ),
             Self::Violated(message) => f.write_str(message),
         }
     }
