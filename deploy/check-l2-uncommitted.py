@@ -15,6 +15,8 @@ catch-up starts. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
 history beyond genesis pins identity. Bounds mirror the fixed records in
 core/ledger/{store,mmr,sigil_log,block_log}.rs, not a general ledger decoder.
+The deploy_l2_startup CLI integration test checks these bounds against data
+created by the real node; run it when changing startup or storage formats.
 """
 import os
 import pathlib
@@ -59,7 +61,9 @@ def empty_index(path):
         wal = path.with_name(path.name + '-wal')
         if wal.exists():
             shutil.copyfile(wal, copied.with_name(copied.name + '-wal'))
-        db = sqlite3.connect(copied.as_uri() + '?mode=ro', uri=True, timeout=0.1)
+        # The private copy must allow SQLite to create any WAL/SHM sidecars
+        # it needs, including for a WAL database closed by the Rust node.
+        db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
             if db.execute('PRAGMA user_version').fetchone() != (3,):
                 return False

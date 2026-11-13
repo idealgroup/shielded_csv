@@ -273,6 +273,8 @@ A completed record is atomically retired before its files are removed. Later
 transactions sweep abandoned preparation and retired snapshot directories under
 the same lock. The helper persists outside the stage directory; recovery is
 available as `sudo /usr/local/sbin/glasscoins-caddy-transaction recover`.
+Its `recover-l2-caddy.sh` dependency is installed alongside it before the main
+helper is published, so explicit recovery also works after staging is removed.
 With no snapshot it is a no-op. An unfinished snapshot restores the previous
 generation; an accepted snapshot only needs enablement completion and cleanup.
 
@@ -292,7 +294,11 @@ main recovery snapshot. The durable `.l2-rollback` snapshot is recovered under
 both deployments' shared lock before installing another generation. Recovery
 reloads a running Caddy; if Caddy is stopped, it restores and validates the
 files and leaves activation to main deployment or main recovery. A failed live
-reload retains the snapshot for another attempt.
+reload retains the snapshot for another attempt. Recovery must successfully
+query a stable Caddy `ActiveState`; query failures, empty results and
+activating/deactivating or unrecognized states retain the record and fail rather
+than assuming Caddy is stopped. An active/reloading/refreshing service reloads the restored files;
+only confirmed inactive/failed states skip reload.
 
 The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
 
@@ -321,20 +327,43 @@ verified Environment origin while preserving both signing keys and marker.
 The install keeps a private `l2-config-pending` snapshot until readiness succeeds.
 A readiness timeout leaves the candidate configuration and node running so
 catch-up can continue; it does not stop or roll back the node. Retrying that
-identity can also install corrections to nonidentity settings.
+identity can also install corrections to nonidentity settings. The snapshot
+records both the earlier config and the intended candidate before installation;
+retries authorize against those durable identities even if the installed TOML
+is missing or damaged. Config and environment files are installed through
+sibling temporary files and atomic renames so a failed copy leaves the previous
+file intact. Signed logs and queued sigils are not moved during such a repair. For an
+unfinished first installation, a complete installed identity is checked before
+trusting its intent pin. Older failed cutovers that left a different bootable
+config cannot overwrite activity under that config: a changed identity must
+pass the stopped-state checks again, while retrying the complete installed
+identity preserves its data. Missing/incomplete files remain repairable from
+the durable pin.
+
+Older pending snapshots without a candidate pin can use their original config
+when it has an explicit origin. A legacy original without an origin additionally
+requires an intact installed config with an explicit matching origin; otherwise
+restore the verified config before retrying, rather than guessing an adopted
+origin or deleting node data. Quoted and dotted TOML identity keys are compared
+in the same namespace as bare keys. Unsupported key/table encodings or multiline
+values fail closed; only a genuinely missing legacy origin is adopted.
 
 A mistaken first origin or public key can be corrected through setup and the
 workflow without deleting files by hand. This requires a pending first install
 with no earlier config in its snapshot. The shared read-only
 `deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
-scan checkpoints and an empty initialized publisher SQLite cache. Any signed
-log, pending queue (including a temporary write), history beyond genesis,
+scan checkpoints and an empty initialized publisher SQLite cache. SQLite reads
+use a private copy opened writable to allow its WAL/SHM setup; the node's
+original files remain unchanged. Any signed log, pending queue (including a temporary write), history beyond genesis,
 courier state, unknown file, incompatible format or unreadable state refuses
 replacement. The installer checks before stopping the first attempt and again
 while it is stopped; if signed activity appeared during that interval, it
-restarts the original process and refuses the change. Otherwise it moves the
-whole unused data directory into a dated backup and starts the corrected config
-with fresh data. The existing pruning policy removes those backups after seven
+restarts the original process and refuses the change. Otherwise it removes the
+old TOML from the enabled unit's boot path before moving the unused data
+directory into a dated backup or publishing the corrected candidate pin. A
+reboot or interrupted copy therefore cannot start the old identity against the
+reset directory. The corrected config starts with fresh data once installation
+finishes. The existing pruning policy removes those backups after seven
 days. No ledger, queue, signed-log or protocol format changes are involved.
 
 Setup requires strict host authentication on every SSH call, preserves existing
@@ -350,11 +379,28 @@ unposted blocks, are replayed before sequencing resumes. An incompatible signed
 log stops startup rather than being discarded. This applies to format and
 consensus upgrades as well as reorganisation recovery.
 
+The L2 app archive includes the runtime's local modules, including
+`create-handler.js`. Its package regression executes the workflow's tar recipe,
+extracts it, starts the real server and handler, and checks local HTTP endpoints.
+Only bare npm dependencies are stand-ins; the smoke does not test ALTCHA
+cryptography, rebuild WASM, or perform a deployment.
+
 No deployment is performed by the local regression checks:
 `python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
 and SCP commands, literal remote stdin payloads, copy failure, cleanup,
 identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
 stop-before-reset ordering, dated backups, and Caddy reload/rollback.
+`cargo test --locked -p glass-cli --test deploy_l2_startup` runs the real node
+binary with offline memory DA and the L2 deployment configuration adapted to
+local paths and test keys. It checks the deployment checker against files the
+node actually created, before and after the genesis scan checkpoint. This test
+also runs in the mandatory `cargo test --locked` CI step: a new ledger or
+publisher startup file, sidecar format or publisher index schema must stay
+compatible with the checker or fail the test. The test disables the courier and
+explorer and fails at the first service bind, so it does not cover files those
+services write; the checker refuses courier data regardless, so such a file
+fails closed (correction then needs operator inspection) rather than being
+caught in CI. The Python fixtures alone do not check that compatibility.
 `node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
 pages and prevents a DA landing count from being labelled an L2 ordinal.
 Explorer polling refreshes every opened page; byte-limited short pages do not

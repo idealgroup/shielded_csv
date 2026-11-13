@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from test_l2_staging import ROOT, WORKFLOW, step_script
-from deploy_test_support import Host
+from l2_deploy_test_support import Host
 
 class Recovery(unittest.TestCase):
     def test_default_deadline_and_delayed_readiness(self):

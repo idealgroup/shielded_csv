@@ -83,7 +83,7 @@ jobs:
           cat client/network.json
           npm run build
           npm prune --omit=dev
-          tar czf ../app-l2.tar.gz dist server.js package.json package-lock.json node_modules
+          tar czf ../app-l2.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/l2.caddy
 
       # The key, the host's key and the `deploy` alias live in this job's own

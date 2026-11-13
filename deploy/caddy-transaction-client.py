@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep the host transaction open until the runner has checked public HTTPS."""
 import contextlib
+from pathlib import PurePosixPath
 import shlex
 import subprocess
 import sys
@@ -34,6 +35,27 @@ def wait_for_host(process):
     return process.returncode
 
 
+def bootstrap_command(stage, version, checksum, origin, helper=HELPER):
+    # Copy both files before publishing either. Publish the dependency first so
+    # a fresh helper never runs without its sibling, including after stage cleanup.
+    directory = PurePosixPath(helper).parent
+    recovery_helper = str(directory / "recover-l2-caddy.sh")
+    return "\n".join([
+        "set -eu",
+        "stage=" + shlex.quote(stage),
+        'temporary_helper=""',
+        'temporary_recovery=""',
+        "trap 'rm -f \"$temporary_helper\" \"$temporary_recovery\"' EXIT",
+        "temporary_helper=$(mktemp " + shlex.quote(str(directory / ".glasscoins-caddy.XXXXXXXX")) + ")",
+        "temporary_recovery=$(mktemp " + shlex.quote(str(directory / ".glasscoins-l2-caddy.XXXXXXXX")) + ")",
+        'install -m 644 "$stage/recover-l2-caddy.sh" "$temporary_recovery"',
+        'install -m 755 "$stage/caddy-transaction.sh" "$temporary_helper"',
+        'mv -f "$temporary_recovery" ' + shlex.quote(recovery_helper),
+        'mv -f "$temporary_helper" ' + shlex.quote(helper),
+        "exec " + shlex.join([helper, "deploy", stage, version, checksum, origin]),
+    ])
+
+
 def main(argv):
     if len(argv) != 5:
         print("usage: caddy-transaction-client.py SSH_CONFIG STAGE VERSION SHA512 HTTPS_ORIGIN", file=sys.stderr)
@@ -41,17 +63,8 @@ def main(argv):
     ssh_config, stage, version, checksum, origin = argv
     if not origin.startswith("https://"):
         return 64
-    # Install by rename so another running helper keeps its original inode.
     # The stage directory is root-only; none of these arguments are shell code.
-    remote = "\n".join([
-        "set -eu",
-        "stage=" + shlex.quote(stage),
-        "temporary_helper=$(mktemp /usr/local/sbin/.glasscoins-caddy.XXXXXXXX)",
-        "trap 'rm -f \"$temporary_helper\"' EXIT",
-        'install -m 755 "$stage/caddy-transaction.sh" "$temporary_helper"',
-        'mv -f "$temporary_helper" ' + shlex.quote(HELPER),
-        "exec " + shlex.join([HELPER, "deploy", stage, version, checksum, origin]),
-    ])
+    remote = bootstrap_command(stage, version, checksum, origin)
     process = subprocess.Popen(
         ["ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-F", ssh_config, "deploy", remote],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,

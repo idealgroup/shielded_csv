@@ -178,6 +178,57 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
             self.assertFalse(saved.exists())
             self.assertTrue(host.read()['caddy_active'])
 
+    def test_l2_recovery_preserves_snapshot_when_activity_query_fails(self):
+        for operation in ['deploy', 'recover']:
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,_=self.fixture(Path(tmp),admin=False)
+                saved=self.interrupted_l2(host)
+                state=host.read(); state['caddy_runtime_config']='interrupted L2 config'
+                host.state.write_text(json.dumps(state))
+                result=host.run(script,FAIL_ACTIVITY_QUERY='1') if operation=='deploy' else self.recover(host,FAIL_ACTIVITY_QUERY='1')
+                self.assertNotEqual(result.returncode,0,result.stderr)
+                self.assertIn('could not query Caddy activity',result.stderr)
+                self.assertTrue(saved.exists())
+                self.assertFalse(snapshot.exists())
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual(host.read()['caddy_runtime_config'],'interrupted L2 config')
+                self.assertFalse(any(a in self.actions(host) for a in ['stop','start','restart','reload']))
+                # A later successful query must still apply the retained rollback.
+                result=self.recover(host)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertFalse(saved.exists())
+                self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+                self.assertIn('reload',self.actions(host))
+
+    def test_l2_recovery_preserves_snapshot_for_unknown_or_transitional_activity(self):
+        for activity in ['', 'activating', 'deactivating', 'unknown']:
+            with self.subTest(activity=activity), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,_,_=self.fixture(Path(tmp),admin=False)
+                saved=self.interrupted_l2(host)
+                state=host.read(); state['caddy_runtime_config']='interrupted L2 config'
+                host.state.write_text(json.dumps(state))
+                result=self.recover(host,ACTIVITY_QUERY_OUTPUT_AT='1',ACTIVITY_QUERY_OUTPUT=activity)
+                self.assertNotEqual(result.returncode,0,result.stderr)
+                self.assertIn('cannot determine stable Caddy activity',result.stderr)
+                self.assertTrue(saved.exists())
+                self.assertFalse(snapshot.exists())
+                self.assertEqual(host.read()['caddy_runtime_config'],'interrupted L2 config')
+                self.assertFalse(any(a in self.actions(host) for a in ['stop','start','restart','reload']))
+
+    def test_l2_recovery_reloads_recognized_active_states_and_skips_stopped_states(self):
+        for activity in ['active', 'reloading', 'refreshing', 'inactive', 'failed']:
+            with self.subTest(activity=activity), tempfile.TemporaryDirectory() as tmp:
+                active=activity in ['active','reloading','refreshing']
+                host,_,snapshot,_,_=self.fixture(Path(tmp),active=active,admin=False)
+                saved=self.interrupted_l2(host)
+                result=self.recover(host,ACTIVITY_QUERY_OUTPUT_AT='1',ACTIVITY_QUERY_OUTPUT=activity)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertFalse(saved.exists())
+                self.assertFalse(snapshot.exists())
+                self.assertEqual('reload' in self.actions(host),active)
+                self.assertFalse(any(a in self.actions(host) for a in ['stop','start','restart']))
+                self.assertEqual(host.read()['caddy_active'],active)
+
     def test_private_admin_socket_and_reload_unit_are_shipped(self):
         self.assertIn('admin unix//run/caddy/admin.sock',(ROOT/'deploy/Caddyfile').read_text())
         unit=(ROOT/'deploy/caddy.service').read_text()

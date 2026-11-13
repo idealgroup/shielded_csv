@@ -45,8 +45,11 @@ class CaddyTransport(unittest.TestCase):
         # systemctl command to return and trigger the actual rollback helper.
         systemctl = host.bin / 'systemctl'
         source = systemctl.read_text()
-        self.assertEqual(source.count('p.write_text(json.dumps(s))'), 1)
-        systemctl.write_text(source.replace('p.write_text(json.dumps(s))', '''p.write_text(json.dumps(s))
+        # Hook the final state flush, not the inactive-reload guard's inline
+        # flush-and-exit. The barrier belongs only to failed start/restart.
+        saved_state = 'p.write_text(json.dumps(s))\n'
+        self.assertEqual(source.count(saved_state), 1)
+        systemctl.write_text(source.replace(saved_state, '''p.write_text(json.dumps(s))
 if name == 'systemctl' and args[0] in ['start', 'restart'] and code != 0:
     import time
     pathlib.Path(os.environ['TRANSPORT_FAILED_MARKER']).touch()
