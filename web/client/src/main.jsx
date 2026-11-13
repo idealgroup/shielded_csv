@@ -470,6 +470,8 @@ const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 4
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
+const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
+const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const SETTINGS_ICON =
@@ -1302,6 +1304,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setTyping(true);
       return;
     }
+    if (!text.trim()) return setRecipientError("Enter a payment request");
     resolve(text.trim());
   };
 
@@ -1335,15 +1338,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const withPad = () => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient } : p));
 
   // What Send leaves behind for next time: the payments as they stand,
-  // unless they were sent or none has a payee yet.
-  const leaving = useRef(null);
-  leaving.current = sent ? null : { list: mode === "pad" ? withPad() : payments, at };
-  useEffect(
-    () => () => {
-      draft.current = leaving.current?.list.some((p) => p.address) ? leaving.current : null;
-    },
-    [],
-  );
+  // unless they were sent or none has a payee yet. Kept current after every
+  // render, since a Send opened again while this one slides away reads it
+  // during its first render, before this one is gone.
+  useEffect(() => {
+    const leaving = sent ? null : { list: mode === "pad" ? withPad() : payments, at };
+    draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
+  });
 
   // The payments as they stand, for the list: the pad's own as it is, and
   // on the first step the one being chosen as it was kept, if it was.
