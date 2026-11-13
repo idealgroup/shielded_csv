@@ -627,7 +627,7 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// The request the faucet pays, its welcome and Get coins alike: on one
+// The request the faucet pays, its welcome and its sign-ins alike: on one
 // address of this wallet's, kept in this browser, so that all the faucet
 // pays shows under one contact (main.jsx names it). A fresh one when the
 // kept one is not this wallet's (another has replaced it). It names this

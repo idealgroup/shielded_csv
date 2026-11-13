@@ -1050,11 +1050,13 @@ welcome. This is not a per-wallet issuance limit.
 The browser discovers support in the background: faucet `/status` supplies
 configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
-not carry a wallet request. An unsupported action stays hidden. On a welcomes-
-only faucet, Get coins submits the saved address directly through the app
-server's challenged `/welcome-retry` route, without checking balance or queue
-eligibility. Configured GitHub, Google and X claims remain available in a
-provider-choice popover, including when no captcha/welcome route is configured.
+not carry a wallet request. An unsupported action stays hidden. The web wallet
+lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
+Faucet there (or Retry on a failed ask's row in Activity) submits the saved
+address directly through the app server's challenged `/welcome-retry` route,
+without checking balance or queue eligibility. Configured GitHub, Google and X
+claims are a button each on the same page, including when no captcha/welcome
+route is configured.
 The faucet decides whether a welcome submission queues a first payment, reuses
 a pending payment, or recovers an already Delivered proof. Refusals distinguish
 empty, full, invalid request, disabled service and unavailable service; they do
@@ -1071,7 +1073,9 @@ from its sent history, refreshed after each payout and delivery pass, so it
 never waits for the wallet. The app server forwards this optional field;
 older servers remain compatible with a neutral acceptance notice.
 
-Get coins status notices do not create Activity transactions. Wallet-recorded
+An ask of the faucet does not create an Activity transaction: the web wallet
+keeps it in the browser as an Asked Faucet row (Queued, or Not queued with the
+reason), which gives way once the faucet's payment shows. Wallet-recorded
 transfers and checked incoming handoffs populate Activity; a
 request acceptance or duplicate proof does not create another received entry.
 

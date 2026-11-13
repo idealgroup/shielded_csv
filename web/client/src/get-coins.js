@@ -55,7 +55,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
         onResult(results[status] ?? { title: "Coin request accepted", description: "The faucet did not report a payment status. Delivery is not confirmed." });
       } catch (error) {
         if (error?.permanent) onUnavailable(error.reason);
-        onResult({ title: "Could not get coins", description: error?.message || "Try Get coins again.", error: true });
+        onResult({ title: "Could not get coins", description: error?.message || "Ask the faucet again.", error: true });
       }
     }),
     signIn: provider => run(async () => {
@@ -65,7 +65,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
         const to = await request();
         navigate(`${faucet.replace(/\/$/, "")}/login/${provider}?request=${encodeURIComponent(to)}`);
       } catch (error) {
-        onResult({ title: "Could not start sign-in", description: error?.message || "Choose the provider again from Get coins.", error: true });
+        onResult({ title: "Could not start sign-in", description: error?.message || "Choose the sign-in again.", error: true });
       }
     }),
   };
