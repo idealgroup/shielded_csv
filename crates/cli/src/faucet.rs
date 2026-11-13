@@ -925,7 +925,6 @@ impl Faucet {
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
             match result {
                 Ok(_) => {
-                    wallet.announce().await;
                     return (Outcome::Paid, true);
                 }
                 Err(Error::Wallet(WalletError::PublicationPending))
@@ -1063,7 +1062,6 @@ impl Faucet {
         match result {
             Ok(_) => {
                 println!("faucet: welcomed {count} on one sigil");
-                wallet.announce().await;
             }
             Err(e) if wallet.history().len() > made => {
                 eprintln!("faucet: publishing {count} welcomes: {e}");
@@ -1085,11 +1083,10 @@ impl Faucet {
             .history()
             .iter()
             .any(|t| t.direction == Direction::Sent && t.status == Status::Pending);
-        if unpublished || (wallet.ratchet_pending() && !wallet.holds_receipt()) {
-            match wallet.publish().await {
-                Ok(_) => wallet.announce().await,
-                Err(e) => eprintln!("faucet: publishing payouts: {e}"),
-            }
+        if (unpublished || (wallet.ratchet_pending() && !wallet.holds_receipt()))
+            && let Err(e) = wallet.publish().await
+        {
+            eprintln!("faucet: publishing payouts: {e}");
         }
         if wallet.ratchet_pending()
             && let Err(e) = wallet.ratchet().await
@@ -1586,6 +1583,8 @@ mod tests {
             validator_url: None,
             consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
             explorer: None,
+            bridge: None,
+            bridge_key: None,
         };
         let section = FaucetSection {
             url: Some("http://127.0.0.1:1".into()),

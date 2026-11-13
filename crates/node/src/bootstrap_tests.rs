@@ -29,6 +29,8 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         }),
         validator_url: None,
         explorer: None,
+        bridge: None,
+        bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
     }
 }
 

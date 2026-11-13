@@ -22,6 +22,8 @@ fn settings(dir: PathBuf) -> Settings {
         validator: None,
         validator_url: None,
         explorer: None,
+        bridge: None,
+        bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
     }
 }
 

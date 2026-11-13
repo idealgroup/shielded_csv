@@ -3,10 +3,11 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { createGivenGiftStore } from "./given-gifts.js";
+import { createWalletDriver } from "./wallet-driver.js";
+import { createGiftClaims } from "./gift-claims.js";
 
-// Run the orchestration with controlled browser/network boundaries, without
-// booting the app or loading WASM. Use the actual functions shipped by the app.
-const client = fs.readFileSync(new URL("./client-wallet.js", import.meta.url), "utf8");
+// Import production orchestration with controlled browser/network adapters.
+// Only the React event-handler tests evaluate UI source in a VM.
 const main = fs.readFileSync(new URL("./main.jsx", import.meta.url), "utf8");
 
 const SECRET_A = "01".repeat(16);
@@ -23,7 +24,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     set_courier: () => {},
     receive: async () => { for (const coin of sent) credited.add(coin); },
   };
-  const context = vm.createContext({
+  const context = {
     ensureReady: async () => {},
     giftStatus: async () => ({ status: "ready" }),
     localStorage: {
@@ -48,15 +49,32 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     // Model a request issued while the user selected "no courier".
     takeIssuedRequest: () => ({ address: "recipient", courier: null }),
     navigator: {}, network: { courier: null }, DEFAULT_COURIER: courier,
-    PENDING_GIFT_KEY: "pending", PENDING_GIFT_PREFIX: "pending_",
-    GIFT_WAIT_MS: 120_000, GIFT_RETRY_MS: 5000,
     Date: { now: now ?? (() => elapsed) }, setTimeout: (fn) => { elapsed += 5000; fn(); },
     serialized: async (fn) => fn(), requireWallet: () => wallet,
+  };
+  context.GlassWallet.gift_status = () => context.giftStatus();
+  const claims = createGiftClaims({
+    storage: context.localStorage, network: context.network, defaultCourier: courier,
+    walletDriver: { serialized: context.serialized, requireWallet: () => wallet },
+    ensureReady: context.ensureReady, glassWallet: context.GlassWallet,
+    takeRequest: context.takeIssuedRequest,
+    createInvoice: async () => { throw new Error("an ahead request is available"); },
+    withGiftLock: (name, body) => context.navigator.locks ? context.navigator.locks.request(name, body) : body(),
+    now: context.Date.now, waitMs: 120_000,
+    sleep: () => new Promise((resolve) => context.setTimeout(resolve)),
   });
-  const helpers = client.slice(client.indexOf("function pendingGifts("), client.indexOf("// Where a gift stands", client.indexOf("function pendingGifts(")));
-  const source = client.slice(client.indexOf("async function sweepGift("), client.indexOf("\nensureReady().catch", client.indexOf("async function sweepGift(")));
-  vm.runInContext(`const GIFT_SECRET = /^[0-9a-f]{32}$/i; ${client.slice(client.indexOf("function isGiftSecret("), client.indexOf("// Pay `sats`"))} ${helpers} ${source}`, context);
+  Object.assign(context, claims, { giftStatus: context.giftStatus });
   return context;
+}
+
+
+function giftGiver(context) {
+  return createWalletDriver({
+    locked: context.serialized, getWallet: context.requireWallet,
+    publicationRetries: { record: () => {} },
+    ensureReady: context.ensureReady, defaultCourier: context.DEFAULT_COURIER,
+    giftSecret: () => context.GlassWallet.gift_secret(),
+  }).giveGift;
 }
 
 test("an unlanded gift times out and retains its recovery state", async () => {
@@ -121,7 +139,7 @@ test("a network without a courier fails before starting a sweep", async () => {
 });
 
 test("an older single pending gift survives alongside newer pending gifts", () => {
-  const stored = new Map([["pending", SECRET_A]]);
+  const stored = new Map([["glass_pending_gift", SECRET_A]]);
   const context = giftContext({ stored });
   context.rememberGift(SECRET_B);
   context.forgetGift(SECRET_B);
@@ -218,9 +236,7 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
     }),
     syncGifts: () => {},
   });
-  const giveStart = client.indexOf("async function giveGift(");
-  vm.runInContext(client.slice(giveStart, client.indexOf("// Each gift has", giveStart)), context);
-  context.wallet = { giveGift: context.giveGift };
+  context.wallet = { giveGift: giftGiver(context) };
   const sendStart = main.indexOf("  const sendGift = async (amount) => {");
   const sendEnd = main.indexOf("\n  };", sendStart) + "\n  };".length;
   vm.runInContext(`${main.slice(sendStart, sendEnd)}\nglobalThis.sendGift = sendGift;`, context);
@@ -364,9 +380,7 @@ test("an unrelated payment between wallet turns cannot make a rejected gift look
     requireWallet: () => w,
     transferCount: () => serialized(() => history.filter((t) => t.direction === "sent").length),
   });
-  const start = client.indexOf("async function giveGift(");
-  vm.runInContext(client.slice(start, client.indexOf("// Each gift has", start)), context);
-  await assert.rejects(context.giveGift(4, () => {}), /previous payment still pending/);
+  await assert.rejects(giftGiver(context)(4, () => {}), /previous payment still pending/);
   assert.equal(turns, 1, "baseline, payment and failure check must share one wallet lock");
 });
 
@@ -386,8 +400,22 @@ test("a gift made before submit failure still returns its recovery link", async 
       },
     }),
   });
-  const start = client.indexOf("async function giveGift(");
-  vm.runInContext(client.slice(start, client.indexOf("// Each gift has", start)), context);
-  assert.equal(await context.giveGift(4, () => {}), SECRET_A);
+  assert.equal(await giftGiver(context)(4, () => {}), SECRET_A);
   assert.equal(turns, 1);
+});
+
+
+test("a permanent publisher refusal stops gift polling and retains signed recovery state", async () => {
+  const stored = new Map();
+  let attempts = 0;
+  const error = Object.assign(new Error("publisher needs durable storage"), { publisherCode: "PersistenceRequired" });
+  const context = giftContext({ stored, sweep: async () => {
+    attempts++;
+    stored.set("glass_gift_address-a", "signed pending gift state");
+    throw error;
+  } });
+  await assert.rejects(context.sweepGift(SECRET_A, () => {}), (failure) => failure === error);
+  assert.equal(attempts, 1, "operator action is required, so polling cannot help");
+  assert.equal(stored.get("glass_gift_address-a"), "signed pending gift state");
+  assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
 });

@@ -273,9 +273,15 @@ rely on their pinned validator rather than configuring the scan origin.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
-sequencing modes report version 10. Earlier-version data directories are
-refused (exit 65) and must be rebuilt; wallets and services must run matching
-versions. Hash preimages and MMR root values are unchanged by this version bump.
+sequencing modes use that identity. Version 9 restricts deferred replay to the
+configured scan origin; version 10 adds prepared sigils and binds their signed
+anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
+and bridge acknowledgements. Version 12 carries each validator-sequenced block in
+a batch as a signed bundle without its root; both modes now report version 12.
+Earlier-version data directories are refused (exit 65) and must be rebuilt;
+wallets and services must run matching versions. Existing MMR roots retain
+version 3's counted encoding; withdrawal hash domains are specified in
+[protocol formats](protocol.md#withdrawals).
 
 The consensus travels with every root a wallet relies on and every status:
 
@@ -568,7 +574,10 @@ Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before their encoded signed-body history exceeds
 8 MiB. Further new submissions return `507 persistence-required`, an operator
 action rather than a transient backlog. `WalletService::pay` retains the signed
-pending transaction and returns without retrying. Already admitted work can still
+pending transaction and returns without retrying. The browser background
+cycle shares its retry pause
+across tabs and reopen, surfaces the operator-action error, and allows an
+explicit retry of that same pending transaction. Already admitted work can still
 sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
 The index, audit log and history grow on disk. Watched-batch queries use a partial
@@ -582,8 +591,8 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 10 refuse
-older data. Version 10 changed the batch format to carry each block as a signed
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
+older data. Version 12 changed the batch format to carry each block as a signed
 bundle without its root; the publisher index is format 4, and publisher logs
 written before it cannot be replayed. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
@@ -596,6 +605,14 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Wallet keyfile and backup format 20 add withdrawal openings and outcomes to
+format 19's prepared handoffs, independent confirmation and delivery tracking,
+plus the link-refresh cursor, retry attempt counts and next eligible lookup
+times introduced in format 14.
+Unlinked transfers retry with exponential backoff, then once every six hours;
+successful links discard their retry records. Retry-only saves preserve local
+progress without making a backup upload due. Formats 19 and earlier are refused
+without migration; the retry metadata itself changes no protocol encoding.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

@@ -77,7 +77,7 @@ const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA
 const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
 
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
-const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
+pub(crate) const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Where a publication carries its payload: the `da_publish` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -892,7 +892,7 @@ fn sign_all_inputs(
 /// with the Schnorr signature and, if `annex_bytes` is given, the annex. The
 /// signature commits to the annex per BIP-341, so it must be included in the
 /// sighash here.
-fn taproot_key_spend_sign(
+pub(crate) fn taproot_key_spend_sign(
     tx: &mut Transaction,
     idx: usize,
     prev_outs: &[TxOut],

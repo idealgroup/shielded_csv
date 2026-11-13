@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import shutil
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -150,3 +152,65 @@ class CaddyClient(unittest.TestCase):
         self.assertEqual(host_input.decision, 'accept\n')
         self.assertTrue(host_input.closed)
         self.assertEqual(process.wait_timeout, 180)
+
+
+class DurableBootstrap(unittest.TestCase):
+    def client(self):
+        spec = importlib.util.spec_from_file_location('caddy_bootstrap_client', CLIENT)
+        client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client)
+        return client
+
+    def test_installed_helper_recovers_after_staging_is_removed(self):
+        # Use the real host transaction and bootstrap shell, with only host
+        # commands mocked. No SSH daemon or host service is contacted.
+        import test_caddy
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            fixture = test_caddy.Caddy()
+            self.addCleanup(fixture.doCleanups)
+            host, stage, snapshot, _, originals = fixture.fixture(base, admin=False)
+            renamed = base / "stage with 'quote"
+            stage.rename(renamed); stage = renamed
+            directory = base / "sbin with 'quote"; directory.mkdir()
+            helper = directory / 'glasscoins-caddy-transaction'
+            bootstrap = base / 'bootstrap'
+            bootstrap.write_text(self.client().bootstrap_command(
+                str(stage), '2.11.1', 'fixture', 'https://example.test', helper=str(helper)))
+            result = host.run(bootstrap, KILL_AFTER_VALIDATE='1')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(snapshot.exists(), result.stderr)
+            self.assertEqual(helper.read_bytes(), (ROOT / 'deploy/caddy-transaction.sh').read_bytes())
+            recovery = directory / 'recover-l2-caddy.sh'
+            self.assertEqual(recovery.read_bytes(), (ROOT / 'deploy/recover-l2-caddy.sh').read_bytes())
+            self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o644)
+            self.assertEqual(list(directory.glob('.glasscoins-*')), [])
+            shutil.rmtree(stage)
+            recovered = host.run(helper, 'recover')
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertFalse(snapshot.exists())
+            fixture.originals(host, originals)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertEqual(host.read()['caddy_runtime_config'], 'old config')
+
+    def test_failed_bootstrap_copies_preserve_published_helpers_and_clean_temps(self):
+        for missing in ['caddy-transaction.sh', 'recover-l2-caddy.sh']:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                stage = base / "stage with 'quote"; stage.mkdir()
+                for name in ['caddy-transaction.sh', 'recover-l2-caddy.sh']:
+                    if name != missing:
+                        shutil.copy2(ROOT / 'deploy' / name, stage / name)
+                directory = base / "sbin with 'quote"; directory.mkdir()
+                helper = directory / 'glasscoins-caddy-transaction'
+                helper.write_text('original main helper')
+                recovery = directory / 'recover-l2-caddy.sh'
+                recovery.write_text('original recovery helper')
+                result = subprocess.run(['bash', '-c', self.client().bootstrap_command(
+                    str(stage), '2.11.1', 'fixture', 'https://example.test', helper=str(helper))],
+                    capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(helper.read_text(), 'original main helper')
+                self.assertEqual(recovery.read_text(), 'original recovery helper')
+                self.assertEqual(list(directory.glob('.glasscoins-*')), [])
