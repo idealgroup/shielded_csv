@@ -142,6 +142,12 @@ pub fn range_vrpc() -> FullVrpc {
     })
 }
 
+/// The default test validator: what the test nodes sign roots, receipts
+/// and validator-sequenced blocks with.
+pub fn test_validator() -> ValidatorKey {
+    validator_key(5)
+}
+
 /// A deterministic [`PublisherKey`] from a single seed byte.
 pub fn publisher_key(byte: u8) -> PublisherKey {
     PublisherKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())

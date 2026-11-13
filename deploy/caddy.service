@@ -9,8 +9,9 @@ Type=notify
 User=caddy
 Group=caddy
 ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
-# No ExecReload: `caddy reload` goes through the admin API, which the Caddyfile
-# turns off, so `systemctl reload-or-restart` restarts the service.
+RuntimeDirectory=caddy
+RuntimeDirectoryMode=0700
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --address unix//run/caddy/admin.sock
 TimeoutStopSec=5s
 LimitNOFILE=1048576
 PrivateTmp=true

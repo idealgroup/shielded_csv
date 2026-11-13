@@ -78,6 +78,31 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   and a fresh historical scan of the current DA chain may not reproduce a
   validator history that included orphaned blocks. Account rollback/migration
   across ledger forks remains future work.
+- **Validator sequencing is partial.** The `sequencing = "validator"` mode
+  sequences, signs and posts blocks and replays them from the DA layer (see
+  [consensus](consensus.md#sequencing-modes)), but:
+  - deposits and forced inclusion of sigils posted directly to the DA layer
+    are future work, and bundles are ignored under this mode: the ledger's
+    clock is its own block count, and nothing ties a block to an L1 height;
+  - the minimum block time `T_L2` is the validator's own setting; no other
+    node can check it;
+  - the publisher and validator must run in one node (the validator signs
+    receipts and blocks in-process); a separate publisher cannot submit to a
+    remote validator;
+  - until its batch lands, a block's only source is the validator: the
+    explorer's `sequenced` and `posted` states, and every wallet's L2
+    confirmation, rest on its word (see the spec's *Trust*), and nothing
+    penalises withholding or equivocation;
+  - a sent payment is ratcheted on, and its coin usually received, before
+    its block reaches the DA layer, so history rows get the DA transaction
+    only later: each ledger-state update looks the newest few unlinked rows
+    up again (sent payments by nullifier, received coins by their time) and
+    links them once the batch has landed and the node indexed it; a wallet
+    that never updates again keeps them unlinked;
+  - the only shipped config using the mode is the second demo node,
+    [`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), on a
+    network of its own (its own marker, keys and ports) beside the
+    L1-sequenced demo.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet

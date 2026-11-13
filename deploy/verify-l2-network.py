@@ -1,0 +1,128 @@
+"""Reject identity changes before installation, without requiring TOML packages.
+
+Only the deployed identity fields are read. Unsupported encodings of those
+fields fail closed; the node remains responsible for full TOML validation.
+Multiline values are refused so their contents cannot alter section tracking.
+"""
+import argparse
+import json
+import pathlib
+import re
+
+FIELDS = {(None, 'scan_start_height'), (None, 'marker'), ('publisher', 'pubkey'), ('validator', 'pubkey')}
+
+# Read key paths rather than assuming quoted/dotted keys are absent. TOML's
+# literal keys need no decoding; basic keys use the JSON-compatible escapes.
+# Unsupported escapes (for example TOML's \U form) are refused explicitly.
+KEY = r'''(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')'''
+KEY_PATH = KEY + r'(?:\s*\.\s*' + KEY + r')*'
+HEADER = re.compile(r'\s*\[\s*(' + KEY_PATH + r')\s*\]\s*(?:#.*)?')
+ASSIGNMENT = re.compile(r'\s*(' + KEY_PATH + r')\s*=\s*(.*)')
+
+
+def key_path(text):
+    path = []
+    for token in re.findall(KEY, text):
+        if token.startswith('"'):
+            try:
+                token = json.loads(token)
+            except ValueError:
+                raise SystemExit('unsupported network identity key encoding; verify configuration manually')
+        elif token.startswith("'"):
+            token = token[1:-1]
+        path.append(token)
+    return tuple(path)
+
+
+def check_single_line_value(text):
+    # Unrelated values need no TOML decoding, but their strings/containers
+    # must end on this line: continuations can look like identity sections.
+    quote = None
+    containers = []
+    offset = 0
+    while offset < len(text):
+        char = text[offset]
+        if quote is None:
+            if char == '#':
+                break
+            if text[offset:offset + 3] in ('"""', "'" * 3):
+                raise SystemExit('unsupported network identity multiline encoding; verify configuration manually')
+            if char in ('"', "'"):
+                quote = char
+            elif char in '[{':
+                containers.append(char)
+            elif char in ']}':
+                if not containers or containers.pop() != {']': '[', '}': '{'}[char]:
+                    raise SystemExit('unsupported network identity container encoding; verify configuration manually')
+        elif quote == '"' and char == "\\":
+            offset += 1
+        elif char == quote:
+            quote = None
+        offset += 1
+    if quote is not None:
+        raise SystemExit('unsupported network identity string encoding; verify configuration manually')
+    if containers:
+        raise SystemExit('unsupported network identity multiline encoding; verify configuration manually')
+
+
+def identity(path):
+    section = ()
+    result = {}
+    for line in path.read_text().splitlines():
+        header = HEADER.fullmatch(line)
+        if header:
+            section = key_path(header[1])
+            continue
+        if line.lstrip().startswith('['):
+            raise SystemExit('unsupported network identity table encoding; verify configuration manually')
+        assignment = ASSIGNMENT.match(line)
+        if not assignment:
+            if line.lstrip().startswith(('"', "'")) or ('=' in line and not line.lstrip().startswith('#')):
+                raise SystemExit('unsupported network identity key encoding; verify configuration manually')
+            continue
+        check_single_line_value(assignment[2])
+        path = section + key_path(assignment[1])
+        key = (None, path[0]) if len(path) == 1 else path
+        if key not in FIELDS:
+            continue
+        if key in result:
+            raise SystemExit('duplicate network identity field')
+        text = assignment[2]
+        try:
+            value, end = json.JSONDecoder().raw_decode(text)
+        except ValueError:
+            raise SystemExit('unsupported network identity encoding; verify configuration manually')
+        if text[end:].strip() and not text[end:].lstrip().startswith('#'):
+            raise SystemExit('unsupported network identity suffix')
+        if key[1] == 'scan_start_height':
+            if type(value) is not int or not 0 <= value <= 4294967295:
+                raise SystemExit('invalid network scan origin')
+        elif not isinstance(value, str):
+            raise SystemExit('invalid network identity string')
+        result[key] = value.lower() if key[1] == 'pubkey' else value
+    return result
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--require-origin', action='store_true',
+                    help='require an existing original config with an explicit scan origin')
+parser.add_argument('--require-complete', action='store_true',
+                    help='require an existing original config with every explicit identity field')
+parser.add_argument('old_path', type=pathlib.Path)
+parser.add_argument('new_path', type=pathlib.Path)
+args = parser.parse_args()
+old_path, new_path = args.old_path, args.new_path
+if (args.require_origin or args.require_complete) and not old_path.exists():
+    raise SystemExit('original config is missing; cannot verify its explicit network scan origin')
+if old_path.exists():
+    old, new = identity(old_path), identity(new_path)
+    if args.require_complete and set(old) != FIELDS:
+        raise SystemExit('original config is missing a complete explicit network identity')
+    if args.require_origin and (None, 'scan_start_height') not in old:
+        raise SystemExit('original config is missing an explicit network scan origin')
+    # Legacy configs did not pin an origin. The operator supplies a verified
+    # historical origin through L2_SCAN_START_HEIGHT; keys must still match.
+    if (None, 'scan_start_height') not in old:
+        old[(None, 'scan_start_height')] = new.get((None, 'scan_start_height'))
+    for key in FIELDS:
+        if old.get(key) != new.get(key):
+            raise SystemExit(f'refusing automatic network identity change: {key}; provision a new network explicitly')

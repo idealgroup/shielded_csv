@@ -15,6 +15,8 @@
 //! not be inserted. Real items are hashes / public keys, so this is
 //! unreachable in practice; `append` asserts it anyway.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use sparse_merkle_tree::{
     BranchKey, BranchNode, CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree,
@@ -86,6 +88,31 @@ pub struct CompiledInclusionProof(pub Vec<u8>);
 impl SmtAccumulator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Preview ordered key/value updates without changing or copying the live
+    /// tree. A zero value deletes its key; the last update to a key wins. A
+    /// multiproof supplies the unchanged siblings of the affected leaves, so
+    /// replacement values reproduce exactly the root of the updated tree.
+    pub(crate) fn root_after_updates(
+        &self,
+        updates: impl IntoIterator<Item = (Digest, Digest)>,
+    ) -> Digest {
+        let mut replacements = BTreeMap::new();
+        for (key, value) in updates {
+            replacements.insert(to_h256(&key), to_h256(&value));
+        }
+        if replacements.is_empty() {
+            return self.get_root();
+        }
+        let proof = self
+            .tree
+            .merkle_proof(replacements.keys().copied().collect())
+            .expect("in-memory store");
+        let root = proof
+            .compute_root::<KeccakSmtHasher>(replacements.into_iter().collect())
+            .expect("proof from this tree over the same changed keys");
+        to_digest(&root)
     }
 
     /// Store `value` under `key`: the primitive every insertion goes
@@ -377,6 +404,139 @@ mod tests {
         let root_after_remove = acc.get_root();
         assert_eq!(root_after_remove, ZERO_DIGEST);
         assert_eq!(acc.retrieve(&key_of(&item(1))), None);
+    }
+
+    #[test]
+    fn root_preview_orders_updates_without_changing_the_live_tree() {
+        let mut live = SmtAccumulator::new();
+        let mut expected = SmtAccumulator::new();
+        for item in (1..=3).map(item) {
+            live.append(item);
+            expected.append(item);
+        }
+        let before = live.to_snapshot_bytes();
+        let updates = [
+            (key_of(&item(1)), ZERO_DIGEST),
+            (key_of(&item(4)), item(4)),
+            (key_of(&item(1)), item(5)),
+            (key_of(&item(4)), ZERO_DIGEST),
+            (key_of(&item(4)), item(6)),
+            (key_of(&item(7)), ZERO_DIGEST),
+        ];
+        for (key, value) in updates {
+            if value == ZERO_DIGEST {
+                expected.remove(&key);
+            } else {
+                expected.insert(&key, &value);
+            }
+        }
+        assert_eq!(live.root_after_updates(updates), expected.get_root());
+        assert_eq!(live.to_snapshot_bytes(), before);
+        assert_eq!(live.root_after_updates([]), live.get_root());
+
+        let empty = SmtAccumulator::new();
+        let changes = [
+            (key_of(&item(1)), ZERO_DIGEST),
+            (key_of(&item(2)), item(2)),
+            (key_of(&item(2)), ZERO_DIGEST),
+        ];
+        assert_eq!(empty.root_after_updates(changes), ZERO_DIGEST);
+        assert_eq!(empty.get_root(), ZERO_DIGEST);
+    }
+
+    fn check_root_previews(seeds: &[(Digest, Digest)], updates: &[(Digest, Digest)]) {
+        use sparse_merkle_tree::default_store::DefaultStore;
+
+        let mut live = SmtAccumulator::new();
+        let mut materialized = SmtAccumulator::new();
+        let mut reference =
+            SparseMerkleTree::<KeccakSmtHasher, H256, DefaultStore<H256>>::default();
+        for (key, value) in seeds {
+            live.insert(key, value);
+            materialized.insert(key, value);
+            reference.update(to_h256(key), to_h256(value)).unwrap();
+        }
+        let before = live.to_snapshot_bytes();
+        let mut prefix = Vec::new();
+        for (key, value) in updates {
+            prefix.push((*key, *value));
+            if *value == ZERO_DIGEST {
+                materialized.remove(key);
+            } else {
+                materialized.insert(key, value);
+            }
+            reference.update(to_h256(key), to_h256(value)).unwrap();
+            let preview = live.root_after_updates(prefix.iter().copied());
+            assert_eq!(preview, materialized.get_root());
+            assert_eq!(preview, to_digest(reference.root()));
+            assert_eq!(live.to_snapshot_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn root_previews_match_materialized_stores_when_shared_paths_collapse() {
+        let key = |bits: &[u8]| {
+            let mut key = H256::zero();
+            for bit in bits {
+                key.set_bit(*bit);
+            }
+            to_digest(&key)
+        };
+        let keys = [
+            key(&[]),
+            key(&[0]),
+            key(&[1]),
+            key(&[0, 1]),
+            key(&[127]),
+            key(&[128]),
+            key(&[254]),
+            key(&[255]),
+            key(&[254, 255]),
+        ];
+        let seeds: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (*key, item(i as u8 + 1)))
+            .collect();
+        let mut updates = vec![
+            (keys[3], ZERO_DIGEST),
+            (key(&[0, 1, 2]), item(20)),
+            (keys[0], item(21)),
+            (key(&[3, 4]), ZERO_DIGEST),
+        ];
+        updates.extend(keys.iter().map(|key| (*key, ZERO_DIGEST)));
+        updates.extend([
+            (key(&[0, 1, 2]), ZERO_DIGEST),
+            (keys[0], ZERO_DIGEST),
+            (keys[0], item(22)),
+            (keys[1], item(23)),
+            (keys[0], ZERO_DIGEST),
+            (keys[0], item(24)),
+            (keys[1], item(25)),
+        ]);
+        check_root_previews(&seeds, &updates);
+        check_root_previews(&[], &updates);
+    }
+
+    #[test]
+    fn root_previews_match_materialized_stores_for_scattered_updates() {
+        let keys: Vec<_> = (0u64..64).map(|i| hash_bytes(&i.to_le_bytes())).collect();
+        let seeds: Vec<_> = keys[..32]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (*key, item(i as u8 + 1)))
+            .collect();
+        let updates: Vec<_> = (0..128)
+            .map(|i| {
+                let value = if i % 3 == 0 {
+                    ZERO_DIGEST
+                } else {
+                    item(i as u8 + 32)
+                };
+                (keys[(i * 37 + 11) % keys.len()], value)
+            })
+            .collect();
+        check_root_previews(&seeds, &updates);
     }
 
     #[test]

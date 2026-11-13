@@ -49,13 +49,15 @@
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
-//! uniqueness_window, max_anchor_age }`,
+//! uniqueness_window, max_anchor_age, sequencing? }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
 // Only meaningful in the browser; natively the crate is empty so workspace
 // builds stay green.
 #![cfg(target_arch = "wasm32")]
+
+mod errors;
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
@@ -196,6 +198,17 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+// Payment refusal codes come from the service error's origin and status,
+// never text supplied by a courier or another network peer. The browser uses
+// this code to pause automatic submission while retaining signed pending state.
+fn service_error(e: glass_wallet::service::Error) -> JsValue {
+    let value = js_sys::Error::new(&e.to_string());
+    if let Some(code) = errors::publisher_code(&e) {
+        let _ = js_sys::Reflect::set(&value, &"publisherCode".into(), &code.into());
+    }
+    value.into()
+}
+
 // Terminal gift verdicts come only from service variants, never from text
 // that a courier or another network peer can put in an error message.
 fn gift_error(e: glass_wallet::service::Error) -> JsValue {
@@ -204,11 +217,11 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
         glass_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
         _ => None,
     };
-    let value = js_sys::Error::new(&e.to_string());
+    let value = service_error(e);
     if let Some(code) = code {
         let _ = js_sys::Reflect::set(&value, &"giftCode".into(), &code.into());
     }
-    value.into()
+    value
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -328,6 +341,8 @@ struct NetworkConfig {
     publisher_key: Option<String>,
     uniqueness_window: u32,
     max_anchor_age: u32,
+    /// The sequencing mode, `"l1"` (the default) or `"validator"`.
+    sequencing: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
 }
@@ -350,6 +365,10 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
                 .map_err(|_| error("publisher_key is not a valid x-only public key"))
         })
         .transpose()?;
+    let sequencing = match config.sequencing.as_deref() {
+        Some(name) => name.parse().map_err(|e: String| error(e))?,
+        None => glass_core::parameters::Sequencing::L1,
+    };
     let chain = match config.chain.as_str() {
         "main" => Chain::Main,
         "test" => Chain::Test,
@@ -369,7 +388,8 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         consensus: glass_core::parameters::Consensus::new(
             config.max_anchor_age,
             config.uniqueness_window,
-        ),
+        )
+        .with_sequencing(sequencing),
         explorer: config.explorer,
     })
 }
@@ -412,6 +432,7 @@ impl From<&Transfer> for TransferView {
             status: match t.status {
                 Status::Pending => "pending",
                 Status::Published => "published",
+                Status::L2Confirmed => "l2_confirmed",
                 Status::Confirmed => "confirmed",
                 Status::Delivered => "delivered",
                 Status::DeliveryFailed => "delivery_failed",
@@ -673,6 +694,20 @@ impl GlassWallet {
         .await
         .map_err(error)?;
         Ok(GlassWallet::new(service))
+    }
+
+    /// Reopen the shared keyfile during an automatic cross-tab reload,
+    /// retaining this session's backup state when only lookup metadata changed.
+    pub async fn reopen(&self) -> Result<GlassWallet, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let reopened = service
+            .borrow()
+            .reopen(Box::new(BrowserStorage))
+            .await
+            .map_err(error)?;
+        Ok(GlassWallet::new(reopened))
     }
 
     /// Restore the wallet the 12 backup `words` derive from its encrypted
@@ -995,6 +1030,15 @@ impl GlassWallet {
         Ok(self.service()?.ratchet_pending())
     }
 
+    /// The saved pending sigil's public nullifier, or undefined when none
+    /// is pending. This does not depend on outgoing transfer history.
+    pub fn pending_nullifier(&self) -> Result<Option<String>, JsValue> {
+        Ok(self
+            .service()?
+            .pending_nullifier()
+            .map(|key| hex::encode(key.0)))
+    }
+
     /// Pay every recipient on one sigil. `recipients` is an array of
     /// `{ to, amount?, courier?, download? }`: `to` a payment request or bare
     /// address; `amount` required when the request names none; `courier`
@@ -1040,7 +1084,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(error)?;
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -1094,7 +1138,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(error)?;
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -1241,7 +1285,11 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let finalised = service.borrow_mut().publish().await.map_err(error)?;
+        let finalised = service
+            .borrow_mut()
+            .publish()
+            .await
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             nullifier: String,

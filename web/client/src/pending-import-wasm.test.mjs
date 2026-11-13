@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import test from "node:test";
+import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import { createPublicationRetries } from "./publication-retry.js";
+import { createWalletDriver } from "./wallet-driver.js";
+
+// The fixture is a public deterministic test wallet, never a funded wallet.
+// Import its actual signed state through WASM, then exercise the production
+// browser driver. Mock only transport and browser storage, not wallet history.
+test("an imported pending keyfile without sent history pauses after 507 and retries the same sigil", async () => {
+  class BrowserWindow {
+    static [Symbol.hasInstance](value) { return value === globalThis; }
+  }
+  globalThis.Window = BrowserWindow;
+  globalThis.window = globalThis;
+  const saved = new Map();
+  const storage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, String(value)),
+    removeItem: key => saved.delete(key),
+    get length() { return saved.size; },
+    key: index => [...saved.keys()][index] ?? null,
+  };
+  globalThis.localStorage = storage;
+  const nativeTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (...args) => {
+    const timer = nativeTimeout(...args);
+    timer.unref();
+    return timer;
+  };
+  const network = {
+    publisher: "http://publisher.invalid", vrpc: "http://vrpc.invalid", validator_url: "http://validator.invalid",
+    validator: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    chain: "local", sequencing: "validator", uniqueness_window: 200, max_anchor_age: 100,
+  };
+  const fixtures = new URL("../../../crates/wallet/tests/fixtures/", import.meta.url);
+  const fixture = JSON.parse(await fs.readFile(new URL("pending-current.json", fixtures), "utf8"));
+  let submissions = 0;
+  let submitted;
+  globalThis.fetch = async request => {
+    const url = new URL(request.url);
+    let response;
+    if (url.origin === network.publisher && url.pathname === "/status") {
+      response = Response.json({consensus_version:fixture.consensus_version, pending:0, uniqueness_window:200, max_anchor_age:100, sequencing:"validator"});
+    } else if (url.origin === network.publisher && url.pathname === "/tx" && request.method === "POST") {
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (submitted) assert.ok(body.length === submitted.length && body.every((byte, i) => byte === submitted[i]), "retry changed the signed transaction");
+      submitted = body;
+      submissions++;
+      response = new Response("persistence-required: configure durable publisher storage", {status:507});
+    } else {
+      assert.equal(url.origin, network.vrpc, "unexpected network request");
+      response = new Response(null, {status:404});
+    }
+    Object.defineProperty(response, "url", {value:request.url});
+    return response;
+  };
+  const wallets = [];
+  try {
+    await init({module_or_path:await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url))});
+    const bytes = await fs.readFile(new URL(fixture.keyfile, fixtures));
+    GlassWallet.import_keyfile(new Uint8Array(bytes), false);
+    const imported = await GlassWallet.open(network);
+    wallets.push(imported);
+    assert.equal(imported.ratchet_pending(), true);
+    assert.deepEqual(imported.history(), []);
+    const pending = imported.pending_nullifier();
+    assert.match(pending, /^[0-9a-f]{64}$/);
+    const browser = wallet => {
+      const publicationRetries = createPublicationRetries({storage, network});
+      return createWalletDriver({
+        locked:async fn => fn(), getWallet:() => wallet, publicationRetries, network,
+        couriersUsed:() => [], emitWalletEvent:() => {},
+      });
+    };
+    const first = browser(imported);
+    for (let i = 0; i < 3; i++) await first.cycle();
+    assert.equal(submissions, 1, "the permanent refusal must stop automatic publication");
+    const failure = (await first.getHistory()).publicationFailure;
+    assert.match(failure, /automatic publication retries are paused/);
+    assert.equal(imported.pending_nullifier(), pending);
+
+    const reopened = await GlassWallet.open(network);
+    wallets.push(reopened);
+    const next = browser(reopened);
+    await next.cycle();
+    assert.equal(submissions, 1, "a reopened tab must retain the pause");
+    assert.equal((await next.getHistory()).publicationFailure, failure);
+    assert.deepEqual(reopened.history(), []);
+    assert.equal(reopened.pending_nullifier(), pending);
+    await assert.rejects(next.retryPublication(), error => error.publisherCode === "PersistenceRequired");
+    assert.equal(submissions, 2, "manual retry submits exactly once");
+    assert.equal(reopened.pending_nullifier(), pending);
+    assert.equal((await next.getHistory()).publicationFailure, failure);
+  } finally {
+    for (const wallet of wallets) wallet.free();
+    globalThis.setTimeout = nativeTimeout;
+  }
+});

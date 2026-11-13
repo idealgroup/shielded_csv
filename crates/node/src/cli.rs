@@ -59,6 +59,7 @@ use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
 use glass_core::parameters::Consensus;
+use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
@@ -103,6 +104,10 @@ pub struct NodeArgs {
     /// `GLASS_VALIDATOR_SECRET`, then uses the fixed demo key.
     #[arg(long)]
     validator_secret: Option<String>,
+    /// Sequencing mode: `l1` (default) or `validator`. A protocol parameter
+    /// — identical on every node.
+    #[arg(long)]
+    sequencing: Option<String>,
 }
 
 /// Everything resolved from CLI + config + defaults.
@@ -112,6 +117,9 @@ struct Settings {
     consensus: Consensus,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
+    /// Under validator sequencing, the validator whose signed roots carried
+    /// blocks must reproduce.
+    validator_pubkey: Option<secp256k1::XOnlyPublicKey>,
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
@@ -139,6 +147,9 @@ struct PublisherSettings {
     data_dir: Option<std::path::PathBuf>,
     /// The identity this publisher signs its DA bundles with.
     key: PublisherKey,
+    /// Under validator sequencing, the co-located validator's key, which
+    /// signs receipts and blocks, and the minimum time between blocks.
+    sequencing: Option<(ValidatorKey, Duration)>,
 }
 
 struct VrpcSettings {
@@ -182,9 +193,28 @@ fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
         .flatten()
 }
 
+fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Result<()> {
+    if let Some(pinned) = pinned {
+        let pinned = secp256k1::XOnlyPublicKey::from_str(pinned)
+            .context("parsing [validator] pubkey as an x-only key")?;
+        anyhow::ensure!(
+            pinned == ValidatorKey::new(secret).public(),
+            "[validator] pubkey does not match [validator] secret"
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
+    let sequencing: Sequencing = opts
+        .sequencing
+        .clone()
+        .or(file.sequencing.clone())
+        .map(|name| name.parse().map_err(anyhow::Error::msg))
+        .transpose()?
+        .unwrap_or_default();
 
     let validator_secret = opts
         .validator_secret
@@ -201,6 +231,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             SecretKey::from_str(&hex).context("parsing [validator] secret as a hex key")?
         }
         None => {
+            if sequencing == Sequencing::Validator && file.validator.enable.unwrap_or(false) {
+                anyhow::bail!(
+                    "[validator] secret is required for validator sequencing: the demo key must not sign blocks or receipts"
+                );
+            }
             if file.validator.enable.unwrap_or(false) {
                 eprintln!(
                     "warning: [validator] secret is not set, so the validator signs roots with \
@@ -211,6 +246,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid")
         }
     };
+    if file.validator.enable.unwrap_or(false) {
+        validate_validator_pin(validator_secret, file.validator.pubkey.as_deref())?;
+    }
     if file.validator.url.is_some() && file.validator.enable.unwrap_or(false) {
         anyhow::bail!(
             "[validator] url names a validator elsewhere, but this node runs the validator \
@@ -318,8 +356,37 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .max_anchor_age
         .or(file.max_anchor_age)
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
-    let consensus = Consensus::new(max_anchor_age, uniqueness_window);
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
     consensus.check_bounds()?;
+    let validator_enabled = file.validator.enable.unwrap_or(false);
+    let validator_pubkey = match sequencing {
+        Sequencing::L1 => None,
+        Sequencing::Validator => {
+            if file.publisher.enable.unwrap_or(false) && !validator_enabled {
+                anyhow::bail!(
+                    "under validator sequencing the validator orders the sigils the publisher \
+                     admits and signs their receipts, so a node that publishes must also run the \
+                     validator — set `enable = true` in the [validator] section"
+                );
+            }
+            Some(if validator_enabled {
+                ValidatorKey::new(validator_secret).public()
+            } else {
+                let hex = file.validator.pubkey.as_deref().context(
+                    "[validator] pubkey is required under validator sequencing on a node that \
+                     does not run the validator: carried blocks count only if it signed them",
+                )?;
+                secp256k1::XOnlyPublicKey::from_str(hex)
+                    .context("parsing [validator] pubkey as an x-only key")?
+            })
+        }
+    };
+    let block_time_ms = file.validator.block_time_ms.unwrap_or(2000);
+    anyhow::ensure!(
+        block_time_ms > 0,
+        "[validator] block_time_ms must be positive"
+    );
+    let block_time = Duration::from_millis(block_time_ms);
 
     let carrier = match opts.da_publish.or(file.da_publish).as_deref() {
         None | Some("annex") => Carrier::Annex,
@@ -333,6 +400,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
         publisher_key,
+        validator_pubkey,
         secret: opts
             .secret
             .or(file.secret)
@@ -354,6 +422,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
+                sequencing: (sequencing == Sequencing::Validator)
+                    .then(|| (ValidatorKey::new(validator_secret), block_time)),
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
@@ -487,15 +557,35 @@ impl<D: NullifierDa> Clone for Committer<D> {
 /// What the scan loop reads and moves on a ledger of either shape: its scan
 /// trail, and where it accepted a sigil.
 trait ScanTrail: PublicationLedger {
+    fn missing_bootstrap_block(&self) -> bool;
     fn trail(&self) -> Vec<Cursor>;
     fn has_checkpoint(&self) -> bool;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
     fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
     fn scan_start_height(&self) -> Option<u32>;
     fn checkpoint(&mut self) -> std::io::Result<()>;
+    fn has_replay(&self) -> bool;
+    fn replay_from(&mut self) -> std::io::Result<Option<u32>>;
+    fn restore_scan_trail(&mut self, trail: &[Cursor]) -> std::io::Result<()>;
+    fn replay_chain_trail(&self) -> Vec<Cursor>;
+    fn reconcile_replay_reorg(&mut self, fork: Cursor, tip: u32) -> std::io::Result<u32>;
 }
 
 impl<I: SigilStore> ScanTrail for Ledger<I> {
+    fn replay_chain_trail(&self) -> Vec<Cursor> {
+        Ledger::replay_chain_trail(self)
+    }
+    fn reconcile_replay_reorg(&mut self, fork: Cursor, tip: u32) -> std::io::Result<u32> {
+        Ledger::reconcile_replay_reorg(self, fork, tip)
+    }
+
+    fn missing_bootstrap_block(&self) -> bool {
+        self.missing_bootstrap_block()
+    }
+    fn restore_scan_trail(&mut self, trail: &[Cursor]) -> std::io::Result<()> {
+        Ledger::restore_scan_trail(self, trail)
+    }
+
     fn has_checkpoint(&self) -> bool {
         Ledger::has_checkpoint(self)
     }
@@ -518,6 +608,14 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn checkpoint(&mut self) -> std::io::Result<()> {
         Ledger::checkpoint(self)
+    }
+
+    fn has_replay(&self) -> bool {
+        Ledger::has_replay(self)
+    }
+
+    fn replay_from(&mut self) -> std::io::Result<Option<u32>> {
+        Ledger::replay_from(self)
     }
 }
 
@@ -684,9 +782,11 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let ledger_config = match a_cfg {
         Some(a) => archive_config(settings, a),
         None => LedgerConfig {
+            consensus: settings.consensus,
             marker: settings.marker,
             scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
+            validator: settings.validator_pubkey,
             ..Vrpc::ledger_config(vrpc_config)
         },
     };
@@ -783,6 +883,9 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
     data_dir: &Option<PathBuf>,
 ) -> anyhow::Result<SharedPublisher<D, S>> {
     let mut publisher = Publisher::with_ledger(da, config, settings.key.clone(), ledger);
+    if let Some((key, _)) = &settings.sequencing {
+        publisher = publisher.sequencing_with(key.clone());
+    }
     if let Some(dir) = data_dir {
         publisher
             .persist(dir)
@@ -800,6 +903,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         marker: settings.marker,
         scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
+        validator: settings.validator_pubkey,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
@@ -832,10 +936,22 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
     if services.committer.cursor().await.is_some()
         || services
             .committer
-            .with_trail(|ledger| ledger.has_checkpoint())
+            .with_trail(|ledger| ledger.has_checkpoint() || ledger.has_replay())
             .await
     {
         return Ok(());
+    }
+    if services.publisher.is_none()
+        && services
+            .committer
+            .with_trail(|ledger| {
+                ledger.sequencing() == Sequencing::Validator && ledger.scan_start_height().is_none()
+            })
+            .await
+    {
+        anyhow::bail!(
+            "a fresh validator-sequenced follower requires scan_start_height at or before the first batch"
+        );
     }
     let tip = da
         .tip_height()
@@ -933,12 +1049,21 @@ async fn scan_loop<D: NullifierDa>(
     da: D,
     until: Option<Cursor>,
 ) -> anyhow::Result<()> {
-    let mut scanner = da.scanner(match services.committer.cursor().await {
-        Some(last) => last
+    let replay = services
+        .committer
+        .with_trail(|ledger| ledger.replay_from())
+        .await
+        .context("recovering deferred DA publications")?;
+    if replay.is_some() {
+        restore_replay_trail(&services, &da).await?;
+    }
+    let mut scanner = da.scanner(match (replay, services.committer.cursor().await) {
+        (Some(from), _) => from,
+        (None, Some(last)) => last
             .height
             .checked_add(1)
             .context("the DA height is exhausted")?,
-        None => {
+        (None, None) => {
             services
                 .committer
                 .with_trail(|ledger| ledger.scan_start_height().unwrap_or(0))
@@ -946,6 +1071,10 @@ async fn scan_loop<D: NullifierDa>(
         }
     });
     loop {
+        if let Some(from) = reconcile_replay_chain(&services, &da).await? {
+            scanner = da.scanner(from);
+            continue;
+        }
         if let Some(target) = until {
             let current = da
                 .block_hash(target.height)
@@ -973,6 +1102,7 @@ async fn scan_loop<D: NullifierDa>(
                     .with_trail(|ledger| ledger.checkpoint())
                     .await
                     .context("checkpointing historical catch-up")?;
+                check_bootstrap_gap(&services).await?;
                 return Ok(());
             }
         }
@@ -997,29 +1127,16 @@ async fn scan_loop<D: NullifierDa>(
             },
         };
         if !on_chain {
-            let fork = match fork_point(&services, &da).await {
-                Ok(Some(fork)) => fork,
-                Ok(None) => {
-                    // Only a backend that can lag is behind the trail and
-                    // catching up; any other is on a different chain.
-                    if D::MAY_LAG {
-                        match behind_trail(&services, &da).await {
-                            Ok(true) => {
-                                eprintln!(
-                                    "scan error (retrying): the DA backend is behind the scan \
-                                     trail"
-                                );
-                                tokio::time::sleep(SCAN_POLL).await;
-                                continue;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                eprintln!("scan error (retrying): {e:?}");
-                                tokio::time::sleep(SCAN_POLL).await;
-                                continue;
-                            }
-                        }
-                    }
+            let anchors = services.committer.with_trail(|ledger| ledger.trail()).await;
+            let fork = match classify_chain(&da, &anchors).await {
+                Ok(ChainView::SameChain) => last.expect("a mismatched parent has a cursor").height,
+                Ok(ChainView::Fork { point, .. }) => point.height,
+                Ok(ChainView::Behind) => {
+                    eprintln!("scan error (retrying): the DA backend is behind every saved anchor");
+                    tokio::time::sleep(SCAN_POLL).await;
+                    continue;
+                }
+                Ok(ChainView::Stale) => {
                     return Err(StaleScan(format!(
                         "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
                          more — a reorganisation deeper than the scan trail, or a different chain \
@@ -1050,12 +1167,27 @@ async fn scan_loop<D: NullifierDa>(
             {
                 die(e);
             }
-            let from = fork.checked_add(1).context("the DA height is exhausted")?;
+            // A fork may end at the current tip: do not wait for another DA
+            // block before servicing retained deferred sources made ready by
+            // the rewind (or by concurrent validator sequencing).
+            let replay = services
+                .committer
+                .with_trail(|ledger| ledger.replay_from())
+                .await
+                .context("recovering deferred publications after reorg")?;
+            let from = match replay {
+                Some(from) => {
+                    restore_replay_trail(&services, &da).await?;
+                    from
+                }
+                None => fork.checked_add(1).context("the DA height is exhausted")?,
+            };
             println!("DA reorganisation: rescanning from height {from}");
             scanner = da.scanner(from);
             continue;
         }
         let Some(block) = block else {
+            check_bootstrap_gap(&services).await?;
             tokio::time::sleep(SCAN_POLL).await;
             continue;
         };
@@ -1067,7 +1199,140 @@ async fn scan_loop<D: NullifierDa>(
         if let Err(e) = commit_scanned(&services, &pending).await {
             die(e);
         }
+        if let Some(from) = reconcile_replay_chain(&services, &da).await? {
+            scanner = da.scanner(from);
+            continue;
+        }
+        match services
+            .committer
+            .with_trail(|ledger| ledger.replay_from())
+            .await
+        {
+            Ok(Some(from)) => {
+                restore_replay_trail(&services, &da).await?;
+                scanner = da.scanner(from);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(anyhow::anyhow!("recovering deferred DA publications: {e}")),
+        }
     }
+}
+
+/// Validate the original live chain while scanning an older replay source.
+/// These checks retry before another payload is considered: transport timing
+/// must never change whether replay runs before the next forward DA block.
+async fn reconcile_replay_chain<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> anyhow::Result<Option<u32>> {
+    loop {
+        let trail = services
+            .committer
+            .with_trail(|ledger| ledger.replay_chain_trail())
+            .await;
+        let (fork, chain_tip) = match classify_chain(da, &trail).await {
+            Ok(ChainView::SameChain) => return Ok(None),
+            Ok(ChainView::Fork { point, tip }) => (point, tip),
+            Ok(ChainView::Behind) => {
+                eprintln!("replay scan (retrying): DA backend is behind every saved anchor");
+                tokio::time::sleep(SCAN_POLL).await;
+                continue;
+            }
+            Ok(ChainView::Stale) => {
+                return Err(StaleScan(
+                    "the DA reorganisation replaced every saved replay-chain anchor".into(),
+                )
+                .into());
+            }
+            Err(error) => {
+                eprintln!("checking replay chain (retrying): {error:?}");
+                tokio::time::sleep(SCAN_POLL).await;
+                continue;
+            }
+        };
+        let chain_tip = chain_tip.context("the DA chain vanished while reconciling replay")?;
+        // Keep the same durable ordering as the normal reorg path: publisher
+        // log, publication index, then ledger scan checkpoint. A crash retries.
+        match &services.publisher {
+            Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork.height),
+            Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork.height),
+            None => {}
+        }
+        services
+            .index
+            .rewind_after(fork.height)
+            .context("rewinding replay publications")?;
+        let from = services
+            .committer
+            .with_trail(|ledger| ledger.reconcile_replay_reorg(fork, chain_tip))
+            .await
+            .context("reconciling replay scan boundary")?;
+        restore_replay_trail(services, da).await?;
+        // A shorter replacement may end exactly at the retained cursor. Finish
+        // that pass and start any now-ready deferred pass without awaiting a
+        // nonexistent next DA block.
+        let replay = services
+            .committer
+            .with_trail(|ledger| ledger.replay_from())
+            .await
+            .context("continuing deferred publications after replay reorg")?;
+        let from = replay.unwrap_or(from);
+        if replay.is_some() {
+            restore_replay_trail(services, da).await?;
+        }
+        println!("DA reorganisation during replay: rescanning from height {from}");
+        return Ok(Some(from));
+    }
+}
+
+// A replay can reach farther back than the bounded live trail. Rebuild
+// its predecessor context before scanning, anchored to the saved block hash.
+async fn restore_replay_trail<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> anyhow::Result<()> {
+    let Some(last) = services.committer.cursor().await else {
+        return Ok(());
+    };
+    // The explicit origin's predecessor is the oldest permitted reorg
+    // anchor. Rebuilding context must not authorize scanning below it.
+    let oldest = services
+        .committer
+        .with_trail(|ledger| {
+            ledger
+                .scan_start_height()
+                .map_or(0, |from| from.saturating_sub(1))
+        })
+        .await;
+    let from = last
+        .height
+        .saturating_sub(SCAN_TRAIL_LEN as u32 - 1)
+        .max(oldest);
+    let mut trail = Vec::new();
+    for height in from..=last.height {
+        let block_hash = loop {
+            match da.block_hash(height).await {
+                Ok(hash) => break hash,
+                Err(error) => {
+                    eprintln!("reading replay predecessor (retrying): {error:?}");
+                    tokio::time::sleep(SCAN_POLL).await;
+                }
+            }
+        };
+        let Some(block_hash) = block_hash else {
+            return Ok(());
+        };
+        trail.push(Cursor { height, block_hash });
+    }
+    // A changed predecessor belongs to the regular reorg path. Never
+    // silently replace the saved chain identity with the new best chain.
+    if trail.last() == Some(&last) {
+        services
+            .committer
+            .with_trail(|ledger| ledger.restore_scan_trail(&trail))
+            .await?;
+    }
+    Ok(())
 }
 
 /// Recover the index when a crash followed the ledger checkpoint. If the
@@ -1149,35 +1414,93 @@ where
     tokio::spawn(async move {
         let e = scan(services, da).await;
         eprintln!("fatal: {e}");
-        std::process::exit(EXIT_STALE_DATA);
+        std::process::exit(scan_exit_status(&e));
     });
 }
 
-/// The newest block of the scan trail still on the DA chain; `None` if none
-/// is.
+// Transport and local I/O failures do not justify discarding ledger data.
+fn scan_exit_status(error: &anyhow::Error) -> i32 {
+    if error.is::<StaleScan>() {
+        EXIT_STALE_DATA
+    } else {
+        1
+    }
+}
+
+async fn check_bootstrap_gap<D: NullifierDa>(services: &Services<D>) -> anyhow::Result<()> {
+    let missing = services
+        .committer
+        .with_trail(|ledger| ledger.missing_bootstrap_block())
+        .await;
+    if missing {
+        eprintln!(
+            "waiting for validator block 1: a future candidate is visible at the DA tip; verify scan_start_height if its predecessor does not arrive"
+        );
+    }
+    Ok(())
+}
+
+/// Classification is shared by forward scanning and deferred replay. Each
+/// caller retains its own cursor transitions and durable rewind ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainView {
+    SameChain,
+    Fork { point: Cursor, tip: Option<u32> },
+    Behind,
+    Stale,
+}
+
+fn below_anchors(tip: Option<u32>, anchors: &[Cursor]) -> bool {
+    anchors
+        .first()
+        .is_some_and(|oldest| tip.is_none_or(|height| height < oldest.height))
+}
+
+/// `anchors` are ordered by DA height. A matching tip needs no further reads;
+/// otherwise a source below all anchors may lag, while overlapping sources
+/// must establish a surviving fork point or be refused as stale.
+async fn classify_chain<D: NullifierDa>(da: &D, anchors: &[Cursor]) -> Result<ChainView, D::Error> {
+    let Some(last) = anchors.last() else {
+        return Ok(ChainView::SameChain);
+    };
+    if da.block_hash(last.height).await? == Some(last.block_hash) {
+        return Ok(ChainView::SameChain);
+    }
+    let tip = da.tip_height().await?;
+    if D::MAY_LAG && below_anchors(tip, anchors) {
+        return Ok(ChainView::Behind);
+    }
+    for point in anchors.iter().rev() {
+        if da.block_hash(point.height).await? == Some(point.block_hash) {
+            return Ok(if point == last {
+                ChainView::SameChain
+            } else {
+                ChainView::Fork { point: *point, tip }
+            });
+        }
+    }
+    Ok(ChainView::Stale)
+}
+
+// Existing trail fixtures exercise the same classifier as both production
+// scan paths; these adapters only expose its result in the fixtures' shape.
+#[cfg(test)]
 async fn fork_point<D: NullifierDa>(
     services: &Services<D>,
     da: &D,
 ) -> Result<Option<u32>, D::Error> {
-    let trail = services.committer.with_trail(|trail| trail.trail()).await;
-    for scanned in trail.iter().rev() {
-        if da.block_hash(scanned.height).await? == Some(scanned.block_hash) {
-            return Ok(Some(scanned.height));
-        }
-    }
-    Ok(None)
+    let anchors = services.committer.with_trail(|ledger| ledger.trail()).await;
+    Ok(match classify_chain(da, &anchors).await? {
+        ChainView::SameChain => anchors.last().map(|point| point.height),
+        ChainView::Fork { point, .. } => Some(point.height),
+        ChainView::Behind | ChainView::Stale => None,
+    })
 }
 
-/// Whether the DA chain ends below the oldest block of the scan trail: on a
-/// backend that can lag ([`NullifierDa::MAY_LAG`]), one behind the node's
-/// cursor (a fail-over replica, a reindex) that will catch up, not a
-/// reorganisation deeper than the trail.
+#[cfg(test)]
 async fn behind_trail<D: NullifierDa>(services: &Services<D>, da: &D) -> Result<bool, D::Error> {
-    let trail = services.committer.with_trail(|trail| trail.trail()).await;
-    let tip = da.tip_height().await?;
-    Ok(trail
-        .first()
-        .is_some_and(|oldest| tip.is_none_or(|tip| tip < oldest.height)))
+    let anchors = services.committer.with_trail(|ledger| ledger.trail()).await;
+    Ok(below_anchors(da.tip_height().await?, &anchors))
 }
 
 /// Commit a scanned block ONCE into the shared ledger (via the committer —
@@ -1352,12 +1675,23 @@ where
                     PubHandle::Full(p) => explorer::bundles_from(p),
                 })
         });
+        // The validator's own blocks, on the node that sequences them.
+        let l2 = services
+            .publisher
+            .as_ref()
+            .filter(|_| s.consensus.sequencing == Sequencing::Validator)
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::l2_blocks_from(p),
+                PubHandle::Full(p) => explorer::l2_blocks_from(p),
+            });
         let router = explorer::router(
             services.index.clone(),
             s.marker.to_string(),
+            s.consensus.sequencing,
             scanned,
             pending,
             bundles,
+            l2,
         );
         let addr = addr.clone();
         println!("explorer listening on http://{addr}");
@@ -1398,6 +1732,32 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
     }
 }
 
+/// Under validator sequencing, spawn the loop that sequences the
+/// publisher's queue into a ledger block every minimum block time; a no-op
+/// under L1 sequencing.
+fn spawn_sequencing_loop<D, S>(publisher: SharedPublisher<D, S>, settings: &PublisherSettings)
+where
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send + Sync,
+    S: glass_core::ledger::SigilStore + Send + 'static,
+{
+    let Some((_, block_time)) = settings.sequencing else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(block_time).await;
+            if let Some(block) = publisher.lock().await.sequence() {
+                println!(
+                    "sequenced block {} with {} sigils",
+                    block.ordinal,
+                    block.sigils.len()
+                );
+            }
+        }
+    });
+}
+
 /// Spawn the publisher's periodic flush loop.
 fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
 where
@@ -1429,14 +1789,14 @@ where
     for (bid, bytes, handles) in watched {
         if !crate::publisher::known(da, &handles).await? {
             let handle = da.publish(&bytes).await?;
-            println!("republished a bundle the DA layer lost: {handle:?}");
+            println!("republished a payload the DA layer lost: {handle:?}");
             publisher.lock().await.broadcast(bid, handle);
         }
     }
     let next = publisher.lock().await.next_bundle();
     if let Some((bid, bytes)) = next {
         let handle = da.publish(&bytes).await?;
-        println!("published a bundle to the DA layer: {handle:?}");
+        println!("published to the DA layer: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
     }
     Ok(())
@@ -1452,8 +1812,14 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
-            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
-            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+            PubHandle::Pruned(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da.clone(), cfg.interval)
+            }
+            PubHandle::Full(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da.clone(), cfg.interval)
+            }
         }
     }
     spawn_scan(services.clone(), da);
@@ -1489,8 +1855,14 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     }
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
-            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
-            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+            PubHandle::Pruned(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da, cfg.interval)
+            }
+            PubHandle::Full(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da, cfg.interval)
+            }
         }
     }
     spawn_scan(services.clone(), da);
@@ -1514,6 +1886,189 @@ mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
 
+    /// Under validator sequencing the validator orders what the publisher
+    /// admits, so a node that publishes must run it; and a node that does
+    /// not run it must name it, to check carried blocks against.
+    #[tokio::test]
+    async fn validator_sequencing_needs_the_validator_named_or_running() {
+        let run_with = |config: &str, name: &str| {
+            let path =
+                std::env::temp_dir().join(format!("glass-node-{name}-{}.toml", std::process::id()));
+            std::fs::write(&path, config).unwrap();
+            let args = NodeArgs {
+                config: Some(path.clone()),
+                da: None,
+                da_publish: None,
+                uniqueness_window: None,
+                max_anchor_age: None,
+                secret: None,
+                marker: None,
+                scan_start_height: None,
+                validator_secret: None,
+                sequencing: None,
+            };
+            async move {
+                let refused = run(args).await.unwrap_err().to_string();
+                std::fs::remove_file(&path).unwrap();
+                refused
+            }
+        };
+        let no_secret = run_with(
+            "sequencing = \"validator\"\n[publisher]\nenable = true\n[validator]\nenable = true\n",
+            "no-sequencer-secret",
+        )
+        .await;
+        assert!(no_secret.contains("secret is required"), "{no_secret}");
+        let mismatched = run_with("[publisher]\nenable = true\n[validator]\nenable = true\nsecret = \"1111111111111111111111111111111111111111111111111111111111111111\"\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n", "wrong-validator-pin").await;
+        assert!(mismatched.contains("pubkey does not match"), "{mismatched}");
+        let zero_time = run_with(
+            "[publisher]\nenable = true\n[validator]\nblock_time_ms = 0\n",
+            "zero-block-time",
+        )
+        .await;
+        assert!(
+            zero_time.contains("block_time_ms must be positive"),
+            "{zero_time}"
+        );
+        let publisher_alone = run_with(
+            "sequencing = \"validator\"\n[publisher]\nenable = true\n",
+            "publisher-alone",
+        )
+        .await;
+        assert!(
+            publisher_alone.contains("must also run the validator"),
+            "{publisher_alone}"
+        );
+        let unnamed = run_with(
+            "sequencing = \"validator\"\n[publisher]\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n[vrpc]\nenable = true\n",
+            "vrpc-unnamed",
+        )
+        .await;
+        assert!(
+            unnamed.contains("[validator] pubkey is required"),
+            "{unnamed}"
+        );
+        let unknown = run_with(
+            "sequencing = \"l2\"\n[publisher]\nenable = true\n",
+            "unknown-mode",
+        )
+        .await;
+        assert!(unknown.contains("sequencing must be"), "{unknown}");
+    }
+
+    /// Under validator sequencing, a block is in the validator's ledger and
+    /// signable the moment it is sequenced, before any DA block; a node that
+    /// only scans rebuilds the same root once the batch lands.
+    #[tokio::test]
+    async fn a_scanning_node_replays_the_validator_s_batches() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        use glass_core::testing::test_validator;
+        let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
+        let validator = test_validator();
+        let da = MemoryDa::default();
+        let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
+
+        let ledger =
+            glass_core::ledger::share(Ledger::<glass_core::ledger::Pruned>::new(LedgerConfig {
+                consensus,
+                publisher: Some(test_publisher().public()),
+                validator: Some(validator.public()),
+                ..LedgerConfig::new(200)
+            }));
+        let mut publisher = Publisher::with_ledger(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                uniqueness_window: 200,
+                max_anchor_age: 100,
+                max_queue: MAX_QUEUE_SIGILS,
+            },
+            test_publisher(),
+            ledger.clone(),
+        )
+        .sequencing_with(validator.clone());
+        let receipt = publisher.submit(sigil(1)).unwrap();
+        assert!(glass_core::claim::sigil::verify_receipt(
+            &glass_core::resource::id::PublicKey(validator.public()),
+            &sigil(1),
+            &receipt
+        ));
+        publisher.submit(sigil(2)).unwrap();
+        let block = publisher.sequence().expect("a block");
+        assert_eq!(block.sigils.len(), 2);
+        let signed = ledger.lock().unwrap().root();
+        assert_eq!(block.root, signed);
+        assert!(validator.attest(&ledger.lock().unwrap(), &signed).is_some());
+        let before = da.tip_height().await.unwrap();
+        assert_eq!(before, None, "nothing posted yet");
+
+        publisher.submit(sigil(3)).unwrap();
+        publisher.sequence().expect("a second block");
+        let sent = publisher.flush().await.unwrap();
+        assert_eq!(sent.len(), 1, "one batch holds both blocks");
+        assert_eq!(publisher.flush().await.unwrap().len(), 0, "one in flight");
+        let height = da.tip_height().await.unwrap().expect("the batch's block");
+        scanned(&follower, &da, height).await;
+        assert_eq!(root(&follower), ledger.lock().unwrap().root());
+    }
+
+    /// Deferred DA payloads are replayed after their predecessor lands, so
+    /// an invalid first copy cannot hide the genuine block or its L1 source.
+    #[tokio::test]
+    async fn scanning_replays_future_alternatives_and_indexes_the_genuine_source() {
+        use glass_core::ledger::batch::{Batch, L2Block};
+        use glass_core::testing::test_validator;
+        let da = MemoryDa::default();
+        let validator = test_validator();
+        let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
+        let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
+        let mut source = Ledger::<glass_core::ledger::Archival>::new(LedgerConfig {
+            consensus,
+            publisher: Some(test_publisher().public()),
+            validator: Some(validator.public()),
+            ..LedgerConfig::new(200)
+        });
+        let first = source
+            .sequence_block(test_publisher().public(), &[sigil(1)], &validator)
+            .unwrap();
+        let second = source
+            .sequence_block(test_publisher().public(), &[sigil(2)], &validator)
+            .unwrap();
+        let bad = L2Block {
+            sigils: vec![sigil(99)],
+            ..second.clone()
+        };
+        da.mine(vec![Batch { blocks: vec![bad] }.encode()]);
+        da.mine(vec![
+            Batch {
+                blocks: vec![second.clone()],
+            }
+            .encode(),
+        ]);
+        da.mine(vec![
+            Batch {
+                blocks: vec![first],
+            }
+            .encode(),
+        ]);
+        for _ in 0..200 {
+            if let Some(landed) = follower.index.publications_at(&second.root)
+                && landed.height == 1
+                && root(&follower) == second.root
+                && follower
+                    .committer
+                    .cursor()
+                    .await
+                    .is_some_and(|cursor| cursor.height == 2)
+            {
+                assert_eq!(landed.txids, vec!["1"]);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the genuine deferred block and its DA location were not recovered");
+    }
+
     #[test]
     fn retention_may_reach_but_not_fall_below_the_window() {
         assert!(check_retention(200, 200).is_ok());
@@ -1524,10 +2079,20 @@ mod tests {
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
+        scanning_node_under(da, Consensus::new(100, 200), None).await
+    }
+
+    /// [`scanning_node`] under `consensus`, pinning `validator`.
+    async fn scanning_node_under(
+        da: &MemoryDa,
+        consensus: Consensus,
+        validator: Option<secp256k1::XOnlyPublicKey>,
+    ) -> Services<MemoryDa> {
         let settings = Settings {
             da: "memory".into(),
-            consensus: Consensus::new(100, 200),
+            consensus,
             publisher_key: test_publisher().public(),
+            validator_pubkey: validator,
             secret: None,
             marker: "",
             scan_start_height: Some(0),

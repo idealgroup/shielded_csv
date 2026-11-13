@@ -145,14 +145,60 @@ including a retry after a failed save
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
 same sigil again. Accepting answers with a **receipt**: the publisher's
-signature over the sigil (`receipt_message`), promising it will be ingested.
-`publish` requires the pinned publisher key (`Network::publisher_key`,
-`[publisher] pubkey`, `--publisher-key`), verifies the receipt against it and
+signature over the sigil (`receipt_message`), promising it will be ingested,
+or under validator sequencing the validator's. `publish` requires the pinned
+key that signs receipts on the network's mode: the publisher key
+(`Network::publisher_key`, `[publisher] pubkey`, `--publisher-key`) under L1
+sequencing, the validator key (`Network::validator`) under validator
+sequencing (`Network::consensus`, `sequencing`, `--sequencing`). It verifies the receipt against it and
 the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. With a receipt in hand,
+`WalletService::holds_receipt` is true. Under validator sequencing, `ratchet` marks the payments
+`L2Confirmed`, and persists them, as soon as the publication proof matches the
+exact pending sigil and verifies under a validator-attested root, before it
+fetches the consistency proof and runs the ratchet relation; they become
+`Confirmed` when the ratchet completes. It also asks which DA transaction carried the sigil
+(`/publication/{nullifier}`) and keeps it on each payment (`Transfer::txid`),
+for the block-explorer link. Under validator sequencing the sigil's block
+reaches the DA layer only after the ratchet, in a batch, so the lookup finds
+nothing then, and a coin's proof usually arrives before its sender's block
+is posted, so the lookup at receipt (by the coin's time, kept on the row as
+`Transfer::anchor`) finds nothing either: each `update_ledger_state` asks
+again for up to four eligible unlinked publication keys per update, rotating
+through settled sent payments (including failed courier handoffs) by nullifier
+and received coins by time. Retry delays grow from 5, 10, 20, … seconds;
+the attempt count saturates at twelve, after which the lookup is retried once
+every six hours. A delayed posting can therefore still acquire its link.
+Misses, unavailable indexes and ambiguous multi-transaction blocks all follow
+this schedule. Cooling-down keys do not consume the four-key slot limit,
+and linked transfers leave the lookup queue and delete their retry records.
+Attempts and the next eligible time are saved with the cursor, surviving
+reopen, another tab's updates, backup restore, and ledger-root changes.
+A batch that only records unsuccessful attempts saves this local metadata
+and increments its revision for backup ordering without marking a backup due.
+A link written, or a ledger-state change, uses the normal save and marks the
+backup due. An update that only skips cooling-down keys does not save or bump
+revision. The native service has a clock and the browser supplies one. Without
+a clock, a previously untried key gets one attempt, then waits until a clock
+is supplied rather than retrying on every update. The initial best-effort
+ratchet/receive lookup is separate from this periodic schedule. Lookup failures
+never affect the payment or its proofs: links are display metadata.
+A vRPC index miss may mean the node started scanning late, so the archive is
+also tried. Missing or unavailable indexes never clear a saved link.
+Transaction links are convenience metadata, not evidence of finality. A saved
+link can remain stale after a DA reorganisation; resolving current carriers is
+the explorer's responsibility. These lookups do not change payment verification
+or account state.
+A ratchet that fails after recording `L2Confirmed` leaves that status and
+the signed pending sigil intact. A manual `publish` preserves `L2Confirmed`
+and settled or delivered statuses; the next `ratchet` finishes the job.
+The SDK exposes the saved pending sigil's public nullifier independently of
+transfer history (`WalletService::pending_nullifier`; `GlassWallet.pending_nullifier`).
+Browser publication pauses use that key even for an imported CLI account whose
+pending finalisation follows minting or receipt and has no outgoing transfers.
+With a receipt in hand,
 `WalletService::announce` posts each payee an announcement — the coin code
 (identifier, payee, amount), the sigil and the receipt — to the courier its
 request named, the mailbox the proof goes to later, so the payee learns of the
@@ -161,9 +207,11 @@ courier never holds up a payment: `pay` announces when it waits for the sigil,
 the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
 (the web wallet) calls it itself; each coin is announced once a session. A
 courier pull lists announcements (`WalletService::incoming`, the newest 50
-kept for the session) whose receipt verifies under the pinned `publisher_key`, and ignores
-the rest. The receipt shows that the publisher accepted the sigil, but it
-covers only the publisher and the sigil, not the coin, so anyone who has seen a
+kept for the session) whose receipt verifies under the receipt key
+(`Network::receipt_key`: the pinned `publisher_key` under L1 sequencing, the
+validator under validator sequencing), and ignores the rest. The receipt shows
+that the sigil was preconfirmed, but it covers only the signer and the sigil,
+not the coin, so anyone who has seen a
 receipt can reuse it under another coin code; the sigil commits to the payer's
 state through one blinded hash, so the coin is not in it either way. An
 announcement is therefore only a hint: the wallet lists at most one per sigil
@@ -179,7 +227,16 @@ from an older backup, published first — the pending sigil can never land and
 `publish` fails (`Error::SpentByAnotherCopy`); a vRPC that does not serve the
 publication yet leaves the sigil pending (`Error::NotOnLedger`). A
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
-an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
+an error. `507 persistence-required` retains the signed pending transaction and
+returns an operator-action error without automatic retries. The browser stores
+a retry pause for that wallet, publisher and pending nullifier across tabs and
+reopen, shows a persistent publication error, and offers an explicit retry of
+the same pending transaction. It continues confirmed deliveries and backups;
+ledger advancement and coin receipt remain guarded while publication is
+pending. Gift claims stop their current polling loop on this refusal and keep recovery
+state; saved claims are tried again when the app reopens, separately from the
+main wallet's persisted publication pause.
+`429 backlogged` leaves the sigil pending, and `pay` resends it
 until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
@@ -502,8 +559,15 @@ seed has one backup.
 24-byte nonce per backup, and the backup's public key as associated data; the
 stored bytes are the nonce and the ciphertext.
 
-**Upload.** Each save counts a revision and marks the backup due, as does
-the start of each session.
+**Upload.** Each save counts a revision. Account, ledger-state and link
+changes mark the backup due, as does the start of each session. An automatic
+cross-tab reload uses `WalletService::reopen`: if all wallet state except local
+lookup bookkeeping and revision matches the existing instance, it retains that
+session's backup state, including an upload still owed after a failure. A real
+wallet change starts with a backup due. A fresh `open` retains the normal
+once-per-session upload. A save that only records unsuccessful publication
+lookups updates local retry progress without making another backup upload due.
+Its revision preserves ordering when a later account or link change is backed up.
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
@@ -765,3 +829,12 @@ older servers remain compatible with a neutral acceptance notice.
 Get coins status notices do not create Activity transactions. Only wallet
 payment announcements and verified receipts populate payment history; a
 request acceptance or duplicate proof does not create another received entry.
+
+Wallet keyfile and backup format 14 add the per-publication attempt count and
+next eligible lookup time beside the publication-refresh cursor. Successful
+linking removes the corresponding retry record. This changes
+wallet recovery metadata only: account proofs, signed pending sigils, receipts,
+coin witnesses and protocol encodings are unchanged. Formats 13 and earlier are
+recognised as older and refused; there is no migration. The format-13 refusal
+and pending-state round-trip regressions and the deterministic format-11 history
+fixture in `crates/wallet/tests/fixtures` cover these boundaries.

@@ -2844,6 +2844,7 @@ function App() {
   const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
+  const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
   const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
@@ -2945,7 +2946,8 @@ function App() {
     try {
       await opened;
       const { available } = await wallet.getBalance();
-      const { transfers: history, requested: asking } = await wallet.getHistory(20);
+      const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
+      setPublicationFailure(publication);
       // New requests first; one this wallet has paid stays paid.
       updateRequested((list) => {
         const fresh = asking.filter((r) => !list.some((e) => e.request === r.request)).reverse();
@@ -3093,12 +3095,12 @@ function App() {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
-      // Made but not confirmed published (the publisher's answer was lost):
-      // the background cycle sends it again, and Retry would pay twice.
+      // A made payment must not be created twice. Lost answers are retried
+      // in the background; permanent refusals use the publication pause.
       if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
         remember(address);
-        setFailure({
+        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
           landing: true,
           resending: true,
@@ -3161,10 +3163,11 @@ function App() {
       return;
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
-      // As for one payment: made but not confirmed published, it is sent again.
+      // As for one payment: preserve created coins and surface any permanent
+      // refusal through the saved publication pause.
       if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         batch.forEach((b) => remember(b.address));
-        setFailure({
+        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
           landing: true,
           resending: true,
@@ -3302,6 +3305,23 @@ function App() {
         }
         onDismiss={() => setFailure(null)}
         dismissLabel="Dismiss"
+      />
+    ),
+    publicationFailure && (
+      <CollapsibleBanner
+        key="publication"
+        title="Publication paused"
+        description={publicationFailure}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+        action={<PressDepth className="h-8!" onClick={async () => {
+          try {
+            await wallet.retryPublication();
+          } catch (e) {
+            setFailure({ key: Date.now(), title: "Could not retry publication", detail: uiError(e, "Publication failed") });
+          }
+          refresh();
+        }}>Retry publication</PressDepth>}
       />
     ),
     backupFailure && (

@@ -44,12 +44,13 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
+use crate::wallet::PublicationKey;
 use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
+use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -104,10 +105,12 @@ pub struct Network {
     pub backup: Option<String>,
     /// The network payment requests are written for and checked against.
     pub chain: Chain,
-    /// The validator whose signed roots proofs are pinned to.
+    /// The validator whose signed roots proofs are pinned to; under
+    /// validator sequencing also the key receipts are checked against
+    /// ([`Self::receipt_key`]).
     pub validator: Option<XOnlyPublicKey>,
-    /// The permissioned publisher, whose receipts `publish` verifies; required
-    /// to publish.
+    /// The permissioned publisher, whose receipts are checked under L1
+    /// sequencing ([`Self::receipt_key`]), where it is required to publish.
     pub publisher_key: Option<XOnlyPublicKey>,
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
@@ -120,6 +123,19 @@ pub struct Network {
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
+}
+
+impl Network {
+    /// The key receipts are signed under: whoever orders sigils signs them,
+    /// the publisher under L1 sequencing and the validator under validator
+    /// sequencing. `publish` checks its own receipt against it, and a courier
+    /// pull an announcement's.
+    pub fn receipt_key(&self) -> Option<XOnlyPublicKey> {
+        match self.consensus.sequencing {
+            Sequencing::L1 => self.publisher_key,
+            Sequencing::Validator => self.validator,
+        }
+    }
 }
 
 /// The Mutinynet block explorer, for [`Network::explorer`].
@@ -666,6 +682,14 @@ struct Proofs {
     validator: ValidatorClient,
 }
 
+/// Whether publication maintenance changed only retry metadata or a visible link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationRefresh {
+    Unchanged,
+    Attempted,
+    Linked,
+}
+
 /// A wallet and the network it operates on.
 pub struct WalletService {
     wallet: Wallet,
@@ -695,11 +719,11 @@ pub struct WalletService {
     backup_too_large: bool,
 }
 
-/// A payment its payer announced once the publisher accepted its sigil: the
-/// coin code of an [`Announcement`] found in one of this wallet's courier
-/// mailboxes, whose receipt the pinned publisher key verified. The receipt
-/// does not show the coin is in the sigil, and covers only the publisher and
-/// the sigil, so one receipt can be replayed under any coin: this is the
+/// A payment its payer announced once its sigil was preconfirmed: the coin
+/// code of an [`Announcement`] found in one of this wallet's courier
+/// mailboxes, whose receipt verified under [`Network::receipt_key`]. The
+/// receipt does not show the coin is in the sigil, and covers only the signer
+/// and the sigil, so one receipt can be replayed under any coin: this is the
 /// payer's word, listed at most once per sigil, never credited, until its
 /// coin proof arrives and [`WalletService::receive`] credits the coin, which
 /// drops every announcement of that sigil.
@@ -737,8 +761,17 @@ pub const REQUESTS_KEPT: usize = 50;
 /// without end.
 pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
-/// How long [`WalletService::pay`] waits between asks for its sigil.
+/// How long [`WalletService::pay`] waits between asks for its sigil under L1
+/// sequencing, where a block takes a DA block.
 const POLL: Duration = Duration::from_secs(5);
+
+/// [`POLL`] under validator sequencing, where a block takes seconds.
+const POLL_VALIDATOR_SEQUENCED: Duration = Duration::from_secs(1);
+
+/// How many settled publication keys one
+/// [`WalletService::update_ledger_state`] looks up under validator
+/// sequencing, rotating fairly through distinct publication keys.
+const LINKS_PER_UPDATE: usize = 4;
 
 /// A gift account: a throwaway account whose 16-byte secret travels to the
 /// recipient in a link. The account is the one the secret's 12 BIP39 words
@@ -815,6 +848,15 @@ pub struct Swept {
 }
 
 impl WalletService {
+    /// How long [`Self::pay`] waits between asks for its sigil on this
+    /// network.
+    fn poll(&self) -> Duration {
+        match self.network.consensus.sequencing {
+            Sequencing::L1 => POLL,
+            Sequencing::Validator => POLL_VALIDATOR_SEQUENCED,
+        }
+    }
+
     /// Create a new wallet in `storage`, which must be empty.
     ///
     /// The ID binds the best root the device can get: a vRPC root the
@@ -897,6 +939,22 @@ impl WalletService {
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
         Ok(Self::new(wallet, network, transport, storage))
+    }
+
+    /// Reopen a newer shared keyfile as part of this live session.
+    /// Unlike a fresh [`Self::open`], a metadata-only reload retains whether
+    /// the session already uploaded (or still owes) a backup. Real wallet
+    /// changes keep the new service's backup due. Callers must serialize the
+    /// read with shared storage writes, just as when opening a wallet.
+    pub async fn reopen(&self, storage: Box<dyn Storage>) -> Result<Self, Error> {
+        let mut reopened =
+            Self::open(self.network.clone(), self.transport.clone(), storage).await?;
+        if reopened.wallet.same_backup_state(&self.wallet) {
+            reopened.backed_up = self.backed_up;
+            reopened.backup_due = self.backup_due;
+            reopened.backup_too_large = self.backup_too_large;
+        }
+        Ok(reopened)
     }
 
     /// Restore into `storage`, which must be empty, the wallet the 12 backup
@@ -1024,7 +1082,7 @@ impl WalletService {
             .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
     }
 
-    /// Whether the publisher's receipt for the pending sigil is held: every
+    /// Whether the receipt for the pending sigil is held: every
     /// `Published` transfer belongs to that sigil, so they are preconfirmed
     /// exactly when it is. A sigil found already in the ledger has none.
     pub fn holds_receipt(&self) -> bool {
@@ -1131,6 +1189,12 @@ impl WalletService {
     /// account is refused meanwhile.
     pub fn ratchet_pending(&self) -> bool {
         self.wallet.ratchet_pending()
+    }
+
+    /// The public nullifier of the saved pending sigil, including a
+    /// publication that finalises no outgoing transfers.
+    pub fn pending_nullifier(&self) -> Option<Nullifier> {
+        self.wallet.pending_sigil().map(|sigil| sigil.nullifier())
     }
 
     /// Pay `amount` to the [`Gift`] account as an ordinary payment, its proof
@@ -1503,7 +1567,7 @@ impl WalletService {
                 // its publication yet: the sigil stays pending, and is sent
                 // again after a pause.
                 Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
-                    let step = POLL.min(timeout - waited);
+                    let step = self.poll().min(timeout - waited);
                     sleep(step).await;
                     waited += step;
                 }
@@ -1555,7 +1619,7 @@ impl WalletService {
             if *waited >= timeout {
                 return Ok(None);
             }
-            let step = POLL.min(timeout - *waited);
+            let step = self.poll().min(timeout - *waited);
             sleep(step).await;
             *waited += step;
         }
@@ -1581,8 +1645,19 @@ impl WalletService {
     pub async fn publish(&mut self) -> Result<Finalised, Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
-        let publisher_key = self.network.publisher_key.ok_or(Error::MissingConfig(
-            "publisher_key is required to publish: the publisher's receipt is checked against it",
+        // Whoever orders the sigil signs its receipt: the publisher under L1
+        // sequencing, the validator under validator sequencing.
+        let receipt_key = self.network.receipt_key().ok_or(Error::MissingConfig(
+            match self.network.consensus.sequencing {
+                Sequencing::L1 => {
+                    "publisher_key is required to publish: the publisher's receipt is \
+                     checked against it"
+                }
+                Sequencing::Validator => {
+                    "validator is required to publish: under validator sequencing the \
+                     validator's receipt is checked against it"
+                }
+            },
         ))?;
         let mut resigned = false;
         let mut resubmitted = false;
@@ -1617,18 +1692,19 @@ impl WalletService {
                         version: status.consensus_version,
                         max_anchor_age: status.max_anchor_age,
                         uniqueness_window: status.uniqueness_window,
+                        sequencing: status.sequencing,
                     })
                     .map_err(Error::OtherConsensus)?;
                 self.consensus_checked = true;
             }
             match publisher.submit(&tx).await {
-                // The receipt: the publisher's promise that this sigil will
-                // be ingested.
+                // The receipt: the promise that consensus will accept this
+                // sigil, which preconfirms it.
                 Ok(receipt) => {
-                    if !verify_receipt(&PublicKey(publisher_key), &tx.sigil, &receipt) {
+                    if !verify_receipt(&PublicKey(receipt_key), &tx.sigil, &receipt) {
                         return Err(Error::InvalidProof(
-                            "the publisher's receipt does not verify for this sigil under the \
-                             pinned publisher key",
+                            "the receipt does not verify for this sigil under the pinned key \
+                             that signs receipts",
                         ));
                     }
                     self.wallet.set_receipt(receipt);
@@ -1966,11 +2042,99 @@ impl WalletService {
             .attest_relayed(&probe.response.root, probe.attestation.as_ref())
             .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
-        // An unchanged root leaves nothing to save, and no new backup due.
-        if advance != LedgerStateAdvance::Unchanged {
+        let refreshed = self.link_landed_publications(proofs).await;
+        if advance != LedgerStateAdvance::Unchanged || refreshed == PublicationRefresh::Linked {
             self.persist().await?;
+        } else if refreshed == PublicationRefresh::Attempted {
+            self.persist_metadata().await?;
         }
         Ok(advance)
+    }
+
+    /// Under validator sequencing a payment is ratcheted on before its
+    /// block reaches the DA layer, so the ratchet finds no transaction to
+    /// link it to ([`Transfer::txid`]), and a coin is usually received
+    /// before its sender's block does, so the receipt finds none either.
+    /// Each ledger-state update refreshes a bounded rotating set of settled
+    /// transfers, sent payments by their sigil's nullifier and received coins by
+    /// their time ([`Transfer::anchor`]), and links them once the batch
+    /// carrying the block has landed and the node indexed it. Best effort,
+    /// like the lookups at the ratchet and at receipt. Retry-only progress is
+    /// saved locally without scheduling a backup. Only unlinked transfers
+    /// whose backoff permits another attempt are queried. An index miss is not
+    /// evidence of orphaning; the archive is also tried and saved links survive.
+    /// The node already learnt the nullifiers at the ratchet.
+    async fn link_landed_publications(&mut self, proofs: &Proofs) -> PublicationRefresh {
+        if self.network.consensus.sequencing != Sequencing::Validator {
+            return PublicationRefresh::Unchanged;
+        }
+        let candidates: Vec<PublicationKey> = {
+            let mut seen = HashSet::new();
+            self.wallet
+                .history()
+                .iter()
+                .filter(|t| t.txid.is_none())
+                .filter_map(|t| match t.direction {
+                    Direction::Sent
+                        if matches!(
+                            t.status,
+                            Status::Confirmed | Status::Delivered | Status::DeliveryFailed
+                        ) =>
+                    {
+                        t.nullifier.map(PublicationKey::Sent)
+                    }
+                    Direction::Sent => None,
+                    Direction::Received => t.anchor.map(|a| PublicationKey::Received(a.0)),
+                })
+                .filter(|key| seen.insert(*key))
+                .collect()
+        };
+        let count = candidates.len();
+        let start = self
+            .wallet
+            .publication_cursor()
+            .checked_rem(count as u64)
+            .unwrap_or(0) as usize;
+        let now = self.now();
+        let mut attempted = 0;
+        let mut refreshed = PublicationRefresh::Unchanged;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            let key = candidates[index];
+            if !self.wallet.publication_lookup_due(key, now) {
+                continue;
+            }
+            // Keep failed attempts too: index misses and ambiguous carriers
+            // must not produce indefinite per-second requests, including
+            // after another tab saves a newer ledger root and we reopen.
+            self.wallet.record_publication_lookup(key, now);
+            if refreshed == PublicationRefresh::Unchanged {
+                refreshed = PublicationRefresh::Attempted;
+            }
+            self.wallet
+                .set_publication_cursor(((index + 1) % count) as u64);
+            match key {
+                PublicationKey::Sent(nullifier) => {
+                    if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+                        self.wallet.link_publication(&nullifier, &txid);
+                        refreshed = PublicationRefresh::Linked;
+                    }
+                }
+                PublicationKey::Received(anchor) => {
+                    if let Some(txid) =
+                        Self::sender_publication_link(proofs, &StateRoot(anchor)).await
+                    {
+                        self.wallet.link_received(&StateRoot(anchor), &txid);
+                        refreshed = PublicationRefresh::Linked;
+                    }
+                }
+            }
+            attempted += 1;
+            if attempted == LINKS_PER_UPDATE {
+                break;
+            }
+        }
+        refreshed
     }
 
     async fn ratchet_with(&mut self, proofs: &Proofs) -> Result<Ratcheted, Error> {
@@ -1986,6 +2150,21 @@ impl WalletService {
             .validator
             .attest_relayed(&publication.response.root, publication.attestation.as_ref())
             .await?;
+        // An inclusion under this key may belong to another wallet copy's
+        // state. Authenticate that it is our pending sigil before recording
+        // confirmation, even when the later ratchet cannot yet finish.
+        if publication.response.commitment != sigil.msg
+            || publication.response.signature != sigil.sig
+        {
+            return Err(WalletError::NotOurPublication.into());
+        }
+        // The sigil is under a root the pinned validator attested: its
+        // payments are L2-confirmed. Kept even if the ratchet below fails.
+        if self.network.consensus.sequencing == Sequencing::Validator
+            && self.wallet.mark_l2_confirmed(&nullifier)
+        {
+            self.persist().await?;
+        }
         let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
         // The pending range ends at the ledger state held, so the proof that
@@ -2240,7 +2419,7 @@ impl WalletService {
                         let nullifier = sigil.nullifier();
                         let receipted = self
                             .network
-                            .publisher_key
+                            .receipt_key()
                             .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
                         if receipted
                             && code.recipient == address.0
@@ -2434,42 +2613,62 @@ impl WalletService {
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from the
-    /// vRPC's index or the archive's. A link is a convenience, so a node
-    /// that cannot answer — offline, or on a DA layer without
-    /// transactions — leaves it unset rather than failing the flow.
+    /// vRPC's index, falling back to the archive on a miss or failure.
+    /// A link is a convenience: inability to answer never fails the flow.
     async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
-        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await
-            && is_txid(&location.txid)
-        {
-            return Some(location.txid);
-        }
-        let location = proofs.archive.as_ref()?.publication(nullifier).await;
-        location
+        let usable = |location: Option<rpc::PublicationLocation>| {
+            location
+                .filter(|location| is_txid(&location.txid))
+                .map(|location| location.txid)
+        };
+        if let Some(txid) = proofs
+            .vrpc
+            .publication(nullifier)
+            .await
             .ok()
-            .flatten()
-            .map(|l| l.txid)
-            .filter(|txid| is_txid(txid))
+            .and_then(usable)
+        {
+            return Some(txid);
+        }
+        proofs
+            .archive
+            .as_ref()?
+            .publication(nullifier)
+            .await
+            .ok()
+            .and_then(usable)
     }
 
-    /// The DA transaction carrying the sender's sigil at `anchor`: the
-    /// block that root came out of, when it carries exactly one
-    /// publication. Best-effort like [`Self::locate_publication`].
+    /// The DA transaction carrying the sender's block, when unambiguous.
     async fn locate_sender_publication(&self, anchor: &StateRoot) -> Option<String> {
         let proofs = self.proofs().ok()??;
-        let block = match proofs.vrpc.publications_at(anchor).await {
-            Ok(Some(block)) => Some(block),
-            _ => proofs
-                .archive
-                .as_ref()?
-                .publications_at(anchor)
-                .await
-                .ok()
-                .flatten(),
-        }?;
-        match block.txids.as_slice() {
-            [txid] if is_txid(txid) => Some(txid.clone()),
-            _ => None,
+        Self::sender_publication_link(&proofs, anchor).await
+    }
+
+    async fn sender_publication_link(proofs: &Proofs, anchor: &StateRoot) -> Option<String> {
+        let usable = |block: Option<rpc::BlockPublications>| {
+            let block = block?;
+            match block.txids.as_slice() {
+                [txid] if is_txid(txid) => Some(txid.clone()),
+                _ => None,
+            }
+        };
+        if let Some(txid) = proofs
+            .vrpc
+            .publications_at(anchor)
+            .await
+            .ok()
+            .and_then(usable)
+        {
+            return Some(txid);
         }
+        proofs
+            .archive
+            .as_ref()?
+            .publications_at(anchor)
+            .await
+            .ok()
+            .and_then(usable)
     }
 
     /// The spec's coin proof for a sent payment: the coin, its opening in
@@ -2564,7 +2763,7 @@ impl WalletService {
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
-            self.wallet.link_last_transfer(txid);
+            self.wallet.link_received(&proof.time(), &txid);
         }
         self.persist().await?;
         self.emit_ledger_state(ledger_state);
@@ -2694,6 +2893,14 @@ impl WalletService {
         self.storage.save(snapshot).await?;
         self.backup_due = true;
         self.backup_too_large = false;
+        Ok(())
+    }
+
+    /// Save local display metadata without scheduling a backup upload.
+    /// Revision still advances so the next real change can replace an older backup.
+    async fn persist_metadata(&mut self) -> Result<(), Error> {
+        self.wallet.count_revision();
+        self.storage.save(&self.wallet.to_keyfile()).await?;
         Ok(())
     }
 }

@@ -16,6 +16,20 @@ Everything that changes on screen animates, with [Motion](https://motion.dev) as
 
 **Several payees on one sigil.** In Send, once the pad has a request and an amount, a + beside the amount keeps that payment and puts a new one on the pad. ‹ beside it then steps back to the payment before, and while the pad is not on the last payment the + is › to the next, each brought back onto the pad to check or change; the pad's payment must be payable (or still empty) to step away from it, so every payment kept is. The request field then reads "Payment 2 of 3", with × in it to drop the one on show, and the line under the amount gives the total of all of them. The slide pays them all in one `pay` call: one sigil, one finalisation; an empty payment is left out. A payment link is paid on its own. If the send fails, Queue keeps each payee as a queued row.
 
+A publisher's permanent `507 persistence-required` refusal pauses automatic
+publication for that wallet's pending nullifier at that pinned publisher. The
+pause is shared in browser storage, so another tab or reopening the app does
+not start resubmitting. If the browser cannot save that metadata, it pauses
+this tab and warns to keep it open. Activity shows **Publication paused** with
+the reason.
+After the network operator repairs publisher storage, **Retry publication**
+submits the existing signed pending transaction; it never creates another
+payment. Confirmed deliveries and backups continue. Ledger advancement and
+coin receipt still respect the wallet's pending-publication guard until
+ratcheting succeeds. A refused gift claim retains its saved recovery state and
+stops the current polling loop. Saved gift claims are tried again once when
+the app reopens; they do not use the main wallet's persisted publication pause.
+
 **Backup.** The wallet backs itself up after every background cycle in which it changed, and once each time it opens, so the courier keeps the backup (`back_up`): everything but the seed, encrypted under a key the words derive, at the courier in `client/network.json` whichever courier the user names, since that is where the words alone find it ([backup and restore](../docs/wallet.md#backup-and-restore)). Hold for backup shows the 12 words, which restore the wallet from that backup, and offers Save wallet file: the keyfile, through the share sheet where the device has one, else as a download, which restores it without the courier. On the login screen, I already have a wallet takes the words (`GlassWallet.restore`; "No backup found for these words" when the courier holds none) or, with From file, a saved wallet file; either replaces the unused wallet made in the background, the words only once their backup is found, and only while it is unused: once a tab has taken it (Create, a gift link, or a page that opened it), a restore in a tab still on the login screen is refused ("This browser holds a wallet already: reload to open it"). Whether it is unused is kept beside the shared keyfile in IndexedDB (see Storage), so every tab reads it alike. Anyone with the words or the file can spend the wallet. Once a wallet is open the app asks the browser to keep its storage (`navigator.storage.persist()`), which the browser may refuse. The unused wallet made in the background is not backed up until Create takes it. While a backup fails (the courier out of reach, holding the backup of a copy of this wallet that moved on its own way, or refusing one this large), Activity shows Not backed up with the reason, until an upload succeeds.
 
 ## Payment requests as links
@@ -31,7 +45,37 @@ A payment link meets through the node's courier (`client/src/rendezvous.js`), so
 
 ## Explorer
 
-`/explorer` (`client/explorer.html`, `client/src/explorer.jsx`, linked from Activity and from a sent payment's row) shows what the node's [explorer service](../API.md#explorer) serves, in the wallet's style: its top reads "N Blocks", the Shielded CSV blocks (blocks whose transactions carried sigils), with the DA blocks scanned under it. Landed lists the Shielded CSV blocks alone, newest first, numbered among themselves, each with its DA block height beside it (a DA block whose bundles were accepted under two ledger roots, as after a reorganisation, is listed once per root, so the list pages by number). A transaction shows its whole id, linking to the DA chain's explorer (a small arrow after it marks the link), and Yours when it carries a sigil of this browser's wallet (other sigils' keys are not listed), and tapping a block opens its transactions' publications (closing the one open before), as the node reads them from the DA chain, laid out as tappable parts, the length in bytes of the annex or leaf script after them. An annex shows its prefix and data tag; a commit-reveal reveal shows its witness: the signature, the leaf script's key, `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`, the `glass` tag and one token per data push (the commit, which carries no data, is not shown), `OP_ENDIF` and the control block, with the bundle's parts in a second row. The bundle's parts are the same for both: the publisher key and its bundle signature, then per anchor group the anchor and its one-byte count, each other account's sigil shown by its first bytes, and this browser's own sigil split field by field (nullifier, state commitment, signature), in the same style as every other part; tapping a part opens a popover saying what it is, with Copy for its bytes; a value shortened with dots shows whole in a hint, tapping it copies it, and copying a selection that takes in any of it copies it whole; Pending, the bundle in the mempool and the sigils the publisher accepted, each with a receipt, that no bundle holds yet (preconfirmed); and Yours, where each sigil this browser's wallet signed stands (its Shielded CSV block), opening like a block into its parts: the anchor it was made against, the key it spent, its state commitment and its signature's two halves (the nonce point R and s). Only public data is shown: a sigil is a nullifier, a hiding commitment, an anchor and a signature, with no amount, address, payer or payee. Which sigils are yours comes from this browser alone: the wallet keeps its sent payments' nullifiers with its cached history (`glass_app_cache`), and the explorer page reads them there and finds them in the bundles, mempool and blocks it loads like any viewer. Only one in none of those is looked up in the publication index (`/publication/{nullifier}`), once per page load, and that lookup does tell the explorer service the nullifier (the node learns it anyway when the wallet ratchets).
+`/explorer` (`client/explorer.html`, `client/src/explorer.jsx`, linked from Activity and from a sent payment's row) shows what the node's [explorer service](../API.md#explorer) serves, in the wallet's style: its top reads "N Blocks", the Shielded CSV blocks (blocks whose transactions carried sigils), with the DA blocks scanned under it. Landed lists the Shielded CSV blocks alone, newest first, numbered among themselves, each with its DA block height beside it (a DA block whose bundles were accepted under two ledger roots, as after a reorganisation, is listed once per root, so the list pages by number). A transaction shows its whole id, linking to the DA chain's explorer (a small arrow after it marks the link), and Wallet key match when a nullifier matches this browser's wallet history (other sigils' keys are not listed), and tapping a block opens its transactions' publications (closing the one open before), as the node reads them from the DA chain, laid out as tappable parts, the length in bytes of the annex or leaf script after them. An annex shows its prefix and data tag; a commit-reveal reveal shows its witness: the signature, the leaf script's key, `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`, the `glass` tag and one token per data push (the commit, which carries no data, is not shown), `OP_ENDIF` and the control block, with the bundle's parts in a second row. The bundle's parts are the same for both: the publisher key and its bundle signature, then per anchor group the anchor and its one-byte count, each nonmatching sigil shown by its first bytes, and a sigil matching a local wallet key split field by field (nullifier, state commitment, signature), in the same style as every other part; tapping a part opens a popover saying what it is, with Copy for its bytes; a value shortened with dots shows whole in a hint, tapping it copies it, and copying a selection that takes in any of it copies it whole; Pending, the bundle in the mempool and the sigils the publisher accepted, each with a receipt, that no bundle holds yet (preconfirmed); and Yours, which lists this browser's wallet keys and the locations the node reports for them, opening into the server's claimed anchor, state commitment and signature's two halves (the nonce point R and s). Only public data is shown: a sigil is a nullifier, a hiding commitment, an anchor and a signature, with no amount, address, payer or payee. Which sigils are yours comes from this browser alone: the wallet keeps its sent payments' nullifiers with its cached history (`glass_app_cache`), and the explorer page reads them there and finds them in the bundles, mempool and blocks it loads like any viewer. Only one in none of those is looked up in the publication index (`/publication/{nullifier}`), once per page load, and that lookup does tell the explorer service the nullifier (the node learns it anyway when the wallet ratchets).
+
+The browser does not verify explorer publications. `/block/{ordinal}` and
+`/bundle/{txid}` data are both shown as unverified claims, including when a
+server reports `verification: "verified"`. Both transaction details and Yours
+label matched commitments and signatures as claims. A matching cached wallet
+nullifier identifies only the local key; it authenticates no commitment, anchor,
+signature, validator identity, or ledger acceptance in the response.
+
+Under validator sequencing (`"sequencing": "validator"` in `network.json`, which the explorer reads from the service's `/status`) the blocks are the ledger's own, which exist before any DA block carries them, so the first tab reads Blocks and lists them by ordinal, each Sequenced (the validator signed it; no batch carries it yet), Posted (its batch is in the mempool, its transaction listed) or L1-confirmed (n) (its batch landed, n the DA blocks since, with the DA block beside it); a block's row counts its sigils from the block itself. Opening a posted or landed block lays out the batch that carries it the way a bundle is laid out: its framing (the annex prefix and data tag, or the reveal's witness), the batch tag and block count, then each block's ordinal, publisher key, sigil count, sigils (another account's by its first bytes, matching wallet keys split into nullifier, claimed state commitment, anchor and signature), ledger root and the validator's signature over it; a sequenced block opens as the block alone (`/block/{ordinal}`), with its length inside a batch. Pending then holds only the sigils accepted and not yet sequenced, and Yours says which block each of this wallet's sigils is in and where that block stands. Until a batch lands the validator is the only source of its blocks: Sequenced and Posted are its word.
+
+Explorer polling preserves the oldest opened ordinal when new blocks arrive,
+including after the reader has reached the end of history. Scan-only validator
+nodes list canonical L2 ordinals independently of DA carrier replay order and
+apply the same per-page body budget.
+
+Explorer polling makes at most two `/blocks` requests each cycle: the latest
+page and a rotating historical page. A large tip gap is fetched over multiple
+cycles while the previous contiguous range remains visible with Loading newer
+blocks; head polling resumes once the gap connects. A missing connecting range
+shows a retry error. Successful block, status, and pending reads are applied
+independently even when another read fails; that failure remains visible.
+Older opened rows refresh over successive cycles, so their
+posting state and confirmation counts can lag. The final history page is trimmed
+at the oldest opened boundary. Load more waits for an active poll and disappears
+at block 1. Publication lookup answers are cached as raw locations, and their
+labels follow the latest known sequencing mode. While `/status` is unavailable,
+only the DA height is shown. An explicit L1 mode retains the lookup's block
+number; validator-mode DA landing counters are never presented as L2 ordinals,
+regardless of whether status or the lookup finishes first.
+
 
 ## Get coins
 
@@ -51,6 +95,12 @@ Counterparties keep sharing one long-lived address, so the app lets you name it:
 
 The keyfile is the whole wallet, kept unencrypted in `localStorage` by the wasm wallet (see [the wallet lifecycle](../docs/wallet.md)); clearing the site's data loses it, and the words then restore it from the courier backup. Any number of tabs can have the wallet open (in a browser with Web Locks and IndexedDB, as every current one has). Each call into the wallet holds a Web Lock, and starts from the keyfile the last call in any tab saved: that keyfile is kept in IndexedDB too (`glass-wallet`) with a count of saves, also kept in `localStorage`, since one tab can read another's `localStorage` write late; a tab that finds a newer one opens the wallet again from it first, and a keyfile saved by a call whose tab closed before sharing it counts as the newest. So no tab signs from, or saves over, a state another tab has moved on from, and every tab's Activity follows. The tabs on screen run the background cycle, and a hidden one only when no tab has run it for a while (`glass_cycled_at`), so a hidden tab's slowed timers do not hold payments up. (A lock held for as long as a tab is open would pick one too, but WebKit then never finishes reloading that tab.) The requests, queued payments and names the app keeps in `localStorage` follow other tabs' changes too. When a stored wallet cannot be opened (the network, say), the app stays on it with the reason and Retry rather than going to the login, and a new wallet is never made over a stored one: only a saved wallet file replaces it. A keyfile in a format this app cannot read (an older one) holds nothing it can spend, so that one goes to the login, where Create or a saved file replaces it. Create in a tab opened before another tab made this browser's wallet opens that wallet, and keeps what that tab keeps (its queued payments, requests and contact card); only a wallet still unused starts afresh.
 
+Automatic cross-tab reloads use the existing wallet's `reopen` method. When
+only retry metadata and revision changed, the replacement retains that session's
+backup bookkeeping instead of uploading the encrypted wallet again. Real wallet
+changes still make a backup due, failed uploads stay due, and a fresh page open
+keeps the normal once-per-session backup.
+
 ## Loading without waiting
 
 Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wasm.sh` builds it for size, with libsecp256k1's small tables and URL parsing for ASCII hostnames only), which loads underneath:
@@ -62,6 +112,12 @@ Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wa
 - a payment returns to Activity as the slide completes: its pending row appears there and the balance flashes; a failure shows as a banner there with a retry. A payment the wallet made whose publisher did not answer is not retried, which would pay twice: the banner says it is being sent, and the background cycle sends the same sigil again until the publisher's receipt is in. If publishing failed before a sigil was signed (the vRPC or the publisher out of reach), the cycle publishes the payment once they answer. A proof the payee's courier did not take (the row says "Not delivered, retrying") is posted again on every cycle until it does.
 
 The build (`build.mjs`) names everything under `dist/assets/` by content hash and writes brotli and gzip copies; `server.js` serves those with a one-year immutable cache and revalidates `index.html`, which preloads the bundle and the wasm and carries the stylesheet and `client/network.json` inline. Each page carries a Content-Security-Policy meta tag the build writes: scripts only from the site itself, the page's own inline scripts by their SHA-256 hashes, and `'wasm-unsafe-eval'` for the wallet, with `object-src 'none'` and `base-uri 'none'` (connections are left open, since couriers are the user's to add). `server.js` adds `frame-ancestors 'none'` and `X-Frame-Options: DENY` to every file it serves, so no other site can frame the wallet; a header only, since a meta tag cannot set it, so any other server for `dist/` should send them too. It also sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (a payment link's query and the page's address go nowhere) and a `Permissions-Policy` that leaves only the camera (QR scanning) to the page. `server.js` logs no requests, so a `?pay=` query from the `web+scsv` handler is not logged here; a proxy in front logs what it is set to log.
+
+The browser bootstrap and storage adapters live in `client-wallet.js`.
+`wallet-driver.js` owns the serialized SDK queue, payment submission, history,
+and background maintenance; `gift-claims.js` owns gift recovery orchestration.
+Node tests import these production modules directly with controlled browser
+and SDK adapters. The retry pause remains separate from the signed keyfile.
 
 ## Build
 
@@ -124,6 +180,232 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins directly submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
 
+Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
+The main workflow installs and health-checks the app first, then installs,
+validates and activates Caddy under the host lock. The host checks HTTPS for
+`/network.json`, then [`caddy-transaction-client.py`](../deploy/caddy-transaction-client.py)
+checks that endpoint from the runner, outside the server. The host keeps its lock
+and rollback snapshot while waiting for the runner's acceptance. Rejection,
+disconnection or a 120-second acceptance timeout triggers rollback. Certificate
+issuance gets bounded retries on both checks. Node endpoint checks (`/vrpc`,
+`/validator`, `/courier`) run separately after acceptance: a node outage fails the
+job without rolling back Caddy.
+
+A root-only version-3 snapshot records the previous active state, systemd
+InvocationID, enablement, asset types and activation phase, plus the HTTPS origin
+and post-activation InvocationID. Binary, unit and configuration symlinks are
+preserved as symlinks, including a masked unit's `/dev/null` link. Binary and unit
+links also save regular target contents for change detection, so relative links
+compare correctly after moving into the snapshot. These optional comparison
+copies do not change version-3 recovery: restoration still uses the links
+themselves, and existing records remain recoverable. Older versions
+and incomplete records are refused without changing the service; inspect them
+before recovery. Binary/unit changes or a missing admin socket restart;
+configuration changes reload, and an inactive service starts. Activity and
+InvocationID queries must succeed before saving a baseline or choosing
+activation. Failed or malformed identity reads abort instead of being treated
+as a different daemon. A successful empty or zero ID is recorded as `unknown`,
+preserving conservative recovery for genuinely unavailable identities. Activity
+query errors, unknown responses and startup/shutdown transitions abort instead
+of being treated as inactivity. Enablement is
+changed only after outside acceptance is durably recorded as `healthy`. An
+enablement failure reports an error while leaving the accepted generation
+running and its record intact; `recover` retries enablement and cleanup without
+rolling back that generation. Previously runtime-enabled units remain
+runtime-enabled; static, linked and unfamiliar existing-unit enablement is left
+alone rather than assumed disabled. A missing unit can be enabled on first
+install, even when `is-enabled` prints nothing. Under systemd's normal
+[unit load path](https://www.freedesktop.org/software/systemd/man/258/systemd.unit.html#Unit%20File%20Load%20Path),
+`/etc/systemd/system` precedes `/run/systemd/system`. The installed unit therefore
+takes priority over a runtime mask; the deploy leaves that mask intact so
+restoring an absent `/etc` unit exposes the original mask again.
+
+Validation and other preparation failures restore the previous files without
+restarting a still-active daemon whose InvocationID matches the snapshot. After
+a reboot or other restart, that identity differs, so restoration activates the
+restored files instead of assuming the old daemon is still serving. Identity
+lookups are needed only to preserve an active original daemon in a prepared
+transaction. Rollback after a runtime attempt restores the old generation
+without querying the candidate's identity. For a previously active service, it
+restores the complete asset set and reloads systemd before interrupting the
+active daemon. For a previously inactive service, it stops any candidate before
+restoring files; a recovery failure also retries stopping it when activity is
+active or unreadable. It validates the restored Caddy configuration only when
+starting or restarting Caddy. Keeping the original invocation running needs no
+new validation, so a broken shared `sites/*.caddy` file cannot strand a recovery
+record and block its owning installer from repairing that file. If recovery fails,
+a previously active site's running daemon is left serving. A best-effort start
+of a previously active site is allowed only after all assets were restored and
+validation succeeded; a partial restore or validation failure retains the
+record without starting a mixture of generations. The failure remains fatal
+and the snapshot remains available for another attempt. Recovery cannot
+guarantee availability if restoring files or starting the service itself fails.
+
+Recovery commands write both output streams to the root-only last-attempt log
+`/var/lib/caddy-deploy/recovery.log` (mode 0600), independently of SSH. Diagnostics
+are forwarded to the caller only after recovery finishes, on a best-effort basis.
+A closed SSH pipe therefore cannot interrupt validation or service restoration.
+If the log cannot be opened, recovery discards output rather than depending on
+the SSH connection. The log is overwritten on each recovery attempt.
+
+An interrupted activation first queries identity and activity state. A failed
+or malformed preflight response leaves the installed generation and its record
+unchanged for a later attempt. After this preflight succeeds, it retries the installed generation
+once, with both HTTPS checks; a recorded post-activation invocation that is
+still running needs no restart. A failed retry rolls back and ends the deploy
+instead of immediately reinstalling the same failing generation. A successful
+retry completes that pending generation; if the new job requested different
+files or version, it returns exit 75 and asks for another deploy to install them.
+A pending activation's HTTPS origin must match the requested origin before any runtime
+change or outside acceptance handshake. A mismatch returns exit 75 with the
+record and installation unchanged; resume using the original origin, or run
+explicit `recover` before deploying a new origin. Outside acceptance
+is recorded durably as `healthy` before cleanup. Both normal deploy retry and
+explicit `recover` finish enablement and retire a `healthy` record, never
+downgrade it.
+
+If the post-activation identity read fails after health checks, the candidate
+and its durable activation intent are retained for a later retry; the metadata
+error does not undo successful runtime work. Manifest updates and outside
+acceptance still run within the rollback boundary after a successful read.
+
+A completed record is atomically retired before its files are removed. Later
+transactions sweep abandoned preparation and retired snapshot directories under
+the same lock. The helper persists outside the stage directory; recovery is
+available as `sudo /usr/local/sbin/glasscoins-caddy-transaction recover`.
+Its `recover-l2-caddy.sh` dependency is installed alongside it before the main
+helper is published, so explicit recovery also works after staging is removed.
+With no snapshot it is a no-op. An unfinished snapshot restores the previous
+generation; an accepted snapshot only needs enablement completion and cleanup.
+
+Caddy imports `/etc/caddy/sites/*.caddy` and exposes its admin endpoint only
+on `/run/caddy/admin.sock`, inside a mode-0700 runtime directory. Other site
+installers must hold the same host lock and refuse changes while a recovery
+snapshot exists. The main deployment owns the transition from an older
+admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
+
+**The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
+
+The L2 site installer saves the shared main config and existing L2 site,
+validates the replacement, and gracefully reloads Caddy. Failure restores both
+files and reloads the old configuration. It never restarts Caddy and refuses a
+host without the private admin socket, a reload-capable unit, or with a pending
+main recovery snapshot. The durable `.l2-rollback` snapshot is recovered under
+both deployments' shared lock before installing another generation. Recovery
+reloads a running Caddy; if Caddy is stopped, it restores and validates the
+files and leaves activation to main deployment or main recovery. A failed live
+reload retains the snapshot for another attempt. Recovery must successfully
+query a stable Caddy `ActiveState`; query failures, empty results and
+activating/deactivating or unrecognized states retain the record and fail rather
+than assuming Caddy is stopped. An active/reloading/refreshing service reloads the restored files;
+only confirmed inactive/failed states skip reload.
+
+The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
+
+Setup requires the operator's SSH client to trust the target host. Before
+writing GitHub Environment settings or secrets, it reads the server's Ed25519
+public host key through that authenticated SSH connection with strict host
+checking, validates the key, and pins it for the runner's target host. It
+never trusts a fresh unauthenticated key scan or blindly copies another
+deployment's host pin. A failed read or invalid key stops setup before any
+GitHub mutation.
+
+The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
+substitutes it into `scan_start_height`. Set it to the verified first-batch
+height (or an earlier origin); for a new network, choose a height before its
+first publication. Do not replace an existing network's origin with the current
+tip. `deploy/setup-l2-demo.sh --scan-start-height HEIGHT` sets it, and subsequent
+runs reuse the saved variable. The workflow waits up to 30 minutes for node
+readiness. Exit errors or repeated systemd restarts fail promptly, including
+non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
+30-minute deadline. The L2 workflow uses its own concurrency group.
+Setup on another machine refuses to generate replacement keys for an existing
+network. An established identity remains pinned across failed deployments.
+Legacy installed configs without `scan_start_height` may adopt the explicitly
+verified Environment origin while preserving both signing keys and marker.
+
+The install keeps a private `l2-config-pending` snapshot until readiness succeeds.
+A readiness timeout leaves the candidate configuration and node running so
+catch-up can continue; it does not stop or roll back the node. Retrying that
+identity can also install corrections to nonidentity settings. The snapshot
+records both the earlier config and the intended candidate before installation;
+retries authorize against those durable identities even if the installed TOML
+is missing or damaged. Config and environment files are installed through
+sibling temporary files and atomic renames so a failed copy leaves the previous
+file intact. Signed logs and queued sigils are not moved during such a repair. For an
+unfinished first installation, a complete installed identity is checked before
+trusting its intent pin. Older failed cutovers that left a different bootable
+config cannot overwrite activity under that config: a changed identity must
+pass the stopped-state checks again, while retrying the complete installed
+identity preserves its data. Missing/incomplete files remain repairable from
+the durable pin.
+
+Older pending snapshots without a candidate pin can use their original config
+when it has an explicit origin. A legacy original without an origin additionally
+requires an intact installed config with an explicit matching origin; otherwise
+restore the verified config before retrying, rather than guessing an adopted
+origin or deleting node data. Quoted and dotted TOML identity keys are compared
+in the same namespace as bare keys. Unsupported key/table encodings or multiline
+values fail closed; only a genuinely missing legacy origin is adopted.
+
+A mistaken first origin or public key can be corrected through setup and the
+workflow without deleting files by hand. This requires a pending first install
+with no earlier config in its snapshot. The shared read-only
+`deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
+scan checkpoints and an empty initialized publisher SQLite cache. SQLite reads
+use a private copy opened writable to allow its WAL/SHM setup; the node's
+original files remain unchanged. Any signed log, pending queue (including a temporary write), history beyond genesis,
+courier state, unknown file, incompatible format or unreadable state refuses
+replacement. The installer checks before stopping the first attempt and again
+while it is stopped; if signed activity appeared during that interval, it
+restarts the original process and refuses the change. Otherwise it removes the
+old TOML from the enabled unit's boot path before moving the unused data
+directory into a dated backup or publishing the corrected candidate pin. A
+reboot or interrupted copy therefore cannot start the old identity against the
+reset directory. The corrected config starts with fresh data once installation
+finishes. The existing pruning policy removes those backups after seven
+days. No ledger, queue, signed-log or protocol format changes are involved.
+
+Setup requires strict host authentication on every SSH call, preserves existing
+Environment protections, and watches only the URL returned by its dispatch.
+If the installed gh cannot return that URL, inspect Actions manually. Main-site
+reachability failures stop verification.
+
+Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
+place. It retains the signed publisher log (`bundles.jsonl`) and pending queue
+(`queue.bin`), moves the other ledger files into a unique backup directory, and
+leaves courier mailboxes and backups untouched. Retained blocks, including
+unposted blocks, are replayed before sequencing resumes. An incompatible signed
+log stops startup rather than being discarded. This applies to format and
+consensus upgrades as well as reorganisation recovery.
+
+The L2 app archive includes the runtime's local modules, including
+`create-handler.js`. Its package regression executes the workflow's tar recipe,
+extracts it, starts the real server and handler, and checks local HTTP endpoints.
+Only bare npm dependencies are stand-ins; the smoke does not test ALTCHA
+cryptography, rebuild WASM, or perform a deployment.
+
+No deployment is performed by the local regression checks:
+`python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
+and SCP commands, literal remote stdin payloads, copy failure, cleanup,
+identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
+stop-before-reset ordering, dated backups, and Caddy reload/rollback.
+`cargo test --locked -p glass-cli --test deploy_l2_startup` runs the real node
+binary with offline memory DA and the L2 deployment configuration adapted to
+local paths and test keys. It checks the deployment checker against files the
+node actually created, before and after the genesis scan checkpoint. This test
+also runs in the mandatory `cargo test --locked` CI step: a new ledger or
+publisher startup file, sidecar format or publisher index schema must stay
+compatible with the checker or fail the test. The test disables the courier and
+explorer and fails at the first service bind, so it does not cover files those
+services write; the checker refuses courier data regardless, so such a file
+fails closed (correction then needs operator inspection) rather than being
+caught in CI. The Python fixtures alone do not check that compatibility.
+`node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
+pages and prevents a DA landing count from being labelled an L2 ordinal.
+Explorer polling refreshes every opened page; byte-limited short pages do not
+imply the end of history.
+
 Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil. Nothing is lost: the wallet keeps the sigil pending and resends it on every `publish`. But every retry fails the same way until the publisher is upgraded (then it answers with a receipt) or the sigil lands (then it answers `409 in-ledger`), and until then the payments show as pending.
 
 Gift recovery regression checks (no services or browser required):
@@ -132,10 +414,11 @@ Gift recovery regression checks (no services or browser required):
 node --test web/client/src/gifts.test.mjs web/client/src/given-gifts.test.mjs # from the repository root
 ```
 
-After building the WASM package, verify the actual gift error boundary as CI does:
+After building the WASM package, verify the actual gift error, automatic
+reload, and imported pending-publication boundaries as CI does:
 
 ```sh
-node --test web/client/src/gift-wasm.test.mjs
+node --test web/client/src/gift-wasm.test.mjs web/client/src/reload-wasm.test.mjs web/client/src/pending-import-wasm.test.mjs
 ```
 
 The app server's `GET /welcome-retry` capability endpoint hides welcome submission when `FAUCET_WELCOME_URL` is absent; missing `captcha` configuration also hides that action. `GET <faucet>/status` independently discovers login providers. Neither check creates a wallet payment request, polls periodically, clears a payment notice, nor applies a balance gate to proof recovery. Checks run on mounting, reconnect and returning to the visible page. `POST /welcome-retry` uses the same challenge exchange as `/create`; every explicit submission remains challenged and leaves the daily free-create count unchanged.
@@ -143,3 +426,10 @@ The app server's `GET /welcome-retry` capability endpoint hides welcome submissi
 A refused welcome returns `{ welcome: false, error }`, with `error` equal to `disabled`, `request`, `empty`, `full` or `unavailable`. The UI explains what must change: fix configuration/request settings, wait for the faucet to be refilled, wait for queue capacity, or wait for service connectivity. It does not promise that repeating the challenge in a minute will work. Hard configuration or request errors hide the welcome action until the next capability check; the error notice remains visible. Empty/full errors do not globally disable recovery for other already-paid addresses. Idempotency is enforced by the faucet using the saved recipient address. Restoring in another browser or clearing site data may issue a new address and receive another welcome; this is not a per-wallet issuance limit.
 
 Get coins reports the faucet admission status: `new` queues a first welcome payment, `pending` keeps a payment already queued or made whose proof is not yet delivered, and `redelivering` schedules proof redelivery for a payment already delivered. The app shows notices for new and pending payments, and stays silent during submission and proof redelivery. None confirms receipt by the wallet. Older servers without a status receive a neutral acceptance notice. This additive HTTP field changes no signing, persistence or payment decisions.
+
+If a gift coin was created before a durable-storage publisher refusal, its
+link still opens and remains saved. Activity shows the paused publication and
+manual retry. Retry pauses for completed or superseded pending keys are removed
+when history is refreshed. The pause identity comes from the saved pending
+sigil, so imported CLI keyfiles without sent-history rows also pause on a typed
+permanent publisher refusal and retain the same signed transaction for manual retry.
