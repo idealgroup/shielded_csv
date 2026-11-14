@@ -35,7 +35,7 @@ import { Login } from "./login.jsx";
 import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
 import { GetCoins, useFaucetResult } from "./faucet.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -545,15 +545,15 @@ function CopyPress({ value, label = "Copy", disabled, copier }) {
 }
 
 // Small, inside an empty field: one tap pastes the clipboard. Just the icon
-// where the field is narrowed (`compact`); without a frame in a `quiet` one.
-function PasteButton({ onPaste, compact, quiet, label = "Paste payment request" }) {
+// where the field is narrowed (`compact`).
+function PasteButton({ onPaste, compact, label = "Paste payment request" }) {
   const paste = async () => {
     try {
       onPaste(await navigator.clipboard.readText());
     } catch {}
   };
   return (
-    <PressDepth onClick={paste} depth={quiet ? 0 : 2} aria-label={label} className={`h-6! gap-1! text-[11px]! ${quiet ? "border-0! px-1.5!" : "px-2!"}`}>
+    <PressDepth onClick={paste} depth={2} aria-label={label} className="h-6! gap-1! px-2! text-[11px]!">
       <Icon path={PASTE_ICON} className="size-[12px]" />
       {!compact && "Paste"}
     </PressDepth>
@@ -1829,9 +1829,8 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// `compact` keys are a little shorter. `onDone` puts a check key in the
-// empty corner beside 0, styled like delete: Request's way back to its QR.
-function Keypad({ onPress, onDone, compact }) {
+// Digits and delete, with the corner beside 0 left empty.
+function Keypad({ onPress }) {
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1843,10 +1842,6 @@ function Keypad({ onPress, onDone, compact }) {
             className="h-9! w-full text-[20px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
-          </PressDepth>
-        ) : onDone ? (
-          <PressDepth key="done" aria-label="Done" onClick={onDone} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
-            <Icon path={CHECK_ICON} className="size-6" />
           </PressDepth>
         ) : (
           <span key="blank" />
