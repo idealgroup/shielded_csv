@@ -24,7 +24,10 @@
 # keys for the publisher identity and the root-signing validator), written to
 # /etc/glasscoins/node.env when set. Without them the node signs with the public
 # demo keys; with them, `pubkey` in deploy/glass_coins.toml must be changed to
-# the matching public keys, or the node refuses to start.
+# the matching public keys, or the node refuses to start. The
+# DEPLOY_FORMER_HOST variable, when set, is an address the site was served at
+# before DEPLOY_HOST (its bare IP address, before it had a name): the job adds
+# a site for it to the Caddyfile that sends every request on to DEPLOY_HOST.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -74,6 +77,9 @@ jobs:
 
       - name: Build the web app
         working-directory: web
+        env:
+          HOST: ${{ vars.DEPLOY_HOST }}
+          FORMER_HOST: ${{ vars.DEPLOY_FORMER_HOST }}
         run: |
           npm ci
           sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
@@ -88,6 +94,15 @@ jobs:
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
+          # The site's former address, if it had one, sends its visitors on:
+          # a link or a bookmark to it would otherwise find an empty page.
+          # A wallet saved in the browser under that address does not come
+          # along (storage is per origin); its words restore it at the new one.
+          if [ -n "$FORMER_HOST" ] && [ "$FORMER_HOST" != "$HOST" ]; then
+            printf '\n# The address this site had before %s: everything goes on to it.\nhttps://%s {\n\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}\n\tredir https://%s{uri} permanent\n}\n' \
+              "$HOST" "$FORMER_HOST" "$HOST" >> ../deploy/Caddyfile
+          fi
+          tail -n 12 ../deploy/Caddyfile
 
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
