@@ -1909,15 +1909,21 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-function RequestPanel({ request, link, shown, contacts, price, header, foot, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
+export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
-  const [mode, setModeState] = useState(() => (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const page = useRef({ mode, view: "show" });
   const setMode = (next) => {
+    page.current.mode = next;
     writeJson(REQUEST_MODE_KEY, next);
     setModeState(next);
   };
   // "show" (the code, or the list), "pad", "settings" or "courier".
-  const [view, setView] = useState("show");
+  const [view, setViewState] = useState("show");
+  const setView = (next) => {
+    page.current.view = next;
+    setViewState(next);
+  };
   // The contact picked in contacts mode, on the pad.
   const [picked, setPicked] = useState(null);
   const [filter, setFilter] = useState("");
@@ -1960,6 +1966,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   // What the code asks while the wallet makes the request for it: shown
   // at once, in the tag, with the placeholder in place of the code.
   const [taking, setTaking] = useState(null);
+  const takeVersion = useRef(0);
   const [error, setError] = useState("");
   // Sent to a contact: the button says so for a moment before Activity.
   const [asked, setAsked] = useState(false);
@@ -1975,8 +1982,8 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
 
   // The pad: for the code, from the request on show; for a contact, empty.
   const openPad = (contact = null) => {
-    amount.set(contact ? 0 : (shown?.amount ?? 0));
-    setMemo(contact ? "" : (shown?.memo ?? ""));
+    amount.set(contact ? 0 : askedAmount);
+    setMemo(contact ? "" : askedMemo);
     setPicked(contact);
     setError("");
     setView("pad");
@@ -1985,11 +1992,20 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   const showCode = () => {
     const text = memo.trim().slice(0, 60);
     setView("show");
-    if ((amount.sats || 0) === (shown?.amount || 0) && text === (shown?.memo ?? "")) return;
+    if ((amount.sats || 0) === (askedAmount || 0) && text === askedMemo) return;
+    const version = ++takeVersion.current;
+    setError("");
     setTaking({ amount: amount.sats, memo: text });
     ask(amount.sats, text)
-      .catch(() => {})
-      .finally(() => setTaking(null));
+      .catch((e) => {
+        if (takeVersion.current !== version) return;
+        setError(uiError(e, "Could not save request"));
+        // A failed save must not undo navigation made while it waited.
+        if (page.current.view === "show" && page.current.mode === "qr") setView("pad");
+      })
+      .finally(() => {
+        if (takeVersion.current === version) setTaking(null);
+      });
   };
   // Ask Alice: a request for the amount and message, sent to the contact.
   const [busy, setBusy] = useState(false);
@@ -2022,6 +2038,10 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   // Contact book views, in a modal: adding (`{}` or a link's card), editing
   // a contact, or this wallet's own card.
   const [modal, setModal] = useState(null);
+  // Preserve the descriptor while Modal animates out after open becomes false.
+  const lastModal = useRef(null);
+  if (modal) lastModal.current = modal;
+  const modalContent = modal ?? lastModal.current;
   const nameField = useRef(null);
   useEffect(() => {
     if (!offer) return;
@@ -2206,35 +2226,44 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
           foot,
         )}
       <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
+        {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" ? (
-            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end">
-              <AmountLine
-                amount={amount}
-                price={price}
-                sub={
-                  <span className="truncate">
-                    <Swap id={error || (amount.sats ? "amount" : "any")}>
-                      {error ? <span className="text-red-600 dark:text-red-400">{error}</span> : amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "") : "Any amount"}
-                    </Swap>
-                  </span>
-                }
-              />
-              <Keypad onPress={amount.press} />
-              <div className="mt-2">
-                {picked ? (
-                  <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
-                    <Swap id={asked ? "asked" : "ask"} className="gap-2">
-                      <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px]" />
-                      {asked ? "Asked" : `Ask ${picked.name}`}
-                    </Swap>
-                  </PressDepth>
-                ) : (
-                  <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
-                    <Icon path={QR_ICON} className="size-[16px]" />
-                    Show QR
-                  </PressDepth>
-                )}
+            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col pt-[58px]">
+              {/* The message extends 46 px into this pane. Keep its room,
+                  and scroll the pad beneath it on short screens. */}
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+                <div className="flex min-h-full flex-col justify-end">
+                  <div className="shrink-0">
+                    <AmountLine
+                      amount={amount}
+                      price={price}
+                      sub={
+                        <span className="truncate">
+                          <Swap id={error || (amount.sats ? "amount" : "any")}>
+                            {error ? <span className="text-red-600 dark:text-red-400">{error}</span> : amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "") : "Any amount"}
+                          </Swap>
+                        </span>
+                      }
+                    />
+                    <Keypad onPress={amount.press} />
+                    <div className="mt-2">
+                      {picked ? (
+                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
+                          <Swap id={asked ? "asked" : "ask"} className="gap-2">
+                            <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px]" />
+                            {asked ? "Asked" : `Ask ${picked.name}`}
+                          </Swap>
+                        </PressDepth>
+                      ) : (
+                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
+                          <Icon path={QR_ICON} className="size-[16px]" />
+                          Show QR
+                        </PressDepth>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
             </Slide>
           ) : view === "settings" ? (
@@ -2268,11 +2297,11 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
       <Modal
         open={!!modal}
         onClose={() => setModal(null)}
-        title={modal?.card ? "Share my contact" : modal?.courier ? "Add a courier" : modal?.edit?.address ? "Edit contact" : "Add contact"}
+        title={modalContent?.card ? "Share my contact" : modalContent?.courier ? "Add a courier" : modalContent?.edit?.address ? "Edit contact" : "Add contact"}
       >
-        {modal?.card ? (
+        {modalContent?.card ? (
           <MyContact onBack={() => setModal(null)} />
-        ) : modal?.courier ? (
+        ) : modalContent?.courier ? (
           <AddCourier
             onAdd={async (url) => {
               await wallet.checkCourier(url);
@@ -2283,18 +2312,18 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
               setModal(null);
             }}
           />
-        ) : modal?.edit ? (
+        ) : modalContent?.edit ? (
           <ContactForm
-            contact={modal.edit}
+            contact={modalContent.edit}
             contacts={contacts}
             nameField={nameField}
             onSave={(address, contact) => {
-              if (modal.edit.address && modal.edit.address !== address) onContact(modal.edit.address, null);
+              if (modalContent.edit.address && modalContent.edit.address !== address) onContact(modalContent.edit.address, null);
               onContact(address, contact);
               setModal(null);
             }}
             onDelete={() => {
-              onContact(modal.edit.address, null);
+              onContact(modalContent.edit.address, null);
               setModal(null);
             }}
             onBack={() => setModal(null)}
@@ -3321,6 +3350,8 @@ export function App() {
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
+  // Activity opens a code for this visit without changing the preferred mode.
+  const [requestInitialMode, setRequestInitialMode] = useState(null);
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
@@ -3631,7 +3662,8 @@ export function App() {
     if (payment || contact) openSend(payment, 0, null, contact);
   }, [screen, openSend]);
 
-  const openRequest = () => {
+  const openRequest = (initialMode = null) => {
+    setRequestInitialMode(initialMode);
     // The request shown last time stays until a payment comes in: each
     // address issued is one more for every sync to look up.
     if (request && !requestUsed.current) return showTab("request");
@@ -4106,10 +4138,8 @@ export function App() {
                                   onRemove={(q) => removeQueued(q.id)}
                                   onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
                                   onShowRequest={(entry) => {
-                                    // Its code, whichever mode Request was left in.
-                                    writeJson(REQUEST_MODE_KEY, "qr");
                                     showRequest(entry.request);
-                                    selectTab("request");
+                                    openRequest("qr");
                                   }}
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={removeRequest}
@@ -4130,6 +4160,7 @@ export function App() {
                         shown={requests.find((entry) => entry.request === shownRequest) ?? null}
                         contacts={contacts}
                         price={price}
+                        initialMode={requestInitialMode}
                         header={requestTop}
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}

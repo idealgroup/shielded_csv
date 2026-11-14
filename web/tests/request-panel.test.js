@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import test from "node:test";
+import vm from "node:vm";
+import { transformSync } from "esbuild";
+import { JSDOM } from "jsdom";
+import { createWalletMetadata } from "../client/src/wallet-metadata.js";
+import React, { act } from "react";
+
+const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
+globalThis.window = dom.window;
+globalThis.document = dom.window.document;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const { createRoot } = await import("react-dom/client");
+const require = createRequire(import.meta.url);
+// Load the whole component module through the normal JSX transform. No callback
+// extraction: these tests mount RequestPanel and drive its real React state.
+const code = transformSync(readFileSync(new URL("../client/src/main.jsx", import.meta.url), "utf8"), {
+  loader: "jsx", format: "cjs", jsxFactory: "h",
+}).code;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const element = tag => ({ children, className, ref }) => React.createElement(tag, { className, ref }, children);
+const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
+const motion = new Proxy({}, { get: (_, tag) => element(tag) });
+
+async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, create } = {}) {
+  const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
+  const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
+  const metadata = createWalletMetadata({ storage, scope: ["test"] });
+  metadata.activate("test-wallet");
+  const contact = { name: "Alice", request: "alice-request" };
+  const wallet = {
+    metadata,
+    pendingGifts: () => [], hasStoredWallet: () => false, isGiftSecret: () => false,
+    createWallet: async () => {}, courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
+  };
+  const context = {
+    module: { exports: {} }, h: React.createElement, React,
+    window, document, location: window.location, history: window.history,
+    navigator: { userAgent: "Test" }, matchMedia: () => ({ matches: false }), localStorage: storage,
+    URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
+    addEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} },
+    require(name) {
+      if (name === "react") return React;
+      if (name === "react-dom") return require("react-dom");
+      // The module's entry-point mount is outside this test. Mount the exported
+      // panel below with React DOM; there is no test flag in production code.
+      if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
+      if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
+        useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
+      if (name.includes("client-wallet")) return wallet;
+      if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({ list: () => [] }) };
+      if (name.includes("captcha")) return { GATED: true };
+      if (name.includes("press-depth")) return {
+        PressDepth: ({ children, onClick, disabled, type, className, ...props }) => React.createElement("button", {
+          onClick, disabled, type, className, "aria-label": props["aria-label"], "aria-pressed": props["aria-pressed"],
+        }, children),
+        usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
+      };
+      if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef, trailing, readOnly }) => React.createElement("label", null,
+        React.createElement("input", { "aria-label": label, value, ref: inputRef, readOnly, onChange: event => onChange?.(event.target.value) }), trailing) };
+      if (name.includes("copy-button")) return { useCopyToClipboard: () => ({ copy() {}, status: "" }) };
+      // A closing modal keeps receiving children during its exit animation.
+      // Rendering that exit frame lets assertions catch a blank/retitled panel.
+      if (name.includes("modal")) return { Modal: ({ open, onClose, title, children }) => React.createElement("section", { "data-modal-open": String(open) },
+        React.createElement("h2", null, title), React.createElement("button", { "aria-label": "Close modal", onClick: onClose }), children) };
+      if (name === "./motion.jsx") return { Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
+      if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {} };
+      if (name.includes("request-history")) return require("../client/src/request-history.js");
+      if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
+      return {};
+    },
+  };
+  vm.runInNewContext(code, context);
+  const host = document.createElement("div");
+  const header = document.createElement("header"); const foot = document.createElement("footer");
+  host.append(header, foot); document.body.append(host);
+  const pane = document.createElement("main"); host.append(pane);
+  const requests = [];
+  const root = createRoot(pane);
+  function App() {
+    const [entry, setEntry] = React.useState(shown);
+    return React.createElement(context.module.exports.RequestPanel, {
+      request: "any-amount", link: "", shown: entry, contacts: { alice: contact }, price: 0,
+      header, foot, initialMode, onFoot() {}, onContact() {}, onCourier() {}, onAsk: async () => {},
+      onCreate: async (...args) => {
+        requests.push(args);
+        return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
+      },
+      onShow: request => setEntry(request ? { request, amount: requests.at(-1)?.[0], memo: requests.at(-1)?.[1] } : null),
+    });
+  }
+  await act(async () => { root.render(React.createElement(App)); await tick(); });
+  return {
+    host, stored, requests,
+    button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
+    card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
+    async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
+    async settle(action) { await act(async () => { action(); await tick(); }); },
+    async close() { await act(async () => root.unmount()); host.remove(); },
+  };
+}
+
+test("real RequestPanel: reopening an in-flight QR edit preserves its terms and does not queue the old request", async () => {
+  const gate = deferred();
+  const app = await harness({ create: async (amount, memo) => { await gate.promise; return { request: "new", amount, memo }; } });
+  try {
+    await app.click(app.card()); await app.click("Delete"); await app.click("7"); await app.click("Show QR");
+    assert.equal(app.button("Copy").disabled, true);
+    await app.click(app.card());
+    assert.match(app.host.textContent, /₿ 7/);
+    assert.equal(app.host.querySelector("textarea").value, "existing message");
+    await app.click("Show QR");
+    assert.equal(app.requests.length, 1, "unchanged pending terms must not create another request");
+    await app.settle(() => gate.resolve());
+    assert.equal(app.button("Copy").disabled, false);
+  } finally { gate.resolve(); await app.close(); }
+});
+
+test("real RequestPanel: an older QR save result cannot replace a newer pending draft", async () => {
+  for (const failed of [false, true]) {
+    const first = deferred(); const second = deferred(); let number = 0;
+    const outcome = failed ? "failure" : "success";
+    const app = await harness({ create: async (amount, memo) => {
+      const id = ++number;
+      await (id === 1 ? first : second).promise;
+      if (id === 1 && failed) throw new DOMException("Storage full", "QuotaExceededError");
+      return { request: `new-${id}`, amount, memo };
+    } });
+    try {
+      await app.click(app.card()); await app.click("Delete"); await app.click("7"); await app.click("Show QR");
+      await app.click(app.card()); await app.click("Delete"); await app.click("9"); await app.click("Show QR");
+      await app.settle(() => first.resolve());
+      assert.equal(app.requests.length, 2, `older ${outcome} must allow the newer save to start`);
+      assert.ok(app.card(), `older ${outcome} must not return to the pad`);
+      assert.equal(app.button("Copy").disabled, true, `older ${outcome} must retain the latest placeholder`);
+      assert.match(app.card().getAttribute("aria-label"), /₿ 9/, outcome);
+      await app.settle(() => second.resolve());
+      assert.equal(app.button("Copy").disabled, false, outcome);
+      assert.match(app.card().getAttribute("aria-label"), /₿ 9/, outcome);
+    } finally { first.resolve(); second.resolve(); await app.close(); }
+  }
+});
+
+test("real RequestPanel: a one-visit QR override leaves the stored contacts preference intact", async () => {
+  const app = await harness({ initialMode: "qr", preferredMode: "contacts" });
+  try {
+    assert.ok(app.card());
+    assert.equal(app.stored.get("glass_request_mode"), '"contacts"');
+  } finally { await app.close(); }
+  const nextVisit = await harness({ preferredMode: "contacts" });
+  try { assert.ok(nextVisit.button("Ask Alice")); assert.equal(nextVisit.card(), undefined); }
+  finally { await nextVisit.close(); }
+});
+
+test("real RequestPanel: the closing modal retains its edit title and populated form", async () => {
+  const app = await harness({ preferredMode: "contacts" });
+  try {
+    await app.click("Edit Alice");
+    assert.equal(app.host.querySelector('[data-modal-open="true"] h2').textContent, "Edit contact");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
+    await app.click("Close modal");
+    const closing = app.host.querySelector('[data-modal-open="false"]');
+    assert.equal(closing.querySelector("h2").textContent, "Edit contact");
+    assert.equal(closing.querySelector('input[aria-label="Name"]').value, "Alice");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: a QR save failure returns to the pad with its draft and error", async () => {
+  let blocked = true;
+  const app = await harness({ create: async (amount, memo) => {
+    if (blocked) throw new DOMException("Browser storage is full", "QuotaExceededError");
+    return { request: "saved-retry", amount, memo };
+  } });
+  try {
+    await app.click(app.card()); await app.click("Delete"); await app.click("7"); await app.click("Show QR");
+    assert.ok(app.button("Show QR"), "failed save must leave a visible retry");
+    assert.match(app.host.textContent, /Browser storage is full/);
+    assert.match(app.host.textContent, /₿ 7/);
+    assert.equal(app.host.querySelector("textarea").value, "existing message");
+    assert.equal(app.card(), undefined, "an old QR must not replace the failed draft silently");
+    blocked = false;
+    await app.click("Show QR");
+    assert.equal(app.button("Copy").disabled, false);
+    assert.match(app.card().getAttribute("aria-label"), /₿ 7/);
+  } finally { await app.close(); }
+});
+
+for (const destination of ["Contacts", "Request settings"]) {
+  test(`real RequestPanel: a delayed QR save failure preserves navigation to ${destination}`, async () => {
+    let failSave;
+    const save = new Promise((resolve, reject) => { failSave = reject; });
+    const app = await harness({ create: async () => save });
+    try {
+      await app.click(app.card()); await app.click("Delete"); await app.click("7"); await app.click("Show QR");
+      await app.click(destination);
+      await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
+      assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
+      assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
+      if (destination === "Contacts") assert.ok(app.button("Ask Alice"));
+      else assert.equal(app.host.querySelector('input[aria-label="Request"]').value, "Settings");
+    } finally { await app.close(); }
+  });
+}
