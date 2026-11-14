@@ -31,17 +31,36 @@ test("Activity leaves all verification candidates intact and keeps a stable paym
   assert.equal(incoming[1], replacement);
 });
 
+test("a preconfirmed payment keeps its coin identity when its received transfer replaces it", () => {
+  const incoming = candidate("welcome-coin", 1, 5);
+  const before = activityHistory({ history: [], receipt: false, incoming: [incoming], requests: [] }).transfers[0];
+  const after = activityHistory({
+    history: [{
+      id: 7, coin: incoming.coin, direction: "received", amount: 5,
+      counterparty: incoming.address, status: "confirmed", confirmation: "confirmed", timestamp: 2,
+    }],
+    receipt: false, incoming: [], requests: [],
+  }).transfers[0];
+
+  assert.equal(before.status, "PRECONFIRMED");
+  assert.equal(after.status, "COMPLETED");
+  assert.notEqual(after.id, before.id, "the Activity row ID changes on receipt");
+  assert.equal(before.coin, incoming.coin);
+  assert.equal(after.coin, before.coin, "the coin identifies the same payment through receipt");
+});
+
 test("the shared mapper preserves confirmation progress and payment requests", () => {
   const result = activityHistory({
     incoming: [], receipt: true,
     history: [
-      { id: 7, direction: "sent", amount: "3", status: "delivered", confirmation: "published", timestamp: Number.NaN },
+      { id: 7, coin: "sent-coin", direction: "sent", amount: "3", status: "delivered", confirmation: "published", timestamp: Number.NaN },
       { id: 8, direction: "received", amount: "2", status: "confirmed", confirmation: "confirmed", timestamp: 1 },
     ],
     requests: [{ request: "request", address: "payee", amount: "5", timestamp: 2, paid: false }],
   });
   assert.equal(result.transfers[0].status, "PENDING");
   assert.equal(result.transfers[0].memo, "Preconfirmed");
+  assert.equal(result.transfers[0].coin, "sent-coin");
   assert.equal(result.transfers[0].created, null, "invalid timestamps cannot break Activity");
   assert.equal(result.transfers[1].direction, "INCOMING");
   assert.equal(result.transfers[1].status, "COMPLETED");

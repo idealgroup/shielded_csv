@@ -32,9 +32,10 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { CAPTCHA, GATED, askCreate, retryWelcome, solve, welcome } from "./captcha.js";
-import { FaucetPane, faucetLine, faucetOutcome, faucetPays, useFaucetOffers } from "./faucet.jsx";
-import { createFaucetActions } from "./get-coins.js";
+import { GATED, askCreate, solve } from "./captcha.js";
+import { FaucetPane, faucetLine, faucetPays, useFaucetOffers } from "./faucet.jsx";
+import { useFaucetAsks } from "./use-faucet-asks.js";
+import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, pickFile, useFit } from "./shell.jsx";
 
@@ -2226,6 +2227,8 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
             <Slide key="faucet" dir={turn} className="flex min-h-0 flex-1 flex-col">
               <FaucetPane
                 offers={faucet.offers}
+                notice={faucet.notice}
+                coordinationAvailable={faucet.coordinationAvailable}
                 ask={faucet.ask}
                 askedAgo={faucet.ask ? timeAgo(faucet.ask.created) : ""}
                 welcomed={faucet.welcomed}
@@ -3173,22 +3176,30 @@ function RequestRow({ entry, onShow, onRemove }) {
 
 // The ask of the faucet, among the history, until its payment shows there
 // instead: Queued once the faucet has it, and Not queued, with why and
-// Retry, when it never got there. The bin drops the row; a payment to it
-// still arrives.
-function FaucetRow({ entry, busy, onRetry, onRemove }) {
+// Retry, when it never got there. Recovery requests also stay retryable:
+// the faucet may stop trying before its proof arrives. The bin drops the
+// row; a payment to it still arrives.
+function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRetry, onRemove }) {
   const failed = entry.state === "failed";
-  const state = failed ? "Not queued" : entry.state === "queued" ? "Queued" : "Asking…";
+  const recovering = entry.state === "recovering";
+  const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
+  const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
+  const restart = uncertain && entry.provider;
+  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? "Check sign-in" : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : entry.state === "queued" ? "Queued" : "Asking…";
   return (
     <>
       <div className="flex min-w-0 flex-1 flex-col">
         <span className="text-[14px] font-medium">Asked Faucet</span>
+        {!coordinationAvailable && <span className="w-full text-[12px] leading-snug">Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
         {failed && entry.note && <span className="w-full text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
+        {interrupted && <span className="w-full text-[12px] leading-snug">Retry checks the same request; its payment may still arrive.</span>}
+        {restart && <span className="w-full text-[12px] leading-snug">Sign-in may still be open in another tab. Restart to choose again.</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </div>
       <div className="flex shrink-0 items-center gap-3">
-        {failed && (
+        {coordinationAvailable && (failed || recovering || interrupted || restart) && (!entry.unavailable || welcomeAvailable) && (
           <PressDepth onClick={onRetry} disabled={busy} className="h-8!">
-            Retry
+            {restart ? "Restart" : "Retry"}
           </PressDepth>
         )}
         <PressDepth aria-label="Remove this ask" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -3257,7 +3268,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3302,7 +3313,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                 className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
                 {tx.asked?.faucet ? (
-                  <FaucetRow entry={tx.asked} busy={faucetBusy} onRetry={() => onRetryFaucet(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
+                  <FaucetRow entry={tx.asked} busy={faucetBusy} welcomeAvailable={welcomeAvailable} coordinationAvailable={coordinationAvailable} onRetry={() => onRetryFaucet(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
                 ) : tx.asked ? (
                   <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
                 ) : tx.requested ? (
@@ -3536,7 +3547,7 @@ export function App() {
   // not news. Later changes roll.
   const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
-  live.current = { tab, transfers };
+  live.current = { tab };
 
   useEffect(() => {
     const sync = () => {
@@ -3753,91 +3764,12 @@ export function App() {
     await askContactRequest(contact, amount || null, memo);
   };
 
-  // The faucet is a contact too, and an ask of it is on record like any
-  // other: one Asked Faucet entry among the requests (`faucet: true`), for
-  // the one request the faucet pays, with where the ask stands (`state`:
-  // "asked" on its way, "queued" once the faucet has it, "failed" with a
-  // `note` when it never got there). It stays until the faucet's payment
-  // shows in Activity, which then tells the rest, so the wallet never has to
-  // guess whether a welcome was missed: the faucet has no way to be asked
-  // where an address stands, and asking again says only once it is solved
-  // a captcha for.
+  // The faucet's ask stays on record until an actual payment answers it;
+  // admission and proof recovery alone do not establish receipt.
   const offers = useFaucetOffers();
-  const faucetAsk = requests.find((entry) => entry.faucet) ?? null;
-  const welcomed = Object.values(contacts).find((c) => c.faucet)?.welcomed ?? null;
-  const noteFaucetAsk = (patch) =>
-    updateRequests((list) => (list.some((e) => e.faucet) ? list.map((e) => (e.faucet ? { ...e, ...patch } : e)) : list));
-  // The faucet has paid: its payment is in Activity (or has left it).
-  const faucetPaid = (address) => {
-    updateRequests((list) => (list.some((e) => e.faucet) ? list.filter((e) => !e.faucet) : list));
-    updateContact(address, { welcomed: new Date().toISOString() });
-  };
-  // A wallet's first ask goes with the wallet server's leave to make it;
-  // any later one solves a captcha (`retryWelcome`).
-  const firstAsk = useRef(false);
-  const [faucetBusy, setFaucetBusy] = useState(false);
-  const [faucetActions] = useState(() =>
-    createFaucetActions({
-      request: () => opened.then(() => wallet.faucetRequest()),
-      submit: (request) => (firstAsk.current ? welcome : retryWelcome)(request),
-      faucet: wallet.FAUCET,
-      navigate: (url) => location.assign(url),
-      onBusy: setFaucetBusy,
-      onStatus: (status) => {
-        if (status !== "redelivering") return noteFaucetAsk({ state: "queued", note: "" });
-        // Paid before: the faucet only hands the proof over again.
-        const asked = readJson(REQUESTS_KEY, []).find((e) => e.faucet);
-        if (asked) faucetPaid(asked.address);
-      },
-      onResult: (result) => result?.error && noteFaucetAsk({ state: "failed", note: result.description || result.title }),
-    }),
-  );
-  // Ask the faucet: for the welcome, or with `provider`'s sign-in, which
-  // leaves the page (the row is written first, so the return has one to
-  // update). `first`: the ask a wallet just made makes by itself.
-  const askFaucet = async ({ provider = null, first = false } = {}) => {
-    if (!wallet.FAUCET || (first && !CAPTCHA)) return;
-    try {
-      await opened;
-      const request = await wallet.faucetRequest();
-      const { address } = await wallet.parseRequest(request);
-      // Its payments so far: one that shows later is this ask's.
-      const before = live.current.transfers.filter((t) => t.direction === "INCOMING" && t.counterparty === address).map((t) => t.id);
-      const entry = {
-        request,
-        address,
-        amount: (provider ? offers.amounts.claim : offers.amounts.welcome) ?? null,
-        memo: "",
-        created: new Date().toISOString(),
-        paid: 0,
-        to: "Faucet",
-        faucet: true,
-        provider,
-        state: "asked",
-        before,
-      };
-      updateRequests((list) => [entry, ...list.filter((e) => !e.faucet)].slice(0, 50));
-      firstAsk.current = first;
-      await (provider ? faucetActions.signIn(provider) : faucetActions.welcome());
-    } catch {}
-  };
-  // What a sign-in came back with.
-  useEffect(() => {
-    if (faucetOutcome) noteFaucetAsk(faucetOutcome);
-  }, []);
-  // The amount, once the faucet has said what it pays.
-  useEffect(() => {
-    const amount = faucetAsk && !faucetAsk.amount && (faucetAsk.provider ? offers.amounts.claim : offers.amounts.welcome);
-    if (amount) noteFaucetAsk({ amount });
-  }, [faucetAsk?.amount, offers.amounts.welcome, offers.amounts.claim]);
-  // Its payment showing, announced or received: the row gives way to it.
-  useEffect(() => {
-    if (!faucetAsk) return;
-    const landed = transfers.some(
-      (t) => t.direction === "INCOMING" && t.counterparty === faucetAsk.address && !(faucetAsk.before ?? []).includes(t.id),
-    );
-    if (landed) faucetPaid(faucetAsk.address);
-  }, [transfers, faucetAsk?.created]);
+  const { ask: faucetAsk, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice } = useFaucetAsks({
+    offers, requests, contacts, transfers, updateRequests, updateContact, openWallet: () => opened,
+  });
 
   // Remembered so the payee, once named, can be paid again.
   const remember = (request) =>
@@ -4093,6 +4025,10 @@ export function App() {
   };
 
   const banners = [
+    faucetNotice && (
+      <CollapsibleBanner key="faucet" title={faucetNotice.title} description={faucetNotice.description}
+        onDismiss={dismissFaucetNotice} dismissLabel="Dismiss" />
+    ),
     giftNotice && (
       <CollapsibleBanner
         key="gift"
@@ -4286,6 +4222,8 @@ export function App() {
                                   onRemoveRequest={removeRequest}
                                   onDismissRequested={(entry) => dismissRequested(entry.request)}
                                   faucetBusy={faucetBusy}
+                                  welcomeAvailable={offers.welcome}
+                                  coordinationAvailable={canCoordinateFaucet}
                                   // A sign-in is chosen again on Request, where the faucet is.
                                   onRetryFaucet={(entry) => {
                                     if (!entry.provider) return askFaucet();
@@ -4317,7 +4255,7 @@ export function App() {
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
-                        faucet={wallet.FAUCET ? { offers, ask: faucetAsk, welcomed, busy: faucetBusy, onAsk: askFaucet } : null}
+                        faucet={wallet.FAUCET ? { offers, ask: faucetAsk, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet } : null}
                       />
                     )}
                     {tab === "send" && (

@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { createFaucetActions, discoverFaucetActions } from "../client/src/get-coins.js";
+import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -20,14 +21,13 @@ const code = transformSync(readFileSync(new URL("../client/src/faucet.jsx", impo
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const response = value => ({ ok: true, json: async () => value });
 
-// Real React hooks and the shared actions/discovery, wired as the app wires
-// them (main.jsx): the ask on record follows the faucet's word, and the pane
-// of a picked Faucet shows it. Only the visual shell, navigation, wallet, and
-// HTTP boundaries are replaced.
-async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet" } = {}) {
+// Pane behavior with real React hooks and the shared actions/discovery.
+// The app's persisted ask lifecycle is exercised separately in faucet-asks.test.js.
+async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet", initialAsk = null, initialBusy = false, notice = null } = {}) {
   const priorFetch = globalThis.fetch;
   globalThis.fetch = fetch;
   const navigations = [];
+  let currentOffers;
   const context = {
     module: { exports: {} }, h: React.createElement, window, document,
     location: { search: "" }, URLSearchParams,
@@ -36,6 +36,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) };
       return { formatBtc: amount => `B ${amount}` };
     },
@@ -44,14 +45,16 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
   const { FaucetPane, useFaucetOffers } = context.module.exports;
   function App() {
     const offers = useFaucetOffers();
-    const [ask, setAsk] = React.useState(null);
-    const [busy, setBusy] = React.useState(false);
+    currentOffers = offers;
+    const [ask, setAsk] = React.useState(initialAsk);
+    const [busy, setBusy] = React.useState(initialBusy);
     const [actions] = React.useState(() => createFaucetActions({
       request, submit, faucet: "/faucet", navigate: url => navigations.push(url), onBusy: setBusy,
-      onStatus: status => setAsk(status === "redelivering" ? null : { state: "queued" }),
+      onStatus: status => setAsk({ state: status === "redelivering" ? "recovering" : "queued" }),
       onResult: result => result?.error && setAsk({ state: "failed", note: result.description || result.title }),
+      onUnavailable: offers.onUnavailable,
     }));
-    return React.createElement(FaucetPane, { offers, ask, askedAgo: "just now", welcomed: null, busy,
+    return React.createElement(FaucetPane, { offers, ask, askedAgo: "just now", welcomed: null, busy, notice,
       onWelcome: () => { setAsk({ state: "asked" }); actions.welcome(); },
       onSignIn: provider => { setAsk({ state: "asked", provider }); actions.signIn(provider); } });
   }
@@ -63,6 +66,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
     button: label => [...host.querySelectorAll("button")].find(b => b.textContent === label), navigations,
     async click(label) { const b = this.button(label); assert.ok(b, `button ${label}`); await act(async () => { b.click(); await tick(); }); },
     async online() { await act(async () => { window.dispatchEvent(new window.Event("online")); await tick(); }); },
+    async unavailable(reason) { await act(async () => { currentOffers.onUnavailable(reason); await tick(); }); },
     async close() { await act(async () => root.unmount()); host.remove(); globalThis.fetch = priorFetch; },
   };
 }
@@ -135,7 +139,7 @@ test("real React: failed sign-in is retried by choosing that provider again", as
   } finally { await app.close(); }
 });
 
-test("real React: proof re-delivery leaves no ask standing and clears a failed one", async () => {
+test("real React: proof re-delivery clears the error and keeps recovery retryable", async () => {
   let calls = 0;
   const app = await harness({ submit: async () => { if (++calls === 1) throw new Error("queue full"); return "redelivering"; } });
   try {
@@ -144,5 +148,111 @@ test("real React: proof re-delivery leaves no ask standing and clears a failed o
     await app.click("Ask Faucet");
     assert.equal(calls, 2);
     assert.doesNotMatch(app.text(), /Not queued|Asked just now|Asking/);
+    assert.match(app.text(), /Proof recovery requested/);
+    await app.click("Retry recovery");
+    assert.equal(calls, 3, "a recovery that stops can be requested again");
+    assert.ok(app.button("Retry recovery"));
+  } finally { await app.close(); }
+});
+
+test("real React: permanent welcome refusals hide the welcome until capabilities are checked again", async () => {
+  for (const reason of ["disabled", "request"]) {
+    const app = await harness({
+      fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: true }),
+      submit: async () => {
+        const error = new Error("Fix the welcome configuration");
+        error.permanent = true;
+        error.reason = reason;
+        throw error;
+      },
+    });
+    try {
+      await app.click("Ask Faucet");
+      assert.equal(app.button("Ask Faucet"), undefined);
+      assert.ok(app.button("Ask with GitHub"));
+      assert.ok(app.button("Ask with Google"));
+      assert.match(app.text(), /Not queued: Fix the welcome configuration/);
+      await app.online();
+      assert.ok(app.button("Ask Faucet"), "a fresh capability check can restore the welcome action");
+      assert.match(app.text(), /Not queued: Fix the welcome configuration/, "rechecking does not discard the refusal");
+    } finally { await app.close(); }
+  }
+});
+
+test("real React: a capability check started before a permanent refusal cannot re-enable the welcome", async () => {
+  const pending = [];
+  let delayed = true;
+  const app = await harness({ fetch: async url => {
+    if (url.endsWith("/status")) return response({ providers: ["github"] });
+    if (delayed) return new Promise(resolve => pending.push(resolve));
+    return response({ enabled: true });
+  } });
+  try {
+    assert.ok(pending.length);
+    await app.unavailable("request");
+    await act(async () => { for (const finish of pending) finish(response({ enabled: true })); await tick(); });
+    assert.equal(app.button("Ask Faucet"), undefined, "the old response must not undo the hard refusal");
+    assert.ok(app.button("Ask with GitHub"));
+    delayed = false;
+    await app.online();
+    assert.ok(app.button("Ask Faucet"));
+  } finally { await app.close(); }
+});
+
+test("real React: temporary welcome failures do not suppress the supported action", async () => {
+  const app = await harness();
+  try {
+    await app.unavailable("unavailable");
+    assert.ok(app.button("Ask Faucet"));
+  } finally { await app.close(); }
+});
+
+test("real React: an interrupted or idle welcome can be retried without deleting its row", async () => {
+  for (const state of ["asked", "interrupted"]) {
+    const submitted = [];
+    const app = await harness({ initialAsk: { state, provider: null }, submit: async request => { submitted.push(request); return "new"; } });
+    try {
+      assert.match(app.text(), /Welcome submission may have been interrupted/);
+      assert.doesNotMatch(app.text(), /Not queued/);
+      await app.click("Retry welcome");
+      assert.deepEqual(submitted, ["same-wallet"]);
+      assert.match(app.text(), /Asked just now/);
+      assert.equal(app.button("Retry welcome"), undefined);
+    } finally { await app.close(); }
+  }
+});
+
+test("real React: another tab's live submission does not expose replacement actions", async () => {
+  const app = await harness({ initialAsk: { state: "asked", provider: "github" }, initialBusy: true, fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: true }) });
+  try {
+    assert.match(app.text(), /Asking the faucet/);
+    assert.equal(app.button("Ask with GitHub"), undefined);
+    assert.equal(app.button("Ask with Google"), undefined);
+    assert.equal(app.button("Ask Faucet"), undefined);
+    assert.equal(app.button("Retry welcome"), undefined);
+  } finally { await app.close(); }
+});
+
+test("real React: an abandoned sign-in can be explicitly restarted without claiming it failed", async () => {
+  const app = await harness({ fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: true }),
+    initialAsk: { state: "asked", provider: "github" } });
+  try {
+    assert.match(app.text(), /Sign-in may still be open in another tab/);
+    assert.doesNotMatch(app.text(), /Not queued/);
+    await app.click("Restart with GitHub");
+    assert.equal(app.navigations.length, 1);
+  } finally { await app.close(); }
+});
+
+test("real React: a sign-in failure before an ask is recorded remains visible on Request", async () => {
+  const app = await harness({
+    fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: false }),
+    notice: { error: true, title: "Could not ask Faucet", description: "Could not load this wallet's transfers" },
+  });
+  try {
+    assert.match(app.text(), /Could not ask Faucet/);
+    assert.match(app.text(), /Could not load this wallet's transfers/);
+    assert.doesNotMatch(app.text(), /Not queued|Asking the faucet/);
+    assert.ok(app.button("Ask with GitHub"));
   } finally { await app.close(); }
 });

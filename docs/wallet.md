@@ -1054,7 +1054,9 @@ not carry a wallet request. An unsupported action stays hidden. The web wallet
 lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
 Faucet there (or Retry on a failed ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
-without checking balance or queue eligibility. Configured GitHub, Google and X
+without checking balance or queue eligibility. After a payment has been
+observed, Recover proof uses that same route to request delivery of the
+existing proof, without issuing another coin. Configured GitHub, Google and X
 claims are a button each on the same page, including when no captcha/welcome
 route is configured.
 The faucet decides whether a welcome submission queues a first payment, reuses
@@ -1066,12 +1068,10 @@ hide the welcome action until capabilities are checked again.
 Welcome acceptance includes `payment_status`: `new` (newly queued),
 `pending` (already queued, or made with a proof not yet delivered) or
 `redelivering` (delivered, proof re-delivery scheduled). These describe
-admission under the welcome queue lock, not recipient receipt: a made payment
-may still need publication or proof delivery, and courier acceptance does not
-establish that the wallet credited it. The faucet tracks undelivered payees
-from its sent history, refreshed after each payout and delivery pass, so it
-never waits for the wallet. The app server forwards this optional field;
-older servers remain compatible with a neutral acceptance notice.
+admission under the welcome queue lock, not recipient receipt. An ask's
+purpose, admission status and payment identities are separate: a `new`
+response always means a new admission, even if the browser remembers an old
+claim or recovery at that address.
 
 The optional `payment_coins` field lists every exact coin identifier the
 faucet has already paid to the requested address. The cache is rebuilt from
@@ -1084,10 +1084,68 @@ complete list before using it. This additive HTTP metadata changes no
 signing, keyfile, consensus, or protocol encoding.
 
 An ask of the faucet does not create an Activity transaction: the web wallet
-keeps it in the browser as an Asked Faucet row (Queued, or Not queued with the
-reason), which gives way once the faucet's payment shows. Wallet-recorded
-transfers and checked incoming handoffs populate Activity; a
-request acceptance or duplicate proof does not create another received entry.
+keeps it in the browser as an Asked Faucet row (Queued, Recovery requested,
+or Not queued with the reason). With exact targets, `redelivering` keeps the row as Recovery
+requested, with Retry available, and does not establish receipt: recovery can
+fail or expire. Recover proof on Request and Retry recovery use the same
+challenged `/welcome-retry` route. Recovery settles only when every exact
+target coin is credited, including proofs the wallet already held when
+asking. A completed daily claim cannot replace a different missing welcome
+proof. A preconfirmation alone does not settle recovery. Successful recovery
+of a welcome ask records `welcomed`, preserving an existing welcome time.
+If targets are absent, malformed, or omitted because the set is oversized,
+the app cannot track completion. It clears the pending ask and shows a
+non-crediting notice that proof redelivery was requested but the faucet did
+not identify its coins. It neither records a welcome nor creates a received
+transfer from that acknowledgement. An older saved recovery row without
+targets is acknowledged the same way on load, without another request or
+captcha. Previously cached identities and arbitrary received payments cannot
+establish that the current recovery completed. Known-target recovery keeps
+the exact-proof requirement above.
+An accepted legacy reply with neither a status nor target identities, or
+with `pending` but no target list, is likewise acknowledged without leaving
+a permanently pending row. The notice confirms acceptance, not coin receipt.
+
+Each attempt snapshots the wallet’s full SDK history after opening, rather
+than the visible Activity cache. Recovery reloads that full history when
+its target identities arrive, even if the proofs arrived before the response.
+Payments retain their coin identity when
+their preconfirmed row becomes a received transfer, so an earlier payment
+already in the wallet’s history cannot settle a later ask as Activity loads
+or changes rows. Only removing the same welcome
+attempt after observing its payment records the welcome time, including a
+recovery answered by its exact proofs. A paid sign-in claim settles its own
+ask without stamping `welcomed`. The faucet deduplicates
+all sent payouts to the shared address, including claims, so a successful
+sign-in claim does not guarantee a separate welcome payout afterward. Request
+acceptance or a duplicate proof creates no additional received entry.
+
+A sign-in's public ask and attempt ID are saved in that tab's `sessionStorage`
+before leaving, alongside the shared Activity row. The callback outcome
+updates only the matching attempt. If its row disappeared, the saved public
+ask can restore it; without a matching saved ask, the outcome remains visible
+as a notice. A return owned by that tab can mark its unfinished attempt
+interrupted; an unrelated tab does not invent a failure.
+
+With a complete Web Locks API, a separate faucet lock serializes preflight and
+HTTP submission across tabs. Other tabs probe it and wait for release before
+offering retries; a live welcome is not labelled interrupted merely because
+another tab is idle. Closing the submitting page releases the lock. The lock
+does not cover time spent at an external sign-in provider, whose completion
+the app cannot infer. When no submission is active, an unanswered sign-in
+offers explicit Restart from a typed address, bookmark, new tab or mobile
+handoff too, with a warning that the original sign-in may still be open.
+An interrupted welcome offers Retry against the same saved request and
+idempotent route, even when its return marker is gone. If Web Locks are absent
+or incomplete, faucet submission is unavailable: the app shows guidance to
+use HTTPS and an up-to-date browser, hides Ask, Retry and Restart actions,
+and refuses the operation before preflight, saving an ask, or making an HTTP
+request. Existing wallet proof receipt and ask reconciliation continue.
+Errors before the row can be written are shown to the user. Permanent request
+or configuration refusals hide welcome actions until the next capability
+check, without hiding working sign-ins. Queued asks can still outlive their
+server’s queue: there is no status route to reconcile them without another
+challenged ask.
 
 Wallet keyfile and backup format 20 add withdrawal openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent

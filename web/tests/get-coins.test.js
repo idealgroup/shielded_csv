@@ -7,6 +7,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
 import { createGetCoinsAction, createFaucetActions, discoverFaucetActions } from "../client/src/get-coins.js";
+import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 
 function action(overrides = {}) {
   const results = [], busy = [], submitted = [];
@@ -83,6 +84,7 @@ function components() {
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("press-depth")) return { PressDepth: ({ children, wrapperClassName, ...props }) => React.createElement("button", props, children) };
       if (name.includes("shell")) return { formatBtc: amount => `B ${amount}` };
       throw new Error(`Unexpected dependency ${name}`);
@@ -112,21 +114,73 @@ test("a welcome not yet paid is one Ask Faucet button with the fixed amount", ()
   assert.doesNotMatch(html, /Retry welcome|Check faucet status|Sign in to claim/);
 });
 
-test("sign-ins each get a button, and the welcome only until it is paid", () => {
+test("sign-ins each get a button, and a welcomed wallet can still recover its proof", () => {
   const signIns = offers({ providers: ["github", "google", "x"], welcome: true, amounts: { welcome: 5, claim: 100 } });
   assert.deepEqual(buttons(pane({ offers: signIns })), ["Ask with GitHub", "Ask with Google", "Ask with X", "Ask Faucet"]);
   const html = pane({ offers: signIns, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
-  assert.deepEqual(buttons(html), ["Ask with GitHub", "Ask with Google", "Ask with X"]);
+  assert.deepEqual(buttons(html), ["Ask with GitHub", "Ask with Google", "Ask with X", "Recover proof"]);
   assert.match(html, /B 100/);
+});
+
+test("scheduled recovery remains retryable without offering another welcome", () => {
+  const welcome = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
+  for (const welcomed of [null, "2026-01-01T00:00:00Z"]) {
+    const html = pane({ offers: welcome, ask: { state: "recovering", amount: 5 }, welcomed });
+    assert.deepEqual(buttons(html), ["Retry recovery"]);
+    assert.match(html, /Proof recovery requested\. Retry if the coins do not arrive\./);
+    assert.doesNotMatch(html, /nothing more to ask|Not queued/);
+  }
+  const failed = pane({ offers: welcome, ask: { state: "failed", recovery: true, note: "The faucet is unavailable." } });
+  assert.deepEqual(buttons(failed), ["Retry recovery"]);
+  assert.match(failed, /Not queued: The faucet is unavailable/);
+  assert.match(failed, /This does not create another coin/);
 });
 
 test("an ask on its way or queued has no button, and one that failed says why and can be asked again", () => {
   const welcome = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
-  for (const state of ["asked", "queued"]) assert.deepEqual(buttons(pane({ offers: welcome, ask: { state, amount: 5 }, askedAgo: "just now" })), []);
+  for (const state of ["asked", "queued"]) assert.deepEqual(buttons(pane({ offers: welcome, ask: { state, amount: 5 }, askedAgo: "just now", busy: true })), []);
   assert.match(pane({ offers: welcome, ask: { state: "queued", amount: 5 }, askedAgo: "just now" }), /Asked just now/);
   const failed = pane({ offers: welcome, ask: { state: "failed", note: "The faucet queue is full.", amount: 5 } });
   assert.match(failed, /Not queued: The faucet queue is full\./);
   assert.deepEqual(buttons(failed), ["Ask Faucet"]);
+});
+
+test("uncertain asks have explicit retry or restart while active submissions remain protected", () => {
+  const supported = offers({ welcome: true, providers: ["github"] });
+  for (const state of ["asked", "interrupted"]) {
+    const html = pane({ offers: supported, ask: { state, provider: null }, busy: false });
+    assert.deepEqual(buttons(html), ["Ask with GitHub", "Retry welcome"]);
+    assert.match(html, /Welcome submission may have been interrupted\. Retry checks the same request\./);
+    assert.doesNotMatch(html, /Not queued/);
+  }
+  const signIn = pane({ offers: supported, ask: { state: "asked", provider: "github" }, busy: false });
+  assert.deepEqual(buttons(signIn), ["Restart with GitHub", "Ask Faucet"]);
+  assert.match(signIn, /Sign-in may still be open in another tab/);
+  for (const provider of [null, "github"]) {
+    assert.deepEqual(buttons(pane({ offers: supported, ask: { state: "asked", provider }, busy: true })), []);
+  }
+});
+
+test("a notice is visible without an ask row and distinguishes failures from payment status", () => {
+  const failed = pane({ notice: { error: true, title: "Could not ask Faucet", description: "Free browser storage and retry." } });
+  assert.match(failed, /role="alert"/);
+  assert.match(failed, /Could not ask Faucet/);
+  assert.match(failed, /Free browser storage and retry\./);
+  const accepted = pane({ notice: { error: false, title: "Faucet payment on the way", description: "The payment shows in Activity when it arrives." } });
+  assert.match(accepted, /role="status"/);
+  assert.doesNotMatch(accepted, /role="alert"/);
+  assert.match(accepted, /Faucet payment on the way/);
+});
+
+test("a browser without coordination offers neither initial requests nor retries", () => {
+  const supported = offers({ welcome: true, providers: ["github"] });
+  for (const ask of [null, { state: "asked" }, { state: "interrupted" },
+    { state: "failed" }, { state: "recovering" }, { state: "asked", provider: "github" }]) {
+    const html = pane({ offers: supported, ask, busy: false, coordinationAvailable: false });
+    assert.deepEqual(buttons(html), []);
+    assert.match(html, /Use HTTPS and an up-to-date browser/);
+    assert.doesNotMatch(html, /may have been interrupted|Sign-in may still be open/);
+  }
 });
 
 test("the faucet's row leads while it has something to pay and says what", () => {
