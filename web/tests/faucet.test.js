@@ -44,7 +44,8 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry", retryWelcome: submit };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { createFaucetActions, createTokenStore, discoverFaucetActions };
-      if (name.includes("private-prover")) return { proveSignIn: async () => { throw new Error("no prover"); } };
+      if (name.includes("private-info")) return { PrivateSignInInfo: () => null };
+      if (name.includes("private-prover")) return { proveSignIn: async () => { throw new Error("no prover"); }, verifySignIn: async () => false };
       if (name.includes("popover")) return { Popover: ({ open, onOpenChange, children }) => React.createElement("div", null,
         React.createElement("button", { onClick: () => onOpenChange(!open) }, "Open faucet"), open && children) };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) };

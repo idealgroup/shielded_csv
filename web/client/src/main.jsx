@@ -3956,6 +3956,7 @@ export function App() {
         key="faucet"
         title={faucetNotice.title}
         description={faucetNotice.description}
+        action={faucetNotice.action}
         icon={faucetNotice.error && <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
         onDismiss={() => setFaucetNotice(null)}
         dismissLabel="Dismiss"

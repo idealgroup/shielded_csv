@@ -15,7 +15,8 @@ import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY, retryWelcome } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions } from "./get-coins.js";
-import { proveSignIn } from "./private-prover.js";
+import { PrivateSignInInfo } from "./private-info.jsx";
+import { proveSignIn, verifySignIn } from "./private-prover.js";
 import { GetCoinsAction } from "./shell.jsx";
 
 const PROVIDERS = { github: "GitHub", google: "Google", x: "X", "google-private": "Google (private)" };
@@ -48,6 +49,10 @@ export function GetCoinsControls({ providers, signable = providers, claimable = 
 // this browser's storage unless given.
 export function GetCoins({ request, onResult, tokens, store }) {
   const [busy, setBusy] = useState(false);
+  // Find out more, for a private sign-in: whether it is open, and the
+  // sign-in's proof once made.
+  const [explaining, setExplaining] = useState(false);
+  const [proved, setProved] = useState(null);
   const [providers, setProviders] = useState([]);
   const [offer, setOffer] = useState({ claimable: false, signable: null });
   const known = useRef({ status: null, providers: [] });
@@ -65,7 +70,11 @@ export function GetCoins({ request, onResult, tokens, store }) {
   const [actions] = useState(() => createFaucetActions({
     request: () => requestRef.current(), submit: retryWelcome, faucet: FAUCET,
     navigate: url => location.assign(url), onBusy: setBusy,
-    onResult: result => resultRef.current?.(result),
+    // A private sign-in's notices offer Find out more.
+    onResult: result => resultRef.current?.(result?.private
+      ? { ...result, action: <button type="button" className="underline underline-offset-2" onClick={() => setExplaining(true)}>Find out more</button> }
+      : result),
+    onProof: setProved,
     onUnavailable: () => { blocked.current = true; setWelcome(false); },
     tokens: tokensRef.current && {
       owner: () => tokensRef.current.owner(),
@@ -121,8 +130,13 @@ export function GetCoins({ request, onResult, tokens, store }) {
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
   }, []);
-  return <GetCoinsControls providers={providers} signable={offer.signable ?? providers} claimable={offer.claimable} welcome={welcome && providersChecked} busy={busy}
-    onWelcome={actions.welcome} onSignIn={actions.signIn} onClaim={actions.claim} />;
+  // A list, not a fragment: with nothing to offer and nothing open, nothing
+  // is rendered.
+  return [
+    <GetCoinsControls key="controls" providers={providers} signable={offer.signable ?? providers} claimable={offer.claimable} welcome={welcome && providersChecked} busy={busy}
+      onWelcome={actions.welcome} onSignIn={actions.signIn} onClaim={actions.claim} />,
+    explaining && <PrivateSignInInfo key="info" open onClose={() => setExplaining(false)} proved={proved} verify={verifySignIn} />,
+  ];
 }
 
 // How a sign-in ended, when it did not end in tokens.

@@ -7,6 +7,11 @@ export const PRIVATE_GOOGLE = "google-private";
 // A private sign-in under way, kept for the tab while it is at Google:
 // `{ keys, tokens, first, nonce, expiry }`.
 export const PRIVATE_PENDING = "glass_private_login";
+// Both Google sign-ins are one account's to the faucet, which files it the
+// same whichever is used: the wallet makes the same token requests for
+// either (the slot they derive for) and keeps their tokens as one, so the
+// second gets nothing the first did not.
+const slotOf = provider => (provider === PRIVATE_GOOGLE ? "google" : provider);
 // Where /private/ leaves the fragment Google returned, for this app to take.
 export const PRIVATE_RETURNED = "glass_private_return";
 
@@ -152,9 +157,12 @@ const post = (url, body) => fetch(url, {
 // are kept; `onTokens` is told whenever what is kept may have changed.
 // `session` (the tab's sessionStorage) and `origin` (the app's own) are for
 // the private sign-in, which leaves this page and comes back to /private/.
-// `prove` proves a returned sign-in in the background (private-prover.js).
-export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, session, origin, prove }) {
+// `prove` proves a returned sign-in in the background (private-prover.js),
+// and `onProof` is handed the proof once made. Every notice of a private
+// sign-in is marked `private`, for the app to offer Find out more with it.
+export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, session, origin, prove, onProof = () => {} }) {
   let busy = false;
+  const tell = onResult;
   const base = () => faucet.replace(/\/$/, "");
   // Fetch the tokens a sign-in with `provider` put on record for this
   // wallet, and keep them; false if the faucet has none on record. The
@@ -162,19 +170,20 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
   // wallet restored here does not know when its sign-in was, and the faucet
   // answers the thirty in a row it has on record, saying where they start.
   const fetchTokens = async (owner, status, provider) => {
-    const asked = await tokens.requests(status.issuer, provider, status.token_keys);
+    const slot = slotOf(provider);
+    const asked = await tokens.requests(status.issuer, slot, status.token_keys);
     const res = await post(`${base()}/tokens`, { tokens: asked, first: status.token_keys[0].day });
     if (res.status === 404) return false;
     if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
     const { start, tokens: answered } = await res.json();
     const days = status.token_keys.filter(key => key.day >= start && key.day < start + 30);
     // Fails if the faucet signed with other keys than it published.
-    const mine = await tokens.finish(status.issuer, provider, days, answered);
-    store.save(owner, status.issuer, provider, mine, status.today);
+    const mine = await tokens.finish(status.issuer, slot, days, answered);
+    store.save(owner, status.issuer, slot, mine, status.today);
     return true;
   };
   // Spend today's token, if one is kept, on this wallet's request.
-  const redeem = async (owner, status) => {
+  const redeem = async (owner, status, onResult = tell) => {
     const held = store.today(owner, status.issuer, status.today);
     if (!held) return onResult({ title: "Nothing to claim today", description: "Choose a sign-in from Get coins.", error: true });
     const res = await post(`${base()}/redeem`, { token: held.token, request: await request() });
@@ -190,7 +199,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
     const owner = await tokens.owner();
     return {
       claimable: Boolean(store.today(owner, status.issuer, status.today)),
-      signable: providers.filter(provider => !store.covers(owner, status.issuer, provider, status.today)),
+      signable: providers.filter(provider => !store.covers(owner, status.issuer, slotOf(provider), status.today)),
     };
   };
   const run = async operation => {
@@ -224,7 +233,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
         if (!PROVIDERS.has(provider) && provider !== PRIVATE_GOOGLE) throw new Error("This sign-in provider is unavailable.");
         onResult({ title: "Opening sign-in…" });
         const status = await faucetStatus(faucet);
-        const asked = await tokens.requests(status.issuer, provider, period(status));
+        const asked = await tokens.requests(status.issuer, slotOf(provider), period(status));
         if (provider !== PRIVATE_GOOGLE) return navigate(`${base()}/login/${provider}?tokens=${asked}&first=${status.today}`);
         // Private: the browser signs in to Google itself, with a nonce the
         // faucet issues for these token requests, and Google returns the
@@ -264,6 +273,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
     // view, send the faucet the proof, then fetch the tokens and claim as
     // after any sign-in. The token is held in memory for the proof only.
     provePrivate: () => run(async () => {
+      const onResult = result => tell(result && { ...result, private: true });
       const failed = (reason, extra) => onResult({ title: "Could not sign in", description: "Try again from Get coins.", ...PRIVATE_FAILED[reason], ...extra, error: true });
       try {
         const take = key => { const value = session?.getItem(key); session?.removeItem(key); return value; };
@@ -276,6 +286,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
         let proved;
         try { proved = await prove({ jwt, nonce: pending.nonce, keys: pending.keys }); }
         catch (error) { return failed(error?.reason); }
+        onProof(proved);
         onResult({ title: "Getting coins…" });
         const res = await post(`${base()}/private/google/join`, { tokens: pending.tokens, first: pending.first, expiry: pending.expiry, ...proved });
         const answer = await res.json().catch(() => null);
@@ -286,7 +297,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
         if (answer?.outcome !== "issued") return failed(answer?.outcome);
         const [owner, status] = [await tokens.owner(), await faucetStatus(faucet)];
         if (!(await fetchTokens(owner, status, PRIVATE_GOOGLE))) return failed("expired");
-        await redeem(owner, status);
+        await redeem(owner, status, onResult);
       } catch (error) {
         onResult({ title: "Could not get coins", description: error?.message || "Try again from Get coins.", error: true });
       } finally { onTokens(); }
@@ -307,7 +318,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
       if (!tokens || !store || typeof status?.issuer !== "string") return;
       try {
         const owner = await tokens.owner();
-        for (const provider of providers) {
+        for (const provider of new Set(providers.map(slotOf))) {
           if (store.covers(owner, status.issuer, provider, status.today)) continue;
           if (!store.asked(owner, status.issuer, provider, status.today)) await fetchTokens(owner, status, provider);
         }

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { circuitInputs, PUBLIC_INPUTS, MAX_AUD, MAX_NONCE } from "../inputs.mjs";
-import { prove } from "../prove.mjs";
+import { circuitInputs, readPublicInputs, PUBLIC_INPUTS, MAX_AUD, MAX_NONCE } from "../inputs.mjs";
+import { prove, verify } from "../prove.mjs";
 import { CIRCUIT, createVerifier, serve } from "../verifier.mjs";
 import { testKey, testToken } from "./token.mjs";
 
@@ -31,6 +31,18 @@ test("a proof of a signed token verifies, shows only the key, client, nonce and 
     assert.equal(readVec(fields.slice(18 + MAX_AUD + 1, PUBLIC_INPUTS - 1), MAX_NONCE), NONCE);
     const nullifier = fields.at(-1);
     assert.deepEqual(await ask(proved), { ok: true });
+    // The service computes the same nullifier from the account id alone,
+    // which is how the faucet's ordinary Google login names the account.
+    const tag = async (sub) => fetch(`${url}/nullifier`, { method: "POST", body: JSON.stringify({ sub }) });
+    assert.deepEqual(await (await tag("110169484474386276334")).json(), { nullifier });
+    assert.notEqual((await (await tag("110169484474386276335")).json()).nullifier, nullifier);
+    for (const bad of ["", "x".repeat(33), 5, null]) assert.equal((await tag(bad)).status, 400);
+    // The same values as a reader of the proof sees them, and the check
+    // the wallet's Find out more makes in the browser.
+    assert.deepEqual(readPublicInputs(fields), { modulus: modulusOf(fields).toString(16), aud: AUD, nonce: NONCE, nullifier });
+    assert.equal(readPublicInputs(fields.slice(1)), null);
+    assert.equal(await verify(circuit, proved, { threads }), true);
+    assert.equal(await verify(circuit, { ...proved, public_inputs: [...fields.slice(0, -1), "0x01"] }, { threads }), false);
 
     // Any public value changed: the proof no longer verifies.
     for (const index of [0, 18, 18 + MAX_AUD, 18 + MAX_AUD + 1, PUBLIC_INPUTS - 1]) {

@@ -23,6 +23,24 @@ const vec = (text, max, what) => {
   return { storage, len: bytes.length };
 };
 
+// What a proof says in public, read back from its public values: the RSA
+// modulus in hex, the client and nonce as text, the nullifier as a field.
+// `null` unless they are well formed. The faucet reads them the same way
+// (crates/cli/src/faucet/private_google.rs).
+export function readPublicInputs(fields) {
+  if (!Array.isArray(fields) || fields.length !== PUBLIC_INPUTS || fields.some((f) => typeof f !== "string" || !/^0x[0-9a-f]{1,64}$/.test(f))) return null;
+  const text = (from, max) => {
+    const len = Number(BigInt(fields[from + max]));
+    const bytes = fields.slice(from, from + max).map((f) => BigInt(f));
+    if (len > max || bytes.some((b, i) => b > 255n || (i >= len && b !== 0n))) return null;
+    return new TextDecoder().decode(Uint8Array.from(bytes.slice(0, len), Number));
+  };
+  const modulus = fields.slice(0, 18).reduce((n, limb, i) => n | (BigInt(limb) << BigInt(120 * i)), 0n);
+  const aud = text(18, MAX_AUD), nonce = text(18 + MAX_AUD + 1, MAX_NONCE);
+  if (aud === null || nonce === null) return null;
+  return { modulus: modulus.toString(16), aud, nonce, nullifier: fields[PUBLIC_INPUTS - 1] };
+}
+
 // The token's header and payload, decoded. Nothing here is checked: the
 // proof is what checks the token.
 export function decodeToken(jwt) {

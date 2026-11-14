@@ -8,7 +8,11 @@
 //! the token's signature verifies under, the token's `aud` and `nonce`, and
 //! a nullifier of the account id. This module checks those values and has
 //! the proof verified; what comes out is the nullifier, which stands in for
-//! the account id in [`super::tokens::nullifier`]. Google sees a sign-in to
+//! the account id in [`super::tokens::nullifier`], under the label
+//! [`ACCOUNT`]. The ordinary Google login, which is told the account id,
+//! names the account by the same nullifier where this sign-in is offered
+//! ([`PrivateGoogle::tag`]), so one account has one period whichever way it
+//! signs in. Google sees a sign-in to
 //! the faucet's client, as with the OAuth login; the faucet never sees the
 //! account id, the token or anything else in it.
 //!
@@ -32,9 +36,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-/// The name this way to join goes by: the label in its nullifiers and the
-/// slot the wallet derives its token requests for.
+/// The name this way to join goes by where the faucet lists its sign-ins.
 pub const PROVIDER: &str = "google-private";
+/// What a Google account is filed under, by this sign-in and by the
+/// ordinary Google login alike; the wallet derives its token requests for
+/// the same slot either way.
+pub const ACCOUNT: &str = "google";
 /// How long a sign-in nonce is good for.
 pub const NONCE_TTL: u64 = 600;
 /// A proof's public values: 18 modulus limbs, `aud` and `nonce` each padded
@@ -51,16 +58,22 @@ const GOOGLE_AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const KEY_HISTORY: u64 = 7 * 24 * 60 * 60;
 
 /// Says whether a proof verifies for its public values under the sign-in
-/// circuit, and nothing about what the values mean.
+/// circuit, and nothing about what the values mean; and computes the
+/// circuit's nullifier of an account id.
 #[async_trait]
 pub trait ProofVerifier: Send + Sync {
     /// `proof` in base64, `public_inputs` as hex field elements.
     async fn verify(&self, proof: &str, public_inputs: &[String]) -> anyhow::Result<bool>;
+
+    /// The nullifier the circuit shows for the account id `sub`, as a hex
+    /// field element `0x…`.
+    async fn nullifier(&self, sub: &str) -> anyhow::Result<String>;
 }
 
 /// The verifier as a service on this host (`private-login/verifier.mjs`).
 pub struct HttpVerifier {
     url: String,
+    nullifier_url: String,
     http: reqwest::Client,
 }
 
@@ -68,6 +81,7 @@ impl HttpVerifier {
     pub fn new(url: &str) -> anyhow::Result<Self> {
         Ok(HttpVerifier {
             url: format!("{}/verify", url.trim_end_matches('/')),
+            nullifier_url: format!("{}/nullifier", url.trim_end_matches('/')),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()?,
@@ -92,6 +106,23 @@ impl ProofVerifier for HttpVerifier {
             .json()
             .await?;
         Ok(verified.ok)
+    }
+
+    async fn nullifier(&self, sub: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Tagged {
+            nullifier: String,
+        }
+        let tagged: Tagged = self
+            .http
+            .post(&self.nullifier_url)
+            .json(&serde_json::json!({ "sub": sub }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(tagged.nullifier)
     }
 }
 
@@ -314,6 +345,16 @@ impl PrivateGoogle {
         &self.keys.url
     }
 
+    /// The account with the id `sub`, as the nullifier a proof of it would
+    /// show: what the ordinary Google login files the account under, so
+    /// that it and this sign-in name one account alike.
+    pub async fn tag(&self, sub: &str) -> anyhow::Result<String> {
+        let nullifier = self.verifier.nullifier(sub).await?;
+        Ok(hex::encode(field(&nullifier).context(
+            "the verifier's nullifier is not a field element",
+        )?))
+    }
+
     /// The account a proof stands for, as its nullifier. `nonce` is the one
     /// the faucet issues for the sign-in's token requests and `expiry`.
     pub async fn account(
@@ -430,6 +471,10 @@ mod tests {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.0)
         }
+
+        async fn nullifier(&self, sub: &str) -> anyhow::Result<String> {
+            Ok(format!("0x{}", hex::encode(sub)))
+        }
     }
 
     /// A Google that publishes `moduli`.
@@ -461,6 +506,8 @@ mod tests {
         let inputs = &fixture.public_inputs;
         let published = keys(&[&fixture.modulus]).await;
         let good = google(&fixture.aud, published, true);
+        // An account id's tag reads as a proof's nullifier does: 64 digits.
+        assert_eq!(good.tag("1").await.unwrap(), format!("{:0>64}", "31"));
         let nullifier = good
             .account("proof", inputs, &fixture.nonce, expiry, now)
             .await

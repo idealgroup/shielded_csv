@@ -190,7 +190,7 @@ fn provider_router(provider: Provider) -> Router {
             get(|headers: HeaderMap| async move {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap();
-                Json(serde_json::json!({"id": user.parse::<u64>().unwrap(), "login": "someone"}))
+                Json(serde_json::json!({"id": user.parse::<u64>().unwrap(), "sub": user, "login": "someone"}))
             }),
         )
         .with_state(provider)
@@ -261,9 +261,14 @@ impl Browser {
     /// app on the faucet's own site; the faucet's cookie and the callback
     /// the provider sends the browser to.
     async fn sign_in(&self, tokens: &str, user: u64) -> (String, String) {
+        self.sign_in_with("github", tokens, user).await
+    }
+
+    /// As [`Self::sign_in`], with the login `provider`.
+    async fn sign_in_with(&self, provider: &str, tokens: &str, user: u64) -> (String, String) {
         let response = self
             .http
-            .get(format!("{}/login/github", self.faucet))
+            .get(format!("{}/login/{provider}", self.faucet))
             .query(&[
                 ("tokens", tokens),
                 ("first", &self.keys().await.1.to_string()),
@@ -691,6 +696,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-private-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
     const CLIENT: &str = "1234-faucet.apps.googleusercontent.com";
     let google_key = [0xc3u8; 256];
     let jwks = serde_json::json!({ "keys": [{
@@ -700,6 +706,16 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     let services = spawn_router(
         Router::new()
             .route("/certs", get(move || async move { Json(jwks) }))
+            // The circuit's nullifier of an account id, stood in for by the
+            // id's number in every byte: account 1 is the same account
+            // whether a proof or the Google login names it.
+            .route(
+                "/nullifier",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    let account: u8 = body["sub"].as_str().unwrap().parse().unwrap();
+                    Json(serde_json::json!({ "nullifier": format!("0x{}", hex::encode([account; 32])) }))
+                }),
+            )
             .route(
                 "/verify",
                 post(|Json(body): Json<serde_json::Value>| async move {
@@ -716,6 +732,14 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
         app: Some("https://app.test/".into()),
         data_dir: Some(dir.join("faucet")),
         total: Some(AMOUNT * 3),
+        // The ordinary Google login beside it, at a stand-in provider.
+        google: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+        },
         google_private: glass_node::config::PrivateGoogleSection {
             client_id: Some(CLIENT.into()),
             verifier: Some(services.clone()),
@@ -728,11 +752,14 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     let router = glass_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
-        http: reqwest::Client::new(),
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
         faucet: url.clone(),
     };
     let status = browser.status().await;
-    assert_eq!(status["providers"], serde_json::json!([]));
+    assert_eq!(status["providers"], serde_json::json!(["google"]));
     assert_eq!(status["private_google"]["client_id"], CLIENT);
     let (issuer, today, days) = browser.keys().await;
 
@@ -752,7 +779,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     // The wallet's token requests for this way to join, and its nonce.
     let asked = |wallet: &WalletService| {
         let key = wallet.wallet().faucet_token_key();
-        hex::encode(faucet_tokens::requests(&key, &issuer, "google-private", &days).unwrap())
+        hex::encode(faucet_tokens::requests(&key, &issuer, "google", &days).unwrap())
     };
     let nonce = |tokens: String| {
         let post = post(
@@ -841,7 +868,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
         join(&tokens, expiry, "valid", proved[1..].to_vec()).await,
         outcome(StatusCode::BAD_REQUEST, "request")
     );
-    assert!(browser.tokens_for(&alice, "google-private").await.is_none());
+    assert!(browser.tokens_for(&alice, "google").await.is_none());
 
     // The proof in order: the requests go on record, and the rest is as
     // after any login. Sending it again changes nothing.
@@ -851,7 +878,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
             outcome(StatusCode::OK, "issued")
         );
     }
-    let (mine, _) = browser.tokens_for(&alice, "google-private").await.unwrap();
+    let (mine, _) = browser.tokens_for(&alice, "google").await.unwrap();
     let token = mine.into_iter().find(|t| t.day == today).unwrap().token;
     let to = request(&mut alice).await;
     assert_eq!(
@@ -885,10 +912,42 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
         .await,
         outcome(StatusCode::OK, "issued")
     );
+    // The ordinary Google login names the same accounts: account 1 from
+    // another wallet is still refused, and from its own wallet is let
+    // through to the tokens it has, today's already spent. One Google
+    // account has one period, whichever way it signs in.
+    let carol = wallet(&nodes.network).await;
+    let (cookie, callback) = browser
+        .sign_in_with("google", &browser.requests_for(&carol, "google").await, 1)
+        .await;
+    assert!(
+        browser
+            .finish(&callback, &cookie)
+            .await
+            .starts_with("https://app.test/?faucet=claimed&next="),
+    );
+    let (cookie, callback) = browser.sign_in_with("google", &tokens, 1).await;
+    assert_eq!(
+        browser.finish(&callback, &cookie).await,
+        "https://app.test/?faucet=issued&provider=google"
+    );
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::CONFLICT, "spent".into())
+    );
+    // An account that has not signed in either way gets its own period.
+    let (cookie, callback) = browser
+        .sign_in_with("google", &browser.requests_for(&carol, "google").await, 3)
+        .await;
+    assert_eq!(
+        browser.finish(&callback, &cookie).await,
+        "https://app.test/?faucet=issued&provider=google"
+    );
+
     // The record holds neither the client, the nullifiers nor a provider.
     let issued = std::fs::read_to_string(dir.join("faucet/wallet/issued.json")).unwrap();
     let record: serde_json::Value = serde_json::from_str(&issued).unwrap();
-    assert_eq!(record["accounts"].as_object().unwrap().len(), 2, "{issued}");
+    assert_eq!(record["accounts"].as_object().unwrap().len(), 3, "{issued}");
     assert!(
         !issued.contains("google") && !issued.contains(&hex::encode([1u8; 32])),
         "{issued}"

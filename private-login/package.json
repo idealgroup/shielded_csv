@@ -3,10 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "The faucet's private Google sign-in: the prover the wallet app runs in a hidden frame, and the service that verifies the proof for the faucet",
+  "description": "The faucet's private Google sign-in: the prover the wallet app runs in a hidden frame, and the service that verifies the proof for the faucet and names a Google account as a proof would",
   "scripts": {
     "build": "vite build --config page/vite.config.mjs",
     "verifier": "node verifier.mjs",
+    "verify-proof": "node verify-file.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

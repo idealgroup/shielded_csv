@@ -989,7 +989,10 @@ public ones, and whose `sub` (the account id) hashes to the public nullifier.
 The proof is an UltraHonk proof of a Noir circuit, made with Barretenberg's
 wasm prover. The app sends the faucet the proof, its public values and the
 token requests (`POST /private/google/join`), then fetches its tokens and
-claims as after any sign-in.
+claims as after any sign-in. The user can read what was proved, check the
+proof in the browser and keep a copy
+([Get coins](../web/README.md#get-coins)); `private-login/verify-file.mjs`
+checks such a copy against the circuit.
 
 The faucet checks, cheapest first: the public values' shape; that `aud` is
 its client id, so a token issued to another app is of no use; that the nonce
@@ -998,10 +1001,11 @@ proof is fresh and cannot be moved to another wallet's requests; that the RSA
 modulus is one of the signing keys Google publishes (its JWK set, cached as
 its `Cache-Control` allows, a key no longer published staying good for seven
 days, in memory); and that the proof verifies. Verification is a separate
-loopback service (`private-login/verifier.mjs`, bb.js) behind a one-method
-interface, `ProofVerifier`, which says only whether a proof verifies for its
-public values. The account's nullifier is then the keyed hash of the
-proof's nullifier, under the provider name `google-private`.
+loopback service (`private-login/verifier.mjs`, bb.js) behind a small
+interface, `ProofVerifier`, which says whether a proof verifies for its
+public values and computes the circuit's nullifier of an account id. The
+account's nullifier is then the keyed hash of the proof's nullifier, under
+the label `google`.
 
 What this hides and what it does not. Google sees a sign-in to the faucet's
 client, exactly as for the OAuth login. The faucet sees neither the token nor
@@ -1009,8 +1013,15 @@ the account id: only the proof's nullifier, `pedersen(sub, "glass")`, the
 same for every sign-in of one account. Google's account ids are numbers that
 are not secret, so that nullifier hides the account from someone who cannot
 guess it, not from someone testing a known id; the faucet stores only its
-keyed hash. The OAuth Google login and this one give the same account two
-different nullifiers, so an account can claim once a day through each. The
+keyed hash. A Google account is one account to the faucet whichever way it
+signs in. Where this sign-in is offered, the OAuth Google login, which is
+told the account id, has the verifier compute the nullifier a proof of that
+id would show (`POST /nullifier`) and files the account under it, with the
+same label; and the wallet derives the same token requests for either (slot
+`google`). So the second sign-in of one account from the same wallet is let
+through to the tokens it already has, and from another wallet is refused,
+exactly as a second sign-in the same way. The OAuth login then depends on the
+verifier being up, and fails if it is not. The
 proof takes about three seconds on a recent laptop and about twelve on a
 mid-range phone, with threads; the app and the prover's frame are served
 cross-origin isolated for that (`web/server.js`), and without isolation the

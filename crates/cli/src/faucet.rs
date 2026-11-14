@@ -990,6 +990,18 @@ impl Faucet {
                 return Outcome::Failed;
             }
         };
+        // Where the private Google sign-in is offered, the Google login
+        // files its account as that sign-in would: one account, one period.
+        let user = match (&self.private_google, provider.name) {
+            (Some(google), private_google::ACCOUNT) => match google.tag(&user).await {
+                Ok(tag) => tag,
+                Err(e) => {
+                    eprintln!("faucet: could not tag a Google account: {e:#}");
+                    return Outcome::Failed;
+                }
+            },
+            _ => user,
+        };
         self.admit(provider.name, &user, &login.requests, login.first)
             .await
     }
@@ -1043,7 +1055,7 @@ impl Faucet {
             Err(rejected) => return PrivateOutcome::Rejected(rejected),
         };
         PrivateOutcome::Join(
-            self.admit(private_google::PROVIDER, &account, &requests, body.first)
+            self.admit(private_google::ACCOUNT, &account, &requests, body.first)
                 .await,
         )
     }
