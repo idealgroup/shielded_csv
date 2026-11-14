@@ -1,7 +1,7 @@
-// Builds the proving page into the wallet app's dist/private/, after the
-// app's own build (web/build.mjs empties dist/ first). The app's server
-// sends this directory with cross-origin isolation, which the prover's
-// threads need.
+// Builds the prover into the wallet app's dist/private/, after the app's
+// own build (web/build.mjs empties dist/ first). The app's server sends it,
+// and the app that frames it, with cross-origin isolation, which the
+// prover's threads need.
 import { defineConfig } from "vite";
 
 const isolation = { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" };

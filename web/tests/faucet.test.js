@@ -44,6 +44,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry", retryWelcome: submit };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { createFaucetActions, createTokenStore, discoverFaucetActions };
+      if (name.includes("private-prover")) return { proveSignIn: async () => { throw new Error("no prover"); } };
       if (name.includes("popover")) return { Popover: ({ open, onOpenChange, children }) => React.createElement("div", null,
         React.createElement("button", { onClick: () => onOpenChange(!open) }, "Open faucet"), open && children) };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) };
@@ -95,7 +96,7 @@ test("real React: optional retry capability failure preserves working sign-ins w
     assert.ok(app.button("GitHub")); assert.ok(app.button("Google"));
     assert.doesNotMatch(app.text(), /did not answer|Try again/);
     await app.click("GitHub");
-    assert.match(app.navigations[0], /login\/github\?tokens=ask:github$/);
+    assert.match(app.navigations[0], /login\/github\?tokens=ask:github&first=20771$/);
   } finally { await app.close(); }
 });
 
@@ -156,7 +157,7 @@ test("real React: back from a sign-in the coins are claimed at once, then the pr
   const redeemed = [];
   const app = await harness({ search: "?faucet=issued&provider=github", fetch: async (url, options) => {
     if (url.endsWith("/status")) return response({ providers: ["github"], ...TOKENS });
-    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => ({ tokens: "answer" }) };
+    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => ({ start: 20771, tokens: "answer" }) };
     if (url.endsWith("/redeem")) { redeemed.push(JSON.parse(options.body)); return { ok: true, status: 200, json: async () => ({ outcome: "paid" }) }; }
     return response({ enabled: false });
   } });
@@ -176,7 +177,7 @@ test("real React: a kept token is claimed from the chooser without a sign-in", a
   let today = 20771; const redeemed = [];
   const app = await harness({ search: "?faucet=issued&provider=github", fetch: async (url, options) => {
     if (url.endsWith("/status")) return response({ providers: ["github"], ...TOKENS, today });
-    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => ({ tokens: "answer" }) };
+    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => ({ start: 20771, tokens: "answer" }) };
     if (url.endsWith("/redeem")) { redeemed.push(JSON.parse(options.body).token); return { ok: true, status: 200, json: async () => ({ outcome: "paid" }) }; }
     return response({ enabled: false });
   } });

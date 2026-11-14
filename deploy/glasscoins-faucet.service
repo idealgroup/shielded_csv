@@ -8,8 +8,9 @@ User=glasscoins
 Group=glasscoins
 WorkingDirectory=/var/lib/glasscoins/faucet
 # The OAuth client secrets: GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_GOOGLE_SECRET
-# and GLASS_FAUCET_X_SECRET, for the logins [faucet] configures. Optional: the
-# file is absent while the faucet offers welcomes only.
+# and GLASS_FAUCET_X_SECRET, for the logins [faucet] configures, written by
+# the deploy job from the repository's secrets. Optional: the file is absent
+# while the faucet offers no login.
 EnvironmentFile=-/etc/glasscoins/faucet.env
 ExecStart=/usr/local/bin/glass faucet --config /etc/glasscoins/glass_coins.toml
 Restart=always

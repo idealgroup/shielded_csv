@@ -83,6 +83,7 @@ function components() {
       if (name.includes("captcha")) return { retryWelcome: async () => {}, WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { createFaucetActions, createTokenStore, discoverFaucetActions };
+      if (name.includes("private-prover")) return { proveSignIn: async () => { throw new Error("no prover"); } };
       if (name.includes("popover")) return { Popover: ({ trigger, children }) => React.createElement("section", null, trigger, children) };
       if (name.includes("press-depth")) return { PressDepth: ({ children, ...props }) => React.createElement("button", props, children) };
       if (name.includes("shell")) return { GetCoinsAction: props => React.createElement("button", props, "Get coins") };
@@ -128,7 +129,7 @@ const STATUS = { providers: ["github", "google", "x"], issuer: "https://faucet.t
 
 function memory() {
   const kept = new Map();
-  return { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value) };
+  return { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: key => kept.delete(key) };
 }
 
 // The faucet's HTTP API: `recorded` are the token requests on record, and
@@ -141,7 +142,7 @@ function faucetApi({ recorded = new Set(), redeem = () => [200, "paid"], status 
     if (url.endsWith("/status")) return { ok: true, status: 200, json: async () => status };
     if (url.endsWith("/tokens")) {
       return recorded.has(body.tokens)
-        ? { ok: true, status: 200, json: async () => ({ tokens: `answer:${body.tokens}` }) }
+        ? { ok: true, status: 200, json: async () => ({ start: status.today, tokens: `answer:${body.tokens}` }) }
         : { ok: false, status: 404, json: async () => ({ error: "unknown" }) };
     }
     if (url.endsWith("/redeem")) {
@@ -159,8 +160,9 @@ function claims(overrides = {}) {
   const tokens = {
     owner: async () => "wallet-1",
     requests: async (issuer, provider, keys) => `ask:${provider}:${keys.length}`,
+    // Asked with every published day, answered for those of the period.
     finish: async (issuer, provider, keys, responses) => {
-      assert.equal(responses, `answer:ask:${provider}:${keys.length}`);
+      assert.equal(responses, `answer:ask:${provider}:3`);
       return keys.map(({ day }) => ({ day, token: `${provider}-${day}` }));
     },
   };
@@ -174,7 +176,8 @@ test("provider sign-in sends the wallet's token requests, and no payment request
   let requested = 0;
   const app = claims({ request: async () => { requested++; return "saved"; } });
   for (const provider of ["github", "google", "x"]) await app.actions.signIn(provider);
-  assert.deepEqual(app.destinations, ["github", "google", "x"].map(p => `/faucet/login/${p}?tokens=ask:${p}:3`));
+  // A request for today and each day after it, of those published.
+  assert.deepEqual(app.destinations, ["github", "google", "x"].map(p => `/faucet/login/${p}?tokens=ask:${p}:2&first=20771`));
   assert.deepEqual(app.busy, [true, false, true, false, true, false]);
   assert.equal(app.results.at(-1).title, "Opening sign-in…");
   assert.equal(requested, 0);
@@ -190,7 +193,7 @@ test("a token request failure can retry sign-in and cannot leave the controls bu
   await app.actions.signIn("github");
   assert.equal(app.results.at(-1).title, "Could not start sign-in");
   await app.actions.signIn("github");
-  assert.deepEqual(app.destinations, ["/faucet/login/github?tokens=ask:github:3"]);
+  assert.deepEqual(app.destinations, ["/faucet/login/github?tokens=ask:github:2&first=20771"]);
   assert.equal(app.busy.at(-1), false);
 });
 
@@ -223,7 +226,7 @@ test("a private sign-in takes a nonce for the wallet's requests and goes to Goog
   const session = memory();
   const app = claims({ session, origin: "https://wallet.test" });
   await app.actions.signIn("google-private");
-  assert.deepEqual(calls.at(-1), { url: "/faucet/private/google/nonce", body: { tokens: "ask:google-private:3" } });
+  assert.deepEqual(calls.at(-1), { url: "/faucet/private/google/nonce", body: { tokens: "ask:google-private:2", first: 20771 } });
   const to = new URL(app.destinations[0]);
   assert.equal(to.origin + to.pathname, "https://accounts.test/auth");
   assert.deepEqual(Object.fromEntries(to.searchParams), { client_id: "client-1", response_type: "id_token", scope: "openid",
@@ -231,7 +234,7 @@ test("a private sign-in takes a nonce for the wallet's requests and goes to Goog
   // What the proving page needs, and nothing of the wallet's but its
   // blinded requests.
   assert.deepEqual(JSON.parse(session.getItem("glass_private_login")),
-    { faucet: "/faucet", keys: "https://accounts.test/certs", tokens: "ask:google-private:3", nonce: "nonce-1", expiry: 1234 });
+    { keys: "https://accounts.test/certs", tokens: "ask:google-private:2", first: 20771, nonce: "nonce-1", expiry: 1234 });
   assert.equal(app.busy.at(-1), false);
 
   // A faucet without it, or one that refuses the nonce, starts nothing.
@@ -242,13 +245,67 @@ test("a private sign-in takes a nonce for the wallet's requests and goes to Goog
   assert.equal(without.results.at(-1).title, "Could not start sign-in");
 });
 
-test("back from a private sign-in the tokens are fetched and claimed as after a login", async () => {
+// A tab back from Google: what /private/ and the sign-in's start left in
+// its session, a prover, and a faucet answering the join.
+function returned({ fragment = "id_token=the.signed.token&authuser=0", pending = { keys: "https://accounts.test/certs", tokens: "ask:google-private:2", first: 20771, nonce: "nonce-1", expiry: 1234 }, join = [200, { outcome: "issued" }], prove } = {}) {
+  const session = memory();
+  if (fragment !== null) session.setItem("glass_private_return", fragment);
+  if (pending) session.setItem("glass_private_login", JSON.stringify(pending));
+  const proved = [], joined = [];
   const calls = faucetApi({ recorded: new Set(["ask:google-private:3"]) });
-  const app = claims();
-  await app.actions.resume("google-private");
-  assert.equal(app.results.at(-1).title, "Coins on the way");
+  const api = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (!url.endsWith("/private/google/join")) return api(url, options);
+    joined.push(JSON.parse(options.body));
+    return { ok: join[0] === 200, status: join[0], json: async () => join[1] };
+  };
+  const app = claims({ session, prove: prove ?? (async asked => { proved.push(asked); return { proof: "cHJvb2Y=", public_inputs: ["0x01"] }; }) });
+  return { app, session, proved, joined, calls };
+}
+
+test("back from Google a private sign-in is proved in the background, then claimed as after a login", async () => {
+  const { app, session, proved, joined, calls } = returned();
+  await app.actions.provePrivate();
+  // The prover gets the token, the nonce it must carry and the key list.
+  assert.deepEqual(proved, [{ jwt: "the.signed.token", nonce: "nonce-1", keys: "https://accounts.test/certs" }]);
+  // The faucet gets the proof and the token requests, and never the token.
+  assert.deepEqual(joined, [{ tokens: "ask:google-private:2", first: 20771, expiry: 1234, proof: "cHJvb2Y=", public_inputs: ["0x01"] }]);
+  assert.ok(!JSON.stringify(calls.map(call => call.body)).includes("the.signed.token"));
+  assert.deepEqual(app.results.map(result => result.title), ["Proving your sign-in…", "Getting coins…", "Coins on the way"]);
   assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["google-private-20771"]);
   assert.deepEqual(await app.actions.view(STATUS, ["google", "google-private"]), { claimable: false, signable: ["google"] });
+  // Nothing of the sign-in is left in the tab.
+  assert.equal(session.getItem("glass_private_return"), null);
+  assert.equal(session.getItem("glass_private_login"), null);
+  assert.deepEqual(app.busy, [true, false]);
+  assert.deepEqual(app.destinations, []);
+});
+
+test("a private sign-in that cannot be proved or is refused says why and keeps nothing", async () => {
+  const failing = reason => async () => { throw Object.assign(new Error(reason), { reason }); };
+  for (const [options, title, description] of [
+    [{ fragment: "error=access_denied" }, "Sign-in cancelled"],
+    [{ fragment: null }, "The sign-in expired"],
+    [{ pending: null }, "The sign-in expired"],
+    [{ prove: failing("expired") }, "The sign-in expired"],
+    [{ prove: failing("timeout") }, "Could not sign in", /too long/],
+    [{ prove: failing("error") }, "Could not sign in", /Try again/],
+    [{ join: [403, { outcome: "proof" }] }, "Could not sign in", /did not accept the proof/],
+    [{ join: [403, { outcome: "key" }] }, "Could not sign in", /key the faucet knows/],
+    [{ join: [400, { outcome: "expired" }] }, "The sign-in expired"],
+    [{ join: [409, { outcome: "claimed", next: Date.now() / 1000 + 3 * 86400 }] }, "This account is claiming in another wallet", /in 3 days/],
+    [{ join: [502, null] }, "Could not sign in"],
+  ]) {
+    const { app, session, calls } = returned(options);
+    await app.actions.provePrivate();
+    const result = app.results.at(-1);
+    assert.equal(result.title, title, JSON.stringify(options));
+    assert.equal(result.error, true);
+    if (description) assert.match(result.description, description);
+    assert.equal(calls.filter(call => call.url.endsWith("/redeem")).length, 0);
+    assert.equal(session.getItem("glass_private_return"), null);
+    assert.equal(app.busy.at(-1), false);
+  }
 });
 
 test("back from a sign-in the month's tokens are kept and today's is claimed at once", async () => {
@@ -269,7 +326,7 @@ test("back from a sign-in the month's tokens are kept and today's is claimed at 
   await app.actions.claim();
   assert.equal(app.results.at(-1).title, "Coins on the way");
   assert.deepEqual(app.destinations, []);
-  // The month is over: the provider is offered again.
+  // The period is over: the provider is offered again.
   assert.deepEqual(await app.actions.view({ ...STATUS, today: 20773 }, ["github"]), { claimable: false, signable: ["github"] });
 });
 
@@ -309,12 +366,15 @@ test("a restored wallet quietly fetches the tokens its earlier sign-ins got", as
   await app.actions.restore(STATUS, ["github", "google"]);
   assert.deepEqual(app.results, []);
   assert.deepEqual(app.busy, []);
-  assert.deepEqual(calls.map(call => call.body.tokens), ["ask:github:3", "ask:google:3"]);
+  assert.deepEqual(calls.map(call => call.body), [{ tokens: "ask:github:3", first: 20770 }, { tokens: "ask:google:3", first: 20770 }]);
   assert.deepEqual(await app.actions.view(STATUS, ["github", "google"]), { claimable: true, signable: ["github"] });
-  // Covered providers are not asked again.
+  // A covered provider is not asked again, nor one already asked today.
   calls.length = 0;
-  await app.actions.restore(STATUS, ["google"]);
+  await app.actions.restore(STATUS, ["github", "google"]);
   assert.deepEqual(calls, []);
+  // The next day the one still without tokens is asked once more.
+  await app.actions.restore({ ...STATUS, today: 20772 }, ["github", "google"]);
+  assert.deepEqual(calls.map(call => call.body.tokens), ["ask:github:3"]);
 });
 
 test("kept tokens belong to one wallet and one faucet", () => {

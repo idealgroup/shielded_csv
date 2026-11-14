@@ -4,17 +4,17 @@
 //! (unbacked demo issuance, like `wallet mint`), and pays each social login
 //! a fixed amount at most once a day (UTC). The limit is on the login — the
 //! provider and the account's id there — not on the wallet paid, and the
-//! faucet cannot tell which login a claim is: an account signs in once a
-//! calendar month for that month's claim tokens, one a day, issued blind
+//! faucet cannot tell which login a claim is: an account signs in once
+//! every thirty days for that period's claim tokens, one a day, issued blind
 //! ([`tokens`]), and a claim redeems the day's token with no sign-in.
 //!
 //! ```text
 //! GET /status                         { amount, balance, providers, issuer, today, token_keys }
-//! GET /login/{provider}?tokens=T      to the provider's login, with PKCE and a state
-//! GET /callback/{provider}?code&state the provider's answer: put the token requests T on
-//!                                     record for the account's month, back to the app
-//!                                     with ?faucet=<outcome>
-//! POST /tokens { tokens: T }          the token responses to requests on record
+//! GET /login/{provider}?tokens=T&first=D  to the provider's login, with PKCE and a state
+//! GET /callback/{provider}?code&state the provider's answer: put the token requests T,
+//!                                     for the thirty days from D, on record for the
+//!                                     account, back to the app with ?faucet=<outcome>
+//! POST /tokens { tokens, first }      the token responses to requests on record
 //! POST /redeem { token, request }     spend today's token: pay the request
 //! ```
 //!
@@ -23,9 +23,9 @@
 //! Google ID token for the faucet's client and a nonce the faucet issued.
 //!
 //! ```text
-//! POST /private/google/nonce { tokens: T }   { nonce, expiry } for the sign-in
-//! POST /private/google/join  { tokens: T, expiry, proof, public_inputs }
-//!                                            put T on record for the proved account's month
+//! POST /private/google/nonce { tokens: T, first: D }   { nonce, expiry } for the sign-in
+//! POST /private/google/join  { tokens: T, first: D, expiry, proof, public_inputs }
+//!                                            put T on record for the proved account
 //! ```
 //!
 //! A login is the OAuth 2.0 authorization-code flow with PKCE (the `oauth2`
@@ -95,7 +95,7 @@ use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletServic
 
 use crate::wallet::NetworkArgs;
 use private_google::{GoogleKeys, HttpVerifier, PrivateGoogle};
-use tokens::{Issuer, Month, Redeemer, Refused, Rejected, Secret};
+use tokens::{Issuer, Redeemer, Refused, Rejected, Secret};
 
 #[derive(Args, Debug)]
 pub struct FaucetArgs {
@@ -179,9 +179,10 @@ struct Provider {
 /// A login under way, by its `state`.
 struct Login {
     provider: &'static str,
-    /// The wallet's token requests, well formed for `month`.
+    /// The wallet's token requests, one for each day of the period from
+    /// `first`.
     requests: Vec<u8>,
-    month: Month,
+    first: u32,
     verifier: PkceCodeVerifier,
     expires: Instant,
 }
@@ -220,7 +221,7 @@ pub enum Outcome {
     /// The account's token requests are on record: `POST /tokens` answers
     /// them. `provider` is the login's, which the app's requests depend on.
     Issued { provider: &'static str },
-    /// This account was issued this month's tokens for another wallet; it
+    /// This account has a period running for another wallet; it
     /// may sign in again at `next` (Unix seconds).
     Claimed { next: u64 },
     /// No such login under way here: expired, used, cut short by newer
@@ -228,7 +229,7 @@ pub enum Outcome {
     Expired,
     /// The provider did not sign the user in.
     Denied,
-    /// Not token requests for this month's days.
+    /// Not token requests for a period starting now.
     Request,
     /// The provider failed, or the record could not be written.
     Failed,
@@ -503,8 +504,8 @@ pub struct Faucet {
     redeemer: Redeemer,
     /// The faucet's name as a token issuer: its public URL.
     issuer_name: String,
-    /// The current month's day keys, derived once a month.
-    day_keys: std::sync::Mutex<Option<(Month, Vec<DayKey>)>>,
+    /// The day keys published today, derived once a day.
+    day_keys: std::sync::Mutex<Option<(u32, Vec<DayKey>)>>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
     /// The private Google sign-in, if configured.
@@ -533,18 +534,23 @@ pub struct Faucet {
 
 #[derive(Deserialize)]
 struct LoginQuery {
-    /// The wallet's token requests for the month, in hex.
+    /// The wallet's token requests for the period, in hex.
     tokens: String,
+    /// The period's first day.
+    first: u32,
 }
 
 #[derive(Deserialize)]
 struct TokensBody {
     tokens: String,
+    /// The day the first request is for.
+    first: u32,
 }
 
 #[derive(Deserialize)]
 struct PrivateJoinBody {
     tokens: String,
+    first: u32,
     expiry: u64,
     proof: String,
     public_inputs: Vec<String>,
@@ -588,8 +594,8 @@ struct StatusBody {
     issuer: String,
     /// The day a claim made now spends a token of.
     today: u32,
-    /// The current month's days, each with the key its tokens are signed
-    /// with.
+    /// The days a period may cover as of today, each with the key its
+    /// tokens are signed with: twenty-nine days back to twenty-nine on.
     token_keys: Vec<DayKey>,
     /// The private Google sign-in, or `null` when it is not offered.
     private_google: Option<PrivateGoogleStatus>,
@@ -927,17 +933,29 @@ impl Faucet {
         Redirect::to(url.as_str())
     }
 
-    /// `month`'s day keys, derived on the month's first use.
-    fn day_keys(&self, month: Month) -> Vec<DayKey> {
+    /// The day keys published on `today`, derived on the day's first use.
+    fn day_keys(&self, today: u32) -> Vec<DayKey> {
         let mut kept = self.day_keys.lock().unwrap();
         match &*kept {
-            Some((of, keys)) if *of == month => keys.clone(),
+            Some((of, keys)) if *of == today => keys.clone(),
             _ => {
-                let keys = tokens::day_keys(&self.secret, month);
-                *kept = Some((month, keys.clone()));
+                let keys = tokens::day_keys(&self.secret, today);
+                *kept = Some((today, keys.clone()));
                 keys
             }
         }
+    }
+
+    /// The token requests `tokens` (hex) of a sign-in whose period starts
+    /// on `first`: one for each of its days, and `first` today, or
+    /// yesterday for a sign-in begun just before midnight.
+    fn period(tokens: &str, first: u32, today: u32) -> Option<Vec<u8>> {
+        if first > today || first + 1 < today {
+            return None;
+        }
+        hex::decode(tokens)
+            .ok()
+            .filter(|requests| tokens::well_formed(requests))
     }
 
     /// The payment request a claim or welcome pays, if the faucet can pay
@@ -972,24 +990,24 @@ impl Faucet {
                 return Outcome::Failed;
             }
         };
-        self.admit(provider.name, &user, &login.requests, login.month)
+        self.admit(provider.name, &user, &login.requests, login.first)
             .await
     }
 
-    /// What every way to join ends in: `requests` put on record for the
-    /// month of the account `user` of `provider`.
+    /// What every way to join ends in: `requests`, for the period from
+    /// `first`, put on record for the account `user` of `provider`.
     async fn admit(
         &self,
         provider: &'static str,
         user: &str,
         requests: &[u8],
-        month: Month,
+        first: u32,
     ) -> Outcome {
-        let nullifier = tokens::nullifier(&self.secret, provider, user, month);
-        match self.issuer.admit(&nullifier, requests, month).await {
+        let nullifier = tokens::nullifier(&self.secret, provider, user);
+        let today = tokens::day_of(now());
+        match self.issuer.admit(&nullifier, requests, first, today).await {
             Ok(Ok(())) => Outcome::Issued { provider },
             Ok(Err(Refused::Issued { next })) => Outcome::Claimed { next },
-            Ok(Err(Refused::Month)) => Outcome::Expired,
             Err(e) => {
                 eprintln!("faucet: {e:#}");
                 Outcome::Failed
@@ -998,29 +1016,25 @@ impl Faucet {
     }
 
     /// The nonce a private Google sign-in for the token requests `tokens`
-    /// (hex) carries, and when it expires; `None` for requests that are not
-    /// this month's.
-    fn private_nonce(&self, tokens: &str) -> Option<(String, u64)> {
+    /// (hex), for the period from `first`, carries, and when it expires;
+    /// `None` for requests that are not a period starting now.
+    fn private_nonce(&self, tokens: &str, first: u32) -> Option<(String, u64)> {
         let now = now();
-        let requests = hex::decode(tokens)
-            .ok()
-            .filter(|requests| tokens::well_formed(requests, Month::of(tokens::day_of(now))))?;
+        let requests = Self::period(tokens, first, tokens::day_of(now))?;
         let expiry = now + private_google::NONCE_TTL;
-        Some((self.secret.sign_in_nonce(&requests, expiry), expiry))
+        Some((self.secret.sign_in_nonce(&requests, first, expiry), expiry))
     }
 
     /// Finish a private Google sign-in: check the proof and what it shows,
     /// then put the token requests on record under the proved account.
     async fn join_private(&self, google: &PrivateGoogle, body: PrivateJoinBody) -> PrivateOutcome {
         let now = now();
-        let month = Month::of(tokens::day_of(now));
-        let Some(requests) = hex::decode(&body.tokens)
-            .ok()
-            .filter(|requests| tokens::well_formed(requests, month))
-        else {
+        let Some(requests) = Self::period(&body.tokens, body.first, tokens::day_of(now)) else {
             return PrivateOutcome::Join(Outcome::Request);
         };
-        let nonce = self.secret.sign_in_nonce(&requests, body.expiry);
+        let nonce = self
+            .secret
+            .sign_in_nonce(&requests, body.first, body.expiry);
         let account = match google
             .account(&body.proof, &body.public_inputs, &nonce, body.expiry, now)
             .await
@@ -1029,7 +1043,7 @@ impl Faucet {
             Err(rejected) => return PrivateOutcome::Rejected(rejected),
         };
         PrivateOutcome::Join(
-            self.admit(private_google::PROVIDER, &account, &requests, month)
+            self.admit(private_google::PROVIDER, &account, &requests, body.first)
                 .await,
         )
     }
@@ -1535,10 +1549,10 @@ fn now() -> u64 {
 }
 
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
-    // Before the welcome queue's lock: the first call of a month derives
-    // its keys.
+    // Before the welcome queue's lock: the first call of a day derives its
+    // keys.
     let today = tokens::day_of(now());
-    let token_keys = faucet.day_keys(Month::of(today));
+    let token_keys = faucet.day_keys(today);
     let welcomes = faucet.welcomes.lock().unwrap();
     let reserved = faucet
         .welcome_amount
@@ -1574,7 +1588,7 @@ async fn login(
     Query(query): Query<LoginQuery>,
 ) -> Response {
     // A user already signed in at the provider may pass its login at once,
-    // so a link on another site would spend their month on its own requests.
+    // so a link on another site would spend their period on its own requests.
     // A browser too old to send the header is let through.
     if headers
         .get("sec-fetch-site")
@@ -1585,11 +1599,7 @@ async fn login(
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
-    let month = Month::of(tokens::day_of(now()));
-    let Some(requests) = hex::decode(&query.tokens)
-        .ok()
-        .filter(|requests| tokens::well_formed(requests, month))
-    else {
+    let Some(requests) = Faucet::period(&query.tokens, query.first, tokens::day_of(now())) else {
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -1602,7 +1612,7 @@ async fn login(
     let login = Login {
         provider: provider.name,
         requests,
-        month,
+        first: query.first,
         verifier,
         expires: Instant::now() + LOGIN_TTL,
     };
@@ -1657,18 +1667,25 @@ async fn callback(
     ([(header::SET_COOKIE, clear)], faucet.back(outcome)).into_response()
 }
 
-/// Answer token requests on record: `{ tokens }`, the responses in hex.
-/// `404` for requests no login this month put on record. The responses are
-/// of use only to the wallet whose seed blinded the requests.
+/// Answer token requests on record: `{ start, tokens }`, the day the
+/// period started and the responses in hex. `404` for requests no sign-in
+/// put on record, or whose period is over. The responses are of use only to
+/// the wallet whose seed blinded the requests.
 async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) -> Response {
-    let month = Month::of(tokens::day_of(now()));
-    let responses = match hex::decode(&body.tokens) {
-        Ok(requests) => faucet.issuer.sign(&faucet.secret, &requests, month).await,
+    let today = tokens::day_of(now());
+    let signed = match hex::decode(&body.tokens) {
+        Ok(requests) => {
+            faucet
+                .issuer
+                .sign(&faucet.secret, &requests, body.first, today)
+                .await
+        }
         Err(_) => None,
     };
-    match responses {
-        Some(responses) => {
-            Json(serde_json::json!({ "tokens": hex::encode(responses) })).into_response()
+    match signed {
+        Some((start, responses)) => {
+            Json(serde_json::json!({ "start": start, "tokens": hex::encode(responses) }))
+                .into_response()
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -1695,7 +1712,7 @@ async fn private_nonce(
     if faucet.private_google.is_none() {
         return no_private_login();
     }
-    match faucet.private_nonce(&body.tokens) {
+    match faucet.private_nonce(&body.tokens, body.first) {
         Some((nonce, expiry)) => {
             Json(serde_json::json!({ "nonce": nonce, "expiry": expiry })).into_response()
         }
@@ -2011,7 +2028,7 @@ mod tests {
         Login {
             provider,
             requests: Vec::new(),
-            month: Month::of(0),
+            first: 0,
             verifier: PkceCodeVerifier::new("v".repeat(43)),
             expires,
         }

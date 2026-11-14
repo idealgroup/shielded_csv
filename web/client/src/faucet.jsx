@@ -2,19 +2,20 @@
 // provider chooser. Capability checks run in the background, without a manual
 // status control or a balance gate on idempotent welcome recovery.
 //
-// A sign-in gets the wallet a month of claim tokens, one a day
+// A sign-in gets the wallet thirty days of claim tokens, one a day
 // (get-coins.js), and pays nothing itself: back from it, the app fetches the
 // tokens and claims today's at once. While a token for today is kept the
 // chooser offers Claim coins with no sign-in, and a provider already signed
-// in with this month is not offered again. Google (private) proves the
-// sign-in in the browser, on its own page, so the faucet never sees the
-// account (get-coins.js).
+// in with in the last thirty days is not offered again. Google (private) proves the
+// sign-in in the browser, in the background of this page, so the faucet
+// never sees the account (get-coins.js, private-prover.js).
 import { useEffect, useRef, useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY, retryWelcome } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions } from "./get-coins.js";
+import { proveSignIn } from "./private-prover.js";
 import { GetCoinsAction } from "./shell.jsx";
 
 const PROVIDERS = { github: "GitHub", google: "Google", x: "X", "google-private": "Google (private)" };
@@ -32,11 +33,11 @@ export function GetCoinsControls({ providers, signable = providers, claimable = 
     <Popover label="Get coins" open={open} onOpenChange={setOpen} side="top" align="center"
       className="w-[240px] p-2.5!" trigger={<GetCoinsAction disabled={busy} />}>
       <div className="flex flex-col gap-2">
-        {claimable && <PressDepth onClick={() => { setOpen(false); onClaim(); }} disabled={busy}>Claim coins</PressDepth>}
+        {claimable && <PressDepth className="w-full" onClick={() => { setOpen(false); onClaim(); }} disabled={busy}>Claim coins</PressDepth>}
         {signable.length > 0 && <p className="text-[12.5px] leading-snug">{claimable ? "Or sign in with another account" : "Sign in to claim coins"}</p>}
         {!claimable && !signable.length && <p className="text-[12.5px] leading-snug">Today's coins are claimed. Come back tomorrow.</p>}
-        {signable.map(provider => <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy}>{PROVIDERS[provider]}</PressDepth>)}
-        {welcome && <PressDepth onClick={onWelcome} disabled={busy}>Welcome coins</PressDepth>}
+        {signable.map(provider => <PressDepth key={provider} className="w-full" onClick={() => onSignIn(provider)} disabled={busy}>{PROVIDERS[provider]}</PressDepth>)}
+        {welcome && <PressDepth className="w-full" onClick={onWelcome} disabled={busy}>Welcome coins</PressDepth>}
       </div>
     </Popover>
   );
@@ -74,6 +75,7 @@ export function GetCoins({ request, onResult, tokens, store }) {
     store: kept,
     session: typeof sessionStorage === "undefined" ? null : sessionStorage,
     origin: typeof location === "undefined" ? null : location.origin,
+    prove: proveSignIn,
     onTokens: () => refresh.current(),
   }));
   // What the chooser offers, from the tokens kept: read again whenever they
@@ -111,6 +113,10 @@ export function GetCoins({ request, onResult, tokens, store }) {
     const provider = issued;
     issued = null;
     if (provider) actions.resume(provider);
+    // Back from Google with a private sign-in: prove it in the background.
+    const prove = proving;
+    proving = false;
+    if (prove) actions.provePrivate();
     window.addEventListener("online", check);
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
@@ -130,6 +136,8 @@ const RESULTS = {
 // The provider of a sign-in the faucet just sent the browser back from,
 // until `GetCoins` takes it up.
 let issued = null;
+// Whether a private sign-in came back from Google and waits to be proved.
+let proving = false;
 
 function readResult() {
   const params = new URLSearchParams(location.search);
@@ -146,9 +154,13 @@ function readResult() {
     issued = provider;
     return { title: "Getting coins…" };
   }
+  if (outcome === "proving") {
+    proving = true;
+    return { title: "Proving your sign-in…" };
+  }
   if (outcome === "claimed") {
     const days = Math.max(1, Math.ceil((next * 1000 - Date.now()) / 86_400_000));
-    return { title: "This account is claiming in another wallet", description: `Its coins for this month go to the wallet it first signed in from. It can sign in from this one in ${days === 1 ? "a day" : `${days} days`}.`, error: true };
+    return { title: "This account is claiming in another wallet", description: `Its coins go to the wallet it signed in from, for thirty days from then. It can sign in from this one in ${days === 1 ? "a day" : `${days} days`}.`, error: true };
   }
   return RESULTS[outcome] ?? RESULTS.failed;
 }

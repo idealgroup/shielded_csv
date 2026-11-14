@@ -224,8 +224,8 @@ keyfile = ".data/wallet.bin"
 #explorer = "https://mutinynet.com"
 
 # The faucet (`glass faucet`): a wallet of its own that pays each social login
-# `amount` at most once a day (UTC; a login signs in once a month for that
-# month's claim tokens, one a day), and, with `welcome_addr`, each new web
+# `amount` at most once a day (UTC; a login signs in once every thirty days
+# for that period's claim tokens, one a day), and, with `welcome_addr`, each new web
 # wallet the app's server asks it to welcome. Its wallet talks to the services
 # above as `glass wallet` does. Not part of `glass node`.
 [faucet]
@@ -286,7 +286,7 @@ data_dir = ".data/faucet"
 # a Google ID token for this client, and the faucet has the proof verified
 # instead of seeing the account. Needs an OAuth client (type "Web
 # application", no secret used) whose authorised redirect URIs include
-# <app>/private/, the proving page built into the app
+# <app>/private/, the prover built into the app
 # (`npm --prefix private-login run build`, after the app's own build), and
 # the proof verifier running on this host (`npm --prefix private-login run
 # verifier`, PORT=8142).

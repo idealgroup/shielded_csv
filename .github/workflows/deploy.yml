@@ -2,8 +2,9 @@
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin. The faucet runs beside the node in welcomes-only mode (no login
-# provider), paying each new web wallet ₿ 5 through a loopback listener.
+# same origin. The faucet runs beside the node, paying each new web wallet
+# ₿ 5 through a loopback listener, and offers the sign-ins the repository
+# settings below configure: none unless they are set.
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -28,6 +29,16 @@
 # DEPLOY_FORMER_HOST variable, when set, is an address the site was served at
 # before DEPLOY_HOST (its bare IP address, before it had a name): the job adds
 # a site for it to the Caddyfile that sends every request on to DEPLOY_HOST.
+#
+# The faucet's sign-ins (docs/wallet.md, Faucet), each offered once its
+# variable is set: FAUCET_GITHUB_CLIENT_ID, FAUCET_GOOGLE_CLIENT_ID and
+# FAUCET_X_CLIENT_ID (OAuth apps whose callback is
+# https://<host>/faucet/callback/<provider>), with their client secrets in the
+# FAUCET_GITHUB_SECRET, FAUCET_GOOGLE_SECRET and FAUCET_X_SECRET secrets,
+# written to /etc/glasscoins/faucet.env; and FAUCET_GOOGLE_PRIVATE_CLIENT_ID
+# (a Google OAuth client whose redirect URIs include https://<host>/private/,
+# no secret), which also runs the proof verifier. Providers need a host name:
+# they do not take a bare IP address in a redirect URI.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -91,6 +102,11 @@ jobs:
                  -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://${{ vars.DEPLOY_HOST }}/faucet"#' client/network.json
           cat client/network.json
           npm run build
+          # The private sign-in's prover, into dist/private/, and its
+          # verifier with the compiled circuit both use.
+          (cd ../private-login && npm ci && npm run build && npm prune --omit=dev)
+          tar czf ../verifier.tar.gz -C .. private-login/verifier.mjs private-login/inputs.mjs private-login/package.json \
+            private-login/node_modules circuits/google_login/google_login.json
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
@@ -103,6 +119,24 @@ jobs:
               "$HOST" "$FORMER_HOST" "$HOST" >> ../deploy/Caddyfile
           fi
           tail -n 12 ../deploy/Caddyfile
+
+      # The sign-ins the repository's variables configure, appended to the
+      # faucet's section of the config. Client ids are not secret; the
+      # secrets go to the host in faucet.env, below.
+      - name: Configure the faucet's sign-ins
+        env:
+          GITHUB_CLIENT: ${{ vars.FAUCET_GITHUB_CLIENT_ID }}
+          GOOGLE_CLIENT: ${{ vars.FAUCET_GOOGLE_CLIENT_ID }}
+          X_CLIENT: ${{ vars.FAUCET_X_CLIENT_ID }}
+          PRIVATE_CLIENT: ${{ vars.FAUCET_GOOGLE_PRIVATE_CLIENT_ID }}
+        run: |
+          {
+            [ -z "$GITHUB_CLIENT" ] || printf '\n[faucet.github]\nclient_id = "%s"\n' "$GITHUB_CLIENT"
+            [ -z "$GOOGLE_CLIENT" ] || printf '\n[faucet.google]\nclient_id = "%s"\n' "$GOOGLE_CLIENT"
+            [ -z "$X_CLIENT" ] || printf '\n[faucet.x]\nclient_id = "%s"\n' "$X_CLIENT"
+            [ -z "$PRIVATE_CLIENT" ] || printf '\n[faucet.google_private]\nclient_id = "%s"\nverifier = "http://127.0.0.1:8142"\n' "$PRIVATE_CLIENT"
+          } >> deploy/glass_coins.toml
+          echo "PRIVATE_SIGN_IN=${PRIVATE_CLIENT:+yes}" >> "$GITHUB_ENV"
 
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
@@ -139,8 +173,11 @@ jobs:
           GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
           GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
           GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
+          FAUCET_GITHUB_SECRET: ${{ secrets.FAUCET_GITHUB_SECRET }}
+          FAUCET_GOOGLE_SECRET: ${{ secrets.FAUCET_GOOGLE_SECRET }}
+          FAUCET_X_SECRET: ${{ secrets.FAUCET_X_SECRET }}
         run: |
-          trap 'rm -f node.env' EXIT
+          trap 'rm -f node.env faucet.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           # Set this before the shell opens node.env for the redirection below.
@@ -150,8 +187,16 @@ jobs:
             [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
             [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
           ) > node.env
+          # The OAuth client secrets the faucet reads from its environment.
+          # Empty when none is set: the host then keeps the file it has.
+          (
+            [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'GLASS_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
+            [ -z "$FAUCET_GOOGLE_SECRET" ] || printf 'GLASS_FAUCET_GOOGLE_SECRET=%s\n' "$FAUCET_GOOGLE_SECRET"
+            [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
+          ) > faucet.env
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
+            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
+            verifier.tar.gz deploy/glasscoins-verifier.service \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
             app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
@@ -204,13 +249,50 @@ jobs:
             fi
           '
 
-      # The faucet pays welcomes only (no login provider is configured), from
-      # a wallet it mints itself the first time it starts.
+      # The proof verifier of the private Google sign-in, before the faucet
+      # that calls it: run where that sign-in is configured, stopped where it
+      # is not.
+      - name: Install the proof verifier
+        run: |
+          if [ -n "$PRIVATE_SIGN_IN" ]; then
+            ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+              set -e
+              stage=${{ env.STAGE }}
+              install -d -o glasscoins -g glasscoins /opt/glasscoins/verifier /var/lib/glasscoins/verifier
+              rm -rf /opt/glasscoins/verifier/*
+              tar xzf "$stage/verifier.tar.gz" -C /opt/glasscoins/verifier
+              chown -R glasscoins:glasscoins /opt/glasscoins/verifier
+              install -m 644 "$stage/glasscoins-verifier.service" /etc/systemd/system/glasscoins-verifier.service
+              systemctl daemon-reload
+              systemctl enable glasscoins-verifier
+              systemctl restart glasscoins-verifier
+              for _ in $(seq 60); do
+                curl -fs http://127.0.0.1:8142/health && exit 0
+                sleep 1
+              done
+              journalctl -u glasscoins-verifier -n 20 --no-pager
+              exit 1
+            '
+          else
+            ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+              systemctl disable --now glasscoins-verifier 2>/dev/null || true
+            '
+          fi
+
+      # The faucet pays welcomes, and the sign-ins configured above, from a
+      # wallet it mints itself the first time it starts.
       - name: Install and restart the faucet
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            stage=${{ env.STAGE }}
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
+            # The client secrets, when the repository sets any; otherwise the
+            # file the host has, if any, stays.
+            if [ -s "$stage/faucet.env" ]; then
+              install -d -m 755 /etc/glasscoins
+              install -m 600 "$stage/faucet.env" /etc/glasscoins/faucet.env
+            fi
             systemctl daemon-reload
             systemctl enable glasscoins-faucet
             systemctl restart glasscoins-faucet

@@ -24,7 +24,7 @@ A Cargo workspace, `crates/*`:
 
 Outside the workspace, `circuits/google_login` is the Noir circuit of the
 faucet's private Google sign-in and `private-login/` its Node package: the
-page that proves a sign-in in the browser and the service that verifies the
+prover the wallet app runs in a hidden frame and the service that verifies the
 proof for the faucet ([the faucet](wallet.md#faucet)).
 
 Outside the workspace, `web/` is the browser wallet app and block explorer:

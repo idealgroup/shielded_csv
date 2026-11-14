@@ -894,18 +894,20 @@ configured — at most once a day (UTC). The limit is on the login (the
 provider and the account's id there), not on the wallet paid, and it is kept
 without the faucet learning which login a claim is.
 
-**Claim tokens.** An account signs in once a calendar month. The sign-in
-pays nothing: it entitles one wallet to that month's claim tokens, one for
-each day, and a claim is a day's token redeemed with a payment request and no
-sign-in. The tokens are Privacy Pass privately verifiable tokens
+**Claim tokens.** An account signs in once every thirty days. The sign-in
+pays nothing: it entitles one wallet to claim tokens for the thirty days
+from it, one for each day, and a claim is a day's token redeemed with a
+payment request and no sign-in. The thirty days run from the sign-in, not
+from the calendar. The tokens are Privacy Pass privately verifiable tokens
 ([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
 P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
 pinned in the workspace. Issuance is blind: the faucet signs token requests
 it cannot later match to the tokens redeemed, so a claim shows that some
-account signed in this month and not which. A standard token carries no
+account signed in within the last thirty days and not which. A standard token carries no
 metadata, so the day is carried by the key: each day has its own signing key,
 derived from the faucet's token secret and the day, and `/status` publishes
-the current month's (`token_keys`). A token verifies only under its own
+those of every day a running period may cover (`token_keys`: twenty-nine
+days back to twenty-nine on). A token verifies only under its own
 day's key, so unused days expire by themselves.
 
 The code is in four parts with narrow interfaces
@@ -913,17 +915,18 @@ The code is in four parts with narrow interfaces
 for the wallet's side):
 
 - **Joining** turns evidence of an account into a *nullifier*:
-  `HMAC-SHA256(token secret, provider, account id, month)`. The OAuth logins
+  `HMAC-SHA256(token secret, provider, account id)`. The OAuth logins
   below end here, and any other proof of an account would. The account id is
   used for this and kept nowhere.
 - The **issuer** knows nullifiers and token requests, not how a nullifier was
-  earned. It records the SHA-256 of a wallet's token requests against the
-  nullifier, once a month (`<data_dir>/wallet/issued.json`, written before
-  the login is answered), and signs any requests on record whenever they are
-  presented (`POST /tokens`). The same wallet signing in again is let
-  through to the same tokens; another wallet's requests are refused until the
-  month is over, so an account's month goes to the wallet it first signed in
-  from.
+  earned. It records, against the nullifier, the day the period starts
+  and the SHA-256 of the wallet's token requests for its thirty days
+  (`<data_dir>/wallet/issued.json`, written before the login is answered),
+  and signs requests on record whenever they are presented (`POST /tokens`).
+  While the period runs, the same wallet signing in again is let through to
+  the same tokens and another wallet's requests are refused, so an account's
+  thirty days go to the wallet it signed in from; a period that is over is
+  dropped from the record, and the account may sign in afresh.
 - The **redeemer** knows tokens, not accounts. It checks a token under
   today's key and this faucet's challenge, holds its nonce in memory while
   the claim is paid, and writes it out as spent once a coin is made
@@ -934,9 +937,11 @@ for the wallet's side):
   (`faucet token key = H(0x11 ‖ seed)`, then
   `H("glass faucet token" ‖ part ‖ key ‖ issuer ‖ slot ‖ day ‖ day key)`,
   the blind hashed to a P-384 scalar), where the slot is the provider's name.
-  One wallet therefore always makes the same requests of a faucet for a
-  provider and month, which is what lets a restored wallet fetch its unspent
-  tokens again with `POST /tokens` and no sign-in, and it checks each
+  One wallet therefore always makes the same request of a faucet for a
+  provider and day, which is what lets a restored wallet fetch its unspent
+  tokens again with `POST /tokens` and no sign-in: not knowing when its
+  period started, it sends a request for every published day, and the faucet
+  answers the thirty in a row it has on record. It checks each
   response's proof against the published day key before it keeps a token.
   The web app keeps the finished tokens in the browser, not in the keyfile
   ([Get coins](../web/README.md#get-coins)).
@@ -967,19 +972,24 @@ nullifier like theirs, and the issuer, redeemer and wallet above are
 unchanged.
 
 The app asks the faucet for a nonce for the wallet's token requests
-(`POST /private/google/nonce`; the nonce is an HMAC of the requests and an
-expiry ten minutes on, so the faucet keeps no state for it) and sends the
+(`POST /private/google/nonce`; the nonce is an HMAC of the requests, their
+first day and an expiry ten minutes on, so the faucet keeps no state for it) and sends the
 browser to Google's OpenID Connect implicit flow with it:
 `response_type=id_token`, scope `openid` alone, the faucet's own client id.
 Google returns a signed ID token in the URL fragment to the app's
-`/private/` page, so no server receives it. That page proves in zero
+`/private/` page, so no server receives it. That page shows nothing: it
+hands the fragment to the wallet app through the tab's session storage and
+goes there at once. The app, with the wallet in view and a notice that it is
+proving, loads the same page in a hidden frame as its prover and posts it
+the token, which is held in memory for the proof and nowhere after. The
+prover proves in zero
 knowledge, in the browser, that it holds a token which Google's key signed
 (RS256, 2048 bits), whose `iss` is Google, whose `aud` and `nonce` are the
 public ones, and whose `sub` (the account id) hashes to the public nullifier.
 The proof is an UltraHonk proof of a Noir circuit, made with Barretenberg's
-wasm prover. The page sends the faucet the proof, its public values and the
-token requests (`POST /private/google/join`) and returns to the app, which
-fetches its tokens and claims as after any sign-in.
+wasm prover. The app sends the faucet the proof, its public values and the
+token requests (`POST /private/google/join`), then fetches its tokens and
+claims as after any sign-in.
 
 The faucet checks, cheapest first: the public values' shape; that `aud` is
 its client id, so a token issued to another app is of no use; that the nonce
@@ -990,7 +1000,7 @@ its `Cache-Control` allows, a key no longer published staying good for seven
 days, in memory); and that the proof verifies. Verification is a separate
 loopback service (`private-login/verifier.mjs`, bb.js) behind a one-method
 interface, `ProofVerifier`, which says only whether a proof verifies for its
-public values. The account's monthly nullifier is then the keyed hash of the
+public values. The account's nullifier is then the keyed hash of the
 proof's nullifier, under the provider name `google-private`.
 
 What this hides and what it does not. Google sees a sign-in to the faucet's
@@ -1002,9 +1012,10 @@ guess it, not from someone testing a known id; the faucet stores only its
 keyed hash. The OAuth Google login and this one give the same account two
 different nullifiers, so an account can claim once a day through each. The
 proof takes about three seconds on a recent laptop and about twelve on a
-mid-range phone, with threads; the page is served cross-origin isolated for
-that, and without isolation proves on one thread, about three times slower.
-The page downloads about 4.5 MB (compressed) of prover and fetches a
+mid-range phone, with threads; the app and the prover's frame are served
+cross-origin isolated for that (`web/server.js`), and without isolation the
+prover runs on one thread, about three times slower.
+The prover is about 4.5 MB (compressed), loaded only for such a sign-in, and fetches a
 reference string from `crs.aztec.network`, which thereby learns that some
 browser is about to prove something.
 
@@ -1027,7 +1038,7 @@ the page and the verifier use the same one.
 
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
-requests for the month (`GET /login/{provider}?tokens=`). The faucet keeps
+requests for the thirty days from today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
 each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
@@ -1053,10 +1064,10 @@ spent only once its coin is made, so a restart during that wait does not
 count it. A client that leaves during the wait does not cancel the claim: it
 runs to the end, paid or released.
 
-A sign-in spends the account's month on the token requests it was started
+A sign-in spends the account's thirty days on the token requests it was started
 with, and a user already signed in
 at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's month on
+to stop at, so two checks keep another site from spending a user's period on
 its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
 their requests and have a victim finish it. And `/login` refuses a browser
@@ -1070,9 +1081,9 @@ login is for, and trusts the app to start one only with the requests of the
 wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
-What the faucet keeps about users is `issued.json` (for the current month,
-each account's nullifier and the hash of the token requests it was issued
-for) and `spent.json` (today's spent nonces), both written atomically under a
+What the faucet keeps about users is `issued.json` (for each account with
+a period running, its nullifier, the day the period started and the hash of
+the token requests it was issued for) and `spent.json` (today's spent nonces), both written atomically under a
 lock like the keyfile. Neither names a provider, an account or a wallet; a
 provider's account ids are not secret, so `issued.json` is only as private
 as the token secret beside it. The faucet pays only requests naming

@@ -224,8 +224,19 @@ impl Browser {
             .unwrap()
     }
 
-    /// The faucet's name as an issuer, the day and the month's day keys.
+    /// The faucet's name as an issuer, the day, and the day keys of the
+    /// period a sign-in today covers.
     async fn keys(&self) -> (String, u32, Vec<DayKey>) {
+        let (issuer, today, published) = self.published().await;
+        let period = published
+            .into_iter()
+            .filter(|key| key.day >= today)
+            .collect();
+        (issuer, today, period)
+    }
+
+    /// As [`Self::keys`], with every day key the faucet publishes.
+    async fn published(&self) -> (String, u32, Vec<DayKey>) {
         let status = self.status().await;
         (
             status["issuer"].as_str().unwrap().to_owned(),
@@ -253,7 +264,10 @@ impl Browser {
         let response = self
             .http
             .get(format!("{}/login/github", self.faucet))
-            .query(&[("tokens", tokens)])
+            .query(&[
+                ("tokens", tokens),
+                ("first", &self.keys().await.1.to_string()),
+            ])
             .header("sec-fetch-site", "same-origin")
             .send()
             .await
@@ -304,7 +318,7 @@ impl Browser {
         let response = self
             .http
             .post(format!("{}/tokens", self.faucet))
-            .json(&serde_json::json!({ "tokens": self.requests_for(wallet, slot).await }))
+            .json(&serde_json::json!({ "tokens": self.requests_for(wallet, slot).await, "first": today }))
             .send()
             .await
             .unwrap();
@@ -313,6 +327,7 @@ impl Browser {
         }
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["start"], today);
         let responses = hex::decode(body["tokens"].as_str().unwrap()).unwrap();
         let key = wallet.wallet().faucet_token_key();
         let tokens = faucet_tokens::tokens(&key, &issuer, slot, &days, &responses).unwrap();
@@ -383,7 +398,7 @@ async fn request(wallet: &mut WalletService) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_runs_dry() {
+async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_faucet_runs_dry() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut nodes = Nodes::spawn(&dir).await;
@@ -419,11 +434,15 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
     let status = browser.status().await;
     let (issuer, today, days) = browser.keys().await;
     assert_eq!(issuer, url);
-    assert!((28..=31).contains(&days.len()));
-    assert!(days.iter().any(|key| key.day == today));
+    let (_, _, published) = browser.published().await;
+    // A period of thirty days from today, and the twenty-nine before it.
+    assert_eq!(days.len(), 30);
+    assert_eq!((days[0].day, days[29].day), (today, today + 29));
+    assert_eq!(published.len(), 59);
+    assert_eq!(published[0].day, today - 29);
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "token_keys": days, "private_google": null, "welcome_amount": null, "welcome_available": false})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "token_keys": published, "private_google": null, "welcome_amount": null, "welcome_available": false})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -434,7 +453,10 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
         let response = browser
             .http
             .get(format!("{url}/login/github"))
-            .query(&[("tokens", browser.requests(&alice).await)])
+            .query(&[
+                ("tokens", browser.requests(&alice).await),
+                ("first", today.to_string()),
+            ])
             .header("sec-fetch-site", site)
             .send()
             .await
@@ -502,8 +524,8 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
     assert_eq!(bob.balance(), Value(AMOUNT));
     assert_eq!(browser.status().await["balance"], AMOUNT / 2);
 
-    // The same login again, for another wallet, the same month: refused
-    // until the month is over.
+    // The same login again, for another wallet: refused until thirty days
+    // from its sign-in.
     let carol = wallet(&nodes.network).await;
     let back = browser.join(&carol, 1).await;
     let next: u64 = back
@@ -515,7 +537,8 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    assert!(next > now && next <= now + 31 * 24 * 60 * 60, "{next}");
+    assert_eq!(next, (today as u64 + 30) * 24 * 60 * 60);
+    assert!(next > now);
     assert!(browser.tokens(&carol).await.is_none());
     // For the same wallet it is let through, to the same tokens: today's
     // stays spent.
@@ -524,6 +547,29 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
         "https://app.test/?faucet=issued&provider=github"
     );
     assert_eq!(browser.token(&alice, today).await, alices);
+    // A wallet restored elsewhere does not know when its period started:
+    // it asks with a request for every published day, and is answered
+    // with the period it has.
+    let all = hex::encode(
+        faucet_tokens::requests(
+            &alice.wallet().faucet_token_key(),
+            &issuer,
+            "github",
+            &published,
+        )
+        .unwrap(),
+    );
+    let response = browser
+        .http
+        .post(format!("{url}/tokens"))
+        .json(&serde_json::json!({ "tokens": all, "first": published[0].day }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let restored: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(restored["start"], today);
+    assert_eq!(restored["tokens"].as_str().unwrap().len(), 30 * 145 * 2);
     assert_eq!(
         browser.redeem(&alices, &to).await,
         (StatusCode::CONFLICT, "spent".into())
@@ -569,13 +615,19 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
             .await,
         "https://app.test/?faucet=denied"
     );
-    // Token requests that are not one for each day of the month start no
-    // login.
-    for tokens in [&asked[..asked.len() - 104], "", "zz"] {
+    // Token requests that are not one for each day of a period starting
+    // today start no login.
+    for (tokens, first) in [
+        (&asked[..asked.len() - 104], today),
+        ("", today),
+        ("zz", today),
+        (&asked[..], today + 1),
+        (&asked[..], today - 2),
+    ] {
         let response = browser
             .http
             .get(format!("{url}/login/github"))
-            .query(&[("tokens", tokens)])
+            .query(&[("tokens", tokens), ("first", &first.to_string())])
             .send()
             .await
             .unwrap();
@@ -705,7 +757,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     let nonce = |tokens: String| {
         let post = post(
             "/private/google/nonce",
-            serde_json::json!({ "tokens": tokens }),
+            serde_json::json!({ "tokens": tokens, "first": today }),
         );
         async move {
             let (status, body) = post.await;
@@ -718,7 +770,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     let join = |tokens: &str, expiry: u64, proof: &str, inputs: Vec<String>| {
         post(
             "/private/google/join",
-            serde_json::json!({ "tokens": tokens, "expiry": expiry, "proof": proof, "public_inputs": inputs }),
+            serde_json::json!({ "tokens": tokens, "first": today, "expiry": expiry, "proof": proof, "public_inputs": inputs }),
         )
     };
     let outcome =
@@ -729,7 +781,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
     assert_eq!(
         post(
             "/private/google/nonce",
-            serde_json::json!({ "tokens": "00" })
+            serde_json::json!({ "tokens": "00", "first": today })
         )
         .await
         .0,
@@ -807,7 +859,7 @@ async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
         (StatusCode::OK, "paid".into())
     );
 
-    // The same account from another wallet is refused for the month;
+    // The same account from another wallet is refused for thirty days;
     // another account is not.
     let theirs = asked(&bob);
     let (issued, expiry) = nonce(theirs.clone()).await;
@@ -872,8 +924,7 @@ async fn the_private_sign_in_is_absent_unless_configured() {
         .unwrap();
     assert!(status["private_google"].is_null());
     for path in ["nonce", "join"] {
-        let body =
-            serde_json::json!({ "tokens": "", "expiry": 0, "proof": "", "public_inputs": [] });
+        let body = serde_json::json!({ "tokens": "", "first": 0, "expiry": 0, "proof": "", "public_inputs": [] });
         let response = http
             .post(format!("{url}/private/google/{path}"))
             .json(&body)

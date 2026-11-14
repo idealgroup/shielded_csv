@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-// The private sign-in's proving page needs cross-origin isolation for its
-// prover's threads; the wallet itself must not be isolated.
-test("only the proving page under /private/ is served cross-origin isolated", async (t) => {
+// The private sign-in's prover runs on threads, in a hidden frame of the
+// wallet: both need cross-origin isolation, and only the wallet itself may
+// frame the prover.
+test("the app is served cross-origin isolated, and /private/ may be framed by it alone", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "private-page-test-"));
   await mkdir(path.join(dir, "dist/private/assets"), { recursive: true });
   await mkdir(path.join(dir, "dist/assets"), { recursive: true });
@@ -30,19 +31,17 @@ test("only the proving page under /private/ is served cross-origin isolated", as
     child.stderr.on("data", () => {});
   });
   const isolation = (res) => [res.headers.get("cross-origin-opener-policy"), res.headers.get("cross-origin-embedder-policy")];
-  for (const page of ["/private/", "/private/index.html", "/private/assets/worker.js"]) {
+  for (const page of ["/private/", "/private/index.html", "/private/assets/worker.js", "/", "/assets/main.js"]) {
     const res = await fetch(url + page);
     assert.equal(res.status, 200, page);
     assert.deepEqual(isolation(res), ["same-origin", "require-corp"], page);
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    const framed = page.startsWith("/private/");
+    assert.equal(res.headers.get("content-security-policy"), framed ? "frame-ancestors 'self'" : "frame-ancestors 'none'", page);
+    assert.equal(res.headers.get("x-frame-options"), framed ? "SAMEORIGIN" : "DENY", page);
   }
   assert.equal(await (await fetch(`${url}/private/`)).text(), "prover");
   assert.match((await fetch(`${url}/private/assets/worker.js`)).headers.get("cache-control"), /immutable/);
-  for (const page of ["/", "/assets/main.js"]) {
-    const res = await fetch(url + page);
-    assert.equal(res.status, 200, page);
-    assert.deepEqual(isolation(res), [null, null], page);
-  }
   // Nothing outside dist/private is reached through it.
-  assert.equal((await fetch(`${url}/private/..%2Findex.html`)).headers.get("cross-origin-embedder-policy"), null);
+  assert.equal((await fetch(`${url}/private/..%2Findex.html`)).headers.get("x-frame-options"), "DENY");
 });

@@ -1,8 +1,8 @@
 //! The wallet's side of the faucet's claim tokens.
 //!
 //! The faucet (`glass faucet`) limits claims per account, and an account
-//! signs in once a calendar month. That sign-in issues one token for each
-//! remaining day of the month; a day's token, redeemed with a payment
+//! signs in once every [`PERIOD`] days. That sign-in issues one token for
+//! each of those days, from its own on; a day's token, redeemed with a payment
 //! request and no sign-in, is that day's claim. The tokens are Privacy Pass
 //! privately verifiable tokens ([RFC 9578], token type `0x0001`: the P-384
 //! VOPRF of [RFC 9497]), through the `privacypass` crate. Issuance is blind,
@@ -15,10 +15,10 @@
 //! Every token's nonce and blind derive from the wallet's seed
 //! ([`Wallet::faucet_token_key`](crate::Wallet::faucet_token_key)), the
 //! issuer, a slot (the sign-in provider) and the day's key, so the same
-//! wallet asks the same account-month for the same requests each time. The
+//! wallet asks for the same days with the same requests each time. The
 //! faucet answers a repeated request again, which is how a restored wallet
 //! gets back the tokens it has not spent. A different wallet makes different
-//! requests, which the faucet refuses for an account-month it has answered.
+//! requests, which the faucet refuses for an account whose period is running.
 //!
 //! Requests, responses and tokens cross the HTTP API as the RFC's own
 //! structures, concatenated in the order of the day keys.
@@ -42,8 +42,12 @@ pub type Suite = NistP384;
 
 /// Seconds in a day: a token's day is the Unix time over this, in UTC.
 pub const DAY: u64 = 24 * 60 * 60;
-/// The most tokens one sign-in issues: a month's days.
-pub const MAX_TOKENS: usize = 31;
+/// The days one sign-in covers, its own first.
+pub const PERIOD: u32 = 30;
+/// The most requests made at once: one for every day the faucet publishes
+/// a key for, a period back and a period on, by a wallet that does not know
+/// when its period started.
+pub const MAX_TOKENS: usize = 2 * PERIOD as usize - 1;
 /// Bytes of a serialised `TokenRequest`.
 pub const REQUEST_LEN: usize = 2 + 1 + 49;
 /// Bytes of a serialised `TokenResponse`.

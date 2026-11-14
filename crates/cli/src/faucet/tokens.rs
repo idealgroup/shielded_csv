@@ -1,16 +1,17 @@
-//! The faucet's claim tokens: who may have a month's tokens, signing them,
+//! The faucet's claim tokens: who may have a period's tokens, signing them,
 //! and spending one.
 //!
 //! Three parts with narrow interfaces, so that a new way to join touches
 //! only the first:
 //!
 //! - **Joining** turns evidence of an account into a [`nullifier`]: a keyed
-//!   hash of the provider, the account's id there and the calendar month.
-//!   The OAuth logins end here; so will any other proof of an account.
-//! - The [`Issuer`] takes a nullifier and a wallet's token requests. It
-//!   knows nothing of how the nullifier was earned. It records the requests
-//!   against the nullifier, once a month, and signs recorded requests
-//!   whenever they are presented again.
+//!   hash of the provider and the account's id there. The OAuth logins end
+//!   here; so does any other proof of an account.
+//! - The [`Issuer`] takes a nullifier and a wallet's token requests for the
+//!   [`PERIOD`] days from the sign-in. It knows nothing of how the nullifier
+//!   was earned. It records the requests against the nullifier, which then
+//!   has nothing more coming until those days are over, and signs recorded
+//!   requests whenever they are presented again.
 //! - The [`Redeemer`] takes a token. It knows nothing of accounts: it checks
 //!   the token under today's key and keeps the day's spent nonces.
 //!
@@ -35,74 +36,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use glass_wallet::faucet_tokens::{
-    DAY, DayKey, MAX_TOKENS, REQUEST_LEN, RESPONSE_LEN, Suite, TOKEN_LEN, challenge,
+    DAY, DayKey, MAX_TOKENS, PERIOD, REQUEST_LEN, RESPONSE_LEN, Suite, TOKEN_LEN, challenge,
 };
 use glass_wallet::storage::{FileStorage, Storage};
 
 /// The day `now` (Unix seconds) falls on: days since the epoch, in UTC.
 pub fn day_of(now: u64) -> u32 {
     (now / DAY) as u32
-}
-
-/// A calendar month, UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Month {
-    /// Months since January of year 0: `year * 12 + month - 1`.
-    index: u32,
-}
-
-impl Month {
-    /// The month `day` falls in.
-    pub fn of(day: u32) -> Self {
-        let (year, month, _) = civil(day);
-        Month {
-            index: year * 12 + month - 1,
-        }
-    }
-
-    /// The month's first day.
-    pub fn first_day(self) -> u32 {
-        days_from_civil(self.index / 12, self.index % 12 + 1, 1)
-    }
-
-    /// The month after this one.
-    pub fn next(self) -> Self {
-        Month {
-            index: self.index + 1,
-        }
-    }
-
-    /// The month's days, in order: 28 to 31 of them.
-    pub fn days(self) -> std::ops::Range<u32> {
-        self.first_day()..self.next().first_day()
-    }
-}
-
-/// The civil date `(year, month, day)` of `day` (days since the Unix epoch),
-/// in the proleptic Gregorian calendar.
-fn civil(day: u32) -> (u32, u32, u32) {
-    // Days since 0000-03-01, in 400-year eras of 146 097 days.
-    let z = day as u64 + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    (y as u32, m as u32, d as u32)
-}
-
-/// [`civil`]'s inverse.
-fn days_from_civil(year: u32, month: u32, day: u32) -> u32 {
-    let y = year as u64 - u64::from(month <= 2);
-    let era = y / 400;
-    let yoe = y % 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe - 719_468) as u32
 }
 
 /// The faucet's token secret: what its nullifiers are keyed with and its
@@ -148,15 +88,20 @@ impl Secret {
         mac.finalize().into_bytes().into()
     }
 
-    /// The nonce a private sign-in for `requests` must carry, good until
-    /// `expiry` (Unix seconds): 43 base64url characters. Stateless: the
+    /// The nonce a private sign-in for `requests`, for the days from
+    /// `first`, must carry, good until `expiry` (Unix seconds): 43 base64url
+    /// characters. Stateless: the
     /// faucet recomputes it when the proof arrives, which shows the proof
     /// was made after the nonce was issued and for these token requests.
-    pub fn sign_in_nonce(&self, requests: &[u8], expiry: u64) -> String {
+    pub fn sign_in_nonce(&self, requests: &[u8], first: u32, expiry: u64) -> String {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.mac(
             "glass faucet sign-in nonce",
-            &[&expiry.to_le_bytes(), &Sha256::digest(requests)],
+            &[
+                &expiry.to_le_bytes(),
+                &first.to_le_bytes(),
+                &Sha256::digest(requests),
+            ],
         ))
     }
 
@@ -168,23 +113,19 @@ impl Secret {
     }
 }
 
-/// What joining comes to: the account `user` of `provider`, in `month`, as a
-/// keyed hash. One account gives one nullifier a month, and without the
-/// secret a nullifier cannot be tested against an account id.
-pub fn nullifier(secret: &Secret, provider: &str, user: &str, month: Month) -> String {
+/// What joining comes to: the account `user` of `provider`, as a keyed
+/// hash. One account gives one nullifier, and without the secret a nullifier
+/// cannot be tested against an account id.
+pub fn nullifier(secret: &Secret, provider: &str, user: &str) -> String {
     hex::encode(secret.mac(
         "glass faucet nullifier",
-        &[
-            provider.as_bytes(),
-            user.as_bytes(),
-            &month.index.to_le_bytes(),
-        ],
+        &[provider.as_bytes(), user.as_bytes()],
     ))
 }
 
 /// The one key a call signs or checks with, as the key store the
 /// `privacypass` server reads. Its truncated id is a single byte, so a
-/// month's keys may share one; a call never holds more than the key of the
+/// period's keys may share one; a call never holds more than the key of the
 /// day it is about.
 struct OneKey(VoprfServer<Suite>);
 
@@ -215,10 +156,17 @@ impl PrivateKeyStore for OneKey {
     }
 }
 
-/// The public keys of `month`'s days, as `/status` publishes them.
-pub fn day_keys(secret: &Secret, month: Month) -> Vec<DayKey> {
-    month
-        .days()
+/// The days whose keys `/status` publishes on `today`: the [`PERIOD`] a
+/// sign-in made today covers, and the days before it that a sign-in still
+/// running may have started on, which a restored wallet needs to ask for
+/// its tokens again.
+pub fn published(today: u32) -> std::ops::RangeInclusive<u32> {
+    today.saturating_sub(PERIOD - 1)..=today + PERIOD - 1
+}
+
+/// The public keys of the days [`published`] on `today`.
+pub fn day_keys(secret: &Secret, today: u32) -> Vec<DayKey> {
+    published(today)
         .map(|day| DayKey {
             day,
             key: hex::encode(OneKey(secret.day_key(day)).public()),
@@ -226,57 +174,69 @@ pub fn day_keys(secret: &Secret, month: Month) -> Vec<DayKey> {
         .collect()
 }
 
-/// Whether `requests` is one `TokenRequest` for each day of `month`, in
-/// order. The blinded points themselves are checked when signed.
-pub fn well_formed(requests: &[u8], month: Month) -> bool {
-    requests.len() == month.days().len() * REQUEST_LEN && month.days().len() <= MAX_TOKENS
+/// Whether `requests` is one `TokenRequest` for each day of a period. The
+/// blinded points themselves are checked when signed.
+pub fn well_formed(requests: &[u8]) -> bool {
+    requests.len() == PERIOD as usize * REQUEST_LEN
 }
 
-/// The accounts issued a month's tokens: each account's nullifier with the
-/// SHA-256 of the token requests it was issued for. This is all the faucet
-/// keeps about who signed in, for the current month only.
+/// One account's period: the day its sign-in started it and the SHA-256 of
+/// the token requests it was issued for, one for each of the [`PERIOD`] days
+/// from then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Period {
+    start: u32,
+    requests: String,
+}
+
+impl Period {
+    fn over(&self, today: u32) -> bool {
+        self.start + PERIOD <= today
+    }
+}
+
+/// The accounts with a period running, each by its nullifier. This is all
+/// the faucet keeps about who signed in.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issued {
-    month: Option<Month>,
-    accounts: HashMap<String, String>,
+    accounts: HashMap<String, Period>,
 }
 
 /// Why an account is not issued tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// The account was issued this month's tokens for another wallet's
-    /// requests; it may join again from `next` (Unix seconds).
+    /// The account has a period running for another wallet's requests; it
+    /// may join again from `next` (Unix seconds).
     Issued { next: u64 },
-    /// The month the requests are for is over.
-    Month,
 }
 
 impl Issued {
-    /// Record `requests` against `nullifier` for `month`, the current
-    /// month or a later one, unless the account already has other requests
-    /// on record. Whether the record changed.
+    /// Record `requests`, for the days from `start`, against `nullifier`,
+    /// unless the account has a period running: then the same requests are
+    /// let through and others refused. Periods over by `today` are dropped.
+    /// Whether the record changed.
     pub fn admit(
         &mut self,
         nullifier: &str,
         requests: &[u8],
-        month: Month,
+        start: u32,
+        today: u32,
     ) -> Result<bool, Refused> {
-        match self.month {
-            Some(current) if month < current => return Err(Refused::Month),
-            Some(current) if month == current => {}
-            _ => {
-                self.month = Some(month);
-                self.accounts.clear();
-            }
-        }
+        self.accounts.retain(|_, period| !period.over(today));
         let hash = hex::encode(Sha256::digest(requests));
         match self.accounts.get(nullifier) {
-            Some(recorded) if *recorded == hash => Ok(false),
-            Some(_) => Err(Refused::Issued {
-                next: month.next().first_day() as u64 * DAY,
+            Some(period) if period.requests == hash => Ok(false),
+            Some(period) => Err(Refused::Issued {
+                next: (period.start + PERIOD) as u64 * DAY,
             }),
             None => {
-                self.accounts.insert(nullifier.to_owned(), hash);
+                self.accounts.insert(
+                    nullifier.to_owned(),
+                    Period {
+                        start,
+                        requests: hash,
+                    },
+                );
                 Ok(true)
             }
         }
@@ -287,10 +247,13 @@ impl Issued {
         self.accounts.remove(nullifier);
     }
 
-    /// Whether `requests` are on record for `month`.
-    pub fn holds(&self, requests: &[u8], month: Month) -> bool {
+    /// Whether a period that started on `start`, and is not over, has
+    /// `requests` on record.
+    pub fn holds(&self, requests: &[u8], start: u32, today: u32) -> bool {
         let hash = hex::encode(Sha256::digest(requests));
-        self.month == Some(month) && self.accounts.values().any(|recorded| *recorded == hash)
+        self.accounts
+            .values()
+            .any(|period| period.start == start && period.requests == hash && !period.over(today))
     }
 }
 
@@ -314,17 +277,18 @@ impl Issuer {
         })
     }
 
-    /// Put `requests` on record for the account behind `nullifier`: written
-    /// out before it counts, so a restart cannot let the account join again
-    /// with another wallet.
+    /// Put `requests`, for the days from `start`, on record for the account
+    /// behind `nullifier`: written out before it counts, so a restart
+    /// cannot let the account join again with another wallet.
     pub async fn admit(
         &self,
         nullifier: &str,
         requests: &[u8],
-        month: Month,
+        start: u32,
+        today: u32,
     ) -> anyhow::Result<Result<(), Refused>> {
         let mut issued = self.issued.lock().await;
-        match issued.admit(nullifier, requests, month) {
+        match issued.admit(nullifier, requests, start, today) {
             Ok(false) => Ok(Ok(())),
             Err(refused) => Ok(Err(refused)),
             Ok(true) => {
@@ -344,17 +308,40 @@ impl Issuer {
         }
     }
 
-    /// The responses to `requests`, one `TokenResponse` after another, if
-    /// they are on record for `month`: each signed with its day's key.
-    /// `None` for requests not on record, or holding a point the key cannot
-    /// sign.
-    pub async fn sign(&self, secret: &Secret, requests: &[u8], month: Month) -> Option<Vec<u8>> {
-        if !well_formed(requests, month) || !self.issued.lock().await.holds(requests, month) {
+    /// Answer `requests`, one for each day from `first`: if [`PERIOD`] of
+    /// them in a row are a period on record, the day it started and the
+    /// responses to those, one `TokenResponse` after another, each signed
+    /// with its day's key. A wallet that does not know when its period
+    /// started (one restored elsewhere) asks with a request for every
+    /// published day. `None` when no run of them is on record, or one holds
+    /// a point its key cannot sign.
+    pub async fn sign(
+        &self,
+        secret: &Secret,
+        requests: &[u8],
+        first: u32,
+        today: u32,
+    ) -> Option<(u32, Vec<u8>)> {
+        let period = PERIOD as usize * REQUEST_LEN;
+        if !requests.len().is_multiple_of(REQUEST_LEN)
+            || requests.len() < period
+            || requests.len() > MAX_TOKENS * REQUEST_LEN
+        {
             return None;
         }
+        let (start, requests) = {
+            let issued = self.issued.lock().await;
+            (0..=(requests.len() - period) / REQUEST_LEN).find_map(|offset| {
+                let window = &requests[offset * REQUEST_LEN..][..period];
+                let start = first.checked_add(offset as u32)?;
+                issued
+                    .holds(window, start, today)
+                    .then_some((start, window))
+            })?
+        };
         let server = Server::<Suite>::new();
-        let mut responses = Vec::with_capacity(month.days().len() * RESPONSE_LEN);
-        for (day, mut request) in month.days().zip(requests.chunks_exact(REQUEST_LEN)) {
+        let mut responses = Vec::with_capacity(PERIOD as usize * RESPONSE_LEN);
+        for (day, mut request) in (start..).zip(requests.chunks_exact(REQUEST_LEN)) {
             let request = TokenRequest::<Suite>::tls_deserialize(&mut request).ok()?;
             let response = server
                 .issue_token_response(&OneKey(secret.day_key(day)), request)
@@ -362,7 +349,7 @@ impl Issuer {
                 .ok()?;
             response.tls_serialize(&mut responses).ok()?;
         }
-        Some(responses)
+        Some((start, responses))
     }
 }
 
@@ -525,94 +512,125 @@ mod tests {
         FileStorage::open(dir.join("file.json")).unwrap()
     }
 
-    #[test]
-    fn months_follow_the_calendar() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(TODAY), (2026, 11, 14));
-        let november = Month::of(TODAY);
-        assert_eq!(civil(november.first_day()), (2026, 11, 1));
-        assert_eq!(november.days().len(), 30);
-        assert_eq!(civil(november.next().first_day()), (2026, 12, 1));
-        assert_eq!(november.next().days().len(), 31);
-        // Leap years: 2028 has a 29 February, 2100 does not.
-        let feb = |year| Month::of(days_from_civil(year, 2, 10)).days().len();
-        assert_eq!((feb(2027), feb(2028), feb(2100)), (28, 29, 28));
-        for day in (0..60_000).step_by(17) {
-            let (y, m, d) = civil(day);
-            assert_eq!(days_from_civil(y, m, d), day);
-        }
+    /// The keys of the period a sign-in on `start` covers.
+    fn period(secret: &Secret, start: u32) -> Vec<DayKey> {
+        day_keys(secret, start)
+            .into_iter()
+            .filter(|key| key.day >= start)
+            .collect()
     }
 
     #[test]
-    fn a_nullifier_names_one_account_month_under_one_secret() {
-        let (secret, month) = (Secret::test(1), Month::of(TODAY));
-        let n = nullifier(&secret, "github", "42", month);
-        assert_eq!(n, nullifier(&secret, "github", "42", month));
-        assert_ne!(n, nullifier(&secret, "google", "42", month));
-        assert_ne!(n, nullifier(&secret, "github", "43", month));
-        assert_ne!(n, nullifier(&secret, "github", "42", month.next()));
-        assert_ne!(n, nullifier(&Secret::test(2), "github", "42", month));
+    fn the_published_days_reach_a_period_back_and_a_period_on() {
+        assert_eq!(published(TODAY), TODAY - 29..=TODAY + 29);
+        assert_eq!(published(TODAY).count(), MAX_TOKENS);
+        let secret = Secret::test(1);
+        let keys = day_keys(&secret, TODAY);
+        assert_eq!(keys.len(), 59);
+        assert_eq!(period(&secret, TODAY).len(), PERIOD as usize);
+        // A day keeps its key from one day's list to the next.
+        assert_eq!(keys[1..], day_keys(&secret, TODAY + 1)[..58]);
+        assert_eq!(published(3), 0..=32);
+    }
+
+    #[test]
+    fn a_nullifier_names_one_account_under_one_secret() {
+        let secret = Secret::test(1);
+        let n = nullifier(&secret, "github", "42");
+        assert_eq!(n, nullifier(&secret, "github", "42"));
+        assert_ne!(n, nullifier(&secret, "google", "42"));
+        assert_ne!(n, nullifier(&secret, "github", "43"));
+        assert_ne!(n, nullifier(&Secret::test(2), "github", "42"));
         // The provider and the id cannot run into each other.
-        assert_ne!(
-            nullifier(&secret, "x", "1", month),
-            nullifier(&secret, "x1", "", month)
-        );
+        assert_ne!(nullifier(&secret, "x", "1"), nullifier(&secret, "x1", ""));
         assert!(!n.contains("42"));
     }
 
     #[test]
-    fn an_account_is_issued_one_wallets_requests_a_month() {
-        let month = Month::of(TODAY);
+    fn an_account_is_issued_one_wallets_requests_for_thirty_days() {
         let mut issued = Issued::default();
-        assert_eq!(issued.admit("account", b"first wallet", month), Ok(true));
-        // The same wallet again: nothing new to record.
-        assert_eq!(issued.admit("account", b"first wallet", month), Ok(false));
         assert_eq!(
-            issued.admit("account", b"second wallet", month),
-            Err(Refused::Issued {
-                next: month.next().first_day() as u64 * DAY
-            })
-        );
-        assert!(issued.holds(b"first wallet", month));
-        assert!(!issued.holds(b"second wallet", month));
-        assert!(!issued.holds(b"first wallet", month.next()));
-        // The next month starts the record afresh; the last one is over.
-        assert_eq!(
-            issued.admit("account", b"second wallet", month.next()),
+            issued.admit("account", b"first wallet", TODAY, TODAY),
             Ok(true)
         );
-        assert!(!issued.holds(b"first wallet", month));
-        assert_eq!(issued.admit("other", b"late", month), Err(Refused::Month));
+        // The same wallet again: nothing new to record, whenever it asks.
+        assert_eq!(
+            issued.admit("account", b"first wallet", TODAY, TODAY),
+            Ok(false)
+        );
+        assert_eq!(
+            issued.admit("account", b"first wallet", TODAY + 5, TODAY + 5),
+            Ok(false)
+        );
+        // Another wallet waits until thirty days from the first sign-in,
+        // not from its own try.
+        let refused = Err(Refused::Issued {
+            next: (TODAY + 30) as u64 * DAY,
+        });
+        assert_eq!(
+            issued.admit("account", b"second wallet", TODAY, TODAY),
+            refused
+        );
+        assert_eq!(
+            issued.admit("account", b"second wallet", TODAY + 29, TODAY + 29),
+            refused
+        );
+        assert!(issued.holds(b"first wallet", TODAY, TODAY + 29));
+        assert!(!issued.holds(b"first wallet", TODAY + 1, TODAY + 1));
+        assert!(!issued.holds(b"second wallet", TODAY, TODAY));
+        // Another account is not held up by it.
+        assert_eq!(
+            issued.admit("other", b"second wallet", TODAY + 3, TODAY + 3),
+            Ok(true)
+        );
+        // Thirty days on, the period is over and the record gone.
+        assert!(!issued.holds(b"first wallet", TODAY, TODAY + 30));
+        assert_eq!(
+            issued.admit("account", b"second wallet", TODAY + 30, TODAY + 30),
+            Ok(true)
+        );
+        assert_eq!(issued.accounts.len(), 2);
+        assert_eq!(
+            issued.admit("third", b"x", TODAY + 33, TODAY + 33),
+            Ok(true)
+        );
+        assert_eq!(issued.accounts.len(), 2, "the period from day 3 is over");
     }
 
     #[tokio::test]
     async fn a_days_token_is_redeemed_once_and_only_that_day() {
         let secret = Secret::test(7);
-        let month = Month::of(TODAY);
-        let days = day_keys(&secret, month);
+        let days = period(&secret, TODAY);
         let wallet = [9u8; 32];
         let asked = requests(&wallet, ISSUER, "github", &days).unwrap();
-        assert!(well_formed(&asked, month));
+        assert!(well_formed(&asked));
+        assert!(!well_formed(&asked[REQUEST_LEN..]));
 
         let issuer = Issuer::open(file("issuer")).await.unwrap();
         assert_eq!(
-            issuer.sign(&secret, &asked, month).await,
+            issuer.sign(&secret, &asked, TODAY, TODAY).await,
             None,
             "not on record"
         );
         assert_eq!(
-            issuer.admit("account", &asked, month).await.unwrap(),
+            issuer.admit("account", &asked, TODAY, TODAY).await.unwrap(),
             Ok(())
         );
-        let responses = issuer.sign(&secret, &asked, month).await.unwrap();
+        let (start, responses) = issuer.sign(&secret, &asked, TODAY, TODAY).await.unwrap();
+        assert_eq!(start, TODAY);
         // Signing is repeatable: a restored wallet asks again.
-        let again = issuer.sign(&secret, &asked, month).await.unwrap();
+        let (_, again) = issuer.sign(&secret, &asked, TODAY, TODAY).await.unwrap();
         let mine = tokens(&wallet, ISSUER, "github", &days, &responses).unwrap();
         assert_eq!(
             mine,
             tokens(&wallet, ISSUER, "github", &days, &again).unwrap()
         );
         assert_eq!(mine.len(), 30);
+        // The same requests said to be for other days are not on record.
+        assert_eq!(
+            issuer.sign(&secret, &asked, TODAY + 1, TODAY + 1).await,
+            None
+        );
 
         let redeemer = Redeemer::open(file("redeemer"), ISSUER).await.unwrap();
         let token =
@@ -668,17 +686,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restored_wallet_finds_its_period_among_the_published_days() {
+        let secret = Secret::test(7);
+        let wallet = [9u8; 32];
+        let issuer = Issuer::open(file("issuer")).await.unwrap();
+        let signed_in = requests(&wallet, ISSUER, "x", &period(&secret, TODAY)).unwrap();
+        assert_eq!(
+            issuer
+                .admit("account", &signed_in, TODAY, TODAY)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        // Twelve days later, elsewhere, the wallet knows only its seed: it
+        // asks with a request for every day the faucet publishes.
+        let later = TODAY + 12;
+        let published = day_keys(&secret, later);
+        let all = requests(&wallet, ISSUER, "x", &published).unwrap();
+        let (start, responses) = issuer
+            .sign(&secret, &all, published[0].day, later)
+            .await
+            .unwrap();
+        assert_eq!(start, TODAY);
+        let days: Vec<_> = published
+            .iter()
+            .filter(|key| (start..start + PERIOD).contains(&key.day))
+            .cloned()
+            .collect();
+        let mine = tokens(&wallet, ISSUER, "x", &days, &responses).unwrap();
+        assert_eq!(mine.first().unwrap().day, TODAY);
+        assert_eq!(mine.last().unwrap().day, TODAY + 29);
+        // Another wallet's requests find nothing, nor does this one once
+        // its period is over.
+        let other = requests(&[1u8; 32], ISSUER, "x", &published).unwrap();
+        assert_eq!(
+            issuer.sign(&secret, &other, published[0].day, later).await,
+            None
+        );
+        let after = day_keys(&secret, TODAY + 30);
+        let all = requests(&wallet, ISSUER, "x", &after).unwrap();
+        assert_eq!(
+            issuer.sign(&secret, &all, after[0].day, TODAY + 30).await,
+            None
+        );
+        // Too few, too many or ragged requests are not looked at.
+        for bad in [
+            &all[..REQUEST_LEN],
+            &all[1..],
+            &[&all[..], &all[..REQUEST_LEN]].concat()[..],
+        ] {
+            assert_eq!(
+                issuer.sign(&secret, bad, after[0].day, TODAY + 30).await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn spent_tokens_survive_a_restart_and_tokens_being_paid_do_not() {
         let secret = Secret::test(7);
-        let month = Month::of(TODAY);
-        let days = day_keys(&secret, month);
+        let days = period(&secret, TODAY);
         let issuer = Issuer::open(file("issuer")).await.unwrap();
         let mut day_tokens = Vec::new();
         for wallet in [[1u8; 32], [2u8; 32]] {
             let asked = requests(&wallet, ISSUER, "x", &days).unwrap();
             let account = hex::encode(wallet);
-            assert_eq!(issuer.admit(&account, &asked, month).await.unwrap(), Ok(()));
-            let responses = issuer.sign(&secret, &asked, month).await.unwrap();
+            assert_eq!(
+                issuer.admit(&account, &asked, TODAY, TODAY).await.unwrap(),
+                Ok(())
+            );
+            let (_, responses) = issuer.sign(&secret, &asked, TODAY, TODAY).await.unwrap();
             let mine = tokens(&wallet, ISSUER, "x", &days, &responses).unwrap();
             let today = mine.into_iter().find(|t| t.day == TODAY).unwrap();
             day_tokens.push(hex::decode(today.token).unwrap());
@@ -717,14 +794,16 @@ mod tests {
     #[tokio::test]
     async fn the_record_of_issuance_survives_a_restart_without_account_ids() {
         let secret = Secret::test(3);
-        let month = Month::of(TODAY);
-        let account = nullifier(&secret, "github", "octocat-583231", month);
+        let account = nullifier(&secret, "github", "octocat-583231");
         let path = file("issued").path().to_owned();
         let issuer = Issuer::open(FileStorage::open(&path).unwrap())
             .await
             .unwrap();
         assert_eq!(
-            issuer.admit(&account, b"requests", month).await.unwrap(),
+            issuer
+                .admit(&account, b"requests", TODAY, TODAY)
+                .await
+                .unwrap(),
             Ok(())
         );
         drop(issuer);
@@ -736,7 +815,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             issuer
-                .admit(&account, b"other requests", month)
+                .admit(&account, b"other requests", TODAY + 1, TODAY + 1)
                 .await
                 .unwrap(),
             Err(Refused::Issued { .. })

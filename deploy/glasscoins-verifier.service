@@ -1,0 +1,21 @@
+[Unit]
+Description=Glass Coins proof verifier (the faucet's private Google sign-in)
+After=network-online.target
+Wants=network-online.target
+Before=glasscoins-faucet.service
+
+[Service]
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/opt/glasscoins/verifier/private-login
+# Loopback only: the faucet is its one client ([faucet.google_private] verifier).
+Environment=PORT=8142
+Environment=HOST=127.0.0.1
+# Barretenberg keeps its reference string under the home directory.
+Environment=HOME=/var/lib/glasscoins/verifier
+ExecStart=/usr/bin/node verifier.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

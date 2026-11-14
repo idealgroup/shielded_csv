@@ -177,13 +177,17 @@ function serveStatic(req, res, filePath) {
     // The page scans QR codes with the camera and uses nothing else of the device.
     "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
   };
-  // The private sign-in's proving page (private-login/) runs its prover on
-  // threads, which a browser allows only to a cross-origin isolated page.
-  // Isolation is kept to that page: it would cut the wallet off from any
-  // cross-origin resource that does not opt in.
+  // The private sign-in's prover (private-login/, at /private/) runs on
+  // threads, which a browser allows only to cross-origin isolated pages, and
+  // it runs in a hidden frame of the wallet, so both are isolated. The
+  // wallet loads nothing from another origin but what it fetches with CORS,
+  // which isolation leaves alone.
+  headers["Cross-Origin-Opener-Policy"] = "same-origin";
+  headers["Cross-Origin-Embedder-Policy"] = "require-corp";
   if (filePath.startsWith(PRIVATE_ROOT + path.sep)) {
-    headers["Cross-Origin-Opener-Policy"] = "same-origin";
-    headers["Cross-Origin-Embedder-Policy"] = "require-corp";
+    // Framed by the wallet itself and no one else.
+    headers["Content-Security-Policy"] = "frame-ancestors 'self'";
+    headers["X-Frame-Options"] = "SAMEORIGIN";
     if (filePath.startsWith(path.join(PRIVATE_ROOT, "assets") + path.sep)) headers["Cache-Control"] = "public, max-age=31536000, immutable";
   }
   let body = filePath;

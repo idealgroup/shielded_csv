@@ -278,7 +278,7 @@ pub struct WalletSection {
 
 /// The faucet (`glass faucet`): a wallet of its own, run as a service, that
 /// pays each social login a fixed amount once a day (the login signs in once
-/// a month for that month's claim tokens), and each new web wallet
+/// every thirty days for that period's claim tokens), and each new web wallet
 /// the app's server asks it to welcome. Its wallet talks to the
 /// services `[wallet]` and the service sections name, as `glass wallet` does.
 #[derive(Debug, Default, Deserialize)]
@@ -332,7 +332,7 @@ pub struct PrivateGoogleSection {
     /// The proof verifier's URL (`private-login/verifier.mjs`), on this host.
     pub verifier: Option<String>,
     /// Where Google's signing keys are read, by the faucet and by the
-    /// proving page; defaults to Google's own.
+    /// prover in the browser; defaults to Google's own.
     pub keys_url: Option<String>,
     /// Authorization endpoint override: where the browser signs in.
     pub auth_url: Option<String>,
