@@ -16,6 +16,7 @@ import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
+import { createRequestActions, createRequestHistory, withPayments } from "./request-history.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
@@ -1769,19 +1770,6 @@ function Typed({ text }) {
   );
 }
 
-// `entry` with the payments among `transfers` it has not kept yet: it has an
-// address of its own, so the payments received on that address answer it.
-function withPayments(entry, transfers) {
-  const fresh = transfers.filter(
-    (t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})),
-  );
-  if (!fresh.length) return entry;
-  const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
-  // An entry kept before payments were kept per transfer may know of more.
-  const sum = Object.values(payments).reduce((total, amount) => total + amount, 0);
-  return { ...entry, payments, paid: Math.max(entry.paid ?? 0, sum) };
-}
-
 function requestState(entry) {
   const paid = entry.paid ?? 0;
   if (!entry.amount) return paid > 0 ? "Paid" : "Open";
@@ -1850,7 +1838,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
-      const entry = amount || memo ? await onCreate(amount || null, memo, replaces) : null;
+      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
       made.current = entry?.request ?? null;
       setShown(entry);
     });
@@ -2992,8 +2980,10 @@ function RequestRow({ entry, onShow, onRemove }) {
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
-        <span className="text-[14px] font-medium">{entry.to ? `Asked ${entry.to}` : "Request"}</span>
+        <span className="text-[14px] font-medium">{entry.to ? `${entry.delivery === "sending" || entry.delivery === "unconfirmed" ? "Request to" : "Asked"} ${entry.to}` : "Request"}</span>
         {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
+        {(entry.delivery === "sending" || entry.delivery === "unconfirmed") && <span className="text-[12px]">Delivery unconfirmed</span>}
+        {entry.delivery === "unconfirmed" && entry.lastDeliveryError && <span className="w-full break-words text-[12px]">{entry.lastDeliveryError}</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </PressDepth>
       <div className="flex shrink-0 items-center gap-3">
@@ -3198,6 +3188,7 @@ function App() {
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   useStoredBy(REQUESTS_KEY, setRequests, []);
+  const [requestHistory] = useState(() => createRequestHistory({ storage: localStorage, key: REQUESTS_KEY, changed: setRequests }));
   // Requests sent to this wallet: kept here as the wallet lists them, which
   // it does only from the session's courier pulls (its newest 50, fewer
   // than kept here), and their dismissals kept apart, so that one a later
@@ -3220,12 +3211,7 @@ function App() {
     });
   const shownRequested = requested.filter((entry) => !dismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
-  const updateRequests = (change) =>
-    setRequests((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(REQUESTS_KEY, next);
-      return next;
-    });
+  const updateRequests = requestHistory.update;
   // The request asked that Request shows (its `request`), or null for the
   // any-amount one; picked there or from its row in Activity.
   const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
@@ -3238,16 +3224,7 @@ function App() {
       return next.every((entry, i) => entry === list[i]) ? list : next;
     });
   }, [transfers]);
-  // `replaces`: the request on show it was asked from, which leaves the list
-  // unless it has been paid (a payment to it still arrives).
-  const createRequest = async (amount, memo, replaces) => {
-    await opened;
-    const request = await wallet.createRequest(amount, memo);
-    const { address } = await wallet.parseRequest(request);
-    const entry = { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
-    updateRequests((list) => [entry, ...list.filter((e) => e.request !== replaces || e.paid)].slice(0, 50));
-    return entry;
-  };
+  const { create: createRequest, ask: askContactRequest } = createRequestActions({ wallet, ready: opened, history: requestHistory });
   const seen = useRef(null);
   // The balance shown from the cache is replaced by the wallet's first
   // reading without rolling to it: a change while the page was closed is
@@ -3425,15 +3402,7 @@ function App() {
   // no contact, the ask is over: Activity shows its row.
   const askContact = async (contact, amount, memo) => {
     if (!contact) return showTab("activity");
-    const entry = await createRequest(amount || null, memo);
-    try {
-      await wallet.sendRequest(contact.request, entry.request);
-    } catch (e) {
-      // Never sent: no row for it.
-      updateRequests((list) => list.filter((item) => item.request !== entry.request));
-      throw e;
-    }
-    updateRequests((list) => list.map((e) => (e.request === entry.request ? { ...e, to: contact.name } : e)));
+    await askContactRequest(contact, amount || null, memo);
   };
 
   // Remembered so the payee, once named, can be paid again.
