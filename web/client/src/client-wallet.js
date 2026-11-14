@@ -30,8 +30,16 @@ import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
+import { createWalletMetadata } from "./wallet-metadata.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// Browser-only UI metadata belongs to the public wallet identity and pinned
+// network. Keyfiles and signed payment state remain in their existing stores.
+const metadata = createWalletMetadata({
+  storage: localStorage,
+  scope: [network.chain, network.publisher_key, network.validator, network.sequencing],
+  transact: (change) => serialized(change),
+});
 // The courier this wallet's requests name: the network's by default, one
 // the user set, or none (`null`), when payers hand proofs over by file.
 // Kept as `{ courier }`; every courier set is kept too, since a payment to
@@ -182,6 +190,10 @@ function locked(fn) {
       emitWalletEvent({ type: "wallet_reloaded" });
     }
     loaded = before;
+    // Metadata activation may have failed while this keyfile still opened.
+    // Retry under the wallet lock, including after another tab changed only
+    // the metadata generation or storage recovered without a keyfile change.
+    if (wallet) metadata.activate(wallet.identity());
     try {
       return await fn();
     } finally {
@@ -231,12 +243,22 @@ async function storedMnemonic() {
 }
 
 function load(instance) {
+  metadata.activate(instance.identity());
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // The wasm defers each event to a microtask, which can run while the call
   // that raised it still holds the wallet: subscribers call back only through
   // the queue.
   wallet.subscribe(forwardEvent);
+}
+
+// Cleanup runs against the same latest keyfile as wallet calls. A retry in
+// an older tab must reconcile a replacement before retiring UI metadata.
+async function cleanupMetadata() {
+  return serialized(() => {
+    metadata.activate(requireWallet().identity());
+    return metadata.cleanup();
+  });
 }
 
 function attach(instance) {
@@ -749,6 +771,8 @@ ensureReady().catch(() => {});
 export {
   DEMO_STARTING_BALANCE,
   FAUCET,
+  metadata,
+  cleanupMetadata,
   backupError,
   coinProof,
   createLightningInvoice,
