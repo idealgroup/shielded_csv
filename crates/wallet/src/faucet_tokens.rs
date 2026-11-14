@@ -178,8 +178,9 @@ pub fn tokens(
         return Err(Error::Response);
     }
     days.iter()
-        .zip(responses.chunks_exact(RESPONSE_LEN))
-        .map(|(day, mut response)| {
+        .zip(responses.as_chunks::<RESPONSE_LEN>().0)
+        .map(|(day, response)| {
+            let mut response = &response[..];
             let (_, state) = request(key, issuer, slot, day)?;
             let response = TokenResponse::<Suite>::tls_deserialize(&mut response)
                 .map_err(|_| Error::Response)?;
@@ -251,7 +252,8 @@ mod tests {
     /// The faucet's answer to `requests`, each signed with `keys` in turn.
     async fn sign(keys: &[&Key], requests: &[u8]) -> Vec<u8> {
         let mut responses = Vec::new();
-        for (key, mut request) in keys.iter().zip(requests.chunks_exact(REQUEST_LEN)) {
+        for (key, request) in keys.iter().zip(requests.as_chunks::<REQUEST_LEN>().0) {
+            let mut request = &request[..];
             let request = TokenRequest::<Suite>::tls_deserialize(&mut request).unwrap();
             Server::<Suite>::new()
                 .issue_token_response(*key, request)

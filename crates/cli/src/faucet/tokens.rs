@@ -341,7 +341,8 @@ impl Issuer {
         };
         let server = Server::<Suite>::new();
         let mut responses = Vec::with_capacity(PERIOD as usize * RESPONSE_LEN);
-        for (day, mut request) in (start..).zip(requests.chunks_exact(REQUEST_LEN)) {
+        for (day, request) in (start..).zip(requests.as_chunks::<REQUEST_LEN>().0) {
+            let mut request = &request[..];
             let request = TokenRequest::<Suite>::tls_deserialize(&mut request).ok()?;
             let response = server
                 .issue_token_response(&OneKey(secret.day_key(day)), request)
