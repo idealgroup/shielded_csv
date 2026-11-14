@@ -281,3 +281,18 @@ data_dir = ".data/faucet"
 #auth_url = "https://x.com/i/oauth2/authorize"
 #token_url = "https://api.x.com/2/oauth2/token"
 #userinfo_url = "https://api.x.com/2/users/me"
+
+# The private Google sign-in, beside the logins: the browser proves it holds
+# a Google ID token for this client, and the faucet has the proof verified
+# instead of seeing the account. Needs an OAuth client (type "Web
+# application", no secret used) whose authorised redirect URIs include
+# <app>/private/, the proving page built into the app
+# (`npm --prefix private-login run build`, after the app's own build), and
+# the proof verifier running on this host (`npm --prefix private-login run
+# verifier`, PORT=8142).
+[faucet.google_private]
+#client_id = "0123456789-abc.apps.googleusercontent.com"
+#verifier = "http://127.0.0.1:8142"
+# Where the browser signs in and where Google's signing keys are read
+#auth_url = "https://accounts.google.com/o/oauth2/v2/auth"
+#keys_url = "https://www.googleapis.com/oauth2/v3/certs"

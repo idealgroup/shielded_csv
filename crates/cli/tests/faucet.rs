@@ -234,11 +234,16 @@ impl Browser {
         )
     }
 
-    /// The token requests `wallet` makes of this faucet, in hex.
+    /// The token requests `wallet` makes of this faucet for a GitHub
+    /// login, in hex.
     async fn requests(&self, wallet: &WalletService) -> String {
+        self.requests_for(wallet, "github").await
+    }
+
+    async fn requests_for(&self, wallet: &WalletService, slot: &str) -> String {
         let (issuer, _, days) = self.keys().await;
         let key = wallet.wallet().faucet_token_key();
-        hex::encode(faucet_tokens::requests(&key, &issuer, "github", &days).unwrap())
+        hex::encode(faucet_tokens::requests(&key, &issuer, slot, &days).unwrap())
     }
 
     /// Start a login for the token requests `tokens` as `user`, from the
@@ -291,11 +296,15 @@ impl Browser {
 
     /// `wallet`'s tokens, if its requests are on record, and today.
     async fn tokens(&self, wallet: &WalletService) -> Option<(Vec<DayToken>, u32)> {
+        self.tokens_for(wallet, "github").await
+    }
+
+    async fn tokens_for(&self, wallet: &WalletService, slot: &str) -> Option<(Vec<DayToken>, u32)> {
         let (issuer, today, days) = self.keys().await;
         let response = self
             .http
             .post(format!("{}/tokens", self.faucet))
-            .json(&serde_json::json!({ "tokens": self.requests(wallet).await }))
+            .json(&serde_json::json!({ "tokens": self.requests_for(wallet, slot).await }))
             .send()
             .await
             .unwrap();
@@ -306,7 +315,7 @@ impl Browser {
         let body: serde_json::Value = response.json().await.unwrap();
         let responses = hex::decode(body["tokens"].as_str().unwrap()).unwrap();
         let key = wallet.wallet().faucet_token_key();
-        let tokens = faucet_tokens::tokens(&key, &issuer, "github", &days, &responses).unwrap();
+        let tokens = faucet_tokens::tokens(&key, &issuer, slot, &days, &responses).unwrap();
         Some((tokens, today))
     }
 
@@ -414,7 +423,7 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
     assert!(days.iter().any(|key| key.day == today));
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "token_keys": days, "welcome_amount": null, "welcome_available": false})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "token_keys": days, "private_google": null, "welcome_amount": null, "welcome_available": false})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -597,6 +606,301 @@ async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_run
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The public values of a private sign-in's proof, as the circuit lays
+/// them out: the key's modulus in 18 limbs of 120 bits, least significant
+/// first, `aud` and `nonce` padded and followed by their lengths, and the
+/// account's nullifier.
+fn public_inputs(modulus: &[u8; 256], aud: &str, nonce: &str, account: u8) -> Vec<String> {
+    let mut padded = [0u8; 270];
+    padded[14..].copy_from_slice(modulus);
+    let mut fields: Vec<String> = padded
+        .rchunks(15)
+        .map(|limb| format!("0x{}", hex::encode(limb)))
+        .collect();
+    for (text, max) in [(aud, 80), (nonce, 44)] {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(max, 0);
+        fields.extend(bytes.iter().map(|byte| format!("0x{byte:02x}")));
+        fields.push(format!("0x{:x}", text.len()));
+    }
+    fields.push(format!("0x{}", hex::encode([account; 32])));
+    fields
+}
+
+/// The private Google sign-in over the faucet's HTTP API, with stand-ins
+/// for Google's key list and for the proof verifier, which takes the proof
+/// "valid" and no other: what the faucet itself checks of a proof's public
+/// values, and that a sign-in ends in the same tokens and claim as a login.
+/// A real proof made and verified is `private-login/test`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_sign_in_gets_tokens_without_naming_the_account() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir).await;
+    const CLIENT: &str = "1234-faucet.apps.googleusercontent.com";
+    let google_key = [0xc3u8; 256];
+    let jwks = serde_json::json!({ "keys": [{
+        "kty": "RSA", "e": "AQAB", "kid": "k",
+        "n": base64_url(&google_key),
+    }] });
+    let services = spawn_router(
+        Router::new()
+            .route("/certs", get(move || async move { Json(jwks) }))
+            .route(
+                "/verify",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({ "ok": body["proof"] == "valid" }))
+                }),
+            ),
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(AMOUNT * 3),
+        google_private: glass_node::config::PrivateGoogleSection {
+            client_id: Some(CLIENT.into()),
+            verifier: Some(services.clone()),
+            keys_url: Some(format!("{services}/certs")),
+            auth_url: None,
+        },
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::new(),
+        faucet: url.clone(),
+    };
+    let status = browser.status().await;
+    assert_eq!(status["providers"], serde_json::json!([]));
+    assert_eq!(status["private_google"]["client_id"], CLIENT);
+    let (issuer, today, days) = browser.keys().await;
+
+    let post = |path: &'static str, body: serde_json::Value| {
+        let (http, url) = (browser.http.clone(), url.clone());
+        async move {
+            let response = http
+                .post(format!("{url}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    // The wallet's token requests for this way to join, and its nonce.
+    let asked = |wallet: &WalletService| {
+        let key = wallet.wallet().faucet_token_key();
+        hex::encode(faucet_tokens::requests(&key, &issuer, "google-private", &days).unwrap())
+    };
+    let nonce = |tokens: String| {
+        let post = post(
+            "/private/google/nonce",
+            serde_json::json!({ "tokens": tokens }),
+        );
+        async move {
+            let (status, body) = post.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let nonce = body["nonce"].as_str().unwrap().to_owned();
+            assert!(nonce.len() <= 44);
+            (nonce, body["expiry"].as_u64().unwrap())
+        }
+    };
+    let join = |tokens: &str, expiry: u64, proof: &str, inputs: Vec<String>| {
+        post(
+            "/private/google/join",
+            serde_json::json!({ "tokens": tokens, "expiry": expiry, "proof": proof, "public_inputs": inputs }),
+        )
+    };
+    let outcome =
+        |code: StatusCode, outcome: &str| (code, serde_json::json!({ "outcome": outcome }));
+
+    let mut alice = wallet(&nodes.network).await;
+    let tokens = asked(&alice);
+    assert_eq!(
+        post(
+            "/private/google/nonce",
+            serde_json::json!({ "tokens": "00" })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (issued, expiry) = nonce(tokens.clone()).await;
+    let proved = public_inputs(&google_key, CLIENT, &issued, 1);
+
+    // A proof that does not verify, one for another client, one under a
+    // key Google does not publish, and one carrying another nonce.
+    assert_eq!(
+        join(&tokens, expiry, "forged", proved.clone()).await,
+        outcome(StatusCode::FORBIDDEN, "proof")
+    );
+    assert_eq!(
+        join(
+            &tokens,
+            expiry,
+            "valid",
+            public_inputs(&google_key, "another-client", &issued, 1)
+        )
+        .await,
+        outcome(StatusCode::FORBIDDEN, "client")
+    );
+    assert_eq!(
+        join(
+            &tokens,
+            expiry,
+            "valid",
+            public_inputs(&[7; 256], CLIENT, &issued, 1)
+        )
+        .await,
+        outcome(StatusCode::FORBIDDEN, "key")
+    );
+    assert_eq!(
+        join(
+            &tokens,
+            expiry,
+            "valid",
+            public_inputs(&google_key, CLIENT, "guessed", 1)
+        )
+        .await,
+        outcome(StatusCode::BAD_REQUEST, "expired")
+    );
+    // The nonce is good for these requests and this expiry only: a proof
+    // cannot be moved to another wallet's requests or kept for later.
+    let bob = wallet(&nodes.network).await;
+    assert_eq!(
+        join(&asked(&bob), expiry, "valid", proved.clone()).await,
+        outcome(StatusCode::BAD_REQUEST, "expired")
+    );
+    assert_eq!(
+        join(&tokens, expiry + 1, "valid", proved.clone()).await,
+        outcome(StatusCode::BAD_REQUEST, "expired")
+    );
+    assert_eq!(
+        join(&tokens, expiry, "valid", proved[1..].to_vec()).await,
+        outcome(StatusCode::BAD_REQUEST, "request")
+    );
+    assert!(browser.tokens_for(&alice, "google-private").await.is_none());
+
+    // The proof in order: the requests go on record, and the rest is as
+    // after any login. Sending it again changes nothing.
+    for _ in 0..2 {
+        assert_eq!(
+            join(&tokens, expiry, "valid", proved.clone()).await,
+            outcome(StatusCode::OK, "issued")
+        );
+    }
+    let (mine, _) = browser.tokens_for(&alice, "google-private").await.unwrap();
+    let token = mine.into_iter().find(|t| t.day == today).unwrap().token;
+    let to = request(&mut alice).await;
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+
+    // The same account from another wallet is refused for the month;
+    // another account is not.
+    let theirs = asked(&bob);
+    let (issued, expiry) = nonce(theirs.clone()).await;
+    let (status, body) = join(
+        &theirs,
+        expiry,
+        "valid",
+        public_inputs(&google_key, CLIENT, &issued, 1),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["outcome"]),
+        (StatusCode::CONFLICT, &"claimed".into())
+    );
+    assert!(body["next"].as_u64().unwrap() > expiry);
+    assert_eq!(
+        join(
+            &theirs,
+            expiry,
+            "valid",
+            public_inputs(&google_key, CLIENT, &issued, 2)
+        )
+        .await,
+        outcome(StatusCode::OK, "issued")
+    );
+    // The record holds neither the client, the nullifiers nor a provider.
+    let issued = std::fs::read_to_string(dir.join("faucet/wallet/issued.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&issued).unwrap();
+    assert_eq!(record["accounts"].as_object().unwrap().len(), 2, "{issued}");
+    assert!(
+        !issued.contains("google") && !issued.contains(&hex::encode([1u8; 32])),
+        "{issued}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A faucet without the private sign-in configured has no such routes.
+#[tokio::test]
+async fn the_private_sign_in_is_absent_unless_configured() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-no-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir).await;
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let url = spawn_router(glass_cli::faucet::router(faucet)).await;
+    let http = reqwest::Client::new();
+    let status: serde_json::Value = http
+        .get(format!("{url}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["private_google"].is_null());
+    for path in ["nonce", "join"] {
+        let body =
+            serde_json::json!({ "tokens": "", "expiry": 0, "proof": "", "public_inputs": [] });
+        let response = http
+            .post(format!("{url}/private/google/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    // Half of the configuration is a mistake, not a faucet without it.
+    let half = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("half")),
+        google_private: glass_node::config::PrivateGoogleSection {
+            client_id: Some("client".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(Faucet::open(nodes.network.clone(), &half).await.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 const WELCOME: u64 = 5;

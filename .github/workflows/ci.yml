@@ -67,3 +67,13 @@ jobs:
           npm ci
           node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
           npm run build
+
+      # The faucet's private Google sign-in: prove a locally signed token
+      # with the checked-in circuit, verify it through the verifier service,
+      # and build the proving page into the app's dist/.
+      - name: Test and bundle the private sign-in
+        working-directory: private-login
+        run: |
+          npm ci
+          npm test
+          npm run build

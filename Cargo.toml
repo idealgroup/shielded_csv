@@ -47,6 +47,8 @@ sha2 = "0.10"
 # The faucet keys its nullifiers and derives its day keys with HMAC-SHA256.
 hmac = "0.12"
 async-trait = "0.1"
+# The faucet reads Google's published keys (JWKs carry base64url).
+base64 = "0.22"
 # The faucet's claim tokens (RFC 9578 privately verifiable tokens, P-384
 # VOPRF): the wallet derives its nonces and blinds from its seed, hence
 # `deterministic-issuance`. A pre-release, pinned. Its blind-rsa-signatures

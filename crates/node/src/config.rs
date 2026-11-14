@@ -313,6 +313,29 @@ pub struct FaucetSection {
     pub google: ProviderSection,
     #[serde(default)]
     pub x: ProviderSection,
+    /// The private Google sign-in, offered beside the OAuth logins once
+    /// `client_id` and `verifier` are set.
+    #[serde(default)]
+    pub google_private: PrivateGoogleSection,
+}
+
+/// The faucet's private Google sign-in: the browser proves it holds an ID
+/// token Google issued for `client_id`, and the faucet has the proof
+/// verified instead of seeing the account.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateGoogleSection {
+    /// The OAuth client's id. Its authorised redirect URIs must include the
+    /// wallet app's `/private/`. No client secret: the token never reaches
+    /// the faucet.
+    pub client_id: Option<String>,
+    /// The proof verifier's URL (`private-login/verifier.mjs`), on this host.
+    pub verifier: Option<String>,
+    /// Where Google's signing keys are read, by the faucet and by the
+    /// proving page; defaults to Google's own.
+    pub keys_url: Option<String>,
+    /// Authorization endpoint override: where the browser signs in.
+    pub auth_url: Option<String>,
 }
 
 /// One social login of the faucet. It is offered once `client_id` and
@@ -689,6 +712,11 @@ mod tests {
         assert!(full.faucet.total.is_some());
         assert!(full.faucet.amount.is_some());
         assert!(full.faucet.courier.is_some());
+        assert!(full.faucet.google_private.client_id.is_some());
+        assert!(full.faucet.google_private.verifier.is_some());
+        assert!(full.faucet.google_private.auth_url.is_some());
+        assert!(full.faucet.google_private.keys_url.is_some());
+        assert!(shipped.faucet.google_private.client_id.is_none());
         for provider in [&full.faucet.github, &full.faucet.google, &full.faucet.x] {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_some());

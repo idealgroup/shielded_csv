@@ -21,6 +21,7 @@ const PORT = process.env.PORT || 3000;
 // The built app (npm run build).
 const STATIC_ROOT = path.join(process.cwd(), "dist");
 const ASSETS_ROOT = path.join(STATIC_ROOT, "assets");
+const PRIVATE_ROOT = path.join(STATIC_ROOT, "private");
 // HTTPS when key.pem/cert.pem exist, plain HTTP otherwise (local development
 // on localhost, which browsers treat as a secure context).
 const keyPath = path.join(process.cwd(), "key.pem");
@@ -176,6 +177,15 @@ function serveStatic(req, res, filePath) {
     // The page scans QR codes with the camera and uses nothing else of the device.
     "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
   };
+  // The private sign-in's proving page (private-login/) runs its prover on
+  // threads, which a browser allows only to a cross-origin isolated page.
+  // Isolation is kept to that page: it would cut the wallet off from any
+  // cross-origin resource that does not opt in.
+  if (filePath.startsWith(PRIVATE_ROOT + path.sep)) {
+    headers["Cross-Origin-Opener-Policy"] = "same-origin";
+    headers["Cross-Origin-Embedder-Policy"] = "require-corp";
+    if (filePath.startsWith(path.join(PRIVATE_ROOT, "assets") + path.sep)) headers["Cache-Control"] = "public, max-age=31536000, immutable";
+  }
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
   for (const [encoding, suffix] of [["br", ".br"], ["gzip", ".gz"]]) {
@@ -224,7 +234,8 @@ async function route(req, res) {
   }
   if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
   const root = STATIC_ROOT;
-  const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);
+  const pathname = requestUrl.pathname === "/private/" ? "/private/index.html" : requestUrl.pathname;
+  const requestedPath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
   const filePath = path.join(root, requestedPath);
   const relativePath = path.relative(root, filePath);
   if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {

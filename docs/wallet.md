@@ -959,6 +959,72 @@ mint tokens and test account ids against `issued.json`. The `privacypass`,
 `voprf-ng` and `p384` crates the tokens rest on are unaudited pre-releases
 or carry no audit this project knows of.
 
+**Private Google sign-in.** With `[faucet.google_private]`, an account can
+also join without the faucet learning which account it is
+(`crates/cli/src/faucet/private_google.rs`, `circuits/google_login`,
+`private-login/`). It is one more way to join, beside the logins: it ends in a
+nullifier like theirs, and the issuer, redeemer and wallet above are
+unchanged.
+
+The app asks the faucet for a nonce for the wallet's token requests
+(`POST /private/google/nonce`; the nonce is an HMAC of the requests and an
+expiry ten minutes on, so the faucet keeps no state for it) and sends the
+browser to Google's OpenID Connect implicit flow with it:
+`response_type=id_token`, scope `openid` alone, the faucet's own client id.
+Google returns a signed ID token in the URL fragment to the app's
+`/private/` page, so no server receives it. That page proves in zero
+knowledge, in the browser, that it holds a token which Google's key signed
+(RS256, 2048 bits), whose `iss` is Google, whose `aud` and `nonce` are the
+public ones, and whose `sub` (the account id) hashes to the public nullifier.
+The proof is an UltraHonk proof of a Noir circuit, made with Barretenberg's
+wasm prover. The page sends the faucet the proof, its public values and the
+token requests (`POST /private/google/join`) and returns to the app, which
+fetches its tokens and claims as after any sign-in.
+
+The faucet checks, cheapest first: the public values' shape; that `aud` is
+its client id, so a token issued to another app is of no use; that the nonce
+is the one it issues for these token requests and has not expired, so a
+proof is fresh and cannot be moved to another wallet's requests; that the RSA
+modulus is one of the signing keys Google publishes (its JWK set, cached as
+its `Cache-Control` allows, a key no longer published staying good for seven
+days, in memory); and that the proof verifies. Verification is a separate
+loopback service (`private-login/verifier.mjs`, bb.js) behind a one-method
+interface, `ProofVerifier`, which says only whether a proof verifies for its
+public values. The account's monthly nullifier is then the keyed hash of the
+proof's nullifier, under the provider name `google-private`.
+
+What this hides and what it does not. Google sees a sign-in to the faucet's
+client, exactly as for the OAuth login. The faucet sees neither the token nor
+the account id: only the proof's nullifier, `pedersen(sub, "glass")`, the
+same for every sign-in of one account. Google's account ids are numbers that
+are not secret, so that nullifier hides the account from someone who cannot
+guess it, not from someone testing a known id; the faucet stores only its
+keyed hash. The OAuth Google login and this one give the same account two
+different nullifiers, so an account can claim once a day through each. The
+proof takes about three seconds on a recent laptop and about twelve on a
+mid-range phone, with threads; the page is served cross-origin isolated for
+that, and without isolation proves on one thread, about three times slower.
+The page downloads about 4.5 MB (compressed) of prover and fetches a
+reference string from `crs.aztec.network`, which thereby learns that some
+browser is about to prove something.
+
+Trust. None of this is audited. The circuit here is unreviewed; it adds one
+check to `noir-jwt` v0.5.1 (the payload is decoded from the byte after the
+token's only dot, which the library leaves to the prover), and otherwise
+relies on it. `noir-jwt` finds claims by searching the payload for their
+keys instead of parsing it, which is sound here only because the faucet asks
+for scope `openid` alone, so that no claim holds text the user chooses, and
+issues the nonce itself; the Noir compiler warns that this extraction is not
+fully constrained. `noir-jwt` has no audit, and the `bignum`, `sha256`,
+`base64` and `string_search` libraries under it each describe themselves as
+experimental. A soundness bug in any of them, in the compiler or in
+Barretenberg would let someone claim as accounts they do not hold: the cost
+is faucet coins, which are unbacked demo issuance. The toolchain is pinned to
+nargo 1.0.0-beta.16, bb.js 3.0.3 and noir_js 1.0.0-beta.16, since `noir-jwt`
+v0.5.1 does not compile on Noir 1.0.0; the compiled circuit is checked in
+(`circuits/google_login/google_login.json`, rebuilt by `build.sh` there) so
+the page and the verifier use the same one.
+
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
 requests for the month (`GET /login/{provider}?tokens=`). The faucet keeps

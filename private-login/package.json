@@ -1,0 +1,19 @@
+{
+  "name": "glass-private-login",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The faucet's private Google sign-in: the page that proves a signed-in account in the browser, and the service that verifies the proof for the faucet",
+  "scripts": {
+    "build": "vite build --config page/vite.config.mjs",
+    "verifier": "node verifier.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@aztec/bb.js": "3.0.3",
+    "@noir-lang/noir_js": "1.0.0-beta.16"
+  },
+  "devDependencies": {
+    "vite": "^6.4.6"
+  }
+}

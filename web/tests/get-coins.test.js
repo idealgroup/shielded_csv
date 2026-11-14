@@ -202,6 +202,55 @@ test("a faucet without claim tokens starts no sign-in", async () => {
   assert.equal(app.results.at(-1).title, "Could not start sign-in");
 });
 
+test("the private Google sign-in is offered only by a faucet that has it", async () => {
+  const plain = await discover({ status: { providers: ["github"] } });
+  assert.deepEqual(plain.providers, ["github"]);
+  const both = await discover({ status: { providers: ["google"], private_google: { client_id: "client" } } });
+  assert.deepEqual(both.providers, ["google", "google-private"]);
+  const only = await discover({ status: { providers: [], private_google: { client_id: "client" } } });
+  assert.deepEqual(only.providers, ["google-private"]);
+});
+
+test("a private sign-in takes a nonce for the wallet's requests and goes to Google, not the faucet", async () => {
+  const google = { client_id: "client-1", auth_url: "https://accounts.test/auth", keys_url: "https://accounts.test/certs" };
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, body: options?.body && JSON.parse(options.body) });
+    if (url.endsWith("/status")) return { ok: true, status: 200, json: async () => ({ ...STATUS, private_google: google }) };
+    if (url.endsWith("/private/google/nonce")) return { ok: true, status: 200, json: async () => ({ nonce: "nonce-1", expiry: 1234 }) };
+    throw new Error(`unexpected ${url}`);
+  };
+  const session = memory();
+  const app = claims({ session, origin: "https://wallet.test" });
+  await app.actions.signIn("google-private");
+  assert.deepEqual(calls.at(-1), { url: "/faucet/private/google/nonce", body: { tokens: "ask:google-private:3" } });
+  const to = new URL(app.destinations[0]);
+  assert.equal(to.origin + to.pathname, "https://accounts.test/auth");
+  assert.deepEqual(Object.fromEntries(to.searchParams), { client_id: "client-1", response_type: "id_token", scope: "openid",
+    redirect_uri: "https://wallet.test/private/", nonce: "nonce-1", prompt: "select_account" });
+  // What the proving page needs, and nothing of the wallet's but its
+  // blinded requests.
+  assert.deepEqual(JSON.parse(session.getItem("glass_private_login")),
+    { faucet: "/faucet", keys: "https://accounts.test/certs", tokens: "ask:google-private:3", nonce: "nonce-1", expiry: 1234 });
+  assert.equal(app.busy.at(-1), false);
+
+  // A faucet without it, or one that refuses the nonce, starts nothing.
+  faucetApi();
+  const without = claims({ session: memory(), origin: "https://wallet.test" });
+  await without.actions.signIn("google-private");
+  assert.deepEqual(without.destinations, []);
+  assert.equal(without.results.at(-1).title, "Could not start sign-in");
+});
+
+test("back from a private sign-in the tokens are fetched and claimed as after a login", async () => {
+  const calls = faucetApi({ recorded: new Set(["ask:google-private:3"]) });
+  const app = claims();
+  await app.actions.resume("google-private");
+  assert.equal(app.results.at(-1).title, "Coins on the way");
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["google-private-20771"]);
+  assert.deepEqual(await app.actions.view(STATUS, ["google", "google-private"]), { claimable: false, signable: ["google"] });
+});
+
 test("back from a sign-in the month's tokens are kept and today's is claimed at once", async () => {
   const calls = faucetApi({ recorded: new Set(["ask:github:3"]) });
   const app = claims();

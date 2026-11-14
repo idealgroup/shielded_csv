@@ -148,6 +148,18 @@ impl Secret {
         mac.finalize().into_bytes().into()
     }
 
+    /// The nonce a private sign-in for `requests` must carry, good until
+    /// `expiry` (Unix seconds): 43 base64url characters. Stateless: the
+    /// faucet recomputes it when the proof arrives, which shows the proof
+    /// was made after the nonce was issued and for these token requests.
+    pub fn sign_in_nonce(&self, requests: &[u8], expiry: u64) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.mac(
+            "glass faucet sign-in nonce",
+            &[&expiry.to_le_bytes(), &Sha256::digest(requests)],
+        ))
+    }
+
     /// The key that signs `day`'s tokens.
     fn day_key(&self, day: u32) -> VoprfServer<Suite> {
         let seed = self.mac("glass faucet day key", &[&day.to_le_bytes()]);

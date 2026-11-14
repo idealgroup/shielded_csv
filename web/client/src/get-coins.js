@@ -1,4 +1,14 @@
 const PROVIDERS = new Set(["github", "google", "x"]);
+// The private Google sign-in (docs/wallet.md, Faucet): offered when the
+// faucet's status carries `private_google`, and joined by a proof made in
+// the browser on the page at /private/ instead of a login at the faucet.
+export const PRIVATE_GOOGLE = "google-private";
+// Where the app leaves a private sign-in under way for that page.
+export const PRIVATE_PENDING = "glass_private_login";
+const signIns = status => [
+  ...(Array.isArray(status?.providers) ? new Set(status.providers.filter(p => PROVIDERS.has(p))) : []),
+  ...(typeof status?.private_google?.client_id === "string" ? [PRIVATE_GOOGLE] : []),
+];
 
 // Discover login and welcome support independently. A missing captcha endpoint
 // must not hide configured login providers, and a status failure must not gate
@@ -11,7 +21,7 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
         const res = await fetch(`${faucet}/status`, { signal: AbortSignal.timeout(8000) });
         if (!res.ok) throw new Error();
         const status = await res.json();
-        onProviders(Array.isArray(status?.providers) ? [...new Set(status.providers.filter(p => PROVIDERS.has(p)))] : []);
+        onProviders(signIns(status));
         onStatus(status);
       } catch { onProvidersError(); }
     })(),
@@ -112,7 +122,9 @@ const post = (url, body) => fetch(url, {
 // the server. `tokens` is the wallet's side of the claim tokens
 // (`{ owner, requests, finish }`, client-wallet.js) and `store` where they
 // are kept; `onTokens` is told whenever what is kept may have changed.
-export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {} }) {
+// `session` (the tab's sessionStorage) and `origin` (the app's own) are for
+// the private sign-in, which leaves this page and comes back to /private/.
+export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, session, origin }) {
   let busy = false;
   const base = () => faucet.replace(/\/$/, "");
   // Fetch the tokens a sign-in with `provider` put on record for this
@@ -176,11 +188,27 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
     // the wallet's blinded token requests and no address.
     signIn: provider => run(async () => {
       try {
-        if (!PROVIDERS.has(provider)) throw new Error("This sign-in provider is unavailable.");
+        if (!PROVIDERS.has(provider) && provider !== PRIVATE_GOOGLE) throw new Error("This sign-in provider is unavailable.");
         onResult({ title: "Opening sign-in…" });
         const status = await faucetStatus(faucet);
         const asked = await tokens.requests(status.issuer, provider, status.token_keys);
-        navigate(`${base()}/login/${provider}?tokens=${asked}`);
+        if (provider !== PRIVATE_GOOGLE) return navigate(`${base()}/login/${provider}?tokens=${asked}`);
+        // Private: the browser signs in to Google itself, with a nonce the
+        // faucet issues for these token requests, and Google returns the
+        // signed token to /private/ in the URL fragment, where it is proved.
+        // The faucet is sent the proof, never the token or the account.
+        const google = status.private_google;
+        if (!google || !session || !origin) throw new Error("This sign-in provider is unavailable.");
+        const res = await post(`${base()}/private/google/nonce`, { tokens: asked });
+        if (!res.ok) throw new Error("The faucet could not start the sign-in. Try again.");
+        const { nonce, expiry } = await res.json();
+        session.setItem(PRIVATE_PENDING, JSON.stringify({ faucet: base(), keys: google.keys_url, tokens: asked, nonce, expiry }));
+        const url = new URL(google.auth_url);
+        // `id_token` alone: no access token, no code, nothing a server could
+        // exchange. Scope `openid` keeps the token to the account's id.
+        url.search = new URLSearchParams({ client_id: google.client_id, response_type: "id_token", scope: "openid",
+          redirect_uri: `${origin}/private/`, nonce, prompt: "select_account" });
+        navigate(url.toString());
       } catch (error) {
         onResult({ title: "Could not start sign-in", description: error?.message || "Choose the provider again from Get coins.", error: true });
       }
@@ -189,7 +217,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
     // claim today's at once.
     resume: provider => run(async () => {
       try {
-        if (!PROVIDERS.has(provider)) throw new Error("This sign-in provider is unavailable.");
+        if (!PROVIDERS.has(provider) && provider !== PRIVATE_GOOGLE) throw new Error("This sign-in provider is unavailable.");
         onResult({ title: "Getting coins…" });
         const [owner, status] = [await tokens.owner(), await faucetStatus(faucet)];
         if (!(await fetchTokens(owner, status, provider))) throw new Error("The sign-in did not complete. Choose the provider again from Get coins.");

@@ -22,6 +22,11 @@ A Cargo workspace, `crates/*`:
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
 
+Outside the workspace, `circuits/google_login` is the Noir circuit of the
+faucet's private Google sign-in and `private-login/` its Node package: the
+page that proves a sign-in in the browser and the service that verifies the
+proof for the faucet ([the faucet](wallet.md#faucet)).
+
 Outside the workspace, `web/` is the browser wallet app and block explorer:
 static files that load that package, served by a small Node.js static file
 server. Coin proofs, gifts, payment links and the wallet's encrypted backup

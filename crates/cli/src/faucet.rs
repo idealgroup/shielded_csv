@@ -18,6 +18,16 @@
 //! POST /redeem { token, request }     spend today's token: pay the request
 //! ```
 //!
+//! With `[faucet.google_private]`, an account can also join without the
+//! faucet seeing it ([`private_google`]): the browser proves it holds a
+//! Google ID token for the faucet's client and a nonce the faucet issued.
+//!
+//! ```text
+//! POST /private/google/nonce { tokens: T }   { nonce, expiry } for the sign-in
+//! POST /private/google/join  { tokens: T, expiry, proof, public_inputs }
+//!                                            put T on record for the proved account's month
+//! ```
+//!
 //! A login is the OAuth 2.0 authorization-code flow with PKCE (the `oauth2`
 //! crate). It starts only from a page of the faucet's own site, as far as
 //! the browser's `Sec-Fetch-Site` tells, so a link elsewhere cannot start
@@ -45,6 +55,7 @@
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
 //! time no payout is landing and no claim is waiting.
 
+pub mod private_google;
 pub mod tokens;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -83,6 +94,7 @@ use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
+use private_google::{GoogleKeys, HttpVerifier, PrivateGoogle};
 use tokens::{Issuer, Month, Redeemer, Refused, Rejected, Secret};
 
 #[derive(Args, Debug)]
@@ -231,6 +243,44 @@ impl Outcome {
             Outcome::Denied => "denied",
             Outcome::Request => "request",
             Outcome::Failed => "failed",
+        }
+    }
+}
+
+/// How a private sign-in ended: a login's outcome, or why its proof was not
+/// taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateOutcome {
+    Join(Outcome),
+    Rejected(private_google::Rejected),
+}
+
+impl PrivateOutcome {
+    fn code(self) -> &'static str {
+        use private_google::Rejected::*;
+        match self {
+            PrivateOutcome::Join(outcome) => outcome.code(),
+            PrivateOutcome::Rejected(Shape) => "request",
+            PrivateOutcome::Rejected(Client) => "client",
+            PrivateOutcome::Rejected(Expired | Nonce) => "expired",
+            PrivateOutcome::Rejected(Key) => "key",
+            PrivateOutcome::Rejected(Proof) => "proof",
+            PrivateOutcome::Rejected(Unavailable) => "failed",
+        }
+    }
+
+    fn status(self) -> StatusCode {
+        use private_google::Rejected::*;
+        match self {
+            PrivateOutcome::Join(Outcome::Issued { .. }) => StatusCode::OK,
+            PrivateOutcome::Join(Outcome::Claimed { .. }) => StatusCode::CONFLICT,
+            PrivateOutcome::Join(Outcome::Failed) | PrivateOutcome::Rejected(Unavailable) => {
+                StatusCode::BAD_GATEWAY
+            }
+            PrivateOutcome::Join(_) | PrivateOutcome::Rejected(Shape | Expired | Nonce) => {
+                StatusCode::BAD_REQUEST
+            }
+            PrivateOutcome::Rejected(Client | Key | Proof) => StatusCode::FORBIDDEN,
         }
     }
 }
@@ -457,6 +507,8 @@ pub struct Faucet {
     day_keys: std::sync::Mutex<Option<(Month, Vec<DayKey>)>>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
+    /// The private Google sign-in, if configured.
+    private_google: Option<PrivateGoogle>,
     http: reqwest::Client,
     chain: Chain,
     amount: Value,
@@ -491,6 +543,25 @@ struct TokensBody {
 }
 
 #[derive(Deserialize)]
+struct PrivateJoinBody {
+    tokens: String,
+    expiry: u64,
+    proof: String,
+    public_inputs: Vec<String>,
+}
+
+/// What `/status` says of the private Google sign-in.
+#[derive(Serialize)]
+struct PrivateGoogleStatus {
+    /// The OAuth client the browser signs in to.
+    client_id: String,
+    /// Google's authorization endpoint.
+    auth_url: String,
+    /// Where Google's signing keys are read.
+    keys_url: String,
+}
+
+#[derive(Deserialize)]
 struct RedeemBody {
     token: String,
     request: String,
@@ -520,6 +591,8 @@ struct StatusBody {
     /// The current month's days, each with the key its tokens are signed
     /// with.
     token_keys: Vec<DayKey>,
+    /// The private Google sign-in, or `null` when it is not offered.
+    private_google: Option<PrivateGoogleStatus>,
     welcome_amount: Option<u64>,
     welcome_available: bool,
 }
@@ -585,6 +658,8 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
         .route("/callback/{provider}", get(callback))
         .route("/tokens", post(issue))
         .route("/redeem", post(redeem))
+        .route("/private/google/nonce", post(private_nonce))
+        .route("/private/google/join", post(private_join))
         .layer(glass_node::rpc::cors())
         .with_state(faucet)
 }
@@ -678,10 +753,21 @@ impl Faucet {
             }
             None => None,
         };
+        let private = &section.google_private;
+        let private_google = match (&private.client_id, &private.verifier) {
+            (Some(client_id), Some(verifier)) => Some(PrivateGoogle::new(
+                client_id.clone(),
+                private.auth_url.as_deref(),
+                GoogleKeys::new(private.keys_url.as_deref())?,
+                Box::new(HttpVerifier::new(verifier)?),
+            )),
+            (None, None) => None,
+            _ => anyhow::bail!("[faucet.google_private] needs both client_id and verifier"),
+        };
         anyhow::ensure!(
-            !providers.is_empty() || welcome_addr.is_some(),
+            !providers.is_empty() || private_google.is_some() || welcome_addr.is_some(),
             "no login provider is configured: set client_id and client_secret in [faucet.github], \
-             [faucet.google] or [faucet.x], or welcome_addr"
+             [faucet.google] or [faucet.x], [faucet.google_private], or welcome_addr"
         );
 
         let data_dir = section
@@ -761,7 +847,10 @@ impl Faucet {
             welcome_amount.0 > 0,
             "[faucet] welcome_amount must be above 0"
         );
-        let names: Vec<_> = providers.iter().map(|p| p.name).collect();
+        let mut names: Vec<_> = providers.iter().map(|p| p.name).collect();
+        if private_google.is_some() {
+            names.push(private_google::PROVIDER);
+        }
         println!(
             "faucet: balance {}, {} a claim, logins {}, {}",
             wallet.balance().0,
@@ -788,6 +877,7 @@ impl Faucet {
             day_keys: Default::default(),
             logins: Default::default(),
             providers,
+            private_google,
             // The token and user-info calls follow no redirect, as the
             // oauth2 crate asks of its HTTP client.
             http: reqwest::Client::builder()
@@ -882,15 +972,22 @@ impl Faucet {
                 return Outcome::Failed;
             }
         };
-        let nullifier = tokens::nullifier(&self.secret, provider.name, &user, login.month);
-        match self
-            .issuer
-            .admit(&nullifier, &login.requests, login.month)
+        self.admit(provider.name, &user, &login.requests, login.month)
             .await
-        {
-            Ok(Ok(())) => Outcome::Issued {
-                provider: provider.name,
-            },
+    }
+
+    /// What every way to join ends in: `requests` put on record for the
+    /// month of the account `user` of `provider`.
+    async fn admit(
+        &self,
+        provider: &'static str,
+        user: &str,
+        requests: &[u8],
+        month: Month,
+    ) -> Outcome {
+        let nullifier = tokens::nullifier(&self.secret, provider, user, month);
+        match self.issuer.admit(&nullifier, requests, month).await {
+            Ok(Ok(())) => Outcome::Issued { provider },
             Ok(Err(Refused::Issued { next })) => Outcome::Claimed { next },
             Ok(Err(Refused::Month)) => Outcome::Expired,
             Err(e) => {
@@ -898,6 +995,43 @@ impl Faucet {
                 Outcome::Failed
             }
         }
+    }
+
+    /// The nonce a private Google sign-in for the token requests `tokens`
+    /// (hex) carries, and when it expires; `None` for requests that are not
+    /// this month's.
+    fn private_nonce(&self, tokens: &str) -> Option<(String, u64)> {
+        let now = now();
+        let requests = hex::decode(tokens)
+            .ok()
+            .filter(|requests| tokens::well_formed(requests, Month::of(tokens::day_of(now))))?;
+        let expiry = now + private_google::NONCE_TTL;
+        Some((self.secret.sign_in_nonce(&requests, expiry), expiry))
+    }
+
+    /// Finish a private Google sign-in: check the proof and what it shows,
+    /// then put the token requests on record under the proved account.
+    async fn join_private(&self, google: &PrivateGoogle, body: PrivateJoinBody) -> PrivateOutcome {
+        let now = now();
+        let month = Month::of(tokens::day_of(now));
+        let Some(requests) = hex::decode(&body.tokens)
+            .ok()
+            .filter(|requests| tokens::well_formed(requests, month))
+        else {
+            return PrivateOutcome::Join(Outcome::Request);
+        };
+        let nonce = self.secret.sign_in_nonce(&requests, body.expiry);
+        let account = match google
+            .account(&body.proof, &body.public_inputs, &nonce, body.expiry, now)
+            .await
+        {
+            Ok(account) => account,
+            Err(rejected) => return PrivateOutcome::Rejected(rejected),
+        };
+        PrivateOutcome::Join(
+            self.admit(private_google::PROVIDER, &account, &requests, month)
+                .await,
+        )
     }
 
     /// The signed-in account's id: the code exchanged for a token, which
@@ -1414,6 +1548,14 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         issuer: faucet.issuer_name.clone(),
         today,
         token_keys,
+        private_google: faucet
+            .private_google
+            .as_ref()
+            .map(|google| PrivateGoogleStatus {
+                client_id: google.client_id().to_owned(),
+                auth_url: google.auth_url().to_owned(),
+                keys_url: google.keys_url().to_owned(),
+            }),
         welcome_available: faucet.welcome_addr.is_some()
             && welcomes.queue.len() < MAX_WELCOMES
             && faucet.balance.load(Ordering::Relaxed) >= reserved,
@@ -1534,6 +1676,60 @@ async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) 
         )
             .into_response(),
     }
+}
+
+fn no_private_login() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "no such login" })),
+    )
+        .into_response()
+}
+
+/// Issue the nonce a private Google sign-in for these token requests
+/// carries: `{ nonce, expiry }`.
+async fn private_nonce(
+    State(faucet): State<Arc<Faucet>>,
+    Json(body): Json<TokensBody>,
+) -> Response {
+    if faucet.private_google.is_none() {
+        return no_private_login();
+    }
+    match faucet.private_nonce(&body.tokens) {
+        Some((nonce, expiry)) => {
+            Json(serde_json::json!({ "nonce": nonce, "expiry": expiry })).into_response()
+        }
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "request" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Finish a private Google sign-in: `{ outcome }`, with `next` when the
+/// account has another wallet's requests on record.
+async fn private_join(
+    State(faucet): State<Arc<Faucet>>,
+    Json(body): Json<PrivateJoinBody>,
+) -> Response {
+    if faucet.private_google.is_none() {
+        return no_private_login();
+    }
+    // In a task of its own, so a browser that leaves does not cancel the
+    // sign-in halfway through its record.
+    let joining = faucet.clone();
+    let outcome = tokio::spawn(async move {
+        let google = joining.private_google.as_ref().expect("checked above");
+        joining.join_private(google, body).await
+    })
+    .await
+    .unwrap_or(PrivateOutcome::Join(Outcome::Failed));
+    let mut answer = serde_json::json!({ "outcome": outcome.code() });
+    if let PrivateOutcome::Join(Outcome::Claimed { next }) = outcome {
+        answer["next"] = next.into();
+    }
+    (outcome.status(), Json(answer)).into_response()
 }
 
 /// Spend today's token on a claim: `{ outcome }`.

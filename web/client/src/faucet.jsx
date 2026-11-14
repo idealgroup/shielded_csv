@@ -6,7 +6,9 @@
 // (get-coins.js), and pays nothing itself: back from it, the app fetches the
 // tokens and claims today's at once. While a token for today is kept the
 // chooser offers Claim coins with no sign-in, and a provider already signed
-// in with this month is not offered again.
+// in with this month is not offered again. Google (private) proves the
+// sign-in in the browser, on its own page, so the faucet never sees the
+// account (get-coins.js).
 import { useEffect, useRef, useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
@@ -15,7 +17,7 @@ import { FAUCET } from "./client-wallet.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions } from "./get-coins.js";
 import { GetCoinsAction } from "./shell.jsx";
 
-const PROVIDERS = { github: "GitHub", google: "Google", x: "X" };
+const PROVIDERS = { github: "GitHub", google: "Google", x: "X", "google-private": "Google (private)" };
 
 // `providers` are the faucet's logins; `signable` those a sign-in would get
 // new tokens from (all of them unless told otherwise); `claimable` whether
@@ -70,6 +72,8 @@ export function GetCoins({ request, onResult, tokens, store }) {
       finish: (...args) => tokensRef.current.finish(...args),
     },
     store: kept,
+    session: typeof sessionStorage === "undefined" ? null : sessionStorage,
+    origin: typeof location === "undefined" ? null : location.origin,
     onTokens: () => refresh.current(),
   }));
   // What the chooser offers, from the tokens kept: read again whenever they
