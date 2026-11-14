@@ -530,14 +530,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         assert_eq!(parallel.0, StatusCode::ACCEPTED);
         assert_eq!(
             retry.1,
-            serde_json::json!({ "queued": queued, "payment_status": "pending" })
+            serde_json::json!({ "queued": queued, "payment_status": "pending", "payment_coins": [] })
         );
         assert_eq!(parallel.1["payment_status"], "pending");
         assert_eq!(
             (status, body),
             (
                 StatusCode::ACCEPTED,
-                serde_json::json!({ "queued": queued, "payment_status": "new" })
+                serde_json::json!({ "queued": queued, "payment_status": "new", "payment_coins": [] })
             )
         );
         wallets.push(new);
@@ -805,6 +805,12 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         faucet.queue_welcome_status(&to),
         Ok((0, WelcomeStatus::Pending))
     );
+    let pending_coins = faucet
+        .queue_welcome_receipt(&to)
+        .unwrap()
+        .payment_coins
+        .unwrap();
+    assert_eq!(pending_coins.len(), 1);
     drop(faucet);
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     let mut changed =
@@ -814,6 +820,11 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     assert_eq!(
         faucet.queue_welcome_status(&changed.encode().unwrap()),
         Ok((0, WelcomeStatus::Pending))
+    );
+    assert_eq!(
+        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        Some(pending_coins.clone()),
+        "exact targets are reconstructed from the saved sender history"
     );
     faucet.pay_welcomes().await;
     if failed_submit {
@@ -833,6 +844,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
     let activity = recipient.history().to_vec();
+    assert_eq!(pending_coins, vec![hex::encode(activity[0].coin)]);
     assert_eq!(
         faucet.queue_welcome_status(&to),
         Ok((0, WelcomeStatus::Redelivering))
@@ -1223,6 +1235,18 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
         "deliver the later claim while recovery of the old welcome keeps failing"
     );
     assert_eq!(recipient.balance(), Value(AMOUNT + WELCOME));
+    let mut expected: Vec<_> = recipient
+        .history()
+        .iter()
+        .map(|transfer| hex::encode(transfer.coin))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(
+        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        Some(expected),
+        "a completed daily claim does not replace the welcome in the recovery target set"
+    );
     reject.store(false, Ordering::SeqCst);
     faucet.settle().await;
     assert!(

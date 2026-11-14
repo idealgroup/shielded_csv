@@ -1073,6 +1073,16 @@ from its sent history, refreshed after each payout and delivery pass, so it
 never waits for the wallet. The app server forwards this optional field;
 older servers remain compatible with a neutral acceptance notice.
 
+The optional `payment_coins` field lists every exact coin identifier the
+faucet has already paid to the requested address. The cache is rebuilt from
+saved sent history and read under the admission lock without waiting for the
+wallet. The list covers all payout kinds, not proof of welcome/claim
+provenance. An empty list means no payout existed at admission; an absent
+list means the identities are unknown. Lists above 10,000 coins are omitted
+in full rather than truncated. The app server and client validate the
+complete list before using it. This additive HTTP metadata changes no
+signing, keyfile, consensus, or protocol encoding.
+
 An ask of the faucet does not create an Activity transaction: the web wallet
 keeps it in the browser as an Asked Faucet row (Queued, or Not queued with the
 reason), which gives way once the faucet's payment shows. Wallet-recorded

@@ -1,4 +1,20 @@
 const PROVIDERS = new Set(["github", "google", "x"]);
+const PAYMENT_STATUSES = new Set(["new", "pending", "redelivering"]);
+const MAX_PAYMENT_COINS = 10_000;
+
+// Optional admission metadata never proves receipt. Unknown/malformed target
+// lists stay absent: an empty trusted list and an unknown list differ.
+export function faucetReceipt(value) {
+  const source = typeof value === "string" ? { payment_status: value } : value;
+  const receipt = {};
+  if (!source || typeof source !== "object" || Array.isArray(source)) return receipt;
+  if (PAYMENT_STATUSES.has(source.payment_status)) receipt.payment_status = source.payment_status;
+  if (Array.isArray(source.payment_coins) && source.payment_coins.length <= MAX_PAYMENT_COINS
+    && source.payment_coins.every((coin) => typeof coin === "string" && /^[0-9a-f]{64}$/i.test(coin))) {
+    receipt.payment_coins = [...new Set(source.payment_coins.map((coin) => coin.toLowerCase()))];
+  }
+  return receipt;
+}
 
 // Discover login and welcome support independently. A missing captcha endpoint
 // must not hide configured login providers, and a status failure must not gate
@@ -30,7 +46,8 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
 // One shared in-flight guard covers welcome and provider actions. The wallet's
 // saved request is reused; admission and payment decisions stay on the server.
 // `onStatus` hears the faucet's own word for an accepted welcome ("new",
-// "pending", "redelivering", or none from an older server).
+// "pending", "redelivering", or none from an older server), followed by
+// sanitized receipt metadata, including exact target coins where supplied.
 export function createFaucetActions({ request, submit, onBusy, onResult, onStatus = () => {}, onUnavailable = () => {}, faucet, navigate }) {
   let busy = false;
   const run = async operation => {
@@ -44,9 +61,11 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     welcome: () => run(async () => {
       onResult(null);
       try {
-        const status = await submit(await request());
-        onStatus(status);
-        // Re-delivery of a delivered proof is silent: Activity already shows it.
+        const receipt = faucetReceipt(await submit(await request()));
+        const status = receipt.payment_status;
+        onStatus(status, receipt);
+        // Recovery is tracked through onStatus; scheduling it does not
+        // establish receipt and needs no separate result notice.
         if (status === "redelivering") return onResult(null);
         const results = {
           new: { title: "Welcome payment queued", description: "The faucet has queued your first welcome payment. Coins appear in your balance once the payment completes and its proof arrives." },

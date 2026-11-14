@@ -116,7 +116,17 @@ async function welcome(request) {
       signal: AbortSignal.timeout(5000),
     });
     const answer = await res.json().catch(() => null);
-    if (res.ok) return { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
+    if (res.ok) {
+      const receipt = { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
+      // This is an optional complete target set, never a partial sample.
+      // Keep old/malformed responses unknown rather than inventing [].
+      const coins = answer?.payment_coins;
+      if (Array.isArray(coins) && coins.length <= 10_000
+        && coins.every(coin => typeof coin === "string" && /^[0-9a-f]{64}$/i.test(coin))) {
+        receipt.payment_coins = [...new Set(coins.map(coin => coin.toLowerCase()))];
+      }
+      return receipt;
+    }
     const error = ["empty", "full", "request"].includes(answer?.error)
       ? answer.error : "unavailable";
     return { welcome: false, error };

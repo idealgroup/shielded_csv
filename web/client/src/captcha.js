@@ -12,6 +12,8 @@
 // it lets a new wallet through, has the faucet pay its request a welcome
 // (`welcome`).
 
+import { faucetReceipt } from "./get-coins.js";
+
 const network = JSON.parse(document.getElementById("network").textContent);
 export const CAPTCHA = network.captcha ?? null;
 // Whether Create waits for the server before it makes the wallet.
@@ -75,18 +77,22 @@ export function solve(challenge) {
 // Ask the server to have the faucet welcome a wallet just made, paying
 // `request`, solving the challenge first when it asks for one: a wallet
 // already made has nothing to wait for, so no one is asked to tap.
-export async function welcome(request) {
+// Callers tracking exact payment targets opt into details; older callers
+// retain the status-string result.
+export async function welcome(request, { details = false } = {}) {
   let answer = await createAnswer(undefined, request);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
-  return answer.payment_status;
+  const receipt = faucetReceipt(answer);
+  return details ? receipt : receipt.payment_status;
 }
 
 // Retries always solve a challenge and never spend a free wallet creation.
-export async function retryWelcome(request) {
+export async function retryWelcome(request, { details = false } = {}) {
   if (!WELCOME_RETRY) throw welcomeFailure("disabled");
   let answer = await createAnswer(undefined, request, WELCOME_RETRY);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
-  return answer.payment_status;
+  const receipt = faucetReceipt(answer);
+  return details ? receipt : receipt.payment_status;
 }
