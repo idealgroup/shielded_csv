@@ -2,20 +2,26 @@
 //!
 //! The faucet's wallet is minted a fixed total once, when it is created
 //! (unbacked demo issuance, like `wallet mint`), and pays each social login
-//! a fixed amount at most once every 24 hours. The limit is on the login —
-//! the provider and the account's id there — not on the wallet paid.
+//! a fixed amount at most once a day (UTC). The limit is on the login — the
+//! provider and the account's id there — not on the wallet paid, and the
+//! faucet cannot tell which login a claim is: an account signs in once a
+//! calendar month for that month's claim tokens, one a day, issued blind
+//! ([`tokens`]), and a claim redeems the day's token with no sign-in.
 //!
 //! ```text
-//! GET /status                         { amount, balance, providers }
-//! GET /login/{provider}?request=R     to the provider's login, with PKCE and a state
-//! GET /callback/{provider}?code&state the provider's answer: check the limit, pay R,
-//!                                     back to the app with ?faucet=<outcome>
+//! GET /status                         { amount, balance, providers, issuer, today, token_keys }
+//! GET /login/{provider}?tokens=T      to the provider's login, with PKCE and a state
+//! GET /callback/{provider}?code&state the provider's answer: put the token requests T on
+//!                                     record for the account's month, back to the app
+//!                                     with ?faucet=<outcome>
+//! POST /tokens { tokens: T }          the token responses to requests on record
+//! POST /redeem { token, request }     spend today's token: pay the request
 //! ```
 //!
 //! A login is the OAuth 2.0 authorization-code flow with PKCE (the `oauth2`
 //! crate). It starts only from a page of the faucet's own site, as far as
 //! the browser's `Sec-Fetch-Site` tells, so a link elsewhere cannot start
-//! one paying a request of its choice. The `state` names the login in
+//! one for token requests of its choice. The `state` names the login in
 //! memory, for ten minutes, and is also set as a cookie, so a callback in
 //! another browser than the one that started the login is refused (login
 //! CSRF). The payment is the wallet's
@@ -35,9 +41,11 @@
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
 //! cannot tell who made it. It pays at most one welcome per recipient
-//! address (a previous login payout to that address also counts), and bounds
+//! address (a previous claim's payout to that address also counts), and bounds
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
 //! time no payout is landing and no claim is waiting.
+
+pub mod tokens;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -60,7 +68,6 @@ use oauth2::{
     EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant as RecoveryInstant;
 
@@ -68,13 +75,15 @@ use glass_core::account::BalanceError;
 use glass_core::hash::Digest as AddressDigest;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
+use glass_wallet::faucet_tokens::DayKey;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, Recipient};
-use glass_wallet::storage::{FileStorage, Storage};
+use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
+use tokens::{Issuer, Month, Redeemer, Refused, Rejected, Secret};
 
 #[derive(Args, Debug)]
 pub struct FaucetArgs {
@@ -94,8 +103,6 @@ const POLL: Duration = Duration::from_secs(5);
 const LOGIN_TTL: Duration = Duration::from_secs(600);
 /// The most logins under way at once; a new one beyond it drops the oldest.
 const MAX_LOGINS: usize = 10_000;
-/// How long a login waits between claims.
-pub const DAY: u64 = 24 * 60 * 60;
 /// The most welcomes queued; beyond them the faucet refuses more.
 pub const MAX_WELCOMES: usize = 1_000;
 /// The most welcomes paid on one sigil.
@@ -160,7 +167,9 @@ struct Provider {
 /// A login under way, by its `state`.
 struct Login {
     provider: &'static str,
-    request: PaymentRequest,
+    /// The wallet's token requests, well formed for `month`.
+    requests: Vec<u8>,
+    month: Month,
     verifier: PkceCodeVerifier,
     expires: Instant,
 }
@@ -193,85 +202,79 @@ impl Logins {
     }
 }
 
-/// When each login last claimed, in Unix seconds, keyed by the provider and
-/// a hash of the account's id there; only the last day's are kept. A claim
-/// still paying is held apart and not written out, so a restart before it
-/// paid does not count it.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Claims {
-    paid: HashMap<String, u64>,
-    #[serde(skip)]
-    paying: HashMap<String, u64>,
-}
-
-impl Claims {
-    pub fn key(provider: &str, user: &str) -> String {
-        format!(
-            "{provider}:{}",
-            hex::encode(Sha256::digest(user.as_bytes()))
-        )
-    }
-
-    /// Start a claim by `key` at `now`, unless it claimed within the last
-    /// day or is claiming: then the time it may claim again.
-    pub fn claim(&mut self, key: &str, now: u64) -> Result<(), u64> {
-        self.paid.retain(|_, last| *last + DAY > now);
-        if let Some(last) = self.paid.get(key).or(self.paying.get(key)) {
-            return Err(last + DAY);
-        }
-        self.paying.insert(key.to_owned(), now);
-        Ok(())
-    }
-
-    /// The claim by `key` made a coin: it is recorded, from when it started.
-    pub fn paid(&mut self, key: &str) {
-        if let Some(at) = self.paying.remove(key) {
-            self.paid.insert(key.to_owned(), at);
-        }
-    }
-
-    /// Take back a claim nothing was paid for.
-    pub fn unclaim(&mut self, key: &str) {
-        self.paying.remove(key);
-    }
-}
-
-/// How a claim ended, as the app reads it back: `?faucet=<code>`.
+/// How a login ended, as the app reads it back: `?faucet=<code>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Paid: the coins arrive once the payout lands.
-    Paid,
-    /// This login claimed within the last day; it may claim again at `next`
-    /// (Unix seconds).
+    /// The account's token requests are on record: `POST /tokens` answers
+    /// them. `provider` is the login's, which the app's requests depend on.
+    Issued { provider: &'static str },
+    /// This account was issued this month's tokens for another wallet; it
+    /// may sign in again at `next` (Unix seconds).
     Claimed { next: u64 },
-    /// The faucet holds less than a claim.
-    Empty,
-    /// The last payout did not land in time.
-    Busy,
     /// No such login under way here: expired, used, cut short by newer
     /// ones, or started in another browser.
     Expired,
     /// The provider did not sign the user in.
     Denied,
-    /// Not a payment request for this network, naming the faucet's courier
-    /// and no other amount.
+    /// Not token requests for this month's days.
     Request,
-    /// The provider or the network failed.
+    /// The provider failed, or the record could not be written.
     Failed,
 }
 
 impl Outcome {
     fn code(self) -> &'static str {
         match self {
-            Outcome::Paid => "paid",
+            Outcome::Issued { .. } => "issued",
             Outcome::Claimed { .. } => "claimed",
-            Outcome::Empty => "empty",
-            Outcome::Busy => "busy",
             Outcome::Expired => "expired",
             Outcome::Denied => "denied",
             Outcome::Request => "request",
             Outcome::Failed => "failed",
+        }
+    }
+}
+
+/// How redeeming a token ended: the `outcome` of `POST /redeem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redeemed {
+    /// Paid: the coins arrive once the payout lands.
+    Paid,
+    /// The token was redeemed already, or is being redeemed.
+    Spent,
+    /// Not a token of this faucet's for today.
+    Token,
+    /// Not a payment request for this network, naming the faucet's courier
+    /// and no other amount.
+    Request,
+    /// The faucet holds less than a claim.
+    Empty,
+    /// The last payout did not land in time.
+    Busy,
+    /// The network failed.
+    Failed,
+}
+
+impl Redeemed {
+    fn code(self) -> &'static str {
+        match self {
+            Redeemed::Paid => "paid",
+            Redeemed::Spent => "spent",
+            Redeemed::Token => "token",
+            Redeemed::Request => "request",
+            Redeemed::Empty => "empty",
+            Redeemed::Busy => "busy",
+            Redeemed::Failed => "failed",
+        }
+    }
+
+    fn status(self) -> StatusCode {
+        match self {
+            Redeemed::Paid => StatusCode::OK,
+            Redeemed::Spent => StatusCode::CONFLICT,
+            Redeemed::Token | Redeemed::Request => StatusCode::BAD_REQUEST,
+            Redeemed::Empty | Redeemed::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            Redeemed::Failed => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -444,8 +447,14 @@ pub struct Faucet {
     /// The wallet's balance after its last payout, for `/status` to read
     /// without waiting for a payout under way.
     balance: AtomicU64,
-    claims: Mutex<Claims>,
-    claims_file: FileStorage,
+    /// What nullifiers are keyed with and day keys derive from.
+    secret: Secret,
+    issuer: Issuer,
+    redeemer: Redeemer,
+    /// The faucet's name as a token issuer: its public URL.
+    issuer_name: String,
+    /// The current month's day keys, derived once a month.
+    day_keys: std::sync::Mutex<Option<(Month, Vec<DayKey>)>>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
     http: reqwest::Client,
@@ -472,6 +481,18 @@ pub struct Faucet {
 
 #[derive(Deserialize)]
 struct LoginQuery {
+    /// The wallet's token requests for the month, in hex.
+    tokens: String,
+}
+
+#[derive(Deserialize)]
+struct TokensBody {
+    tokens: String,
+}
+
+#[derive(Deserialize)]
+struct RedeemBody {
+    token: String,
     request: String,
 }
 
@@ -492,6 +513,13 @@ struct StatusBody {
     amount: u64,
     balance: u64,
     providers: Vec<&'static str>,
+    /// The name this faucet's tokens are issued under.
+    issuer: String,
+    /// The day a claim made now spends a token of.
+    today: u32,
+    /// The current month's days, each with the key its tokens are signed
+    /// with.
+    token_keys: Vec<DayKey>,
     welcome_amount: Option<u64>,
     welcome_available: bool,
 }
@@ -555,6 +583,8 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
         .route("/status", get(status))
         .route("/login/{provider}", get(login))
         .route("/callback/{provider}", get(callback))
+        .route("/tokens", post(issue))
+        .route("/redeem", post(redeem))
         .layer(glass_node::rpc::cors())
         .with_state(faucet)
 }
@@ -722,11 +752,9 @@ impl Faucet {
                 total.0
             );
         }
-        let claims_file = FileStorage::open(dir.join("claims.json"))?;
-        let claims = match claims_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
-            Some(bytes) => serde_json::from_slice(&bytes).context("reading the faucet's claims")?,
-            None => Claims::default(),
-        };
+        let secret = Secret::open(&FileStorage::open(dir.join("tokens.key"))?).await?;
+        let issuer = Issuer::open(FileStorage::open(dir.join("issued.json"))?).await?;
+        let redeemer = Redeemer::open(FileStorage::open(dir.join("spent.json"))?, url).await?;
         let amount = Value(section.amount.unwrap_or(100));
         let welcome_amount = Value(section.welcome_amount.unwrap_or(5));
         anyhow::ensure!(
@@ -753,8 +781,11 @@ impl Faucet {
         Ok(Self {
             balance: AtomicU64::new(wallet.balance().0),
             wallet: Mutex::new(wallet),
-            claims: Mutex::new(claims),
-            claims_file,
+            secret,
+            issuer,
+            redeemer,
+            issuer_name: url.to_owned(),
+            day_keys: Default::default(),
             logins: Default::default(),
             providers,
             // The token and user-info calls follow no redirect, as the
@@ -790,14 +821,33 @@ impl Faucet {
         format!("{COOKIE}={state}; Path=/; Max-Age={max_age}; HttpOnly;{secure} SameSite=Lax")
     }
 
-    /// The app, with the claim's outcome.
+    /// The app, with the login's outcome.
     fn back(&self, outcome: Outcome) -> Redirect {
         let mut url = self.app.clone();
         url.query_pairs_mut().append_pair("faucet", outcome.code());
-        if let Outcome::Claimed { next } = outcome {
-            url.query_pairs_mut().append_pair("next", &next.to_string());
+        match outcome {
+            Outcome::Claimed { next } => {
+                url.query_pairs_mut().append_pair("next", &next.to_string());
+            }
+            Outcome::Issued { provider } => {
+                url.query_pairs_mut().append_pair("provider", provider);
+            }
+            _ => {}
         }
         Redirect::to(url.as_str())
+    }
+
+    /// `month`'s day keys, derived on the month's first use.
+    fn day_keys(&self, month: Month) -> Vec<DayKey> {
+        let mut kept = self.day_keys.lock().unwrap();
+        match &*kept {
+            Some((of, keys)) if *of == month => keys.clone(),
+            _ => {
+                let keys = tokens::day_keys(&self.secret, month);
+                *kept = Some((month, keys.clone()));
+                keys
+            }
+        }
     }
 
     /// The payment request a claim or welcome pays, if the faucet can pay
@@ -810,7 +860,8 @@ impl Faucet {
     }
 
     /// Finish a login: the provider's answer to `state`, checked against the
-    /// browser's `cookie`, then the claim.
+    /// browser's `cookie`, then the account's token requests put on record.
+    /// The account's id is used for its nullifier and kept nowhere.
     async fn finish(&self, provider: &str, cookie: Option<&str>, query: CallbackQuery) -> Outcome {
         let Some(state) = query.state.filter(|state| Some(state.as_str()) == cookie) else {
             return Outcome::Expired;
@@ -831,8 +882,22 @@ impl Faucet {
                 return Outcome::Failed;
             }
         };
-        self.claim(&Claims::key(provider.name, &user), login.request)
+        let nullifier = tokens::nullifier(&self.secret, provider.name, &user, login.month);
+        match self
+            .issuer
+            .admit(&nullifier, &login.requests, login.month)
             .await
+        {
+            Ok(Ok(())) => Outcome::Issued {
+                provider: provider.name,
+            },
+            Ok(Err(Refused::Issued { next })) => Outcome::Claimed { next },
+            Ok(Err(Refused::Month)) => Outcome::Expired,
+            Err(e) => {
+                eprintln!("faucet: {e:#}");
+                Outcome::Failed
+            }
+        }
     }
 
     /// The signed-in account's id: the code exchanged for a token, which
@@ -868,44 +933,44 @@ impl Faucet {
         }
     }
 
-    /// Pay `request` for the login `key`, unless it claimed within the last
-    /// day. The claim is held in memory first, so two at once pay once, and
-    /// recorded once a coin is made, or taken back if none was.
-    async fn claim(&self, key: &str, request: PaymentRequest) -> Outcome {
-        if let Err(next) = self.claims.lock().await.claim(key, now()) {
-            return Outcome::Claimed { next };
-        }
+    /// Spend `token`, today's, on a claim paying `request`. The token is
+    /// held in memory first, so two at once pay once, and recorded once a
+    /// coin is made, or released if none was.
+    pub async fn redeem(&self, token: &str, request: &str) -> Redeemed {
+        let Some(request) = self.payable(request, self.amount) else {
+            return Redeemed::Request;
+        };
+        let Ok(token) = hex::decode(token) else {
+            return Redeemed::Token;
+        };
+        let today = tokens::day_of(now());
+        let nonce = match self.redeemer.reserve(&self.secret, &token, today).await {
+            Ok(nonce) => nonce,
+            Err(Rejected::Token) => return Redeemed::Token,
+            Err(Rejected::Spent) => return Redeemed::Spent,
+        };
         let (outcome, paid) = self.pay(request).await;
-        let mut claims = self.claims.lock().await;
         if !paid {
-            claims.unclaim(key);
+            self.redeemer.release(&nonce);
             return outcome;
         }
-        claims.paid(key);
-        if let Err(e) = self.save(&claims).await {
-            eprintln!("faucet: could not record a claim: {e:#}");
+        if let Err(e) = self.redeemer.paid(&nonce).await {
+            eprintln!("faucet: could not record a spent token: {e:#}");
         }
         outcome
-    }
-
-    async fn save(&self, claims: &Claims) -> anyhow::Result<()> {
-        self.claims_file
-            .save(&serde_json::to_vec(claims)?)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))
     }
 
     /// Pay one claim, waiting up to [`WAIT`] for the last payout to land;
     /// with whether a coin was made, which the wallet then publishes, now
     /// or later ([`Self::settle`]).
-    async fn pay(&self, request: PaymentRequest) -> (Outcome, bool) {
+    async fn pay(&self, request: PaymentRequest) -> (Redeemed, bool) {
         self.claiming.fetch_add(1, Ordering::Relaxed);
         let outcome = self.pay_claim(request).await;
         self.claiming.fetch_sub(1, Ordering::Relaxed);
         outcome
     }
 
-    async fn pay_claim(&self, request: PaymentRequest) -> (Outcome, bool) {
+    async fn pay_claim(&self, request: PaymentRequest) -> (Redeemed, bool) {
         let deadline = Instant::now() + WAIT;
         loop {
             let mut wallet = self.wallet.lock().await;
@@ -925,19 +990,26 @@ impl Faucet {
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
             match result {
                 Ok(_) => {
-                    return (Outcome::Paid, true);
+                    return (Redeemed::Paid, true);
                 }
                 Err(Error::Wallet(WalletError::PublicationPending))
                     if Instant::now() < deadline => {}
                 Err(Error::Wallet(WalletError::PublicationPending)) => {
-                    return (Outcome::Busy, false);
+                    return (Redeemed::Busy, false);
                 }
                 Err(Error::Balance(BalanceError::InsufficientBalance)) => {
-                    return (Outcome::Empty, false);
+                    return (Redeemed::Empty, false);
                 }
                 Err(e) => {
                     eprintln!("faucet: a payout failed: {e}");
-                    return (if paid { Outcome::Paid } else { Outcome::Failed }, paid);
+                    return (
+                        if paid {
+                            Redeemed::Paid
+                        } else {
+                            Redeemed::Failed
+                        },
+                        paid,
+                    );
                 }
             }
             drop(wallet);
@@ -1329,12 +1401,19 @@ fn now() -> u64 {
 }
 
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
+    // Before the welcome queue's lock: the first call of a month derives
+    // its keys.
+    let today = tokens::day_of(now());
+    let token_keys = faucet.day_keys(Month::of(today));
     let welcomes = faucet.welcomes.lock().unwrap();
     let reserved = faucet
         .welcome_amount
         .0
         .saturating_mul(welcomes.queue.len() as u64 + 1);
     Json(StatusBody {
+        issuer: faucet.issuer_name.clone(),
+        today,
+        token_keys,
         welcome_available: faucet.welcome_addr.is_some()
             && welcomes.queue.len() < MAX_WELCOMES
             && faucet.balance.load(Ordering::Relaxed) >= reserved,
@@ -1345,7 +1424,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
     })
 }
 
-/// Start a login with `provider` for a claim paying `request`.
+/// Start a login with `provider` for the wallet's token requests.
 async fn login(
     State(faucet): State<Arc<Faucet>>,
     Path(provider): Path<String>,
@@ -1353,7 +1432,7 @@ async fn login(
     Query(query): Query<LoginQuery>,
 ) -> Response {
     // A user already signed in at the provider may pass its login at once,
-    // so a link on another site would pay its own request with their claim.
+    // so a link on another site would spend their month on its own requests.
     // A browser too old to send the header is let through.
     if headers
         .get("sec-fetch-site")
@@ -1364,7 +1443,11 @@ async fn login(
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
-    let Some(request) = faucet.payable(&query.request, faucet.amount) else {
+    let month = Month::of(tokens::day_of(now()));
+    let Some(requests) = hex::decode(&query.tokens)
+        .ok()
+        .filter(|requests| tokens::well_formed(requests, month))
+    else {
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -1376,7 +1459,8 @@ async fn login(
         .url();
     let login = Login {
         provider: provider.name,
-        request,
+        requests,
+        month,
         verifier,
         expires: Instant::now() + LOGIN_TTL,
     };
@@ -1419,9 +1503,8 @@ async fn callback(
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='));
-    // In a task of its own, so a browser that leaves while the claim waits
-    // for a payout does not cancel it halfway, leaving it held as paying
-    // until a restart.
+    // In a task of its own, so a browser that leaves does not cancel the
+    // login halfway through its record.
     let cookie = cookie.map(str::to_owned);
     let finishing = faucet.clone();
     let outcome =
@@ -1430,6 +1513,43 @@ async fn callback(
             .unwrap_or(Outcome::Failed);
     let clear = faucet.cookie("", 0);
     ([(header::SET_COOKIE, clear)], faucet.back(outcome)).into_response()
+}
+
+/// Answer token requests on record: `{ tokens }`, the responses in hex.
+/// `404` for requests no login this month put on record. The responses are
+/// of use only to the wallet whose seed blinded the requests.
+async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) -> Response {
+    let month = Month::of(tokens::day_of(now()));
+    let responses = match hex::decode(&body.tokens) {
+        Ok(requests) => faucet.issuer.sign(&faucet.secret, &requests, month).await,
+        Err(_) => None,
+    };
+    match responses {
+        Some(responses) => {
+            Json(serde_json::json!({ "tokens": hex::encode(responses) })).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Spend today's token on a claim: `{ outcome }`.
+async fn redeem(State(faucet): State<Arc<Faucet>>, Json(body): Json<RedeemBody>) -> Response {
+    // In a task of its own, so a client that leaves while the claim waits
+    // for a payout does not cancel it halfway, leaving the token held as
+    // being paid until a restart.
+    let redeeming = faucet.clone();
+    let outcome = tokio::spawn(async move { redeeming.redeem(&body.token, &body.request).await })
+        .await
+        .unwrap_or(Redeemed::Failed);
+    (
+        outcome.status(),
+        Json(serde_json::json!({ "outcome": outcome.code() })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1691,65 +1811,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_login_claims_once_a_day() {
-        let mut claims = Claims::default();
-        let alice = Claims::key("github", "1");
-        assert_eq!(claims.claim(&alice, 1_000), Ok(()));
-        // Not again while it pays, nor once it paid.
-        assert_eq!(claims.claim(&alice, 1_001), Err(1_000 + DAY));
-        claims.paid(&alice);
-        assert_eq!(claims.claim(&alice, 1_000 + DAY - 1), Err(1_000 + DAY));
-        assert_eq!(claims.claim(&alice, 1_000 + DAY), Ok(()));
-        // The limit is per provider and account.
-        assert_eq!(
-            claims.claim(&Claims::key("google", "1"), 1_000 + DAY),
-            Ok(())
-        );
-        assert_eq!(
-            claims.claim(&Claims::key("github", "2"), 1_000 + DAY),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn only_paid_claims_are_written_out() {
-        let mut claims = Claims::default();
-        let key = Claims::key("google", "7");
-        claims.claim(&key, 5).unwrap();
-        assert_eq!(serde_json::to_string(&claims).unwrap(), "{}");
-        claims.paid(&key);
-        let kept: Claims = serde_json::from_slice(&serde_json::to_vec(&claims).unwrap()).unwrap();
-        assert_eq!(kept, claims);
-    }
-
-    #[test]
-    fn a_claim_taken_back_can_be_made_again() {
-        let mut claims = Claims::default();
-        let key = Claims::key("x", "42");
-        claims.claim(&key, 5).unwrap();
-        claims.unclaim(&key);
-        assert_eq!(claims.claim(&key, 6), Ok(()));
-    }
-
-    #[test]
-    fn only_the_last_days_claims_are_kept_and_no_account_id() {
-        let mut claims = Claims::default();
-        let octocat = Claims::key("github", "octocat");
-        claims.claim(&octocat, 0).unwrap();
-        claims.paid(&octocat);
-        let someone = Claims::key("google", "someone");
-        claims.claim(&someone, DAY).unwrap();
-        claims.paid(&someone);
-        let kept = serde_json::to_string(&claims).unwrap();
-        assert!(!kept.contains("octocat") && !kept.contains("someone"));
-        assert_eq!(claims.paid.len(), 1);
-    }
-
     fn login(provider: &'static str, expires: Instant) -> Login {
         Login {
             provider,
-            request: PaymentRequest::new(Chain::Local, glass_core::resource::id::Address([7; 32])),
+            requests: Vec::new(),
+            month: Month::of(0),
             verifier: PkceCodeVerifier::new("v".repeat(43)),
             expires,
         }

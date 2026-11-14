@@ -21,6 +21,8 @@ idna_adapter = "=1.0.0"
 futures-util = { version = "0.3", default-features = false }
 bip39.workspace = true
 bech32.workspace = true
+privacypass.workspace = true
+p384.workspace = true
 # The account backup's cipher; the nonce comes from `rand`.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 

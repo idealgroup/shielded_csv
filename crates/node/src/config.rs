@@ -277,7 +277,8 @@ pub struct WalletSection {
 }
 
 /// The faucet (`glass faucet`): a wallet of its own, run as a service, that
-/// pays each social login a fixed amount once a day, and each new web wallet
+/// pays each social login a fixed amount once a day (the login signs in once
+/// a month for that month's claim tokens), and each new web wallet
 /// the app's server asks it to welcome. Its wallet talks to the
 /// services `[wallet]` and the service sections name, as `glass wallet` does.
 #[derive(Debug, Default, Deserialize)]
@@ -288,10 +289,10 @@ pub struct FaucetSection {
     /// The faucet's public base URL: each login provider sends the user back
     /// to `<url>/callback/<provider>`, which its OAuth app must allow.
     pub url: Option<String>,
-    /// The wallet app's URL, where a claim returns with its result.
+    /// The wallet app's URL, where a sign-in returns with its result.
     pub app: Option<String>,
-    /// Directory holding the faucet's keyfile and record of claims (in
-    /// `wallet/`), any older wallets it set aside, and its start-up lock.
+    /// Directory holding the faucet's keyfile, token secret and records of
+    /// issued and spent claim tokens (in `wallet/`), any older wallets it set aside, and its start-up lock.
     pub data_dir: Option<PathBuf>,
     /// What a new faucet wallet is minted, once (unbacked demo issuance).
     pub total: Option<u64>,

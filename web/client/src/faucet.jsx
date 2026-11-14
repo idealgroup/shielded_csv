@@ -1,17 +1,26 @@
 // Welcome-only faucets submit directly; configured logins retain their
 // provider chooser. Capability checks run in the background, without a manual
 // status control or a balance gate on idempotent welcome recovery.
+//
+// A sign-in gets the wallet a month of claim tokens, one a day
+// (get-coins.js), and pays nothing itself: back from it, the app fetches the
+// tokens and claims today's at once. While a token for today is kept the
+// chooser offers Claim coins with no sign-in, and a provider already signed
+// in with this month is not offered again.
 import { useEffect, useRef, useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY, retryWelcome } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
-import { createFaucetActions, discoverFaucetActions } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, discoverFaucetActions } from "./get-coins.js";
 import { GetCoinsAction } from "./shell.jsx";
 
 const PROVIDERS = { github: "GitHub", google: "Google", x: "X" };
 
-export function GetCoinsControls({ providers, welcome, busy, onWelcome, onSignIn }) {
+// `providers` are the faucet's logins; `signable` those a sign-in would get
+// new tokens from (all of them unless told otherwise); `claimable` whether
+// a token for today is kept.
+export function GetCoinsControls({ providers, signable = providers, claimable = false, welcome, busy, onWelcome, onSignIn, onClaim }) {
   const [open, setOpen] = useState(false);
   useEffect(() => { if (!providers.length) setOpen(false); }, [providers.length]);
   if (!providers.length) {
@@ -21,17 +30,28 @@ export function GetCoinsControls({ providers, welcome, busy, onWelcome, onSignIn
     <Popover label="Get coins" open={open} onOpenChange={setOpen} side="top" align="center"
       className="w-[240px] p-2.5!" trigger={<GetCoinsAction disabled={busy} />}>
       <div className="flex flex-col gap-2">
-        <p className="text-[12.5px] leading-snug">Sign in to claim coins</p>
-        {providers.map(provider => <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy}>{PROVIDERS[provider]}</PressDepth>)}
+        {claimable && <PressDepth onClick={() => { setOpen(false); onClaim(); }} disabled={busy}>Claim coins</PressDepth>}
+        {signable.length > 0 && <p className="text-[12.5px] leading-snug">{claimable ? "Or sign in with another account" : "Sign in to claim coins"}</p>}
+        {!claimable && !signable.length && <p className="text-[12.5px] leading-snug">Today's coins are claimed. Come back tomorrow.</p>}
+        {signable.map(provider => <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy}>{PROVIDERS[provider]}</PressDepth>)}
         {welcome && <PressDepth onClick={onWelcome} disabled={busy}>Welcome coins</PressDepth>}
       </div>
     </Popover>
   );
 }
 
-export function GetCoins({ request, onResult }) {
+// `tokens` is the wallet's side of the claim tokens (client-wallet.js's
+// `faucetTokens`, behind the wallet's opening); `store` where they are kept,
+// this browser's storage unless given.
+export function GetCoins({ request, onResult, tokens, store }) {
   const [busy, setBusy] = useState(false);
   const [providers, setProviders] = useState([]);
+  const [offer, setOffer] = useState({ claimable: false, signable: null });
+  const known = useRef({ status: null, providers: [] });
+  const restored = useRef(false);
+  const tokensRef = useRef(tokens);
+  tokensRef.current = tokens;
+  const [kept] = useState(() => store ?? (typeof localStorage === "undefined" ? null : createTokenStore({ storage: localStorage })));
   const [providersChecked, setProvidersChecked] = useState(false);
   const [welcome, setWelcome] = useState(false);
   const blocked = useRef(false);
@@ -44,7 +64,21 @@ export function GetCoins({ request, onResult }) {
     navigate: url => location.assign(url), onBusy: setBusy,
     onResult: result => resultRef.current?.(result),
     onUnavailable: () => { blocked.current = true; setWelcome(false); },
+    tokens: tokensRef.current && {
+      owner: () => tokensRef.current.owner(),
+      requests: (...args) => tokensRef.current.requests(...args),
+      finish: (...args) => tokensRef.current.finish(...args),
+    },
+    store: kept,
+    onTokens: () => refresh.current(),
   }));
+  // What the chooser offers, from the tokens kept: read again whenever they
+  // may have changed.
+  const refresh = useRef(() => {});
+  refresh.current = () => {
+    const { status, providers } = known.current;
+    actions.view(status, providers).then(setOffer).catch(() => {});
+  };
   useEffect(() => {
     let generation = 0, active = true;
     const check = () => {
@@ -52,7 +86,15 @@ export function GetCoins({ request, onResult }) {
       blocked.current = false;
       discoverFaucetActions({
         faucet: FAUCET, retry: WELCOME_RETRY,
-        onProviders: value => { if (active && current === generation) { setProviders(value); setProvidersChecked(true); } },
+        onProviders: value => { if (active && current === generation) { known.current.providers = value; setProviders(value); setProvidersChecked(true); } },
+        onStatus: status => {
+          if (!active || current !== generation) return;
+          known.current.status = status;
+          refresh.current();
+          // A wallet restored here fetches the tokens its sign-ins got:
+          // asked once a page load, not at every recheck.
+          if (!restored.current) { restored.current = true; actions.restore(status, known.current.providers); }
+        },
         // Retain known logins on a transport failure: never silently switch
         // a provider chooser into a welcome request during a refresh.
         onProvidersError: () => { if (active && current === generation) setProvidersChecked(true); },
@@ -61,35 +103,48 @@ export function GetCoins({ request, onResult }) {
     };
     const visible = () => { if (document.visibilityState === "visible") check(); };
     check();
+    // Back from a sign-in: fetch the tokens and claim today's, once.
+    const provider = issued;
+    issued = null;
+    if (provider) actions.resume(provider);
     window.addEventListener("online", check);
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
   }, []);
-  return <GetCoinsControls providers={providers} welcome={welcome && providersChecked} busy={busy} onWelcome={actions.welcome} onSignIn={actions.signIn} />;
+  return <GetCoinsControls providers={providers} signable={offer.signable ?? providers} claimable={offer.claimable} welcome={welcome && providersChecked} busy={busy}
+    onWelcome={actions.welcome} onSignIn={actions.signIn} onClaim={actions.claim} />;
 }
 
+// How a sign-in ended, when it did not end in tokens.
 const RESULTS = {
-  paid: { title: "Coins on the way", description: "They show here once the faucet's payment lands." },
-  empty: { title: "The faucet is empty", description: "It has too few coins left to pay you.", error: true },
-  busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
   expired: { title: "The sign-in expired", description: "Choose a sign-in provider from Get coins again.", error: true },
   denied: { title: "Sign-in cancelled", error: true },
-  request: { title: "Could not get coins", description: "The faucet could not pay this wallet's request.", error: true },
-  failed: { title: "Could not get coins", description: "The sign-in or the payment failed. Try again.", error: true },
+  request: { title: "Could not get coins", description: "The faucet could not take this wallet's sign-in. Reload the page and try again.", error: true },
+  failed: { title: "Could not get coins", description: "The sign-in failed. Try again.", error: true },
 };
+
+// The provider of a sign-in the faucet just sent the browser back from,
+// until `GetCoins` takes it up.
+let issued = null;
 
 function readResult() {
   const params = new URLSearchParams(location.search);
   const outcome = params.get("faucet");
   if (!outcome) return null;
   const next = Number(params.get("next"));
+  const provider = params.get("provider");
   params.delete("faucet");
   params.delete("next");
+  params.delete("provider");
   const query = params.toString();
   history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+  if (outcome === "issued") {
+    issued = provider;
+    return { title: "Getting coins…" };
+  }
   if (outcome === "claimed") {
-    const hours = Math.max(1, Math.ceil((next * 1000 - Date.now()) / 3_600_000));
-    return { title: "Already claimed today", description: `This account can get coins again in ${hours === 1 ? "an hour" : `${hours} hours`}.`, error: true };
+    const days = Math.max(1, Math.ceil((next * 1000 - Date.now()) / 86_400_000));
+    return { title: "This account is claiming in another wallet", description: `Its coins for this month go to the wallet it first signed in from. It can sign in from this one in ${days === 1 ? "a day" : `${days} days`}.`, error: true };
   }
   return RESULTS[outcome] ?? RESULTS.failed;
 }

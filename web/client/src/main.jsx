@@ -488,6 +488,13 @@ else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 let prepared = initialScreen === "login" && !GATED ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
 
+// The wallet's side of the faucet's claim tokens, once it is opened.
+const faucetTokens = {
+  owner: () => opened.then(() => wallet.faucetTokens.owner()),
+  requests: (...args) => opened.then(() => wallet.faucetTokens.requests(...args)),
+  finish: (...args) => opened.then(() => wallet.faucetTokens.finish(...args)),
+};
+
 // A wallet just made asks the wallet server for the faucet's welcome
 // (captcha.js), paying the request the faucet pays: best effort, as Get
 // coins stays.
@@ -4081,7 +4088,7 @@ export function App() {
                 tab === "activity" ? (
                   <WalletCorners
                     backup={<BackupWords />}
-                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} onResult={setFaucetNotice} />}
+                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} tokens={faucetTokens} onResult={setFaucetNotice} />}
                   />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />

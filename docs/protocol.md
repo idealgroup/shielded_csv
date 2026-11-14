@@ -362,6 +362,16 @@ with the key as associated data, of the bincode `{ format, account }`: the
 keyfile format and the keyfile's account record, without the seed or its
 entropy. No node or relation reads any of it.
 
+## Faucet claim tokens
+
+One more tag hashes the seed alone (`IDSeed::faucet_token_key`; pinned in a
+test): the secret a wallet's [faucet claim tokens](wallet.md#faucet) derive
+their nonces and blinds from. No node or relation reads it.
+
+```
+faucet token key = H(0x11 ‖ seed)
+```
+
 ## Withdrawals
 
 A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))

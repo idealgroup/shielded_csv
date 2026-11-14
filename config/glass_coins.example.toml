@@ -224,7 +224,8 @@ keyfile = ".data/wallet.bin"
 #explorer = "https://mutinynet.com"
 
 # The faucet (`glass faucet`): a wallet of its own that pays each social login
-# `amount` at most once every 24 hours, and, with `welcome_addr`, each new web
+# `amount` at most once a day (UTC; a login signs in once a month for that
+# month's claim tokens, one a day), and, with `welcome_addr`, each new web
 # wallet the app's server asks it to welcome. Its wallet talks to the services
 # above as `glass wallet` does. Not part of `glass node`.
 [faucet]
@@ -233,10 +234,11 @@ addr = "127.0.0.1:8140"
 # Public base URL: each provider sends users back to <url>/callback/<provider>,
 # the redirect URI its OAuth app must allow
 url = "http://127.0.0.1:8140"
-# The wallet app, where a claim returns with ?faucet=<outcome>. A login starts
+# The wallet app, where a sign-in returns with ?faucet=<outcome>. A login starts
 # only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
 app = "http://127.0.0.1:3000/"
-# The faucet's directory: its keyfile and record of claims in wallet/, older
+# The faucet's directory: its keyfile, token secret and records of issued and
+# spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock
 data_dir = ".data/faucet"
 # Minted once into a new faucet wallet: unbacked demo issuance, like

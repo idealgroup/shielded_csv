@@ -29,7 +29,8 @@ enum Command {
     Node(NodeArgs),
     /// Drive an account: create it, receive an address, pay, and be paid.
     Wallet(WalletArgs),
-    /// Pay new users from a wallet of its own, once a day per social login.
+    /// Pay new users from a wallet of its own, once a day per social login,
+    /// which signs in once a month for that month's claim tokens.
     Faucet(FaucetArgs),
 }
 

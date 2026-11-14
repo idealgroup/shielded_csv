@@ -71,6 +71,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use glass_core::resource::value::Value;
+use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
@@ -1427,6 +1428,42 @@ impl GlassWallet {
         let to = service.parse_request(&to).map_err(error)?;
         let request = service.parse_request(&request).map_err(error)?;
         service.send_request(&to, &request).await.map_err(error)
+    }
+
+    /// The token requests this wallet makes of the faucet `issuer` for a
+    /// sign-in with `slot` (the provider), in hex: one for each of `keys`,
+    /// the faucet's day keys `[{ day, key }]`. They derive from the seed, so
+    /// the same wallet always makes the same ones.
+    pub fn faucet_token_requests(
+        &self,
+        issuer: String,
+        slot: String,
+        keys: JsValue,
+    ) -> Result<String, JsValue> {
+        let keys: Vec<faucet_tokens::DayKey> =
+            serde_wasm_bindgen::from_value(keys).map_err(error)?;
+        let key = self.service()?.wallet().faucet_token_key();
+        faucet_tokens::requests(&key, &issuer, &slot, &keys)
+            .map(hex::encode)
+            .map_err(error)
+    }
+
+    /// The tokens the faucet's `responses` (hex) complete, for the same
+    /// `issuer`, `slot` and `keys` as `faucet_token_requests`:
+    /// `[{ day, token }]`. Fails if a response does not verify under its
+    /// day's key.
+    pub fn faucet_tokens(
+        &self,
+        issuer: String,
+        slot: String,
+        keys: JsValue,
+        responses: String,
+    ) -> Result<JsValue, JsValue> {
+        let keys: Vec<faucet_tokens::DayKey> =
+            serde_wasm_bindgen::from_value(keys).map_err(error)?;
+        let responses = hex::decode(responses).map_err(error)?;
+        let key = self.service()?.wallet().faucet_token_key();
+        to_js(&faucet_tokens::tokens(&key, &issuer, &slot, &keys, &responses).map_err(error)?)
     }
 
     /// Upload the wallet's encrypted backup to the network's `backup`

@@ -37,7 +37,8 @@ use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome, WelcomeStatus};
+use glass_cli::faucet::{Faucet, MAX_WELCOMES, Unwelcome, WelcomeStatus};
+use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 const AMOUNT: u64 = 100;
@@ -212,14 +213,42 @@ fn location(response: &reqwest::Response) -> String {
 }
 
 impl Browser {
-    /// Start a login for `request` as `user`, from the app on the faucet's
-    /// own site; the faucet's cookie and the callback the provider sends the
-    /// browser to.
-    async fn sign_in(&self, request: &str, user: u64) -> (String, String) {
+    async fn status(&self) -> serde_json::Value {
+        self.http
+            .get(format!("{}/status", self.faucet))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// The faucet's name as an issuer, the day and the month's day keys.
+    async fn keys(&self) -> (String, u32, Vec<DayKey>) {
+        let status = self.status().await;
+        (
+            status["issuer"].as_str().unwrap().to_owned(),
+            status["today"].as_u64().unwrap() as u32,
+            serde_json::from_value(status["token_keys"].clone()).unwrap(),
+        )
+    }
+
+    /// The token requests `wallet` makes of this faucet, in hex.
+    async fn requests(&self, wallet: &WalletService) -> String {
+        let (issuer, _, days) = self.keys().await;
+        let key = wallet.wallet().faucet_token_key();
+        hex::encode(faucet_tokens::requests(&key, &issuer, "github", &days).unwrap())
+    }
+
+    /// Start a login for the token requests `tokens` as `user`, from the
+    /// app on the faucet's own site; the faucet's cookie and the callback
+    /// the provider sends the browser to.
+    async fn sign_in(&self, tokens: &str, user: u64) -> (String, String) {
         let response = self
             .http
             .get(format!("{}/login/github", self.faucet))
-            .query(&[("request", request)])
+            .query(&[("tokens", tokens)])
             .header("sec-fetch-site", "same-origin")
             .send()
             .await
@@ -253,9 +282,74 @@ impl Browser {
         location(&response)
     }
 
-    async fn claim(&self, request: &str, user: u64) -> String {
-        let (cookie, callback) = self.sign_in(request, user).await;
+    /// Sign in as `user` for `wallet`'s token requests: where the faucet
+    /// sends the browser back to.
+    async fn join(&self, wallet: &WalletService, user: u64) -> String {
+        let (cookie, callback) = self.sign_in(&self.requests(wallet).await, user).await;
         self.finish(&callback, &cookie).await
+    }
+
+    /// `wallet`'s tokens, if its requests are on record, and today.
+    async fn tokens(&self, wallet: &WalletService) -> Option<(Vec<DayToken>, u32)> {
+        let (issuer, today, days) = self.keys().await;
+        let response = self
+            .http
+            .post(format!("{}/tokens", self.faucet))
+            .json(&serde_json::json!({ "tokens": self.requests(wallet).await }))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::NOT_FOUND {
+            return None;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        let responses = hex::decode(body["tokens"].as_str().unwrap()).unwrap();
+        let key = wallet.wallet().faucet_token_key();
+        let tokens = faucet_tokens::tokens(&key, &issuer, "github", &days, &responses).unwrap();
+        Some((tokens, today))
+    }
+
+    /// `wallet`'s token for `day`.
+    async fn token(&self, wallet: &WalletService, day: u32) -> String {
+        let (tokens, _) = self.tokens(wallet).await.unwrap();
+        tokens.into_iter().find(|t| t.day == day).unwrap().token
+    }
+
+    /// Spend `token` on a claim paying `request`: the status and outcome.
+    async fn redeem(&self, token: &str, request: &str) -> (StatusCode, String) {
+        let response = self
+            .http
+            .post(format!("{}/redeem", self.faucet))
+            .json(&serde_json::json!({ "token": token, "request": request }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        (status, body["outcome"].as_str().unwrap().to_owned())
+    }
+
+    /// The whole of a first claim: sign in as `user`, fetch `wallet`'s
+    /// tokens and spend today's on `request`.
+    async fn claim(&self, wallet: &WalletService, request: &str, user: u64) -> String {
+        let back = self.join(wallet, user).await;
+        assert_eq!(back, "https://app.test/?faucet=issued&provider=github");
+        let (_, today) = self.tokens(wallet).await.unwrap();
+        self.redeem(&self.token(wallet, today).await, request)
+            .await
+            .1
+    }
+}
+
+/// How many tokens the faucet in `dir` has written out as spent.
+fn spent(dir: &std::path::Path) -> usize {
+    match std::fs::read(dir.join("faucet/wallet/spent.json")) {
+        Ok(bytes) => {
+            let spent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            spent["nonces"].as_array().unwrap().len()
+        }
+        Err(_) => 0,
     }
 }
 
@@ -280,7 +374,7 @@ async fn request(wallet: &mut WalletService) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
+async fn a_login_gets_a_months_tokens_and_claims_once_a_day_until_the_faucet_runs_dry() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut nodes = Nodes::spawn(&dir).await;
@@ -313,84 +407,96 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
             .unwrap(),
         faucet: url.clone(),
     };
-    let status: serde_json::Value = browser
-        .http
-        .get(format!("{url}/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let status = browser.status().await;
+    let (issuer, today, days) = browser.keys().await;
+    assert_eq!(issuer, url);
+    assert!((28..=31).contains(&days.len()));
+    assert!(days.iter().any(|key| key.day == today));
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "welcome_amount": null, "welcome_available": false})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "token_keys": days, "welcome_amount": null, "welcome_available": false})
     );
 
     // A login started from another site, or typed in, is refused: it could
-    // pay a request the user never made.
+    // spend the user's month on requests they never made.
     let mut alice = wallet(&nodes.network).await;
     let to = request(&mut alice).await;
     for site in ["cross-site", "none"] {
         let response = browser
             .http
             .get(format!("{url}/login/github"))
-            .query(&[("request", &to)])
+            .query(&[("tokens", browser.requests(&alice).await)])
             .header("sec-fetch-site", site)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+    // Nothing is on record before a login.
+    assert!(browser.tokens(&alice).await.is_none());
 
-    // Alice claims, and the coins arrive through her courier once the
-    // payout lands.
-    assert_eq!(browser.claim(&to, 1).await, "https://app.test/?faucet=paid");
-    // Another login's claim waits for that payout to land, and is not
-    // recorded until it is paid. Its browser gives up meanwhile, which does
-    // not cancel the claim: it is paid and recorded all the same.
+    // Alice signs in and claims with today's token, and the coins arrive
+    // through her courier once the payout lands. The login pays nothing by
+    // itself and never sees her payment request.
+    assert_eq!(browser.claim(&alice, &to, 1).await, "paid");
+    let alices = browser.token(&alice, today).await;
+    assert_eq!(
+        browser.redeem(&alices, &to).await,
+        (StatusCode::CONFLICT, "spent".into())
+    );
+    // Another day's token is not today's, and is not used up by the try.
+    if let Some(other) = days.iter().find(|key| key.day != today) {
+        let token = browser.token(&alice, other.day).await;
+        assert_eq!(
+            browser.redeem(&token, &to).await,
+            (StatusCode::BAD_REQUEST, "token".into())
+        );
+    }
+    assert_eq!(spent(&dir), 1);
+    // Another login's claim waits for that payout to land, and its token
+    // is not recorded as spent until it is paid. Its browser gives up
+    // meanwhile, which does not cancel the claim: it is paid and recorded
+    // all the same.
     let mut bob = wallet(&nodes.network).await;
     let to = request(&mut bob).await;
+    assert_eq!(
+        browser.join(&bob, 2).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let bobs = browser.token(&bob, today).await;
     let waiting = tokio::spawn({
-        let (browser, to) = (browser.clone(), to.clone());
-        async move { browser.claim(&to, 2).await }
+        let (browser, to, bobs) = (browser.clone(), to.clone(), bobs.clone());
+        async move { browser.redeem(&bobs, &to).await }
     });
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert!(!waiting.is_finished());
+    // While it is being paid it cannot be spent a second time.
+    assert_eq!(
+        browser.redeem(&bobs, &to).await,
+        (StatusCode::CONFLICT, "spent".into())
+    );
     waiting.abort();
-    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
-    assert_eq!(claims.matches("github:").count(), 1, "{claims}");
+    assert_eq!(spent(&dir), 1);
     nodes.flush_and_scan().await;
     faucet.settle().await;
     let received = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(received.received.len(), 1);
     assert_eq!(alice.balance(), Value(AMOUNT));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
-        if claims.matches("github:").count() == 2 {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "{claims}");
+    while spent(&dir) != 2 {
+        assert!(std::time::Instant::now() < deadline);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     nodes.flush_and_scan().await;
     faucet.settle().await;
     bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(bob.balance(), Value(AMOUNT));
-    let status: serde_json::Value = browser
-        .http
-        .get(format!("{url}/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(status["balance"], AMOUNT / 2);
+    assert_eq!(browser.status().await["balance"], AMOUNT / 2);
 
-    // The same login again, for another wallet, the same day: refused.
-    let back = browser.claim(&to, 1).await;
+    // The same login again, for another wallet, the same month: refused
+    // until the month is over.
+    let carol = wallet(&nodes.network).await;
+    let back = browser.join(&carol, 1).await;
     let next: u64 = back
         .strip_prefix("https://app.test/?faucet=claimed&next=")
         .unwrap_or_else(|| panic!("{back}"))
@@ -400,38 +506,50 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    assert!(next > now && next <= now + DAY, "{next}");
-    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
+    assert!(next > now && next <= now + 31 * 24 * 60 * 60, "{next}");
+    assert!(browser.tokens(&carol).await.is_none());
+    // For the same wallet it is let through, to the same tokens: today's
+    // stays spent.
+    assert_eq!(
+        browser.join(&alice, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    assert_eq!(browser.token(&alice, today).await, alices);
+    assert_eq!(
+        browser.redeem(&alices, &to).await,
+        (StatusCode::CONFLICT, "spent".into())
+    );
+    // The record names no account, and no wallet either.
+    let issued = std::fs::read_to_string(dir.join("faucet/wallet/issued.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&issued).unwrap();
+    assert_eq!(record["accounts"].as_object().unwrap().len(), 2, "{issued}");
     assert!(
-        !claims.contains("someone") && claims.matches("github:").count() == 2,
-        "{claims}"
+        !issued.contains("someone") && !issued.contains("github"),
+        "{issued}"
     );
 
     // A login finished in another browser than the one that started it,
     // with another login's cookie or none, is refused.
-    let (_, callback) = browser.sign_in(&to, 3).await;
-    let (cookie, other) = browser.sign_in(&to, 3).await;
+    let asked = browser.requests(&carol).await;
+    let (_, callback) = browser.sign_in(&asked, 3).await;
+    let (cookie, other) = browser.sign_in(&asked, 3).await;
     for cookie in [cookie.as_str(), ""] {
         assert_eq!(
             browser.finish(&callback, cookie).await,
             "https://app.test/?faucet=expired"
         );
     }
-    // Half a claim left: the faucet says it is empty, and the claim does
-    // not count against the login.
     assert_eq!(
         browser.finish(&other, &cookie).await,
-        "https://app.test/?faucet=empty"
+        "https://app.test/?faucet=issued&provider=github"
     );
-    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
-    assert_eq!(claims.matches("github:").count(), 2, "{claims}");
     // A login is finished once.
     assert_eq!(
         browser.finish(&other, &cookie).await,
         "https://app.test/?faucet=expired"
     );
     // The provider turned the user away.
-    let (cookie, callback) = browser.sign_in(&to, 3).await;
+    let (cookie, callback) = browser.sign_in(&asked, 4).await;
     let state = callback.split("state=").nth(1).unwrap();
     assert_eq!(
         browser
@@ -442,20 +560,40 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
             .await,
         "https://app.test/?faucet=denied"
     );
-    // A request naming another courier, or another amount, is not paid.
-    let mut elsewhere = bob.new_request(None, None).await.unwrap();
-    elsewhere.courier = Some("http://127.0.0.1:1".into());
-    let other_amount = bob.new_request(Some(Value(1)), None).await.unwrap();
-    for request in [elsewhere, other_amount] {
+    // Token requests that are not one for each day of the month start no
+    // login.
+    for tokens in [&asked[..asked.len() - 104], "", "zz"] {
         let response = browser
             .http
             .get(format!("{url}/login/github"))
-            .query(&[("request", request.encode().unwrap())])
+            .query(&[("tokens", tokens)])
             .send()
             .await
             .unwrap();
         assert_eq!(location(&response), "https://app.test/?faucet=request");
     }
+
+    // A request naming another courier, or another amount, is not paid,
+    // and the token is not used up.
+    let carols = browser.token(&carol, today).await;
+    let mut elsewhere = bob.new_request(None, None).await.unwrap();
+    elsewhere.courier = Some("http://127.0.0.1:1".into());
+    let other_amount = bob.new_request(Some(Value(1)), None).await.unwrap();
+    for request in [elsewhere, other_amount] {
+        assert_eq!(
+            browser.redeem(&carols, &request.encode().unwrap()).await,
+            (StatusCode::BAD_REQUEST, "request".into())
+        );
+    }
+    // Half a claim left: the faucet says it is empty, and the token is
+    // still good for when it is not.
+    for _ in 0..2 {
+        assert_eq!(
+            browser.redeem(&carols, &to).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "empty".into())
+        );
+    }
+    assert_eq!(spent(&dir), 2);
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
@@ -915,7 +1053,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
     assert_eq!(faucet.queue_welcome(&to), Ok(1));
-    assert!(browser.claim(&to, 1).await.contains("faucet=paid"));
+    assert_eq!(browser.claim(&recipient, &to, 1).await, "paid");
     // The claim's payee counts as paid at once, without the wallet.
     assert_eq!(faucet.queue_welcome(&to), Ok(0));
     nodes.flush_and_scan().await;
@@ -1209,7 +1347,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
     reject.store(true, Ordering::SeqCst);
     faucet.queue_welcome(&to).unwrap();
     faucet.settle().await;
-    assert_eq!(browser.claim(&to, 1).await, "https://app.test/?faucet=paid");
+    assert_eq!(browser.claim(&recipient, &to, 1).await, "paid");
     nodes.flush_and_scan().await;
     faucet.settle().await;
     assert_eq!(
