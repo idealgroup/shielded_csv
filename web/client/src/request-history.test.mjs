@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequestActions, createRequestHistory, keepRequestHistory, withPayments } from "./request-history.js";
+import { createWalletDriver } from "./wallet-driver.js";
+import { createWalletMetadata } from "./wallet-metadata.js";
 
 const contact = { name: "Alice", request: "alice" };
 const key = "requests";
@@ -106,6 +108,63 @@ test("local validation and storage failures stop before sending", async () => {
   assert.equal(state.rows().length, 50);
 });
 
+test("an ask waits for its asynchronous history transaction and never sends after a failed save", async () => {
+  for (const fail of [false, true]) {
+    const state = harness();
+    let started;
+    const writing = new Promise(resolve => { started = resolve; });
+    let release;
+    const ready = new Promise(resolve => { release = resolve; });
+    state.storage.transact = async change => {
+      started();
+      await ready;
+      if (fail) throw new Error("Storage full");
+      return change(state.storage);
+    };
+    let sends = 0;
+    state.wallet.sendRequest = async (to, request) => {
+      sends++;
+      assert.equal(state.rows()[0].request, request);
+      assert.equal(state.rows()[0].delivery, "sending");
+    };
+    const pending = state.actions().ask(contact, 5, "hello");
+    await writing;
+    assert.equal(sends, 0);
+    assert.deepEqual(state.rows(), []);
+    release();
+    if (fail) {
+      await assert.rejects(pending, /Storage full/);
+      assert.equal(sends, 0);
+      assert.deepEqual(state.rows(), []);
+    } else {
+      await pending;
+      assert.equal(sends, 1);
+      assert.equal(state.rows()[0].delivery, "sent");
+    }
+  }
+});
+
+test("an ask waits for asynchronous payment reconciliation before issuing a request", async () => {
+  const state = harness();
+  let reconcile;
+  const ready = new Promise(resolve => { reconcile = resolve; });
+  let started;
+  const reconciling = new Promise(resolve => { started = resolve; });
+  let issued = 0;
+  state.wallet.createRequest = async () => { issued++; return "new-request"; };
+  const actions = createRequestActions({
+    wallet: state.wallet, history: state.history,
+    beforeAsk: async () => { started(); await ready; throw new Error("Payment history not saved"); },
+  });
+  const pending = actions.ask(contact, 5, "hello");
+  await reconciling;
+  assert.equal(issued, 0);
+  reconcile();
+  await assert.rejects(pending, /Payment history not saved/);
+  assert.equal(issued, 0);
+  assert.deepEqual(state.rows(), []);
+});
+
 test("unconfirmed attempts are bounded without evicting completed history", async () => {
   const unsettled = Array.from({ length: 50 }, (_, i) => ({ request: `uncertain-${i}`, to: "Bob", askedFrom: "bob", delivery: "unconfirmed" }));
   const before = [...unsettled, ...fullHistory()];
@@ -207,6 +266,60 @@ test("a failure to save a refusal still exposes the courier reason", async () =>
   assert.equal(state.rows()[0].delivery, "sending");
 });
 
+
+test("a late failed result cannot erase or downgrade another tab's confirmed retry", async () => {
+  for (const failure of ["courier returned 403: refused", new TypeError("response lost")]) {
+    let sharedQueue = Promise.resolve();
+    const locked = change => {
+      const result = sharedQueue.then(change);
+      sharedQueue = result.catch(() => {});
+      return result;
+    };
+    const driverOptions = { locked, getWallet: () => ({}), publicationRetries: {} };
+    const firstDriver = createWalletDriver(driverOptions);
+    const retryDriver = createWalletDriver(driverOptions);
+    const values = new Map();
+    const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+    const firstMetadata = createWalletMetadata({ storage, scope: ["test"], transact: change => firstDriver.serialized(change) });
+    const retryMetadata = createWalletMetadata({ storage, scope: ["test"], transact: change => retryDriver.serialized(change) });
+    firstMetadata.activate("same-wallet"); retryMetadata.activate("same-wallet");
+    const firstHistory = createRequestHistory({ storage: firstMetadata.bind(), key: "glass_requests" });
+    const retryHistory = createRequestHistory({ storage: retryMetadata.bind(), key: "glass_requests" });
+    const received = [];
+    const wallet = {
+      createRequest: async () => "same-request",
+      parseRequest: async request => ({ address: request, courier: "https://courier.test" }),
+      courier: () => ({ current: "https://courier.test" }),
+    };
+    const retry = createRequestActions({
+      wallet: { ...wallet, sendRequest: (to, request) => retryDriver.serialized(() => { received.push(request); }) },
+      history: retryHistory, beforeAsk: () => retryHistory.update(list => list),
+    });
+    let retrying;
+    const first = createRequestActions({
+      wallet: { ...wallet, sendRequest: () => firstDriver.serialized(() => {
+        // Existing calls in this tab precede the result save. The other tab
+        // can take the shared lock between them and complete its retry first.
+        for (let i = 0; i < 12; i++) firstDriver.serialized(() => {});
+        retrying = retry.ask(contact, 5, "hello");
+        throw failure;
+      }) },
+      history: firstHistory, beforeAsk: () => firstHistory.update(list => list),
+    });
+    // A stale failure may finish before the retry's acknowledgement once it
+    // notices the newer attempt. Its UI error must never erase that attempt.
+    const firstResult = await first.ask(contact, 5, "hello").catch(error => error);
+    await retrying;
+    if (firstResult) assert.match(firstResult.message, /refused|response lost/);
+    assert.deepEqual(received, ["same-request"]);
+    const saved = retryHistory.read();
+    assert.equal(saved.length, 1, "the recipient's confirmed request must remain in Activity");
+    assert.equal(saved[0].delivery, "sent");
+    assert.equal(saved[0].lastDeliveryError, undefined);
+    const paid = withPayments(saved[0], [{ id: "receipt", direction: "INCOMING", status: "RECEIVED", counterparty: "same-request", amount: 5 }]);
+    assert.equal(paid.paid, 5, "the retained row can still attribute the recipient's payment");
+  }
+});
 
 test("overlapping asks preserve newer attempts after refusal and confirmed delivery after retry failure", async () => {
   for (const refused of [true, false]) {

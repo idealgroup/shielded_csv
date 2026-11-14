@@ -13,11 +13,11 @@ export function keepRequestHistory(entries) {
   return entries.map(resolvePaidDelivery).filter((entry) => unconfirmed(entry) || completed++ < REQUEST_HISTORY_LIMIT);
 }
 
-// A synchronous write is required before asking a courier: React's queued
-// state updaters alone do not establish that the attempt is saved first.
+// Complete the durable write before asking a courier. Bound wallet storage
+// serializes each read/modify/write with wallet replacement in other tabs.
 export function createRequestHistory({ storage, key, changed = () => {} }) {
-  const read = () => {
-    const raw = storage.getItem(key);
+  const readFrom = (view) => {
+    const raw = view.getItem(key);
     try {
       const saved = JSON.parse(raw ?? "[]");
       return Array.isArray(saved) ? saved : [];
@@ -25,14 +25,34 @@ export function createRequestHistory({ storage, key, changed = () => {} }) {
       return [];
     }
   };
+  const read = () => readFrom(storage);
   const update = (change) => {
-    const previous = read();
-    const next = change(previous);
-    if (next !== previous) {
-      storage.setItem(key, JSON.stringify(next));
+    const apply = (view) => {
+      // Changes are pure: reapply under the lock to include another tab's
+      // intervening writes, rather than persisting the unlocked preview.
+      const current = readFrom(view);
+      const next = change(current);
+      if (JSON.stringify(next) !== JSON.stringify(current)) view.setItem(key, JSON.stringify(next));
       changed(next);
+      return next;
+    };
+    let previous;
+    try { previous = read(); }
+    catch (error) {
+      if (!storage.transact) throw error;
+      // A failed activation leaves this binding unreadable. Enter the SDK
+      // lock so it can retry activation and notify the UI to bind again;
+      // the transaction still rejects a stale owner or generation.
+      return storage.transact(apply);
     }
-    return next;
+    const preview = change(previous);
+    if (JSON.stringify(preview) === JSON.stringify(previous)) {
+      // Restore missing UI hydration without waiting behind network traffic
+      // when durable history already contains the observed payments.
+      changed(previous);
+      return previous;
+    }
+    return storage.transact ? storage.transact(apply) : apply(storage);
   };
   return { read, update };
 }

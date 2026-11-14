@@ -10,13 +10,15 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
-import { createRequestActions, createRequestHistory, withPayments } from "./request-history.js";
+import { createRequestActions, createRequestHistory } from "./request-history.js";
+import { useRequestPayments } from "./use-request-payments.js";
+import { removeSavedRequest } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
@@ -34,6 +36,8 @@ import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
 import { GetCoins, useFaucetResult } from "./faucet.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
+
+const metadata = wallet.metadata;
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -75,7 +79,7 @@ const QR_SIZE = 220;
 
 function readJson(key, fallback) {
   try {
-    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+    return JSON.parse((metadata.owns(key) ? metadata : localStorage).getItem(key)) ?? fallback;
   } catch {
     return fallback;
   }
@@ -83,7 +87,9 @@ function readJson(key, fallback) {
 
 function writeJson(key, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    if (metadata.owns(key)) {
+      metadata.bind().transact((view) => view.setItem(key, JSON.stringify(value))).catch(() => {});
+    } else localStorage.setItem(key, JSON.stringify(value));
   } catch {}
 }
 
@@ -165,10 +171,52 @@ function useContacts() {
 // wallet's other tabs write there.
 function useStoredBy(key, set, fallback) {
   useEffect(() => {
-    const sync = (event) => event.key === key && set(readJson(key, fallback));
-    addEventListener("storage", sync);
-    return () => removeEventListener("storage", sync);
+    const owned = metadata.owns(key);
+    const sync = () => set(readJson(key, fallback));
+    const stored = (event) => (owned ? metadata.handlesStorageEvent(event, key) : event.key === key) && sync();
+    addEventListener("storage", stored);
+    const unsubscribe = owned ? metadata.subscribe(sync) : () => {};
+    // Identity may have become available before this effect subscribed.
+    if (owned) sync();
+    return () => { removeEventListener("storage", stored); unsubscribe(); };
   }, []);
+}
+
+// A display fallback after a failed read is not an empty saved list. Read
+// the bound namespace before every mutation and persist outside React's
+// updater, which may be evaluated more than once in development mode.
+async function updateWalletList(set, key, change, failed) {
+  const owner = metadata.identity;
+  if (!metadata.isCurrent(owner)) return false;
+  const storage = metadata.bind();
+  const read = (view) => {
+    const list = JSON.parse(view.getItem(key) ?? "[]");
+    if (!Array.isArray(list)) throw new Error("Saved wallet list could not be read");
+    return list;
+  };
+  const publish = (list) => set((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list);
+  try {
+    // Background refreshes can hydrate unchanged data without joining the
+    // network queue. User intents still run in order: a queued removal may
+    // depend on an addition that has not reached storage yet.
+    if (key === REQUESTED_KEY) {
+      const list = read(storage);
+      if (JSON.stringify(change(list)) === JSON.stringify(list)) {
+        publish(list);
+        return true;
+      }
+    }
+    await storage.transact((view) => {
+      const list = read(view);
+      const next = change(list);
+      if (JSON.stringify(next) !== JSON.stringify(list)) view.setItem(key, JSON.stringify(next));
+      publish(next);
+    });
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
 }
 
 // Payment links
@@ -1143,45 +1191,106 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
 // of its own that this wallet keeps pulling. The card is kept in this
 // browser (`CARD_KEY`), so a link forwarded on keeps reaching this wallet.
 function MyContact({ onBack }) {
-  const [card, setCard] = useState(() => readJson(CARD_KEY, null));
-  const [name, setName] = useState(card?.name ?? "");
+  const initialOwner = useRef(metadata.identity).current;
+  const storage = useRef(null);
+  const card = useRef(null);
+  const issued = useRef(null);
+  const [name, setName] = useState("");
+  const currentName = useRef("");
+  const editedName = useRef(false);
+  const mounted = useRef(true);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
   // The card as handed out, with its courier and contact key.
   const [shared, setShared] = useState("");
   const link = shared && contactUrl(shared, name);
   const { copy, status } = useCopyToClipboard();
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   useEffect(() => {
-    if (card) return;
-    let live = true;
-    (async () => {
-      await opened;
-      const request = await wallet.createRequest(0, "");
-      if (live) setCard({ request });
-    })().catch(() => {});
-    return () => void (live = false);
-  }, [card]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
-    if (!card) return;
     let live = true;
+    setBusy(true);
+    setError(null);
     (async () => {
       await opened;
-      const request = await wallet.contactRequest(card.request);
+      // Retry activation under the SDK lock too, so a recovered browser
+      // store does not depend on a background refresh to become usable.
+      if (attempt) await wallet.cleanupMetadata();
+      if (!live) return;
+      const owner = initialOwner ?? metadata.identity;
+      if (!metadata.isCurrent(owner)) return;
+      const bound = metadata.bind(owner);
+      // Initial loading is not a wallet replacement. Read its actual saved
+      // card before issuing an address, including when mounted before WASM.
+      let saved = JSON.parse(bound.getItem(CARD_KEY) ?? "null");
+      if (!saved) {
+        // Retain an issued address if its first save fails, so retrying the
+        // card does not consume another address.
+        issued.current ??= { request: await wallet.createRequest(0, "") };
+        if (!live) return;
+      }
+      // Recheck and install under the wallet lock: another tab may have
+      // saved a card while issuance waited. An unreadable card is never
+      // treated as a missing card, either here or on an explicit retry.
+      saved = await bound.transact((view) => {
+        const existing = JSON.parse(view.getItem(CARD_KEY) ?? "null");
+        const next = existing ?? issued.current;
+        if (!next) throw new Error("Your contact card changed; please retry");
+        const updated = editedName.current ? { ...next, name: currentName.current.trim() } : next;
+        if (!existing || JSON.stringify(updated) !== JSON.stringify(existing)) view.setItem(CARD_KEY, JSON.stringify(updated));
+        return updated;
+      });
+      if (!live) return;
+      storage.current = bound;
+      card.current = saved;
+      issued.current = null;
+      if (!editedName.current) {
+        currentName.current = saved.name ?? "";
+        setName(currentName.current);
+      }
+      const request = await wallet.contactRequest(saved.request);
+      bound.getItem(CARD_KEY); // A replaced wallet invalidates this binding.
       if (live) setShared(request);
-    })().catch(() => {});
+    })().catch((failure) => {
+      if (live) setError({ stage: "load", message: uiError(failure, "Your contact card could not be loaded") });
+    }).finally(() => { if (live) setBusy(false); });
     return () => void (live = false);
-  }, [card]);
-  useEffect(() => {
-    if (card) writeJson(CARD_KEY, { request: card.request, name: name.trim() });
-  }, [card, name]);
+  }, [attempt]);
+  const changeName = (value) => {
+    editedName.current = true;
+    currentName.current = value;
+    setName(value);
+    if (!card.current) return;
+    const request = card.current.request;
+    storage.current.transact((view) => {
+      const saved = JSON.parse(view.getItem(CARD_KEY) ?? "null");
+      if (saved?.request !== request) throw new Error("Your contact card changed; please retry");
+      view.setItem(CARD_KEY, JSON.stringify({ ...saved, name: currentName.current.trim() }));
+    }).then(() => {
+      if (mounted.current) setError((previous) => previous?.stage === "save" ? null : previous);
+    }).catch((failure) => {
+      if (mounted.current) setError({ stage: "save", message: uiError(failure, "Your name could not be saved") });
+    });
+  };
   return (
     <div className="flex flex-col gap-2">
       <FloatingLabelInput
         label="Your name"
         value={name}
-        onChange={setName}
+        onChange={changeName}
         maxLength={40}
         autoComplete="off"
       />
+      {error && (
+        <div role="alert" className="flex flex-col gap-2 text-[12.5px] leading-snug">
+          <p>{error.stage === "save" ? "Contact name not saved." : "Contact card unavailable."} {error.message}</p>
+          <PressDepth onClick={() => setAttempt((value) => value + 1)} disabled={busy}>Retry contact card</PressDepth>
+        </div>
+      )}
       <div className="flex flex-col items-center gap-2.5 pt-1">
         <QrCanvas text={link} onClick={() => link && copy(link)} label="Copy contact link" size={200} />
         <div className="flex items-center whitespace-nowrap text-[12.5px]">
@@ -3142,7 +3251,36 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
   );
 }
 
-function App() {
+export function App() {
+  const [metadataIdentity, setMetadataIdentity] = useState(() => metadata.identity);
+  const [metadataRevision, setMetadataRevision] = useState(() => metadata.revision);
+  const lastMetadataIdentity = useRef(metadata.identity);
+  const lastMetadataGeneration = useRef(metadata.generation);
+  const walletGeneration = useRef(0);
+  const [walletFrameKey, setWalletFrameKey] = useState(0);
+  const renderedGeneration = walletGeneration.current;
+  // Local taps take effect while their durable mutations wait behind SDK
+  // traffic. Keep these changes separate from saved state so rehydration
+  // cannot resurrect a pending removal, and failure can restore the row.
+  const localChanges = useRef(new Map());
+  const [pendingChanges, setPendingChanges] = useState(new Map());
+  const shownList = (key, saved) => [...pendingChanges.values()].reduce(
+    (list, pending) => pending.key === key ? pending.change(list) : list, saved);
+  const changeLocally = (key, operation, change, save) => {
+    const id = JSON.stringify([metadata.identity, walletGeneration.current, key, operation]);
+    const existing = localChanges.current.get(id);
+    if (existing) return existing.promise;
+    const pending = { key, change };
+    localChanges.current.set(id, pending);
+    setPendingChanges(new Map(localChanges.current));
+    // Start now, capturing the wallet binding before any await or switch.
+    pending.promise = save().finally(() => {
+      if (localChanges.current.get(id) !== pending) return;
+      localChanges.current.delete(id);
+      setPendingChanges(new Map(localChanges.current));
+    });
+    return pending.promise;
+  };
   const [screen, setScreen] = useState(initialScreen);
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
@@ -3154,13 +3292,24 @@ function App() {
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
+  // Paid or successfully removed rows must not become sendable again from
+  // stale hydration or an earlier queued-add retry during this wallet session.
+  const removedQueued = useRef(new Set());
+  const shownQueued = shownList(QUEUED_KEY, queued).filter((entry) => !removedQueued.current.has(entry.id));
   // Written only on a change: each write wakes every other tab.
-  const updateQueued = (change) =>
-    setQueued((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(QUEUED_KEY, next);
-      return next;
-    });
+  const updateQueued = (operation, change, onSaved) => updateSavedList(setQueued, QUEUED_KEY, operation, (list) => {
+    const next = change(list);
+    return operation.startsWith("add:") ? next.filter((entry) => !removedQueued.current.has(entry.id)) : next;
+  }, onSaved);
+  const removeQueued = (id) => updateQueued(`remove:${id}`,
+    (list) => list.some((entry) => entry.id === id) ? list.filter((entry) => entry.id !== id) : list,
+    () => removedQueued.current.add(id));
+  const completeQueued = (id) => {
+    if (!id) return;
+    removedQueued.current.add(id);
+    setQueued((list) => list.filter((entry) => entry.id !== id));
+    removeQueued(id);
+  };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
   useEffect(() => {
@@ -3181,50 +3330,107 @@ function App() {
   const [requestFoot, setRequestFoot] = useState(null);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
+  const [metadataFailures, setMetadataFailures] = useState({});
+  const updateSavedList = (set, key, operation, change, onSaved) => {
+    const save = async () => {
+      const owner = metadata.identity;
+      const generation = walletGeneration.current;
+      const current = () => metadata.isCurrent(owner) && generation === walletGeneration.current;
+      // Repeated taps retry one intent; different intents keep their own retry.
+      // A dismissed background failure stays hidden until storage recovers.
+      const id = JSON.stringify([owner, key, operation]);
+      const saved = await updateWalletList(set, key, change, (error) => setMetadataFailures((all) => {
+        if (!current()) return all;
+        return { ...all, [id]: {
+          key: id,
+          dismissed: key === REQUESTED_KEY && all[id]?.dismissed,
+          title: "Could not save wallet data",
+          detail: uiError(error, "Browser storage is unavailable"),
+          action: () => {
+            if (!current()) return;
+            updateSavedList(set, key, operation, change, onSaved);
+          },
+        } };
+      }));
+      // Retried removals must cancel earlier queued additions too. Apply
+      // completion bookkeeping only while this wallet is still current.
+      if (saved && current()) onSaved?.();
+      if (saved) setMetadataFailures((all) => {
+        if (!current() || !(id in all)) return all;
+        const { [id]: resolved, ...remaining } = all;
+        return remaining;
+      });
+      return saved;
+    };
+    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save);
+  };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
   const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
-  const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
-  const [requestHistory] = useState(() => createRequestHistory({ storage: localStorage, key: REQUESTS_KEY, changed: setRequests }));
+  const requestHistory = useMemo(() => createRequestHistory({
+    storage: metadata.bind(), key: REQUESTS_KEY,
+    changed: (list) => { if (metadata.isCurrent(metadataIdentity)) setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list); },
+  }), [metadataIdentity, metadataRevision]);
   // Requests sent to this wallet: kept here as the wallet lists them, which
   // it does only from the session's courier pulls (its newest 50, fewer
   // than kept here), and their dismissals kept apart, so that one a later
   // pull brings back stays dismissed.
   const [requested, setRequested] = useState(() => readJson(REQUESTED_KEY, []));
   useStoredBy(REQUESTED_KEY, setRequested, []);
-  const updateRequested = (change) =>
-    setRequested((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(REQUESTED_KEY, next);
-      return next;
-    });
+  const updateRequested = (change) => updateSavedList(setRequested, REQUESTED_KEY, "refresh", change);
   const [dismissed, setDismissed] = useState(() => readJson(DISMISSED_KEY, []));
   useStoredBy(DISMISSED_KEY, setDismissed, []);
-  const updateDismissed = (change) =>
-    setDismissed((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(DISMISSED_KEY, next);
-      return next;
-    });
-  const shownRequested = requested.filter((entry) => !dismissed.includes(entry.request));
+  const dismissRequested = (request) => updateSavedList(setDismissed, DISMISSED_KEY, request, (list) =>
+    list.includes(request) ? list : [request, ...list].slice(0, 100));
+  const shownDismissed = shownList(DISMISSED_KEY, dismissed);
+  const shownRequested = requested.filter((entry) => !shownDismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
-  const updateRequests = requestHistory.update;
   // The request asked that Request shows (its `request`), or null for the
   // any-amount one; picked there or from its row in Activity.
   const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
-  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shownRequest), [shownRequest]);
-  // What each request has received, kept with it: the history the wallet
-  // hands out is the latest twenty transfers, and a request stays paid.
-  useEffect(() => {
-    updateRequests((list) => {
-      const next = list.map((entry) => withPayments(entry, transfers));
-      return next.every((entry, i) => entry === list[i]) ? list : next;
-    });
-  }, [transfers]);
-  const { create: createRequest, ask: askContactRequest } = createRequestActions({ wallet, ready: opened, history: requestHistory });
+  useStoredBy(SHOWN_REQUEST_KEY, setShownRequest, null);
+  const showRequest = (request) => {
+    if (renderedGeneration !== walletGeneration.current || !metadata.identity || (metadataIdentity && !metadata.isCurrent(metadataIdentity))) return;
+    writeJson(SHOWN_REQUEST_KEY, request);
+    setShownRequest(request);
+  };
+  // Storage failures while matching payments leave the wallet open and
+  // expose a retry, while asks still require persistence before sending.
+  const { error: requestHistoryError, retry: retryRequestHistory, flush: reconcileRequestPayments } = useRequestPayments(requestHistory, transfers, JSON.stringify([metadataIdentity, walletGeneration.current]));
+  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory, beforeAsk: reconcileRequestPayments });
+  const readyRequestContext = useRef(null);
+  const requestContextWaiters = useRef(new Set());
+  useLayoutEffect(() => {
+    readyRequestContext.current = { owner: metadataIdentity, generation: walletGeneration.current, actions: requestActions };
+    const waiters = [...requestContextWaiters.current];
+    requestContextWaiters.current.clear();
+    for (const resolve of waiters) resolve();
+  }, [metadataIdentity, requestHistory, reconcileRequestPayments]);
+  // Initial loading may finish after a tap. Wait for the matching committed
+  // context, so no address is issued through an inactive history binding.
+  const requestActionsWhenReady = async (owner, generation) => {
+    await opened;
+    for (;;) {
+      const active = metadata.identity;
+      if (generation !== walletGeneration.current || (owner && owner !== active)) throw new Error("Wallet changed; retry with the current wallet");
+      const context = readyRequestContext.current;
+      if (active && context?.owner === active && context.generation === generation) return context.actions;
+      await new Promise((resolve) => requestContextWaiters.current.add(resolve));
+    }
+  };
+  const createRequest = async (...args) => {
+    const actions = await requestActionsWhenReady(metadataIdentity, renderedGeneration);
+    return actions.create(...args);
+  };
+  const askContactRequest = async (...args) => {
+    const actions = await requestActionsWhenReady(metadataIdentity, renderedGeneration);
+    return actions.ask(...args);
+  };
   const seen = useRef(null);
   // The balance shown from the cache is replaced by the wallet's first
   // reading without rolling to it: a change while the page was closed is
@@ -3232,6 +3438,44 @@ function App() {
   const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
   live.current = { tab };
+
+  useEffect(() => {
+    const sync = () => {
+      const owner = metadata.identity;
+      const previous = lastMetadataIdentity.current;
+      const previousGeneration = lastMetadataGeneration.current;
+      const generationChanged = previousGeneration !== null && metadata.generation !== null && previousGeneration !== metadata.generation;
+      lastMetadataIdentity.current = owner;
+      lastMetadataGeneration.current = metadata.generation;
+      setMetadataIdentity(owner);
+      setMetadataRevision(metadata.revision);
+      // Same-owner cleanup notifications rehydrate the owned lists through
+      // useStoredBy; they must not restore another wallet's display cache.
+      if (previous === owner && !generationChanged) return;
+      const switched = previous && (previous !== owner || generationChanged);
+      const cached = switched ? {} : readJson(CACHE_KEY, {});
+      setBalance(cached.balance ?? null);
+      setTransfers(cached.transfers ?? []);
+      seen.current = null;
+      if (switched) {
+        walletGeneration.current++;
+        removedQueued.current.clear();
+        localChanges.current.clear();
+        setPendingChanges(new Map());
+        setWalletFrameKey(walletGeneration.current);
+        setRequest("");
+        setRequestLink("");
+        requestUsed.current = false;
+        setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
+        setView({ tab: "activity", dir: 1 });
+        setFailure(null);
+        setMetadataFailures({});
+      }
+    };
+    const unsubscribe = metadata.subscribe(sync);
+    sync();
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     const fetchPrice = async () => {
@@ -3270,8 +3514,11 @@ function App() {
   const refresh = useCallback(async () => {
     try {
       await opened;
+      const owner = metadata.identity;
+      const generation = walletGeneration.current;
       const { available } = await wallet.getBalance();
       const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
+      if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
       // New requests first; one this wallet has paid stays paid.
       updateRequested((list) => {
@@ -3371,6 +3618,7 @@ function App() {
   // `amount` and `queued` (its id) when a queued payment is sent again;
   // `contact`, a contact link's, to offer to save.
   const openSend = useCallback((address = "", amount = 0, queued = null, contact = null) => {
+    if (queued && removedQueued.current.has(queued)) return;
     setSendStart((prev) => ({ address, amount, queued, contact, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
@@ -3411,6 +3659,9 @@ function App() {
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
   const send = async ({ address: to, amount, queued: resent, batch }) => {
+    let owner = metadata.identity;
+    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
+    if (resent && removedQueued.current.has(resent)) return;
     setFailure(null);
     if (batch) return sendBatch(batch);
     let address = typeof to === "string" ? to : "";
@@ -3418,21 +3669,29 @@ function App() {
     try {
       address = await to;
       await opened;
+      owner ??= metadata.identity;
+      if (!current()) return;
       before = await wallet.transferCount();
+      if (!current()) return;
+      if (resent && removedQueued.current.has(resent)) return;
       await wallet.pay(address, amount);
-      if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+      if (!current()) return;
+      completeQueued(resent);
       remember(address);
       // The payee hears of it once the pending row is on screen.
-      refresh().then(() => wallet.deliverPending());
+      refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
+      if (owner && !current()) return;
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
       // A made payment must not be created twice. Lost answers are retried
       // in the background; permanent refusals use the publication pause.
-      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
-        if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
+      if (owner && !current()) return;
+      if (!landing && before !== null && after > before) {
+        completeQueued(resent);
         remember(address);
         setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
@@ -3446,12 +3705,15 @@ function App() {
       // A queued payment stays queued.
       const queueable = landing && !resent;
       const retry = () => {
+        if (!current()) return;
         setFailure(null);
         openSend(address, amount, resent);
       };
+      const queuedPayment = { id: randomToken(8), address, amount, created: new Date().toISOString() };
       const queue = () => {
+        if (!current()) return;
         setFailure(null);
-        updateQueued((list) => [...list, { id: randomToken(8), address, amount, created: new Date().toISOString() }]);
+        updateQueued(`add:${queuedPayment.id}`, (list) => list.some((q) => q.id === queuedPayment.id) ? list : [...list, queuedPayment]);
       };
       setFailure({
         key: Date.now(),
@@ -3462,7 +3724,7 @@ function App() {
         action: queueable ? queue : retry,
       });
     }
-    refresh();
+    if (current()) refresh();
   };
 
   // The gift link for `amount`: the gift account is paid at once, and the
@@ -3486,20 +3748,29 @@ function App() {
   // While the last payment lands, the payees can be queued, one row each;
   // any other failure only says what went wrong.
   const sendBatch = async (batch) => {
+    let owner = metadata.identity;
+    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
     const total = batch.reduce((sum, b) => sum + b.amount, 0);
     let before = null;
     try {
       await opened;
+      owner ??= metadata.identity;
+      if (!current()) return;
       before = await wallet.transferCount();
+      if (!current()) return;
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
+      if (!current()) return;
       batch.forEach((b) => remember(b.address));
-      refresh().then(() => wallet.deliverPending());
+      refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
+      if (owner && !current()) return;
       const landing = /not in the ledger yet/.test(e?.message);
       // As for one payment: preserve created coins and surface any permanent
       // refusal through the saved publication pause.
-      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
+      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
+      if (owner && !current()) return;
+      if (!landing && before !== null && after > before) {
         batch.forEach((b) => remember(b.address));
         setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
@@ -3511,6 +3782,7 @@ function App() {
         return;
       }
       const created = new Date().toISOString();
+      const queuedPayments = batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
       // Either way the payees are kept: queued, each to send on its own later.
       setFailure({
         key: Date.now(),
@@ -3519,15 +3791,16 @@ function App() {
         detail: landing ? "" : uiError(e, "Could not send payment"),
         actionLabel: "Queue",
         action: () => {
+          if (!current()) return;
           setFailure(null);
-          updateQueued((list) => [
+          updateQueued(`add:${queuedPayments.map((q) => q.id).join(":")}`, (list) => [
             ...list,
-            ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
+            ...queuedPayments.filter((q) => !list.some((saved) => saved.id === q.id)),
           ]);
         },
       });
     }
-    refresh();
+    if (current()) refresh();
   };
 
   // Taps on the prerendered screens before the app took over (index.html).
@@ -3536,14 +3809,50 @@ function App() {
     if (early) selectTab(early.value);
   }, []);
 
-  // What this browser kept for another wallet: its queued payments, the
-  // requests it asked and was sent, and its contact card.
-  const forget = () => {
-    updateQueued(() => []);
-    updateRequests(() => []);
-    updateRequested(() => []);
-    updateDismissed(() => []);
-    writeJson(CARD_KEY, null);
+  // Report cleanup failures while retries remain limited to obsolete flat
+  // keys and explicitly retired namespaces, never the new wallet's data.
+  const reportCleanup = (cleanup) => {
+    if (cleanup.failures.length) setFailure({
+      key: Date.now(),
+      title: "Could not clear previous wallet data",
+      detail: uiError(cleanup.failures[0], "Browser storage is unavailable"),
+      actionLabel: "Retry clearing",
+      action: () => { setFailure(null); forget(); },
+    });
+  };
+  // Owned metadata is already isolated by wallet identity. Cleanup removes
+  // legacy flat keys and the namespaces of wallets that were replaced.
+  const forget = async () => {
+    const owner = metadata.identity;
+    const generation = walletGeneration.current;
+    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
+    try {
+      const cleanup = await wallet.cleanupMetadata();
+      if (current()) reportCleanup(cleanup);
+    } catch (error) {
+      if (current()) reportCleanup({ failures: [error] });
+    }
+  };
+  useEffect(() => {
+    if (metadataIdentity) forget();
+  }, [metadataIdentity]);
+
+  const removeRequest = (entry) => {
+    const owner = metadataIdentity;
+    const generation = renderedGeneration;
+    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
+    if (!current()) return;
+    return changeLocally(REQUESTS_KEY, entry.request, (list) => list.filter((saved) => saved.request !== entry.request),
+      () => removeSavedRequest(requestHistory, entry.request, (e) => {
+        if (!current()) return;
+        setFailure({
+          key: Date.now(),
+          title: "Could not remove request",
+          detail: uiError(e, "Browser storage is unavailable"),
+          actionLabel: "Retry removing",
+          action: () => { if (current()) { setFailure(null); removeRequest(entry); } },
+        });
+      }));
   };
 
   // A wallet Create takes starts afresh once it is known to be the unused
@@ -3641,6 +3950,17 @@ function App() {
         dismissLabel="Dismiss"
       />
     ),
+    ...Object.values(metadataFailures).filter((error) => !error.dismissed).map((error) => (
+      <CollapsibleBanner
+        key={`metadata-${error.key}`}
+        title={error.title}
+        description={error.detail}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        onDismiss={() => setMetadataFailures((all) => all[error.key] ? { ...all, [error.key]: { ...all[error.key], dismissed: true } } : all)}
+        dismissLabel="Dismiss save error"
+        action={<PressDepth className="h-8!" onClick={error.action}>Retry saving</PressDepth>}
+      />
+    )),
     publicationFailure && (
       <CollapsibleBanner
         key="publication"
@@ -3656,6 +3976,16 @@ function App() {
           }
           refresh();
         }}>Retry publication</PressDepth>}
+      />
+    ),
+    requestHistoryError && (
+      <CollapsibleBanner
+        key="request-history"
+        title="Request history not saved"
+        description="Payments remain in your wallet. Free some browser storage, then retry saving their request status."
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+        action={<PressDepth className="h-8!" onClick={retryRequestHistory}>Retry saving</PressDepth>}
       />
     ),
     backupFailure && (
@@ -3716,6 +4046,7 @@ function App() {
         ) : (
           <motion.div key="wallet" {...FADE}>
             <WalletFrame
+              key={walletFrameKey}
               tab={tab}
               dir={shift}
               onSelect={selectTab}
@@ -3759,11 +4090,11 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? (
+                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? (
                                 <History
                                   transfers={transfers}
-                                  queued={queued}
+                                  queued={shownQueued}
                                   gifts={gifts}
                                   requests={requests}
                                   requested={shownRequested}
@@ -3772,17 +4103,17 @@ function App() {
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
-                                  onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                  onRemove={(q) => removeQueued(q.id)}
                                   onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
                                   onShowRequest={(entry) => {
                                     // Its code, whichever mode Request was left in.
                                     writeJson(REQUEST_MODE_KEY, "qr");
-                                    setShownRequest(entry.request);
+                                    showRequest(entry.request);
                                     selectTab("request");
                                   }}
                                   // The one on show gives way to the any-amount request.
-                                  onRemoveRequest={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
-                                  onDismissRequested={(entry) => updateDismissed((list) => [entry.request, ...list].slice(0, 100))}
+                                  onRemoveRequest={removeRequest}
+                                  onDismissRequested={(entry) => dismissRequested(entry.request)}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -3803,7 +4134,7 @@ function App() {
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
-                        onShow={setShownRequest}
+                        onShow={showRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
