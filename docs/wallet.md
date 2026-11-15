@@ -373,7 +373,9 @@ same bytes as hex in the page's `localStorage`, readable by any script on the
 origin. (The courier backup, below, is encrypted, but holds no seed.) A browser wallet holds a Web Lock for each call into it, and a tab first
 opens the wallet again from a keyfile another tab saved since (kept in IndexedDB
 as well, which every tab reads alike), so tabs share one wallet and none saves
-over another's state, as the lock file ensures for processes. The 12 words alone restore the wallet only through its backup
+over another's state, as the lock file ensures for processes. A payment or gift
+is also refused if the wallet found under the lock is not the one it was asked
+of ([the web app](../web/README.md)). The 12 words alone restore the wallet only through its backup
 ([Backup and restore](#backup-and-restore)): they cannot re-derive the ID
 accumulator the account binds. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
