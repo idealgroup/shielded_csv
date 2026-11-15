@@ -17,6 +17,7 @@ pub mod transport;
 pub mod validator;
 pub mod vrpc;
 mod wallet;
+pub mod withdrawal_tokens;
 
 pub use service::{Network, WalletService};
 pub use wallet::*;
