@@ -196,6 +196,9 @@ pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
 depth = 1
 # Least withdrawal, in satoshis; default 1000
 min_value = 1000
+# Greatest withdrawal, in satoshis: a bound on what one claim can take from
+# the bridge whatever the ledger says the coin is worth; no ceiling when unset
+#max_value = 20000
 # Output script types paid; default the native segwit types
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # Where the claim log lives; in memory only when unset
@@ -208,6 +211,26 @@ data_dir = ".data/bridge"
 # The address pays out whatever is sent to it; no deposit backs it. Test keys
 # only! GLASS_BRIDGE_PAYOUT_SECRET in the environment may hold it instead.
 #payout_secret = "4444444444444444444444444444444444444444444444444444444444444444"
+
+# The post gate: with `issuer` set, a coin the bridge holds no claim for is
+# admitted only with a withdrawal token, and `tokens` of them are issued for
+# one public post on X that carries the wallet's code and every `require`
+# text. One account earns one batch per `epoch`; issuance is blind, so a
+# token does not say which post earned it. Needs `data_dir`, where the gate
+# keeps `gate.key` and `gate.json`: delete both when the epoch is over.
+[bridge.gate]
+# The bridge's public URL: the name its tokens are bound to; setting it turns
+# the gate on
+#issuer = "http://127.0.0.1:8150"
+# The campaign, required with issuer; a new value starts a new epoch
+#epoch = "demo-1"
+# Tokens one post earns, each good for one withdrawal; default 8, at most 32
+#tokens = 8
+# Text every post must contain, compared without case. Not a link: X
+# rewrites those.
+#require = ["@ShieldedCSV"]
+# The oEmbed endpoint posts are looked up at; default https://publish.x.com/oembed
+#oembed = "https://publish.x.com/oembed"
 
 [wallet]
 # Wallet keyfile path

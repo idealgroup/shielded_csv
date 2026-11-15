@@ -47,6 +47,14 @@
 //!   decoded); `201` acknowledged, `200` already held, JSON
 //!   `{ key, acknowledgement, new, state }`; `400` undecodable; `422`
 //!   refused, with the reason as text.
+//! - `POST /gated-claims` — a withdrawal token and then the claim: how a
+//!   coin the bridge holds no claim for is admitted when it has a post gate
+//!   ([`crate::gate`]). There and on `POST /claims`, `403` is a claim
+//!   refused for its token: missing, not this epoch's, or spent.
+//! - `POST /tokens` — the withdrawal tokens a post on X earns (JSON
+//!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate.
+//! - `POST /tokens/check` — whether a withdrawal token would admit a new
+//!   coin now: `204`, or `403` with the reason.
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown.
@@ -70,6 +78,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::gate::{Gate, IssueError, TOKEN_LEN};
 use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::parse_hex32;
@@ -174,6 +183,11 @@ enum LogEntry {
         claim: String,
         acknowledgement: String,
         received_at: u64,
+        /// The nonce of the withdrawal token this claim was admitted with,
+        /// hex: spent from this record on. Absent on an ungated bridge and
+        /// on a replacement of a held claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     Settled {
         key: String,
@@ -196,6 +210,8 @@ struct Store {
     file: Option<File>,
     write_failed: bool,
     signing_order: Vec<Digest>,
+    /// The nonces of the withdrawal tokens claims were admitted with.
+    spent: HashSet<String>,
     // Drop after the log handle; never unlink a lock file another opener can use.
     _lock: Option<File>,
 }
@@ -277,6 +293,7 @@ impl Store {
                 claim,
                 acknowledgement,
                 received_at,
+                token,
             } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
                 let claim: WithdrawalClaim = claim.parse().map_err(|_| invalid("bad claim"))?;
@@ -290,6 +307,9 @@ impl Store {
                     .is_some_and(|r| matches!(r.state, ClaimState::Paid { .. }))
                 {
                     return Err(invalid("replacement of a paid claim"));
+                }
+                if let Some(nonce) = token {
+                    self.spent.insert(nonce);
                 }
                 self.put(Record {
                     key,
@@ -393,6 +413,13 @@ pub enum SubmitError {
     UnknownAnchor,
     /// The held unpaid attempt cannot be replaced by this claim.
     Settled(ClaimState),
+    /// This bridge admits a new coin only with a withdrawal token
+    /// ([`crate::gate`]), and the claim came without one.
+    TokenRequired,
+    /// Not a withdrawal token of this bridge's epoch.
+    BadToken,
+    /// The withdrawal token was spent on another coin.
+    TokenSpent,
 }
 
 impl std::fmt::Display for SubmitError {
@@ -412,6 +439,9 @@ impl std::fmt::Display for SubmitError {
                 write!(f, "this coin's proof was rejected: {reason}")
             }
             Self::Settled(ClaimState::Acknowledged) => f.write_str("already acknowledged"),
+            Self::TokenRequired => f.write_str("a withdrawal token is required"),
+            Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
+            Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
         }
     }
 }
@@ -448,6 +478,8 @@ pub struct Bridge<S: SigilStore> {
     store: std::sync::Mutex<Store>,
     /// The L1 key payouts are made from; without one they are recorded only.
     payer: Option<Payer>,
+    /// The post gate; without one any verified claim is admitted.
+    gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
@@ -477,6 +509,7 @@ impl<S: SigilStore> Bridge<S> {
             index,
             store: std::sync::Mutex::new(Store::open(dir)?),
             payer: None,
+            gate: None,
             paying: Mutex::new(()),
             final_payouts: Default::default(),
             build_reported: Default::default(),
@@ -498,6 +531,47 @@ impl<S: SigilStore> Bridge<S> {
         }
         self.payer = Some(payer);
         Ok(self)
+    }
+
+    /// Admit a coin the bridge holds no claim for only with a withdrawal
+    /// token of `gate`. Requires a durable claim log: the log is where spent
+    /// tokens are kept, and without it a restart would let each be spent
+    /// again.
+    pub fn with_gate(mut self, gate: Gate) -> io::Result<Self> {
+        if self.store.lock().unwrap().file.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a gated bridge requires a persistent bridge data_dir",
+            ));
+        }
+        self.gate = Some(gate);
+        Ok(self)
+    }
+
+    /// The post gate, if this bridge has one.
+    pub fn gate(&self) -> Option<&Gate> {
+        self.gate.as_ref()
+    }
+
+    /// Whether `token` would admit a coin this bridge holds no claim for,
+    /// as things stand: a token of this gate's epoch that no claim has been
+    /// admitted with. A wallet asks before it makes a coin, since a coin
+    /// made with a token the bridge will not take is spent all the same.
+    /// Nothing is reserved: of two wallets told yes for one token, the
+    /// second to claim is refused. Always `Ok` without a gate.
+    pub async fn check_token(&self, token: &[u8]) -> Result<(), SubmitError> {
+        let Some(gate) = &self.gate else {
+            return Ok(());
+        };
+        let nonce = gate
+            .verify(token)
+            .await
+            .map(hex::encode)
+            .ok_or(SubmitError::BadToken)?;
+        if self.store.lock().unwrap().spent.contains(&nonce) {
+            return Err(SubmitError::TokenSpent);
+        }
+        Ok(())
     }
 
     /// The L1 key payouts are made from, if this bridge makes them.
@@ -545,6 +619,24 @@ impl<S: SigilStore> Bridge<S> {
     /// in force when its coin was spent, so its retries and replacements
     /// are not refused under a later, tighter one.
     pub async fn submit(&self, claim: WithdrawalClaim) -> Result<Acknowledged, SubmitError> {
+        self.submit_with(claim, None).await
+    }
+
+    /// [`Self::submit`], with the withdrawal token a gated bridge needs to
+    /// admit a coin it holds no claim for. Like the script policy, the gate
+    /// is an admission check: a held key's retries and replacements need no
+    /// token, and one sent with them is not spent. A token is spent in the
+    /// same log record that admits the claim, so no failure in between can
+    /// spend a token without a claim or admit a claim without one.
+    pub async fn submit_with(
+        &self,
+        claim: WithdrawalClaim,
+        token: Option<&[u8]>,
+    ) -> Result<Acknowledged, SubmitError> {
+        let nonce = match (&self.gate, token) {
+            (Some(gate), Some(token)) => Some(gate.verify(token).await.map(hex::encode)),
+            _ => None,
+        };
         // Admission policy can change across restarts. Keep all handoff,
         // opening and receipt checks, but defer a policy refusal until we
         // know whether the bridge already holds a claim for this coin: one
@@ -580,6 +672,17 @@ impl<S: SigilStore> Bridge<S> {
         {
             return Err(SubmitError::Claim(error));
         }
+        let spend = if self.gate.is_some() && store.find(&key).is_none() {
+            let nonce = nonce
+                .ok_or(SubmitError::TokenRequired)?
+                .ok_or(SubmitError::BadToken)?;
+            if store.spent.contains(&nonce) {
+                return Err(SubmitError::TokenSpent);
+            }
+            Some(nonce)
+        } else {
+            None
+        };
         if let Some(held) = store.find(&key) {
             match &held.state {
                 ClaimState::Paid { .. } => {
@@ -624,11 +727,15 @@ impl<S: SigilStore> Bridge<S> {
                 claim: claim.to_string(),
                 acknowledgement: hex::encode(acknowledgement.0.serialize()),
                 received_at,
+                token: spend.clone(),
             })
             .map_err(|e| {
                 eprintln!("bridge: cannot log a claim: {e}");
                 SubmitError::Storage
             })?;
+        if let Some(nonce) = spend {
+            store.spent.insert(nonce);
+        }
         store.put(Record {
             key,
             claim,
@@ -1060,6 +1167,12 @@ struct StatusResponse {
     depth: u32,
     scripts: Vec<&'static str>,
     min_value: u64,
+    /// The most one withdrawal may be, when there is a ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_value: Option<u64>,
+    /// The post gate, when a new coin needs a withdrawal token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<GateResponse>,
     claims: usize,
     paid: usize,
     /// `recorded`: no L1 transaction is made. `broadcast`: each payout is
@@ -1068,6 +1181,35 @@ struct StatusResponse {
     /// The address payouts are made from, when they are broadcast.
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GateResponse {
+    /// The name withdrawal tokens are bound to.
+    issuer: String,
+    epoch: String,
+    /// The token key's public half: a compressed P-384 point, hex.
+    key: String,
+    /// Tokens one post earns: the requests `POST /tokens` takes.
+    tokens: usize,
+    /// Text a post must contain besides the wallet's code.
+    require: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TokensRequest {
+    /// The post's address on X.
+    post: String,
+    /// The post secret, hex: what the post's code derives from.
+    secret: String,
+    /// The token requests, hex, one after another.
+    requests: String,
+}
+
+#[derive(Serialize)]
+struct TokensResponse {
+    /// The token responses, hex, in the order of the requests.
+    responses: String,
 }
 
 #[derive(Serialize)]
@@ -1145,6 +1287,9 @@ where
         .route("/health", get(health::<S>))
         .route("/status", get(status::<S>))
         .route("/claims", post(submit::<S>))
+        .route("/gated-claims", post(submit_gated::<S>))
+        .route("/tokens", post(tokens::<S>))
+        .route("/tokens/check", post(check_token::<S>))
         .route("/claims/{key}", get(claim::<S>))
         .route("/payouts", get(payouts::<S>))
         .with_state(bridge)
@@ -1222,6 +1367,14 @@ where
             .map(|s| ScriptType::name(*s))
             .collect(),
         min_value: config.policy.min_value.0,
+        max_value: config.policy.max_value.map(|max| max.0),
+        gate: bridge.gate.as_ref().map(|gate| GateResponse {
+            issuer: gate.config().issuer.clone(),
+            epoch: gate.config().epoch.clone(),
+            key: hex::encode(gate.public_key()),
+            tokens: gate.config().tokens,
+            require: gate.config().require.clone(),
+        }),
         claims: records.len(),
         paid: records
             .iter()
@@ -1240,10 +1393,79 @@ async fn submit<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Respon
 where
     S: SigilStore + Send + 'static,
 {
-    let Some(claim) = glass_core::wire::decode_exact::<WithdrawalClaim>(&body) else {
+    admit(&bridge, &body, None).await
+}
+
+/// `POST /gated-claims`: a withdrawal token and then the claim, in one
+/// body. The token is the RFC's `Token` structure, a fixed length, so the
+/// claim starts right after it.
+async fn submit_gated<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    if body.len() < TOKEN_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            "not a token and a withdrawal claim",
+        )
+            .into_response();
+    }
+    let (token, claim) = body.split_at(TOKEN_LEN);
+    admit(&bridge, claim, Some(token)).await
+}
+
+/// `POST /tokens/check`: whether a withdrawal token would admit a new coin
+/// now. `204` if so, and on a bridge with no gate; `403` with the reason.
+async fn check_token<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    match bridge.check_token(&body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+    }
+}
+
+/// `POST /tokens`: the withdrawal tokens a post earns.
+async fn tokens<S>(
+    State(bridge): State<SharedBridge<S>>,
+    Json(request): Json<TokensRequest>,
+) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    let Some(gate) = bridge.gate() else {
+        return (StatusCode::NOT_FOUND, "this bridge has no post gate").into_response();
+    };
+    let (Some(secret), Ok(requests)) = (
+        parse_digest(&request.secret),
+        hex::decode(&request.requests),
+    ) else {
+        return (StatusCode::BAD_REQUEST, "malformed secret or requests").into_response();
+    };
+    match gate.issue(&request.post, &secret, &requests).await {
+        Ok(responses) => Json(TokensResponse {
+            responses: hex::encode(responses),
+        })
+        .into_response(),
+        Err(e @ (IssueError::Unavailable | IssueError::Storage)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+        Err(e @ (IssueError::NotAPost | IssueError::Requests)) => {
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+    }
+}
+
+async fn admit<S>(bridge: &SharedBridge<S>, body: &[u8], token: Option<&[u8]>) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    let Some(claim) = glass_core::wire::decode_exact::<WithdrawalClaim>(body) else {
         return (StatusCode::BAD_REQUEST, "not a withdrawal claim").into_response();
     };
-    match bridge.submit(claim).await {
+    match bridge.submit_with(claim, token).await {
         Ok(acknowledged) => (
             if acknowledged.new {
                 StatusCode::CREATED
@@ -1263,6 +1485,12 @@ where
             SubmitError::Storage.to_string(),
         )
             .into_response(),
+        // A status of its own, so a wallet knows a claim was refused for
+        // its token, and may be made again with another, without reading
+        // the reason's words.
+        Err(e @ (SubmitError::TokenRequired | SubmitError::BadToken | SubmitError::TokenSpent)) => {
+            (StatusCode::FORBIDDEN, e.to_string()).into_response()
+        }
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
     }
 }
@@ -2012,6 +2240,36 @@ mod tests {
         );
         std::fs::write(dir.join(LOG_FILE), b"").unwrap();
         drop(Store::open(Some(&dir)).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reopened_claim_log_keeps_its_spent_tokens() {
+        let dir = temp_dir("spent-tokens");
+        let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let (_, pending, _) = sender(std::slice::from_ref(&coin), 0);
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        {
+            let mut store = Store::open(Some(&dir)).unwrap();
+            store
+                .append(&LogEntry::Claimed {
+                    key: hex::encode(claim.key()),
+                    claim: claim.to_string(),
+                    acknowledgement: hex::encode(
+                        bridge_key().acknowledge(&claim.key()).0.serialize(),
+                    ),
+                    received_at: 1,
+                    token: Some("aa".repeat(32)),
+                })
+                .unwrap();
+        }
+        let store = Store::open(Some(&dir)).unwrap();
+        assert_eq!(store.records.len(), 1);
+        assert!(store.spent.contains(&"aa".repeat(32)));
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -206,6 +206,9 @@ pub struct BridgeSection {
     pub depth: Option<u32>,
     /// The least value of a withdrawal, in satoshis; default 1000.
     pub min_value: Option<u64>,
+    /// The greatest value of a withdrawal, in satoshis; no ceiling when
+    /// unset.
+    pub max_value: Option<u64>,
     /// The output script types paid: any of `p2wpkh`, `p2wsh`, `p2tr`,
     /// `p2pkh`, `p2sh`; default the three native segwit types.
     pub scripts: Option<Vec<String>>,
@@ -219,6 +222,32 @@ pub struct BridgeSection {
     /// Test keys only, and not the DA `secret`: both would spend the same
     /// outputs.
     pub payout_secret: Option<String>,
+    /// The post gate ([`crate::gate`]): with its `issuer` set, a coin the
+    /// bridge holds no claim for is admitted only with a withdrawal token,
+    /// and tokens are issued for a public post on X. Needs `data_dir`.
+    #[serde(default)]
+    pub gate: GateSection,
+}
+
+/// `[bridge.gate]`: the bridge's post gate.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateSection {
+    /// The bridge's public URL: the name its tokens are bound to. Setting
+    /// it turns the gate on.
+    pub issuer: Option<String>,
+    /// The campaign the tokens belong to; required with `issuer`. Changing
+    /// it starts a new epoch: a new token key, and every account may post
+    /// again.
+    pub epoch: Option<String>,
+    /// Tokens one post earns, each good for one withdrawal; default 8.
+    pub tokens: Option<usize>,
+    /// Text every post must contain besides the wallet's code, compared
+    /// without case: a mention, a name. Not a link: X rewrites those.
+    #[serde(default)]
+    pub require: Vec<String>,
+    /// The oEmbed endpoint posts are looked up at; default X's.
+    pub oembed: Option<String>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -640,6 +669,8 @@ mod tests {
         assert!(shipped.bridge.payout_secret.is_none());
         // The publisher identity defaults to the built-in demo key.
         assert!(shipped.publisher.secret.is_none());
+        // No post gate: any verified claim is admitted.
+        assert!(shipped.bridge.gate.issuer.is_none());
         // No login, so no secret, is configured.
         assert!(shipped.faucet.github.client_id.is_none());
         // L1 sequencing unless a deployment chooses otherwise.
@@ -660,6 +691,12 @@ mod tests {
             .join("\n");
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
+        assert!(full.bridge.max_value.is_some());
+        assert!(full.bridge.gate.issuer.is_some());
+        assert!(full.bridge.gate.epoch.is_some());
+        assert!(full.bridge.gate.tokens.is_some());
+        assert!(!full.bridge.gate.require.is_empty());
+        assert!(full.bridge.gate.oembed.is_some());
         assert!(full.uniqueness_window.is_some());
         assert!(full.max_anchor_age.is_some());
         assert_eq!(full.sequencing.as_deref(), Some("validator"));
