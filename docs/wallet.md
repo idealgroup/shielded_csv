@@ -107,6 +107,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
 | contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
 | request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
+| faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -874,67 +875,222 @@ the acknowledgement and the coin proof are its evidence of an unpaid claim.
 `glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
 wallet run as a service that gets new users their first coins. On its first
 start it creates its keyfile (`<data_dir>/wallet/wallet.bin`) and mints `total`
-into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
-are worth nothing and nothing limits how many a faucet operator creates. A
+into it once and never again, so `total` is all it can ever pay: unbacked
+demo issuance, exactly like `wallet mint`, so its coins are worth nothing
+unless something outside the protocol stands behind them, and nothing but
+that setting limits how many a faucet operator creates. A
 keyfile format bump leaves that keyfile unreadable like every other wallet's;
 since it held demo coins only, the faucet then moves `<data_dir>/wallet` (the
-claims with it) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
+token secret and its records with it, so tokens issued before no longer
+verify and every account may sign in again) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
 as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
 under a lock on `<data_dir>/faucet.lock` so two starts cannot both do so. All of
 this stays inside `data_dir`, so the faucet needs write access to that
 directory only, not to the one above it.
 Only the keyfile's leading format tells older from corrupt: corruption that
 leaves it intact stops the faucet, corruption of that one integer cannot be
-told from an older version, and either way nothing is deleted. It
-then pays `amount` (₿ 100 by default, in the wallet's unit) to each social
-login — GitHub, Google or X, whichever have their OAuth client id and secret
-configured — at most once every 24 hours. The limit is keyed on the login
-(the provider and the account's id there), not on the wallet paid.
+told from an older version, and either way nothing is deleted.
 
-A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
-(the `oauth2` crate), started from the app with a fresh payment request
-naming the network's courier. The faucet keeps each login under way in memory
-(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000,
-a new one beyond that dropping the oldest, so a flood of logins cuts others
-short rather than locking everyone out) and sets the `state` as an HTTP-only
-`SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
-the code, reads the account's stable id from the provider's user info (GitHub
-`id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
-request with `pay_deferred`: the payout is preconfirmed before the browser
-goes back to the app. This path performs no courier upload while preparing or
+It then pays social logins — GitHub or X, whichever have their OAuth client
+id and secret configured — at most once a day (UTC), during one **campaign**:
+`campaign_days` days (fourteen by default) from `campaign_start`. The limit
+is on the login (the provider and the account's id there), not on the wallet
+paid, and it is kept without the faucet learning which login a claim is.
+Outside the campaign no sign-in is taken and no claim paid, and a faucet
+with a login provider does not start without one.
+
+**Claim tokens.** An account signs in once. The sign-in pays nothing: it
+enrols the account for the rest of the campaign and entitles one wallet to
+its claim tokens, and a claim is a token redeemed with a payment request and
+no sign-in. There are two kinds. The **first token** is paid `first_amount`
+(by default the same as `amount`) on any day of the campaign, once. A **day's
+token** is paid `amount` (₿ 100 by default) on its own day, and a sign-in gets
+one for each day after it. So an account that signs in on the first of
+fourteen days can be paid `first_amount + 13 × amount`, and one that signs in
+on the eighth `first_amount + 6 × amount`: someone who joins late loses the
+days they missed and nothing else. The first token is what the app claims
+straight after the sign-in; it is not tied to that day so that a claim the
+faucet could not pay then (busy, or out of coins) is not lost.
+
+The tokens are Privacy Pass privately verifiable tokens
+([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
+P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
+pinned in the workspace. Issuance is blind: the faucet signs token requests
+it cannot later match to the tokens redeemed, so a claim shows that some
+account enrolled and not which. A standard token carries no metadata, so
+what a token is for is carried by its key: the first tokens have one signing
+key and each day its own, all derived from the faucet's token secret, and
+`/status` publishes them (`token_keys`: the first tokens' key under day `0`,
+then one for each day from the campaign's second). A day's token verifies
+only under its own day's key, so unused days expire by themselves.
+
+The code is in four parts with narrow interfaces
+(`crates/cli/src/faucet/tokens.rs`, and `crates/wallet/src/faucet_tokens.rs`
+for the wallet's side):
+
+- **Joining** turns evidence of an account into a *nullifier*:
+  `HMAC-SHA256(token secret, provider, account id)`. The OAuth logins
+  below end here, and any other proof of an account would. The account id is
+  used for this and kept nowhere.
+- The **issuer** knows nullifiers and token requests, not how a nullifier was
+  earned. It records, against the nullifier, the day of the sign-in and the
+  SHA-256 of the wallet's token requests
+  (`<data_dir>/wallet/issued.json`, written before the login is answered),
+  and signs requests on record whenever they are presented (`POST /tokens`).
+  The same wallet signing in again is let through to the same tokens and
+  another wallet's requests are refused, so an account's claims go to the
+  wallet it signed in from for the whole campaign. A new account needs a
+  place (see Enrolment below).
+- The **redeemer** knows tokens, not accounts. It checks a token under the
+  first tokens' key or today's, and this faucet's challenge, holds its nonce
+  in memory while the claim is paid, and writes it out as spent once a coin
+  is made (`<data_dir>/wallet/spent.json`: the first tokens' nonces for the
+  campaign, and today's; one write at a time). A second claim with a token
+  still being paid is told so (`pending`), apart from one already paid
+  (`spent`), so a wallet retrying after a lost answer keeps its token.
+  The day it keeps nonces for only moves forward: a claim that read the
+  clock before midnight and arrives after cannot bring back the day
+  before and forget the new day's spent tokens. A claim that pays nothing (the faucet holds too
+  little, the wait ran out, the request cannot be paid) releases the token
+  for another try.
+- The **wallet** derives each token's nonce and blind from its seed
+  (`faucet token key = H(0x11 ‖ seed)`, then
+  `H("glass faucet token" ‖ part ‖ key ‖ issuer ‖ slot ‖ day ‖ day key)`,
+  the blind hashed to a P-384 scalar), where the slot is the provider's name
+  and a first token's day is `0`. One wallet therefore always makes the same
+  request of a faucet for a provider and key, which is what lets a restored
+  wallet fetch its unspent tokens again with `POST /tokens` and no sign-in:
+  not knowing when it signed in, it sends a request for every published
+  key, and the faucet answers those of the sign-in it has on record, saying
+  which day that was. It checks each response's proof against the published
+  key before it keeps a token. The web app keeps the finished tokens in the
+  browser, not in the keyfile
+  ([the faucet in the web app](../web/README.md#the-faucet)).
+
+**Enrolment.** `enrolment_cap` is how many accounts may enrol in all, across
+providers. `enrolments_first_day` and `enrolments_per_day` pace it: that
+many places on the campaign's first day and that many more each day after,
+and a place nobody took is still there the next day. An account that finds
+today's places taken is told to come back tomorrow (`?faucet=later`); once
+the cap is reached, that the campaign is full (`?faucet=full`). Nothing is
+kept for this beyond the record of who enrolled, which already has each
+sign-in's day. With a cap, the most the campaign can pay in claims is
+`enrolment_cap × (first_amount + (campaign_days − 1) × amount)`, known before
+it starts. One person with an account at each provider enrols twice: the
+faucet cannot tell that two accounts are one person's.
+
+**What the faucet can pay.** `total` is minted once and is the whole pool.
+`welcome_budget` is the most welcomes may pay out of it, an even share
+released each day of the campaign (what a day leaves is there the next; all
+of it once the campaign is over), and the faucet keeps what they have paid
+in `<data_dir>/wallet/welcomed.json`. A batch is counted there, and the
+count written out, before it is paid, and taken off again if no coin was
+made: a count that cannot be written pays nothing, so a failed write or a
+restart can leave the count too high and never too low. A welcome that would pass the day's
+share is refused as if the faucet were empty, though an address already
+paid can still have its proof recovered. So with
+`total ≥ welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
+welcomes cannot eat into what claims are owed. Nothing checks that
+inequality: it is the operator's to set. A faucet meant to hold a fixed
+pool needs a wallet of its own made with that `total`; one made earlier
+keeps what it was minted then.
+
+**The end.** When the campaign is over the faucet deletes the token secret,
+`issued.json` and `spent.json`, from memory and from disk, and never makes
+them again for that campaign: on the first request or five-second tick
+after the last day, or at its next start. The records are closed before
+their files are deleted, so a sign-in or claim that began before midnight
+writes nothing afterwards. The deletion counts as done only once it has
+run to its end, so one cut short (the request that began it went away
+while it waited) is finished by the next tick or request. Without the secret the nullifiers
+cannot be tested against an account id, so nothing is left that says who
+enrolled, and no token verifies. The faucet keeps running: welcomes are
+still paid from what is left of their budget, and proofs of payouts already
+made are still delivered and recovered.
+
+What this does and does not hide. The faucet cannot link a redeemed token to
+the sign-in that issued it, beyond what timing and network addresses show:
+the first claim follows its sign-in at once, from the same browser, so that
+one is linkable by timing; later days' claims come with no sign-in. A first
+token says only that it is some enrolled account's first claim. A
+redemption does carry the wallet's payment request, so the faucet sees which
+address it pays, as before; what it no longer sees is which account that
+address belongs to. `POST /tokens` answers anyone who presents requests on
+record, but the responses complete into tokens only with the blinds, which
+derive from the wallet's seed. One wallet's requests are the same for every
+account of one provider, so a wallet claims once a day per provider, and
+two accounts of one provider signing in from one wallet show the faucet that
+they share a wallet. The token secret
+(`<data_dir>/wallet/tokens.key`, 32 random bytes made when the campaign is
+first configured, never logged) keys the nullifiers and derives the token
+keys: whoever reads it can mint tokens and test account ids against
+`issued.json`. The `privacypass`, `voprf-ng` and `p384` crates the tokens
+rest on are unaudited pre-releases or carry no audit this project knows of.
+
+**Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
+a `state` (the `oauth2` crate), started from the app with the wallet's token
+requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
+each login under way in memory
+(its `state`, the token requests and the PKCE verifier; ten minutes, at most
+10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
+others short rather than locking everyone out) and sets the `state` as an
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+exchanges the code, reads the account's stable id and creation date from
+the provider's user info (GitHub `id` and `created_at`, X `data.id` and
+`data.created_at`), puts the requests on record under the account's
+nullifier, and sends the browser back to the app, which fetches its tokens
+and redeems the first.
+
+**Account age.** With `[faucet] created_before`, an account must have been
+made before that date to sign in. The faucet reads the date the provider
+reports, as a UTC day, and turns an account made on or after the cutoff
+away before anything is put on record (`?faucet=young&before=`); a provider
+answer without a date fails the sign-in. A fixed date, unlike a minimum
+age, cannot be met by waiting: an account made once the campaign is known
+is never paid. It does not stop someone who already holds many older
+accounts, or buys them. The faucet has no other measure of an account, and
+it offers only providers whose user info carries the date. The date is used
+for this check and kept nowhere.
+
+**Claims.** `POST /redeem` takes a token and a payment request naming the
+network's courier, checks the token, and pays the request what its kind is
+worth with
+`pay_deferred`: the payout is preconfirmed before the answer. This path
+performs no courier upload while preparing or
 settling a payout, and does not hand over pending coins. A background step
 every five seconds publishes payouts a failed submit left behind and ratchets
 on the sigil once it lands. The separate delivery worker uploads the finalised
 proofs and retries failed deliveries without holding the wallet lock across
 courier calls.
 A wallet signs one sigil at a time, so a claim arriving while the last payout
-is still landing waits for it, up to two minutes. The claim is written to
-disk only once its coin is made, so a restart during that wait does not
-count it; a claim that pays nothing (the faucet holds less than `amount`, or
-the wait ran out) is taken back. A browser that leaves during the wait does
-not cancel the claim: it runs to the end, paid or taken back.
+is still landing waits for it, up to two minutes. The token is written out as
+spent only once its coin is made, so a restart during that wait does not
+count it. A client that leaves during the wait does not cancel the claim: it
+runs to the end, paid or released.
 
-A login pays the request it was started with, and a user already signed in
+A sign-in spends the account's enrolment on the token requests it was started
+with, and a user already signed in
 at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's claim on
-its own request. The `state` cookie refuses a callback in another browser
+to stop at, so two checks keep another site from spending a user's enrolment on
+its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
-their request and have a victim finish it. And `/login` refuses a browser
+their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
 link or redirect from another site, or a URL pasted into the address bar,
 cannot start one in the victim's browser. Neither helps with a browser that
 sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
-login for a request not its user's: the faucet never shows which wallet a
-login pays, and trusts the app to start one only with a request of the
+login for requests not its user's: the faucet never shows which wallet a
+login is for, and trusts the app to start one only with the requests of the
 wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
-What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
-the SHA-256 of the account id and the time of the last claim, for the last
-24 hours only, written atomically under a lock like the keyfile. A provider's
-account ids are not secret and the hash is unkeyed, so the file
-pseudonymises rather than anonymises. The faucet pays only requests naming
+What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
+enrolled, its nullifier, the day it signed in and the hash of
+the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's), both written atomically under a
+lock like the keyfile. Neither names a provider, an account or a wallet; a
+provider's account ids are not secret, so `issued.json` is only as private
+as the token secret beside it. The faucet pays only requests naming
 its own courier (`[faucet] courier`), since the delivery worker posts the
 coin's finalised proof to the courier its request names. The limit holds per login,
 so it is as strong as the providers' account creation: anyone with many
@@ -956,7 +1112,7 @@ start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
 queues it. A retry of an address already queued is accepted without another
 entry; a retry of an address in persisted sent history is accepted without
-another payment (a previous login payout also counts), and schedules re-delivery
+another payment (a previous claim's payout also counts), and schedules re-delivery
 of that address’s existing transfer proofs. Settlement includes previously
 Delivered transfers on this explicit request: a courier acknowledgement does
 not establish that the recipient received the coin, and its proof may have
@@ -1016,7 +1172,7 @@ sent history's payees and queued addresses as sets beside the queue, under
 the queue's own lock,
 so a welcome is checked and queued without waiting for the wallet, which a
 payout holds across its network calls. A batch moves its payees from the queue
-to the set under that lock, and a login payout adds its payee before it
+to the set under that lock, and a claim's payout adds its payee before it
 releases the wallet; a batch also skips any queued payee a login has paid
 since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
 the address, not the request text: changing its memo does not bypass it. The existing sent history
@@ -1056,7 +1212,7 @@ Faucet there (or Retry on a failed or queued ask's row in Activity) submits the 
 address directly through the app server's challenged `/welcome-retry` route,
 without checking balance or queue eligibility. After a payment has been
 observed, Recover proof uses that same route to request delivery of the
-existing proof, without issuing another coin. Configured GitHub, Google and X
+existing proof, without issuing another coin. Configured GitHub and X
 claims are a button each on the same page, including when no captcha/welcome
 route is configured.
 The faucet decides whether a welcome submission queues a first payment, reuses

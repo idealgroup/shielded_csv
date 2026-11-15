@@ -1969,6 +1969,13 @@ impl Wallet {
         IDSeed(self.seed).backup_key().derive_pubkey()
     }
 
+    /// The secret this wallet's faucet claim tokens derive from
+    /// ([`crate::faucet_tokens`]); the seed alone derives it. Not to be
+    /// logged or shown.
+    pub fn faucet_token_key(&self) -> glass_core::hash::Digest {
+        IDSeed(self.seed).faucet_token_key()
+    }
+
     /// The key that names the backup of the wallet `mnemonic` derives.
     pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PublicKey, WalletError> {
         Ok(IDSeed(seed_of(entropy_of(mnemonic)?))

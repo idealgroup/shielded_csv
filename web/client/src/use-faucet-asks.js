@@ -4,7 +4,14 @@ import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha
 import { clearFaucetOutcome, faucetOutcome } from "./faucet.jsx";
 import { faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
-import { createFaucetActions, inspectFaucetPayment } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./get-coins.js";
+
+// What an ask is for: the welcome, a kept token's claim (the first of a
+// sign-in pays more, `first`), or a sign-in, whose first claim follows at
+// once.
+const askAmount = (amounts, entry, first) => (!entry.provider ? amounts.welcome
+  : entry.claim && !first ? amounts.claim
+  : amounts.first ?? amounts.claim);
 
 function needsPaymentHistory(entry) {
   if (entry.ambiguous && !entry.provider && entry.state === "queued" && !entry.payment_coins?.length) return true;
@@ -17,6 +24,12 @@ const askOwner = (bound, entry) => JSON.stringify([bound.token, entry.attempt, e
 // Every asynchronous operation captures a wallet/network/generation binding.
 // Its transactions reject after wallet replacement, including a return to
 // the same public identity after another wallet has occupied the browser.
+//
+// A sign-in's ask is not paid by the sign-in: back from it, the ask goes on
+// here (`goOn`) to fetch the claim tokens the sign-in was for and to redeem
+// the first, which is what the faucet pays. A claim with a token already
+// kept is its sign-in's ask again (`claim`), with no sign-in. `claims` is
+// what the tokens kept in this browser leave to ask for.
 export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfers, context, openContext }) {
   const live = useRef(null);
   live.current = { offers, requests, transfers, context, openContext };
@@ -39,6 +52,21 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const [sharedBusy, setSharedBusy] = useState(() => Boolean(globalThis.navigator?.locks));
   const busy = submittingBusy || sharedBusy;
   const [notice, setNotice] = useState(null);
+  const [claims, setClaims] = useState(null);
+  const claimsNow = useRef(null);
+  claimsNow.current = claims;
+  // Where the finished claim tokens are kept.
+  const [store] = useState(() => (typeof localStorage === "undefined" ? null : createTokenStore({ storage: localStorage })));
+  // What the kept tokens leave to ask for, read again whenever they may
+  // have changed.
+  const refreshClaims = useRef(() => {});
+  refreshClaims.current = () => {
+    const { status, providers } = live.current.offers;
+    if (!store || !status) return;
+    const bound = live.current.context;
+    createFaucetActions({ faucet: wallet.FAUCET, tokens: tokensFor(bound), store, onBusy: () => {}, onResult: () => {}, request: async () => null })
+      .view(status, providers).then((value) => { if (sameContext(bound)) setClaims(value); }).catch(() => {});
+  };
   const [fullHistory, setFullHistory] = useState(null);
   live.current.fullHistory = fullHistory;
   const inspections = useRef(new Map());
@@ -53,11 +81,45 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     // A denied read is an error, not evidence that a different wallet won.
     bound.read();
   };
+  // The wallet's side of the claim tokens, for the wallet `bound` names and
+  // no other. The token requests, the tokens and the identity they are kept
+  // under all come from whichever wallet is open, so each is taken only
+  // while that is still `bound`'s, and checked again once it answers: an
+  // ask begun for one wallet cannot go on with another's tokens after the
+  // wallet is replaced.
+  const tokensFor = (bound) => {
+    const of = (name) => async (...args) => {
+      await live.current.openContext();
+      requireCurrent(bound);
+      const answer = await wallet.faucetTokens[name](...args);
+      requireCurrent(bound);
+      return answer;
+    };
+    return { owner: of("owner"), requests: of("requests"), finish: of("finish") };
+  };
   const report = (error) => setNotice({ title: "Could not ask Faucet", description: error?.message || "Ask the faucet again.", error: true });
   const noteAsk = (bound, attempt, patch) => bound.update((list) => {
     const target = list.find((entry) => entry.faucet && entry.attempt === attempt);
     const updated = target ? { ...target, ...patch } : null;
     return { rows: target ? list.map((entry) => entry === target ? updated : entry) : list, value: updated };
+  });
+
+  // What the claim tokens add to the faucet's actions for one ask, every
+  // reply bound to its attempt and wallet like the others.
+  const claimOptions = (bound, entry) => ({
+    faucet: wallet.FAUCET, tokens: tokensFor(bound), store, onBusy: () => {},
+    onTokens: () => refreshClaims.current(),
+    // A token was redeemed: the faucet has the ask, as a queued welcome
+    // has. Its payment showing in Activity is what settles it.
+    onPaid: () => noteAsk(bound, entry.attempt, { state: "queued", note: "", step: null }),
+    onResult: async (result) => {
+      if (result?.error) {
+        await noteAsk(bound, entry.attempt, { state: "failed", note: result.description || result.title, step: null });
+        if (current(bound)) forgetFaucetAttempt(sessionStorage, entry.attempt);
+      } else if (result?.step) {
+        await noteAsk(bound, entry.attempt, { step: result.step });
+      }
+    },
   });
 
   const settle = async (bound, candidate, history) => {
@@ -159,6 +221,8 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const applyReturn = async (bound, { persisted = false, active = () => true, announce = true } = {}) => {
     const pending = pendingOutcome.current;
     const outcome = pending.outcome;
+    // How the ask goes on is not part of its record.
+    const { resume = null, ...result } = outcome ?? {};
     if (!active() || !current(bound)) return;
     if (outcome && pending.scope && pending.scope !== bound.token) {
       pending.outcome = null;
@@ -181,35 +245,77 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       const existing = list.find((entry) => entry.faucet && entry.attempt === marker?.attempt);
       const target = existing ?? (outcome && marker?.provider
         && !list.some((entry) => entry.faucet && entry.address === marker.address) ? marker : null);
-      const patch = faucetAttemptReturn(target, marker, { outcome, navigationType, persisted });
+      const patch = faucetAttemptReturn(target, marker, { outcome: outcome && result, navigationType, persisted });
       if (!patch) return { rows: list, value: false };
-      if (existing) return { rows: list.map((entry) => entry === existing ? { ...entry, ...patch } : entry), value: true };
+      if (existing) return { rows: list.map((entry) => entry === existing ? { ...entry, ...patch } : entry), value: { ...existing, ...patch } };
       // A removed sign-in can return alongside unrelated retained asks.
       // Restore it without making an older callback replace a newer pane.
       const rows = [...list];
       const at = rows.findIndex((entry) => entry.faucet && entry.created < target.created);
-      rows.splice(at < 0 ? rows.length : at, 0, { ...target, ...patch,
+      const restored = { ...target, ...patch,
         // Older provider markers reused the welcome address. Without their
         // old rows we cannot prove that a delayed payment belongs to them.
         ...(target.provider && !target.isolated ? { ambiguous: true } : {}),
-      });
-      return { rows, value: true };
+      };
+      rows.splice(at < 0 ? rows.length : at, 0, restored);
+      return { rows, value: restored };
     });
     if (!active() || !current(bound)) return;
     if (outcome && pending.outcome !== outcome) return;
-    if (outcome && !handled && announce) setNotice({
+    // A sign-in that came back to no ask of this tab's has nothing to go on
+    // with: its tokens are fetched like a restored wallet's, to be claimed
+    // from the Faucet.
+    if (outcome && !handled && announce) setNotice(resume ? {
+      title: "Signed in", description: "Pick Faucet in Request to claim today's coins.", error: false,
+    } : {
       title: outcome.state === "queued" ? "Faucet payment on the way" : "Faucet sign-in",
       description: outcome.note || "The payment shows in Activity when it arrives.", error: outcome.state === "failed",
     });
+    if (resume && !handled) restoreTokens.current(bound);
     if (outcome) {
       clearFaucetOutcome();
       pending.outcome = null;
     }
     if (marker && (handled || (!persisted && navigationType === "navigate"))) forgetFaucetAttempt(sessionStorage, marker.attempt);
+    // The sign-in went through: its ask goes on.
+    return resume && handled ? { entry: handled, resume } : null;
   };
 
-  const onAsk = async ({ provider = null, first = false } = {}) => {
+  // Back from a sign-in that went through: go on with its ask, under the
+  // submission lock like any other submission. `again` takes up one that a
+  // reload cut short: it says nothing if another tab is at it already.
+  const goOn = async (bound, entry, resume, { again = false } = {}) => {
+    if (submitting.current) return;
+    const operation = {};
+    submitting.current = operation;
+    setBusy(true);
+    const failed = (note) => noteAsk(bound, entry.attempt, { state: "failed", step: null, note }).catch(() => {});
+    try {
+      const acquired = await withFaucetSubmission(globalThis.navigator?.locks, async () => {
+        requireCurrent(bound);
+        // The receiver is handed over only while the wallet is still the
+        // one that asked: it is the last step before a token is redeemed.
+        const actions = createFaucetActions({ ...claimOptions(bound, entry), navigate: () => {},
+          request: async () => { requireCurrent(bound); return entry.request; } });
+        await actions.resume(resume, { again });
+      });
+      if (!acquired.acquired && !again) await failed("Another tab was submitting this wallet's request. Claim today's coins from the Faucet.");
+    } catch (error) {
+      await failed(error?.message || "The sign-in could not be finished.");
+    } finally {
+      if (submitting.current === operation) { submitting.current = null; setBusy(false); }
+    }
+  };
+
+  const onAsk = async ({ provider = null, first = false, claim = false } = {}) => {
     if (!wallet.FAUCET || (first && !CAPTCHA) || submitting.current) return;
+    // A claim is the ask of the sign-in its token came from, again.
+    if (claim) provider = claimsNow.current?.provider ?? null;
+    if (claim && !provider) {
+      setNotice({ title: "Nothing to claim today", description: "Choose a sign-in from the Faucet.", error: true });
+      return;
+    }
+    const firstClaim = !claim || Boolean(claimsNow.current?.first);
     if (!provider && !first && !offers.welcome && requests.some((entry) => entry.faucet && entry.unavailable)) {
       report(new Error("Welcome submission is unavailable. Recheck the faucet connection or configuration before retrying."));
       return;
@@ -228,8 +334,17 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         setNotice(null);
         if (pendingOutcome.current.outcome) {
           operation.outcome = pendingOutcome.current.outcome;
-          await applyReturn(bound, { announce: false });
+          const going = await applyReturn(bound, { announce: false });
           requireCurrent(bound);
+          // A sign-in that had come back and could not be saved until now
+          // goes on first, under this same submission: its claim is not
+          // lost to whatever is asked next.
+          if (going) {
+            await createFaucetActions({ ...claimOptions(bound, going.entry), navigate: () => {},
+              request: async () => { requireCurrent(bound); return going.entry.request; } })
+              .resume(going.resume);
+            requireCurrent(bound);
+          }
         }
         const canonical = await wallet.faucetRequest();
         requireCurrent(bound);
@@ -258,9 +373,10 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         const previousWelcome = bound.welcome(address);
         entry = rememberFaucetAttempt(sessionStorage, {
           scope: bound.token, request, address,
-          amount: (provider ? live.current.offers.amounts.claim : live.current.offers.amounts.welcome) ?? null,
+          amount: askAmount(live.current.offers.amounts, { provider, claim }, firstClaim) ?? null,
           memo: "", created: provider && previous ? previous.created : new Date().toISOString(), paid: 0, to: "Faucet", faucet: true, provider,
           ...(provider ? { isolated: true } : {}),
+          ...(claim ? { claim: true } : {}),
           recovery: !provider && Boolean(previousWelcome || previous?.recovery || previous?.state === "recovering"),
           state: "asked", before: provider && previous ? previous.before ?? [] : faucetPaymentIds(baseline, address),
         });
@@ -275,14 +391,13 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         saved = true;
         requireCurrent(bound);
         const actions = createFaucetActions({
-          request: async () => request,
+          ...claimOptions(bound, entry),
+          request: async () => { requireCurrent(bound); return request; },
           submit: (to) => {
             requireCurrent(bound);
             return (first ? welcome : retryWelcome)(to, { details: true });
           },
-          faucet: wallet.FAUCET,
           navigate: (url) => { requireCurrent(bound); location.assign(url); },
-          onBusy: () => {},
           onUnavailable: async (reason) => {
             await noteAsk(bound, entry.attempt, { unavailable: reason });
             if (current(bound)) live.current.offers.onUnavailable?.(reason);
@@ -299,14 +414,8 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
               catch (error) { settlementFailed(bound, answered, error); error.noted = true; throw error; }
             }
           },
-          onResult: async (result) => {
-            if (result?.error) {
-              await noteAsk(bound, entry.attempt, { state: "failed", note: result.description || result.title });
-              if (current(bound)) forgetFaucetAttempt(sessionStorage, entry.attempt);
-            }
-          },
         });
-        await (provider ? actions.signIn(provider) : actions.welcome());
+        await (claim ? actions.claim(provider) : provider ? actions.signIn(provider) : actions.welcome());
         completed = true;
       });
       if (!acquired.acquired && submitting.current === operation) setNotice((previous) => previous?.error ? previous : {
@@ -315,7 +424,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     } catch (error) {
       if (!error?.noted && (!bound || sameContext(bound))) report(error);
     } finally {
-      if (entry && (!saved || (completed && !provider))) forgetFaucetAttempt(sessionStorage, entry.attempt);
+      // A sign-in leaves the page with its marker; a welcome or a claim
+      // ends here.
+      if (entry && (!saved || (completed && (!provider || claim)))) forgetFaucetAttempt(sessionStorage, entry.attempt);
       if (submitting.current === operation) { submitting.current = null; setBusy(false); }
     }
   };
@@ -398,7 +509,14 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       try {
         bound = await openContext();
         if (outcome && pending.outcome !== outcome) return;
-        await applyReturn(bound, { persisted, active: () => active });
+        const going = await applyReturn(bound, { persisted, active: () => active });
+        if (going && active && current(bound)) return await goOn(bound, going.entry, going.resume);
+        // A sign-in that had come back and was collecting its coins when
+        // the page went away (a reload, say) carries on by itself: nothing
+        // is left for the user to do, and nothing to explain.
+        const cut = !going && !persisted && active && current(bound) && bound.read().find((entry) => entry.faucet
+          && entry.provider && !entry.claim && entry.state === "asked" && entry.step === "claiming");
+        if (cut) await goOn(bound, cut, cut.provider, { again: true });
       } catch (error) {
         if (outcome && (pending.outcome !== outcome || submitting.current?.outcome === outcome)) return;
         if (active && (!bound || sameContext(bound))) {
@@ -415,7 +533,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
 
   useEffect(() => {
     if (!context.current()) return;
-    const amount = (entry) => entry.provider ? offers.amounts.claim : offers.amounts.welcome;
+    const amount = (entry) => askAmount(offers.amounts, entry, false);
     const missing = asks.filter((entry) => !entry.amount && amount(entry));
     const owners = new Set(missing.map((entry) => askOwner(context, entry)));
     // Amount metadata and acknowledgement can fail on the same storage write.
@@ -432,7 +550,54 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         error: true, amountUpdate: askOwner(context, missing[0]),
       });
     });
-  }, [context, requests, offers.amounts.welcome, offers.amounts.claim]);
+  }, [context, requests, offers.amounts.welcome, offers.amounts.claim, offers.amounts.first]);
+
+  // What the kept tokens leave to ask for; and a wallet restored here
+  // fetches the tokens its sign-ins got, once for each wallet a page load
+  // has open. Both wait for the wallet to open, and a fetch that did not get
+  // through is tried again the next time the faucet's status is read.
+  const restored = useRef(null);
+  const restoring = useRef(false);
+  // A sign-in that has just come back asked for a fetch that has not been
+  // made yet: the faucet's status was not known, or another fetch was under
+  // way. What the faucet said earlier today, before that sign-in, no longer
+  // holds, so that fetch asks all the same (`force`).
+  const forced = useRef(false);
+  const restoreTokens = useRef(() => {});
+  restoreTokens.current = (bound, { again = true } = {}) => {
+    if (again) forced.current = true;
+    const { status, providers } = live.current.offers;
+    if (!status || !store || restoring.current) return;
+    if (!forced.current && restored.current === bound.token) return;
+    const force = forced.current;
+    forced.current = false;
+    restoring.current = true;
+    let unfinished = false;
+    createFaucetActions({ faucet: wallet.FAUCET, tokens: tokensFor(bound), store, onBusy: () => {}, onResult: () => {}, request: async () => null,
+      onTokens: () => refreshClaims.current() })
+      .restore(status, providers, { force })
+      .then((done) => {
+        if (done === true && sameContext(bound)) restored.current = bound.token;
+        else unfinished = force;
+      }, () => { unfinished = force; })
+      .finally(() => {
+        restoring.current = false;
+        // One asked for while this ran goes next. One that did not get
+        // through is kept for the next time the faucet's status is read,
+        // not tried again at once.
+        const queued = forced.current;
+        if (unfinished) forced.current = true;
+        // The wallet opened, or was replaced, while this one waited: it
+        // fetched nothing for the wallet now open, which gets its own turn.
+        if (queued || !sameContext(bound)) restoreTokens.current(live.current.context, { again: false });
+      });
+  };
+  useEffect(() => { setClaims(null); }, [context]);
+  useEffect(() => {
+    if (!offers.status || !store) return;
+    refreshClaims.current();
+    restoreTokens.current(context, { again: false });
+  }, [offers.status, offers.providers, context]);
 
   useEffect(() => {
     if (historyKey === "[]") {
@@ -512,7 +677,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     execute().catch((error) => { if (sameContext(context)) report(error); });
   }, [context, transfers, requests, busy, fullHistory, inspectionRevision]);
 
-  return { ask, asks, address: activeAddress, welcomed, busy, coordinationAvailable, onAsk, notice, dismissNotice: () => {
+  return { ask, asks, address: activeAddress, welcomed, busy, coordinationAvailable, onAsk, claims, notice, dismissNotice: () => {
     if (notice?.inspection) dismissedInspections.current.set(notice.inspection, notice.description);
     if (notice?.history) dismissedHistory.current.set(notice.history, notice.description);
     setNotice(null);

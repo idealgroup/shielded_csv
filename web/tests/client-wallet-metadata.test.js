@@ -168,7 +168,7 @@ test("provider retries reuse one unfinished receiver while providers and the wel
   const [first, retry, second] = await Promise.all([
     app.adapter.faucetRequest({ provider: "github" }),
     app.adapter.faucetRequest({ provider: "github" }),
-    app.adapter.faucetRequest({ provider: "google" }),
+    app.adapter.faucetRequest({ provider: "x" }),
   ]);
   assert.equal(first, retry, "concurrent retries must preserve the unfinished logical claim");
   assert.notEqual(first, second, "different providers cannot answer one another's claims");

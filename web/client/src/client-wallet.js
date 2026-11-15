@@ -696,6 +696,16 @@ async function keptFaucetRequest() {
   return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
 }
 
+// The wallet's side of the faucet's claim tokens (get-coins.js): its token
+// requests and the tokens the faucet's responses complete, both derived
+// from the seed inside the wallet, and the identity the kept tokens are
+// filed under.
+const faucetTokens = {
+  owner: () => serialized(() => requireWallet().identity()),
+  requests: (issuer, provider, keys) => serialized(() => requireWallet().faucet_token_requests(issuer, provider, keys)),
+  finish: (issuer, provider, keys, responses) => serialized(() => requireWallet().faucet_tokens(issuer, provider, keys, responses)),
+};
+
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
 function courier() {
@@ -828,6 +838,7 @@ export {
   transferCount,
   createWallet,
   faucetRequest,
+  faucetTokens,
   giftStatus,
   giveGift,
   isGiftSecret,

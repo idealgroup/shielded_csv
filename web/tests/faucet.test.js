@@ -7,7 +7,7 @@ import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { createFaucetActions, discoverFaucetActions } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore, discoverFaucetActions } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
@@ -23,11 +23,23 @@ const response = value => ({ ok: true, json: async () => value });
 
 // Pane behavior with real React hooks and the shared actions/discovery.
 // The app's persisted ask lifecycle is exercised separately in faucet-asks.test.js.
-async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet", initialAsk = null, notice = null } = {}) {
+// A faucet with claim tokens, and a wallet whose token requests and tokens
+// are plain strings naming what they were made for.
+const TOKENS = { issuer: "https://faucet.test", today: 20771, campaign: { start: 20771, days: 2 },
+  token_keys: [{ day: 0, key: "k0" }, { day: 20772, key: "k2" }] };
+const walletTokens = () => ({
+  owner: async () => "wallet-1",
+  requests: async (issuer, provider) => `ask:${provider}`,
+  finish: async (issuer, provider, keys) => keys.map(({ day }) => ({ day, token: `${provider}-${day}` })),
+});
+
+async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet", tokens = walletTokens(), claims = undefined, initialAsk = null, notice = null } = {}) {
   const priorFetch = globalThis.fetch;
   globalThis.fetch = fetch;
   const navigations = [];
   let currentOffers;
+  const values = new Map();
+  const kept = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   const context = {
     module: { exports: {} }, h: React.createElement, window, document,
     location: { search: "" }, URLSearchParams,
@@ -51,11 +63,13 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
     const [busy, setBusy] = React.useState(false);
     const [actions] = React.useState(() => createFaucetActions({
       request, submit, faucet: "/faucet", navigate: url => navigations.push(url), onBusy: setBusy,
+      tokens, store: createTokenStore({ storage: kept }),
       onStatus: status => setAsk({ state: status === "redelivering" ? "recovering" : "queued" }),
       onResult: result => result?.error && setAsk({ state: "failed", note: result.description || result.title }),
       onUnavailable: offers.onUnavailable,
     }));
-    return React.createElement(FaucetPane, { offers, ask, askedAgo: "just now", welcomed: null, busy, notice,
+    return React.createElement(FaucetPane, { offers, ask, askedAgo: "just now", welcomed: null, busy, notice, claims,
+      onClaim: () => { setAsk({ state: "asked", provider: "github", claim: true }); actions.claim("github"); },
       onWelcome: () => { setAsk({ state: "asked" }); actions.welcome(); },
       onSignIn: provider => { setAsk({ state: "asked", provider }); actions.signIn(provider); } });
   }
@@ -93,14 +107,14 @@ test("real React: a welcome-only faucet is asked once, and the ask stands until 
 test("real React: optional retry capability failure preserves working sign-ins without alerts", async () => {
   const app = await harness({ fetch: async url => {
     if (!url.endsWith("/status")) throw new Error("missing retry route");
-    return response({ providers: ["github", "google"] });
+    return response({ providers: ["github", "x"], ...TOKENS });
   } });
   try {
-    assert.ok(app.button("Ask with GitHub")); assert.ok(app.button("Ask with Google"));
+    assert.ok(app.button("Ask with GitHub")); assert.ok(app.button("Ask with X"));
     assert.equal(app.button("Ask Faucet"), undefined);
     assert.doesNotMatch(app.text(), /Not queued|did not answer|Try again/);
     await app.click("Ask with GitHub");
-    assert.match(app.navigations[0], /login\/github\?request=same-wallet/);
+    assert.match(app.navigations[0], /login\/github\?tokens=ask:github&first=20771$/);
   } finally { await app.close(); }
 });
 
@@ -131,8 +145,9 @@ test("real React: a welcome that was not queued says why and is asked again with
 
 test("real React: failed sign-in is retried by choosing that provider again", async () => {
   let requests = 0;
-  const app = await harness({ fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: false }),
-    request: async () => { if (++requests === 1) throw new Error("wallet busy"); return "same-wallet"; } });
+  const tokens = walletTokens();
+  tokens.requests = async () => { if (++requests === 1) throw new Error("wallet busy"); return "ask:github"; };
+  const app = await harness({ tokens, fetch: async url => response(url.endsWith("/status") ? { providers: ["github"], ...TOKENS } : { enabled: false }) });
   try {
     await app.click("Ask with GitHub");
     assert.match(app.text(), /Not queued: wallet busy/);
@@ -160,7 +175,7 @@ test("real React: proof re-delivery clears the error and keeps recovery retryabl
 test("real React: permanent welcome refusals hide the welcome until capabilities are checked again", async () => {
   for (const reason of ["disabled", "request"]) {
     const app = await harness({
-      fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: true }),
+      fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "x"], ...TOKENS } : { enabled: true }),
       submit: async () => {
         const error = new Error("Fix the welcome configuration");
         error.permanent = true;
@@ -172,7 +187,7 @@ test("real React: permanent welcome refusals hide the welcome until capabilities
       await app.click("Ask Faucet");
       assert.equal(app.button("Ask Faucet"), undefined);
       assert.ok(app.button("Ask with GitHub"));
-      assert.ok(app.button("Ask with Google"));
+      assert.ok(app.button("Ask with X"));
       assert.match(app.text(), /Not queued: Fix the welcome configuration/);
       await app.online();
       assert.ok(app.button("Ask Faucet"), "a fresh capability check can restore the welcome action");
@@ -209,20 +224,48 @@ test("real React: temporary welcome failures do not suppress the supported actio
   } finally { await app.close(); }
 });
 
+test("real React: with today's token kept the pane offers a claim, and only the sign-ins not yet used", async () => {
+  const fetch = async url => response(url.endsWith("/status") ? { providers: ["github", "x"], amount: 100, ...TOKENS } : { enabled: false });
+  const ready = await harness({ fetch, claims: { claimable: true, signable: ["github"] } });
+  try {
+    assert.match(ready.text(), /Today's coins are ready/);
+    assert.ok(ready.button("Claim today's coins"));
+    assert.ok(ready.button("Ask with GitHub"));
+    assert.equal(ready.button("Ask with X"), undefined);
+  } finally { await ready.close(); }
+  const done = await harness({ fetch, claims: { claimable: false, enrolled: true, signable: [] } });
+  try {
+    assert.match(done.text(), /Today's coins are claimed\. Come back tomorrow/);
+    assert.equal(done.button("Claim today's coins"), undefined);
+    assert.equal(done.button("Ask with GitHub"), undefined);
+  } finally { await done.close(); }
+  // No sign-in for this campaign and none on offer: the faucet is closed.
+  const closed = await harness({ fetch, claims: { claimable: false, enrolled: false, signable: [] } });
+  try {
+    assert.match(closed.text(), /not taking sign-ins now/);
+    assert.equal(closed.button("Ask with GitHub"), undefined);
+  } finally { await closed.close(); }
+  // Before the kept tokens are read, every sign-in the faucet has.
+  const unknown = await harness({ fetch });
+  try {
+    for (const label of ["Ask with GitHub", "Ask with X"]) assert.ok(unknown.button(label), label);
+  } finally { await unknown.close(); }
+});
+
 test("real React: an abandoned sign-in can be explicitly restarted without claiming it failed", async () => {
-  const app = await harness({ fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: true }),
+  const app = await harness({ fetch: async url => response(url.endsWith("/status") ? { providers: ["github"], ...TOKENS } : { enabled: true }),
     initialAsk: { state: "asked", provider: "github" } });
   try {
-    assert.match(app.text(), /Sign-in may still be open in another tab/);
+    assert.match(app.text(), /Your GitHub sign-in didn't finish\. Ask again to continue\./);
     assert.doesNotMatch(app.text(), /Not queued/);
-    await app.click("Restart with GitHub");
+    await app.click("Ask with GitHub");
     assert.equal(app.navigations.length, 1);
   } finally { await app.close(); }
 });
 
 test("real React: a sign-in failure before an ask is recorded remains visible on Request", async () => {
   const app = await harness({
-    fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: false }),
+    fetch: async url => response(url.endsWith("/status") ? { providers: ["github"], ...TOKENS } : { enabled: false }),
     notice: { error: true, title: "Could not ask Faucet", description: "Could not load this wallet's transfers" },
   });
   try {
@@ -236,14 +279,14 @@ test("real React: a sign-in failure before an ask is recorded remains visible on
 
 test("real React: a persisted queued sign-in keeps providers available for a later claim", async () => {
   const app = await harness({ initialAsk: { state: "queued", provider: "github", request: "same-wallet" },
-    fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: false }) });
+    fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "x"], ...TOKENS } : { enabled: false }) });
   try {
     assert.match(app.text(), /Asked just now/);
-    assert.doesNotMatch(app.text(), /Not queued|Sign-in may still be open/);
+    assert.doesNotMatch(app.text(), /Not queued|didn't finish/);
     assert.ok(app.button("Ask with GitHub"));
-    assert.ok(app.button("Ask with Google"));
+    assert.ok(app.button("Ask with X"));
     await app.click("Ask with GitHub");
-    assert.match(app.navigations[0], /login\/github\?request=same-wallet/);
+    assert.match(app.navigations[0], /login\/github\?tokens=ask:github&first=20771$/);
   } finally { await app.close(); }
 });
 
@@ -267,9 +310,10 @@ function outcomePage(href) {
 }
 
 test("reading a callback retains its reloadable URL until the outcome is consumed", () => {
-  const href = "https://wallet.test/wallet?keep=1&faucet=paid&next=123#contacts";
+  const href = "https://wallet.test/wallet?keep=1&faucet=issued&provider=github#contacts";
   const page = outcomePage(href);
-  assert.equal(page.faucetOutcome.state, "queued");
+  // The sign-in went through: its ask goes on to fetch its tokens.
+  assert.deepEqual({ ...page.faucetOutcome }, { state: "asked", note: "", step: "claiming", resume: "github" });
   assert.equal(page.location.href, href, "module initialization cannot consume an outcome before its row is saved");
   page.clearFaucetOutcome();
   assert.equal(page.location.href, "https://wallet.test/wallet?keep=1#contacts");
