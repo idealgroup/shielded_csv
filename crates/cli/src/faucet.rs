@@ -31,6 +31,7 @@
 //!
 //! ```text
 //! POST /welcome { request }           202 once queued, to be paid welcome_amount
+//! POST /welcome-status { request }    exact existing payout identities; read-only
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
@@ -342,6 +343,15 @@ pub struct WelcomeReceipt {
     pub payment_coins: Option<Vec<String>>,
 }
 
+/// Existing sender payouts for one request, without admitting a welcome or
+/// scheduling delivery. These identities do not establish recipient credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WelcomeTargets {
+    /// Missing when the complete target set is too large to report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_coins: Option<Vec<String>>,
+}
+
 /// The welcome queue and the addresses the faucet's wallet has paid: its
 /// sent history, kept as a set so a welcome checks it without the wallet.
 /// One lock covers both, so a payout moves a payee from the queue to `paid`
@@ -366,12 +376,7 @@ struct Welcomes {
 }
 
 impl Welcomes {
-    fn receipt(
-        &self,
-        address: AddressDigest,
-        queued: usize,
-        payment_status: WelcomeStatus,
-    ) -> WelcomeReceipt {
+    fn targets(&self, address: AddressDigest) -> WelcomeTargets {
         let coins = self.payment_coins.get(&address);
         let payment_coins = if coins.is_some_and(|coins| coins.len() > MAX_PAYMENT_COINS) {
             None
@@ -380,10 +385,19 @@ impl Welcomes {
             coins.sort_unstable();
             Some(coins)
         };
+        WelcomeTargets { payment_coins }
+    }
+
+    fn receipt(
+        &self,
+        address: AddressDigest,
+        queued: usize,
+        payment_status: WelcomeStatus,
+    ) -> WelcomeReceipt {
         WelcomeReceipt {
             queued,
             payment_status,
-            payment_coins,
+            payment_coins: self.targets(address).payment_coins,
         }
     }
 
@@ -605,6 +619,7 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
 pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/welcome", post(welcome))
+        .route("/welcome-status", post(welcome_status))
         .with_state(faucet)
 }
 
@@ -1001,6 +1016,16 @@ impl Faucet {
     pub fn queue_welcome_status(&self, request: &str) -> Result<(usize, WelcomeStatus), Unwelcome> {
         self.queue_welcome_receipt(request)
             .map(|receipt| (receipt.queued, receipt.payment_status))
+    }
+
+    /// Read exact existing payouts without queueing a welcome, reserving
+    /// funds, or starting proof recovery. Admission and this snapshot share
+    /// the same lock, so no partial target set escapes during a payout.
+    pub fn welcome_targets(&self, request: &str) -> Result<WelcomeTargets, Unwelcome> {
+        let request = self
+            .payable(request, self.welcome_amount)
+            .ok_or(Unwelcome::Request)?;
+        Ok(self.welcomes.lock().unwrap().targets(request.address.0))
     }
 
     /// Snapshot recovery targets under the admission lock, without waiting
@@ -1459,6 +1484,23 @@ async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody
         Err(Unwelcome::Full) => (StatusCode::SERVICE_UNAVAILABLE, "full"),
     };
     (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// Inspect the sender's known targets without any admission or delivery side
+/// effect. Keep requests out of query strings and responses out of caches.
+async fn welcome_status(
+    State(faucet): State<Arc<Faucet>>,
+    Json(body): Json<WelcomeBody>,
+) -> Response {
+    let response = match faucet.welcome_targets(&body.request) {
+        Ok(targets) => (StatusCode::OK, Json(targets)).into_response(),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "request" })),
+        )
+            .into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 async fn callback(

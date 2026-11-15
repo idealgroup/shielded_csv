@@ -9,6 +9,7 @@ Group=glasscoins
 WorkingDirectory=/opt/glasscoins/app-l2
 Environment=PORT=3001
 Environment=HOST=127.0.0.2
+Environment=TRUST_PROXY=loopback
 # Kept outside the app directory, which every deploy replaces; its own
 # counts, apart from the L1-sequenced app's.
 Environment=METRICS_FILE=/var/lib/glasscoins/app-l2/metrics.json
