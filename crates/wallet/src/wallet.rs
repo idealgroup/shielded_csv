@@ -228,11 +228,12 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 20 adds withdrawal openings and outcomes to format 19's
+// Format 21 adds the withdrawal token an unacknowledged claim goes to a
+// gated bridge with, and the hashes of the tokens each withdrawal used. Format 20 adds withdrawal openings and outcomes to format 19's
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 20;
+const KEYFILE_FORMAT: u32 = 21;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -305,6 +306,16 @@ pub struct Withdrawal {
     pub acknowledgement: Option<Signature>,
     /// How the bridge settled it, once it has.
     pub outcome: Option<WithdrawalOutcome>,
+    /// The withdrawal token the claim goes to a gated bridge with
+    /// ([`crate::withdrawal_tokens`]): kept from before the coin is made
+    /// until the bridge acknowledges the claim, so every retry of an
+    /// unacknowledged claim carries the same token and spends no other.
+    pub token: Option<Vec<u8>>,
+    /// The hash of every token this withdrawal was ever given
+    /// ([`Wallet::set_withdrawal_token`]), kept for good: how the wallet,
+    /// a restored one included, knows which of its tokens are used
+    /// ([`Wallet::used_withdrawal_token`]) after `token` is cleared.
+    pub token_ids: Vec<Digest>,
 }
 
 impl Withdrawal {
@@ -1416,8 +1427,36 @@ impl Wallet {
             opening,
             acknowledgement: None,
             outcome: None,
+            token: None,
+            token_ids: Vec::new(),
         });
         Ok(coin)
+    }
+
+    /// Keep `token` with withdrawal `payment` for its claim; false if it is
+    /// no withdrawal.
+    pub fn set_withdrawal_token(&mut self, payment: u64, token: Vec<u8>) -> bool {
+        match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
+            Some(withdrawal) => {
+                let id = glass_core::hash::hash_bytes(&token);
+                if !withdrawal.token_ids.contains(&id) {
+                    withdrawal.token_ids.push(id);
+                }
+                withdrawal.token = Some(token);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `token` was ever given to one of this wallet's withdrawals:
+    /// a coin was made with it, or a claim retried with it. Such a token is
+    /// not to go with another withdrawal, whatever the bridge made of it.
+    /// The record is in the keyfile and the backup, so it survives a
+    /// restore and is the same for every holder of the keyfile.
+    pub fn used_withdrawal_token(&self, token: &[u8]) -> bool {
+        let id = glass_core::hash::hash_bytes(token);
+        self.withdrawals.iter().any(|w| w.token_ids.contains(&id))
     }
 
     /// The withdrawals made, oldest first.
@@ -1467,6 +1506,8 @@ impl Wallet {
         match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
             Some(withdrawal) => {
                 withdrawal.acknowledgement = Some(acknowledgement);
+                // The bridge holds the claim: its retries need no token.
+                withdrawal.token = None;
                 // A replacement claim was accepted. Do not keep the old
                 // attempt terminal locally or refresh will never poll it.
                 if matches!(

@@ -298,10 +298,37 @@ enum Commands {
         /// Seconds to wait for the sigil's block.
         #[arg(long, default_value_t = 60)]
         timeout: u64,
+        /// A withdrawal token (hex), which a bridge with a post gate needs
+        /// for each new withdrawal: `withdrawal-tokens` gets them.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Show what a post on X must say to unlock withdrawals at a bridge with
+    /// a post gate: this wallet's code and the text the bridge requires.
+    WithdrawalCode,
+    /// Claim a post on X for the bridge's withdrawal tokens and print them,
+    /// one a line, each good for one `withdraw --token`. The post must carry
+    /// what `withdrawal-code` shows. Asking again prints the same tokens,
+    /// spent ones included.
+    WithdrawalTokens {
+        /// The post's address: `https://x.com/<handle>/status/<number>`.
+        post: String,
     },
     /// List every withdrawal and ask the bridge where each claim stands; a
     /// withdrawal whose claim never reached the bridge is claimed now.
-    Withdrawals,
+    Withdrawals {
+        /// A withdrawal token (hex) for a withdrawal the bridge has not
+        /// acknowledged, replacing the one it was made with: for a claim a
+        /// gated bridge refused because its token was spent or not its own.
+        /// The coin is already made, so this is how it gets claimed;
+        /// `withdraw --token` would make another coin.
+        #[arg(long)]
+        token: Option<String>,
+        /// The withdrawal `--token` is for, by its payment's history id.
+        /// Without it the token goes to the oldest unacknowledged one.
+        #[arg(long, requires = "token")]
+        payment: Option<u64>,
+    },
     /// Credit a coin someone sent to this account: from their coin proof —
     /// the string itself or a file holding it — or, without one, every new
     /// proof in this wallet's courier mailboxes.
@@ -404,8 +431,48 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             to,
             amount,
             timeout,
-        } => withdraw(&mut wallet, &to, amount, timeout, withdrawal_network).await,
-        Commands::Withdrawals => withdrawals(&mut wallet).await,
+            token,
+        } => {
+            let token = token
+                .map(|token| hex::decode(token).context("--token is not hex"))
+                .transpose()?;
+            withdraw(&mut wallet, &to, amount, timeout, token, withdrawal_network).await
+        }
+        Commands::WithdrawalCode => {
+            match wallet.withdrawal_gate().await? {
+                Some(gate) => {
+                    println!(
+                        "post on X with this code: {}",
+                        wallet.withdrawal_post_code(&gate)
+                    );
+                    for text in &gate.require {
+                        println!("the post must also contain: {text}");
+                    }
+                    println!(
+                        "then `wallet withdrawal-tokens <post address>` for {} tokens",
+                        gate.tokens
+                    );
+                }
+                None => println!("this bridge has no post gate: withdraw needs no token"),
+            }
+            Ok(())
+        }
+        Commands::WithdrawalTokens { post } => {
+            let gate = wallet
+                .withdrawal_gate()
+                .await?
+                .context("this bridge has no post gate: withdraw needs no token")?;
+            for token in wallet.withdrawal_tokens(&gate, &post).await? {
+                println!("{}", hex::encode(token));
+            }
+            Ok(())
+        }
+        Commands::Withdrawals { token, payment } => {
+            let token = token
+                .map(|token| hex::decode(token).context("--token is not hex"))
+                .transpose()?;
+            withdrawals(&mut wallet, token, payment).await
+        }
         Commands::History => {
             history(&wallet);
             Ok(())
@@ -841,13 +908,15 @@ async fn withdraw(
     to: &str,
     amount: u64,
     timeout: u64,
+    token: Option<Vec<u8>>,
     address_network: Option<L1Network>,
 ) -> anyhow::Result<()> {
     let script = script_of_address(to, address_network).with_context(|| format!("--to {to}"))?;
     let withdrawn = wallet
-        .withdraw(
+        .withdraw_with(
             script,
             Value(amount),
+            token,
             Duration::from_secs(timeout),
             tokio::time::sleep,
         )
@@ -873,8 +942,16 @@ async fn withdraw(
     }
     if let Some(error) = &withdrawn.claim_error {
         eprintln!(
-            "withdrawal {} is already created and published: {error}; do not repeat withdraw; run `wallet withdrawals` to retry this claim",
-            withdrawn.id
+            "withdrawal {} is already created and published: {error}; do not repeat withdraw; run `wallet withdrawals` to retry this claim{}",
+            withdrawn.id,
+            if withdrawn.claim_token_refused {
+                format!(
+                    ", with `--token <hex> --payment {}` for another token",
+                    withdrawn.id
+                )
+            } else {
+                String::new()
+            }
         );
     }
     match &withdrawn.ratcheted {
@@ -901,10 +978,33 @@ fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     }
 }
 
-async fn withdrawals(wallet: &mut WalletService) -> anyhow::Result<()> {
+async fn withdrawals(
+    wallet: &mut WalletService,
+    mut token: Option<Vec<u8>>,
+    payment: Option<u64>,
+) -> anyhow::Result<()> {
     // Learn expiry before choosing retries. The service proves a pending
     // candidate dead and re-signs before claiming its replacement.
     wallet.refresh_withdrawals().await?;
+    // The replacement token goes to one unacknowledged withdrawal: the one
+    // named, or the oldest. Say so before any claim if there is none.
+    let replace = match &token {
+        Some(_) => Some(
+            wallet
+                .withdrawals()
+                .iter()
+                .filter(|w| !w.claimed())
+                .map(|w| w.payment)
+                .find(|id| payment.is_none_or(|named| named == *id))
+                .with_context(|| match payment {
+                    Some(id) => format!(
+                        "withdrawal {id} is not waiting for the bridge's acknowledgement: --token replaces the token of one that is"
+                    ),
+                    None => "no withdrawal is waiting for the bridge's acknowledgement: --token has nothing to replace".into(),
+                })?,
+        ),
+        None => None,
+    };
     let unclaimed: Vec<u64> = wallet
         .withdrawals()
         .iter()
@@ -917,9 +1017,27 @@ async fn withdrawals(wallet: &mut WalletService) -> anyhow::Result<()> {
         .map(|w| w.payment)
         .collect();
     for payment in unclaimed {
-        match wallet.claim_withdrawal(payment).await {
+        let claimed = match token.take_if(|_| replace == Some(payment)) {
+            Some(token) => wallet.claim_withdrawal_with(payment, token).await,
+            None => wallet.claim_withdrawal(payment).await,
+        };
+        match claimed {
             Ok(_) => eprintln!("withdrawal {payment}: claim handed to the bridge"),
-            Err(e) => eprintln!("withdrawal {payment}: not claimed ({e})"),
+            Err(e) => eprintln!(
+                "withdrawal {payment}: not claimed ({e}){}",
+                // A gated bridge that will not take this withdrawal's token
+                // names the token in its refusal.
+                if matches!(
+                    e,
+                    glass_wallet::service::Error::Bridge(glass_wallet::bridge::ClientError::Token(
+                        _
+                    ))
+                ) {
+                    format!("; retry with `wallet withdrawals --token <hex> --payment {payment}`")
+                } else {
+                    String::new()
+                }
+            ),
         }
     }
     let withdrawals = wallet.refresh_withdrawals().await?;
