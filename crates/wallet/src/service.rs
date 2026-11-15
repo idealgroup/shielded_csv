@@ -46,6 +46,7 @@ use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use crate::wallet::PublicationKey;
+use crate::withdrawal_tokens::{self, Gate};
 use crate::{
     CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
     WithdrawalOutcome,
@@ -396,6 +397,10 @@ pub struct Withdrawn {
     /// The coin has already been created and published; retry the existing
     /// withdrawal with `claim_withdrawal`, never repeat `withdraw`.
     pub claim_error: Option<String>,
+    /// Whether that failure was the bridge refusing the claim for its
+    /// withdrawal token ([`bridge::ClientError::Token`]): the retry needs
+    /// another token, with `claim_withdrawal_with`.
+    pub claim_token_refused: bool,
     /// `None` when the sigil had not landed by the timeout.
     pub ratcheted: Option<Ratcheted>,
 }
@@ -489,6 +494,15 @@ pub enum Error {
     BadAcknowledgement,
     /// The unsigned status advertises a key other than the configured key.
     BridgeKeyMismatch,
+    /// The bridge admits a new coin only with a withdrawal token
+    /// ([`crate::withdrawal_tokens`]), and none was given. Raised before any
+    /// coin is made.
+    TokenRequired,
+    /// The bridge's withdrawal tokens could not be requested or finished.
+    Tokens(crate::withdrawal_tokens::Error),
+    /// The bridge said it would not admit a coin with the withdrawal token
+    /// given, with its reason. Raised before any coin is made.
+    TokenRefused(String),
     /// The bridge answered with another claim's key.
     WrongClaim,
     /// The reported payout does not match the withdrawal's key, script or value.
@@ -596,6 +610,14 @@ impl std::fmt::Display for Error {
             Error::Courier(e) => e.fmt(f),
             Error::Bridge(e) => e.fmt(f),
             Error::Policy(e) => write!(f, "the bridge would not pay this withdrawal: {e}"),
+            Error::TokenRequired => f.write_str(
+                "this bridge needs a withdrawal token: post on X to unlock withdrawals first",
+            ),
+            Error::Tokens(e) => e.fmt(f),
+            Error::TokenRefused(reason) => write!(
+                f,
+                "the bridge will not take this withdrawal token ({reason}); no coin was made"
+            ),
             Error::BridgeKeyMismatch => write!(
                 f,
                 "the bridge status key differs from the pinned bridge key"
@@ -1746,6 +1768,67 @@ impl WalletService {
         script: Vec<u8>,
         amount: Value,
         timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.withdraw_with(script, amount, None, timeout, sleep)
+            .await
+    }
+
+    /// The bridge's post gate, if it has one: a coin it holds no claim for
+    /// then needs a withdrawal token. The bridge's key is checked against
+    /// the pinned `bridge_key` first, as before a withdrawal.
+    pub async fn withdrawal_gate(&self) -> Result<Option<Gate>, Error> {
+        Ok(self.bridge_status().await?.gate)
+    }
+
+    /// What the bridge says it pays: its policy, depth and post gate, from
+    /// a bridge whose key is the pinned `bridge_key`. The policy and gate
+    /// are unsigned; they rely on the configured endpoint's transport.
+    pub async fn bridge_status(&self) -> Result<bridge::BridgeStatus, Error> {
+        let status = self.bridge()?.status().await?;
+        if Some(status.bridge.0) != self.network.bridge_key {
+            return Err(Error::BridgeKeyMismatch);
+        }
+        Ok(status)
+    }
+
+    /// The word this wallet's post for `gate` must carry.
+    pub fn withdrawal_post_code(&self, gate: &Gate) -> String {
+        let key = self.wallet.faucet_token_key();
+        withdrawal_tokens::post_code(&withdrawal_tokens::post_secret(&key, gate))
+    }
+
+    /// Claim the post at `post` for `gate`'s tokens, each good for one
+    /// [`Self::withdraw_with`]. The bridge is shown the post's secret, which
+    /// only this wallet's seed gives, and blinded token requests; every
+    /// response is checked against the gate's published key. Asking again
+    /// with the same post returns the same tokens, spent ones included: the
+    /// caller keeps count of those it has used.
+    pub async fn withdrawal_tokens(&self, gate: &Gate, post: &str) -> Result<Vec<Vec<u8>>, Error> {
+        let key = self.wallet.faucet_token_key();
+        let requests = withdrawal_tokens::requests(&key, gate).map_err(Error::Tokens)?;
+        let responses = self
+            .bridge()?
+            .tokens(post, &withdrawal_tokens::post_secret(&key, gate), &requests)
+            .await?;
+        withdrawal_tokens::tokens(&key, gate, &responses).map_err(Error::Tokens)
+    }
+
+    /// [`Self::withdraw`] with the withdrawal token a gated bridge needs
+    /// ([`Self::withdrawal_tokens`]). A gated bridge and no token is refused
+    /// before any coin is made. The token is kept with the withdrawal until
+    /// the bridge acknowledges the claim, so a claim retried after a failure
+    /// carries the same one.
+    pub async fn withdraw_with<S, F>(
+        &mut self,
+        script: Vec<u8>,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        timeout: Duration,
         mut sleep: S,
     ) -> Result<Withdrawn, Error>
     where
@@ -1770,6 +1853,20 @@ impl WalletService {
             .policy
             .check(&script, amount)
             .map_err(Error::Policy)?;
+        if status.gate.is_some() {
+            // A coin made with a token the bridge will not take is spent
+            // and cannot be claimed, so the bridge is asked first. Its yes
+            // reserves nothing; a token another coin takes in between is
+            // found out at the claim, which stays retryable.
+            let token = token.as_deref().ok_or(Error::TokenRequired)?;
+            match bridge.check_token(token).await {
+                Ok(()) => {}
+                Err(bridge::ClientError::Token(reason)) => {
+                    return Err(Error::TokenRefused(reason));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         if amount > self.wallet.balance() {
             return Err(Error::Balance(BalanceError::InsufficientBalance));
         }
@@ -1778,19 +1875,52 @@ impl WalletService {
             script: script.clone(),
             salt: rand::RngExt::random(&mut rng),
         };
+        // The wallet as it stands, to go back to if the coin cannot be
+        // saved: nothing has left this process until it is.
+        let unspent = self.wallet.clone();
         self.wallet.withdraw(opening, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         let id = self.wallet.last_transfer().expect("just recorded").id;
         let key = self.wallet.withdrawal_key(id).expect("a withdrawal");
-        self.persist().await?;
-        self.emit(Event::BalanceUpdate(self.wallet.balance()));
-
+        if let Some(token) = token {
+            self.wallet.set_withdrawal_token(id, token);
+        }
+        // From here the withdrawal is in this wallet: every failure says
+        // so, so a caller can tell an attempt that made a coin from one
+        // that did not without counting transfers.
         let after_spend = |cause| Error::WithdrawalAfterSpend {
             id,
             key,
             cause: Box::new(cause),
         };
+        // A failed save does not say what is in storage: a keyfile can be
+        // replaced and the failure come after, from making it durable. So
+        // storage is read back before the coin is called unmade.
+        //
+        // - It holds the wallet without this withdrawal: the coin was never
+        //   saved. The wallet goes back to what it was, the token with it,
+        //   and the failure is an ordinary one, so nothing counts the token
+        //   as used for a coin a reload does not have.
+        // - It holds this withdrawal, or cannot be read or understood: a
+        //   reload may find the coin, so it stays, and the failure names
+        //   the payment. Publishing is left to a later turn.
+        self.wallet.count_revision();
+        if let Err(e) = self.save_snapshot(&self.wallet.to_keyfile()).await {
+            let saved_without_it = match self.storage.load().await {
+                Ok(Some(bytes)) => Wallet::from_keyfile(&bytes)
+                    .is_ok_and(|saved| saved.withdrawal_key(id) != Some(key)),
+                // Nothing stored at all: nothing a reload could find.
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if saved_without_it {
+                self.wallet = unspent;
+                return Err(e);
+            }
+            return Err(after_spend(e));
+        }
+        self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
                 Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
@@ -1832,7 +1962,10 @@ impl WalletService {
             script,
             published,
             acknowledged,
-            claim_error,
+            claim_token_refused: claim_error
+                .as_ref()
+                .is_some_and(|(_, for_token)| *for_token),
+            claim_error: claim_error.map(|(message, _)| message),
             ratcheted,
         })
     }
@@ -1842,10 +1975,13 @@ impl WalletService {
     async fn try_withdrawal_claim(
         &mut self,
         payment: u64,
-    ) -> Result<(Option<bridge::Acknowledged>, Option<String>), Error> {
+    ) -> Result<(Option<bridge::Acknowledged>, Option<(String, bool)>), Error> {
         match self.claim_withdrawal(payment).await {
             Ok(acknowledged) => Ok((Some(acknowledged), None)),
-            Err(Error::Bridge(error)) => Ok((None, Some(error.to_string()))),
+            Err(Error::Bridge(error)) => {
+                let for_token = matches!(error, bridge::ClientError::Token(_));
+                Ok((None, Some((error.to_string(), for_token))))
+            }
             Err(error) => Err(error),
         }
     }
@@ -1879,7 +2015,11 @@ impl WalletService {
             .wallet
             .withdrawal_claim(payment, self.network.consensus.uniqueness_window)?;
         let expected = claim.key();
-        let acknowledged = bridge.submit(&claim).await?;
+        let token = self
+            .wallet
+            .withdrawal(payment)
+            .and_then(|w| w.token.clone());
+        let acknowledged = bridge.submit_with(&claim, token.as_deref()).await?;
         if acknowledged.key != expected {
             return Err(Error::WrongClaim);
         }
@@ -1908,6 +2048,22 @@ impl WalletService {
             ));
         }
         Ok(acknowledged)
+    }
+
+    /// [`Self::claim_withdrawal`] with another withdrawal token: for an
+    /// unacknowledged withdrawal whose own token a gated bridge would not
+    /// take. The token replaces the one kept with the withdrawal, and is
+    /// saved before the claim is made.
+    pub async fn claim_withdrawal_with(
+        &mut self,
+        payment: u64,
+        token: Vec<u8>,
+    ) -> Result<bridge::Acknowledged, Error> {
+        if !self.wallet.set_withdrawal_token(payment, token) {
+            return Err(WalletError::NotAWithdrawal.into());
+        }
+        self.persist().await?;
+        self.claim_withdrawal(payment).await
     }
 
     /// Ask the bridge where every claimed, unsettled withdrawal stands, and

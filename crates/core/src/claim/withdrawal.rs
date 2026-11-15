@@ -218,6 +218,10 @@ pub struct WithdrawalPolicy {
     /// The least value of a withdrawal coin, in satoshis. A coin must also
     /// clear its script's dust limit, whatever this is.
     pub min_value: Value,
+    /// The greatest value of a withdrawal coin, in satoshis; `None` for no
+    /// ceiling. A bound on what one claim can take from the bridge, whatever
+    /// the ledger says the coin is worth.
+    pub max_value: Option<Value>,
 }
 
 impl Default for WithdrawalPolicy {
@@ -227,6 +231,7 @@ impl Default for WithdrawalPolicy {
         Self {
             scripts: vec![ScriptType::P2wpkh, ScriptType::P2wsh, ScriptType::P2tr],
             min_value: Value(1_000),
+            max_value: None,
         }
     }
 }
@@ -238,6 +243,8 @@ pub enum PolicyError {
     ScriptNotPayable,
     /// Below the bridge's minimum.
     BelowMinimum { min: Value },
+    /// Above the bridge's ceiling for one withdrawal.
+    AboveMaximum { max: Value },
     /// Below the script's L1 dust limit: no transaction could pay it.
     Dust { limit: Value },
 }
@@ -248,6 +255,9 @@ impl std::fmt::Display for PolicyError {
             Self::ScriptNotPayable => f.write_str("the bridge does not pay this script type"),
             Self::BelowMinimum { min } => {
                 write!(f, "below the bridge's minimum withdrawal of {} sats", min.0)
+            }
+            Self::AboveMaximum { max } => {
+                write!(f, "above the bridge's maximum withdrawal of {} sats", max.0)
             }
             Self::Dust { limit } => write!(f, "below the script's dust limit of {} sats", limit.0),
         }
@@ -267,6 +277,11 @@ impl WithdrawalPolicy {
             return Err(PolicyError::BelowMinimum {
                 min: self.min_value,
             });
+        }
+        if let Some(max) = self.max_value
+            && value > max
+        {
+            return Err(PolicyError::AboveMaximum { max });
         }
         let limit = Value(
             ScriptBuf::from_bytes(script.to_vec())
@@ -596,8 +611,14 @@ mod tests {
         let low = WithdrawalPolicy {
             scripts: vec![ScriptType::P2wpkh, ScriptType::P2pkh],
             min_value: Value(1),
+            max_value: Some(Value(20_000)),
         };
         assert_eq!(low.check(&p2pkh(1), Value(600)), Ok(()));
+        assert_eq!(low.check(&p2pkh(1), Value(20_000)), Ok(()));
+        assert_eq!(
+            low.check(&p2pkh(1), Value(20_001)),
+            Err(PolicyError::AboveMaximum { max: Value(20_000) })
+        );
         assert_eq!(
             low.check(&p2pkh(1), Value(500)),
             Err(PolicyError::Dust { limit: Value(546) })

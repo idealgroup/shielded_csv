@@ -857,7 +857,47 @@ hash domains and claim/acknowledgement encodings over version 10. Sigil ingestio
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19; older formats are refused.
+19, and format 21 the withdrawal token of an unacknowledged claim; older
+formats are refused.
+
+**Post gate.** A bridge may admit a coin it holds no claim for only with a
+withdrawal token ([API](../API.md#post-gate)), which its `/status` says
+(`gate`). `WalletService::withdraw_with` takes the token and refuses a gated
+bridge without one (`TokenRequired`) before any coin is made. It also asks
+the bridge whether it would take the token (`POST /tokens/check`) and stops
+with `TokenRefused` and the bridge's reason if not, again before any coin
+is made: a coin made with a spent token could not be claimed. The bridge's
+yes reserves nothing, so a token another coin takes between the asking and
+the claim is still refused at the claim, with the coin made; that case is
+the retryable one below. A failed save does not say what is in storage,
+since a keyfile can be replaced and the failure come after, from making it
+durable; so storage is read back before the coin is called unmade. If it
+holds the wallet without this withdrawal, the coin was never saved: the
+wallet goes back to what it was, the token with it, and the failure is an
+ordinary one, so nothing counts the token as used for a coin a reload would
+not have. If it holds the withdrawal, or cannot be read, a reload may find
+the coin: the wallet keeps it and the failure names the payment
+(`WithdrawalAfterSpend`), as every failure after the save does.
+`WalletService::withdrawal_post_code` gives the word this wallet's post on X
+must carry, and `WalletService::withdrawal_tokens` claims the post for its
+tokens (`glass_wallet::withdrawal_tokens`). The post secret and every token's
+nonce and blind derive from the seed, the issuer, the epoch and the gate's
+key, so a restored wallet writes the same code and gets the same tokens from
+the post it already made; the caller keeps count of the tokens it has used.
+Each response's proof is checked against the gate's published key, which
+like the policy is unsigned and rests on the endpoint's transport. The token
+is kept with the withdrawal in the keyfile until the bridge acknowledges the
+claim, so a retried claim carries the same one and spends no other. The hash
+of every token a withdrawal was given stays with it for good
+(`Wallet::used_withdrawal_token`), in the keyfile and the backup, so the
+wallet, a restored one included, can say which of its tokens are used. If the
+bridge refuses it as spent or not its own, the coin is already made and the
+claim stays retryable: `claim_withdrawal_with` makes it with another token.
+The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` and
+`wallet withdraw --token <hex>`; `wallet withdrawals --token <hex> [--payment
+<id>]` gives a replacement token to a withdrawal the bridge has not
+acknowledged (the one named, or the oldest), since repeating `withdraw` would
+make another coin.
 
 What a successful withdrawal demonstrates has the same limits as a payment:
 the coin proof's account validity rests on the PCD stub
@@ -1425,7 +1465,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 20 add withdrawal openings and settlement
+Wallet keyfile and backup format 21 add the withdrawal token an
+unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
+openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent

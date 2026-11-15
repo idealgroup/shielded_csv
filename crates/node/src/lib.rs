@@ -8,6 +8,7 @@ pub mod config;
 pub mod courier;
 pub mod da;
 pub mod explorer;
+pub mod gate;
 pub mod payout;
 pub mod publications;
 pub mod publisher;

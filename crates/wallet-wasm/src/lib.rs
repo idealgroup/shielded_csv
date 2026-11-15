@@ -70,6 +70,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+use glass_core::claim::withdrawal::{L1Network, ScriptType, script_of_address};
 use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -81,6 +82,7 @@ use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
     BoxFuture, ReqwestTransport, Response, SharedTransport, Transport, TransportError,
 };
+use glass_wallet::withdrawal_tokens;
 use glass_wallet::{Direction, Network, Status, Transfer, WalletService};
 
 /// The keyfile in the page's `localStorage`, hex under [`KEYFILE_KEY`].
@@ -195,6 +197,15 @@ fn js_error(value: JsValue) -> StorageError {
     }
 }
 
+/// The L1 network whose addresses a withdrawal on `chain` pays.
+fn l1_network(chain: Chain) -> Option<L1Network> {
+    match chain {
+        Chain::Main => Some(L1Network::Bitcoin),
+        Chain::Test => Some(L1Network::Signet),
+        Chain::Local => None,
+    }
+}
+
 fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
@@ -206,6 +217,17 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     let value = js_sys::Error::new(&e.to_string());
     if let Some(code) = errors::publisher_code(&e) {
         let _ = js_sys::Reflect::set(&value, &"publisherCode".into(), &code.into());
+    }
+    // A withdrawal token the bridge will not take, found before any coin
+    // was made: the browser passes over that token for the next.
+    // A withdrawal that failed after its coin was made names the payment:
+    // how the browser tells it from one that made nothing, whatever other
+    // tabs of the wallet did meanwhile.
+    if let glass_wallet::service::Error::WithdrawalAfterSpend { id, .. } = &e {
+        let _ = js_sys::Reflect::set(&value, &"withdrawalId".into(), &(*id as f64).into());
+    }
+    if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
+        let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
     value.into()
 }
@@ -432,6 +454,32 @@ struct TransferView {
     /// For a sent payment, the courier its request named, even when the
     /// payer chose to hand the proof over itself.
     request_courier: Option<String>,
+    /// For a withdrawal: the script paid and where its claim stands, as
+    /// the wallet last recorded it.
+    withdrawal: Option<WithdrawalView>,
+}
+
+#[derive(Serialize)]
+struct WithdrawalView {
+    /// The L1 `scriptPubKey` withdrawn to, hex.
+    script: String,
+    /// `unclaimed`, `acknowledged`, `paid`, `expired` or `rejected`.
+    state: &'static str,
+}
+
+impl From<&glass_wallet::Withdrawal> for WithdrawalView {
+    fn from(w: &glass_wallet::Withdrawal) -> Self {
+        Self {
+            script: hex::encode(&w.opening.script),
+            state: match &w.outcome {
+                Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => "paid",
+                Some(glass_wallet::WithdrawalOutcome::Expired) => "expired",
+                Some(glass_wallet::WithdrawalOutcome::Rejected(_)) => "rejected",
+                None if w.claimed() => "acknowledged",
+                None => "unclaimed",
+            },
+        }
+    }
 }
 
 impl From<&Transfer> for TransferView {
@@ -466,6 +514,7 @@ impl From<&Transfer> for TransferView {
             txid: t.txid.clone(),
             courier: t.courier.clone(),
             request_courier: t.request_courier.clone(),
+            withdrawal: None,
         }
     }
 }
@@ -843,7 +892,15 @@ impl GlassWallet {
     /// The transfer history, newest first.
     pub fn history(&self) -> Result<JsValue, JsValue> {
         let service = self.service()?;
-        let views: Vec<TransferView> = service.history().iter().rev().map(Into::into).collect();
+        let views: Vec<TransferView> = service
+            .history()
+            .iter()
+            .rev()
+            .map(|t| TransferView {
+                withdrawal: service.wallet().withdrawal(t.id).map(Into::into),
+                ..t.into()
+            })
+            .collect();
         to_js(&views)
     }
 
@@ -1428,6 +1485,248 @@ impl GlassWallet {
         let to = service.parse_request(&to).map_err(error)?;
         let request = service.parse_request(&request).map_err(error)?;
         service.send_request(&to, &request).await.map_err(error)
+    }
+
+    /// What the network's bridge pays: `{ min_value, max_value?, scripts,
+    /// depth, gate?, post_code? }`. `gate` is its post gate, `{ issuer,
+    /// epoch, key, tokens, require }`, when a new withdrawal needs a token;
+    /// `post_code` is then the word this wallet's post on X must carry.
+    pub async fn bridge_status(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            min_value: u64,
+            max_value: Option<u64>,
+            scripts: Vec<&'static str>,
+            depth: u32,
+            gate: Option<withdrawal_tokens::Gate>,
+            post_code: Option<String>,
+        }
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let service = service.borrow();
+        let status = service.bridge_status().await.map_err(service_error)?;
+        to_js(&View {
+            min_value: status.policy.min_value.0,
+            max_value: status.policy.max_value.map(|max| max.0),
+            scripts: status
+                .policy
+                .scripts
+                .iter()
+                .map(|s| ScriptType::name(*s))
+                .collect(),
+            depth: status.depth,
+            post_code: status
+                .gate
+                .as_ref()
+                .map(|gate| service.withdrawal_post_code(gate)),
+            gate: status.gate,
+        })
+    }
+
+    /// Claim the post on X at `post` for the withdrawal tokens of `gate`
+    /// (as `bridge_status` gave it): an array of tokens in hex, each good
+    /// for one `withdraw`. The same post always gives the same tokens, spent
+    /// ones included.
+    pub async fn withdrawal_tokens(&self, gate: JsValue, post: String) -> Result<JsValue, JsValue> {
+        let gate: withdrawal_tokens::Gate = serde_wasm_bindgen::from_value(gate).map_err(error)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let service = service.borrow();
+        let tokens = service
+            .withdrawal_tokens(&gate, &post)
+            .await
+            .map_err(service_error)?;
+        to_js(&tokens.iter().map(hex::encode).collect::<Vec<_>>())
+    }
+
+    /// Whether `to` is a Bitcoin address of this network's L1 chain: what
+    /// `withdraw` takes. A local chain has no L1, so any network's address
+    /// passes there.
+    pub fn is_l1_address(&self, to: String) -> Result<bool, JsValue> {
+        let network = l1_network(self.service()?.network().chain);
+        Ok(script_of_address(to.trim(), network).is_ok())
+    }
+
+    /// Withdraw `amount` to the Bitcoin address `to`, with `token` (hex) at
+    /// a bridge with a post gate. Asks the ledger for up to `timeout_ms`.
+    /// Returns `{ id, key, balance, claimed, claim_error?, landed }`: with
+    /// `claimed` false the coin is spent and the claim still to be made,
+    /// which `withdrawals` does.
+    pub async fn withdraw(
+        &self,
+        to: String,
+        amount: u64,
+        token: Option<String>,
+        timeout_ms: u32,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            id: u64,
+            key: String,
+            balance: u64,
+            claimed: bool,
+            claim_error: Option<String>,
+            landed: bool,
+        }
+        let token = token.map(hex::decode).transpose().map_err(error)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let script = script_of_address(to.trim(), l1_network(service.borrow().network().chain))
+            .map_err(error)?;
+        let withdrawn = service
+            .borrow_mut()
+            .withdraw_with(
+                script,
+                Value(amount),
+                token,
+                std::time::Duration::from_millis(timeout_ms.into()),
+                |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
+            )
+            .await
+            .map_err(service_error)?;
+        to_js(&View {
+            id: withdrawn.id,
+            key: hex::encode(withdrawn.key),
+            balance: service.borrow().balance().0,
+            claimed: withdrawn.acknowledged.is_some(),
+            claim_error: withdrawn.claim_error,
+            landed: withdrawn.ratcheted.is_some(),
+        })
+    }
+
+    /// Whether `token` (hex) was ever given to one of this wallet's
+    /// withdrawals: a coin made with it, or a claim retried with it. From
+    /// the wallet's own record, which a restore brings back.
+    pub fn withdrawal_token_used(&self, token: String) -> Result<bool, JsValue> {
+        let token = hex::decode(token).map_err(error)?;
+        Ok(self.service()?.wallet().used_withdrawal_token(&token))
+    }
+
+    /// Where each withdrawal stands as the wallet last recorded it, oldest
+    /// first, without asking the bridge: `[{ id, state }]`, `state` as in
+    /// `withdrawals`. Every withdrawal is here, however far back in the
+    /// history its payment is.
+    pub fn withdrawal_states(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            id: u64,
+            state: &'static str,
+        }
+        let service = self.service()?;
+        let views: Vec<View> = service
+            .withdrawals()
+            .iter()
+            .map(|w| View {
+                id: w.payment,
+                state: WithdrawalView::from(w).state,
+            })
+            .collect();
+        to_js(&views)
+    }
+
+    /// Every withdrawal, oldest first, after asking the bridge where each
+    /// claim stands and making any claim not yet with it (with `token`, hex,
+    /// for one whose own token the bridge would not take): `[{ id, script,
+    /// amount, claimed, state, reason?, needs_token, token_tried }]`,
+    /// `state` one of `unclaimed`, `acknowledged`, `paid`, `expired`,
+    /// `rejected`. `token_tried` marks the withdrawal `token` was given to:
+    /// the wallet keeps it with that withdrawal from then on, whatever the
+    /// bridge answered, so the caller must not offer it to another.
+    pub async fn withdrawals(&self, token: Option<String>) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            id: u64,
+            script: String,
+            amount: u64,
+            claimed: bool,
+            state: &'static str,
+            reason: Option<String>,
+            /// The last claim attempt was refused for its token.
+            needs_token: bool,
+            /// This call's spare token was given to this withdrawal.
+            token_tried: bool,
+        }
+        let mut token = token.map(hex::decode).transpose().map_err(error)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        // Outcomes first, so a claim settled since is not made again. A
+        // failed poll leaves what is known in place.
+        let _ = service.borrow_mut().refresh_withdrawals().await;
+        let open: Vec<u64> = service
+            .borrow()
+            .withdrawals()
+            .iter()
+            .filter(|w| {
+                !matches!(
+                    w.outcome,
+                    Some(glass_wallet::WithdrawalOutcome::Paid { .. })
+                ) && (!w.claimed() || w.outcome.is_some())
+            })
+            .map(|w| w.payment)
+            .collect();
+        // A claim the bridge refuses for its token is made once more with
+        // the spare one, if the caller sent one and it is still unused.
+        let token_refused = |result: &Result<_, glass_wallet::service::Error>| {
+            matches!(
+                result,
+                Err(glass_wallet::service::Error::Bridge(
+                    glass_wallet::bridge::ClientError::Token(_),
+                ))
+            )
+        };
+        let mut refused = std::collections::HashSet::new();
+        let mut tried = None;
+        for payment in open {
+            let mut result = service.borrow_mut().claim_withdrawal(payment).await;
+            if token_refused(&result)
+                && let Some(token) = token.take()
+            {
+                tried = Some(payment);
+                result = service
+                    .borrow_mut()
+                    .claim_withdrawal_with(payment, token)
+                    .await;
+            }
+            if token_refused(&result) {
+                refused.insert(payment);
+            }
+        }
+        let service = service.borrow();
+        let views: Vec<View> = service
+            .withdrawals()
+            .iter()
+            .map(|w| {
+                let (state, reason) = match &w.outcome {
+                    Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => ("paid", None),
+                    Some(glass_wallet::WithdrawalOutcome::Expired) => ("expired", None),
+                    Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => {
+                        ("rejected", Some(reason.clone()))
+                    }
+                    None if w.claimed() => ("acknowledged", None),
+                    None => ("unclaimed", None),
+                };
+                View {
+                    id: w.payment,
+                    script: hex::encode(&w.opening.script),
+                    amount: service
+                        .history()
+                        .iter()
+                        .find(|t| t.id == w.payment)
+                        .map(|t| t.amount.0)
+                        .unwrap_or_default(),
+                    claimed: w.claimed(),
+                    state,
+                    reason,
+                    needs_token: refused.contains(&w.payment),
+                    token_tried: tried == Some(w.payment),
+                }
+            })
+            .collect();
+        to_js(&views)
     }
 
     /// The token requests this wallet makes of the faucet `issuer` for a
