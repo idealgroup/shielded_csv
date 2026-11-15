@@ -1619,7 +1619,9 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
         </div>
       </Slide>
     ) : (
-      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
+      // Above the body: on a short screen the steps and Back reach past
+      // the header's box, and the pad below would take Back's presses.
+      <Slide key={mode} dir={side} className="absolute inset-0 z-10 grid place-items-center pb-4">
         <div className="flex flex-col items-center gap-3">
           <Steps
             items={
