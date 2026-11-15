@@ -73,8 +73,14 @@ courier = "https://DEPLOY_HOST/courier"
 # (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:8141"
 
-# No login provider: welcomes only, until OAuth apps exist, which need a domain
-# name. To offer one, add [faucet.github], [faucet.google] or [faucet.x] with
-# its `client_id`, put its secret in /etc/glasscoins/faucet.env
-# (GLASS_FAUCET_<PROVIDER>_SECRET), and allow the redirect URI
-# https://DEPLOY_HOST/faucet/callback/<provider> in the OAuth app.
+# No sign-in here: welcomes only, unless the deploy job appends a campaign
+# below. With the repository's FAUCET_CAMPAIGN variable set, it adds that
+# variable's lines here (campaign_start and the campaign's amounts and
+# limits, which belong to this section), then [faucet.github] and [faucet.x]
+# for whichever of the FAUCET_<PROVIDER>_CLIENT_ID variables are set, and
+# writes their secrets to
+# /etc/glasscoins/faucet.env (see .github/workflows/deploy.yml). Providers
+# need a host name in DEPLOY_HOST, not a bare IP address, and the redirect URI
+# https://DEPLOY_HOST/faucet/callback/<provider> allowed in the OAuth app.
+# Keep this the end of the file, with [faucet] the last section: the lines
+# and sections are appended.

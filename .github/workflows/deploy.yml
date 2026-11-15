@@ -2,8 +2,9 @@
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin. The faucet runs beside the node in welcomes-only mode (no login
-# provider), paying each new web wallet ₿ 5 through a loopback listener.
+# same origin. The faucet runs beside the node, paying each new web wallet
+# ₿ 5 through a loopback listener, and offers the sign-ins the repository
+# settings below configure: none unless they are set.
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -28,6 +29,18 @@
 # DEPLOY_FORMER_HOST variable, when set, is an address the site was served at
 # before DEPLOY_HOST (its bare IP address, before it had a name): the job adds
 # a site for it to the Caddyfile that sends every request on to DEPLOY_HOST.
+#
+# The faucet's sign-ins (docs/wallet.md, Faucet) are offered during a
+# campaign, set by the FAUCET_CAMPAIGN variable: lines of the faucet's config
+# (campaign_start = "2026-12-01" at least, and with it campaign_days, amount,
+# first_amount, total, created_before, the enrolment limits and
+# welcome_budget as the campaign needs them). Without it the faucet stays
+# welcomes-only. With it, each sign-in is offered once its variable is set:
+# FAUCET_GITHUB_CLIENT_ID and FAUCET_X_CLIENT_ID (OAuth apps whose callback
+# is https://<host>/faucet/callback/<provider>), with their client secrets in
+# the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
+# /etc/glasscoins/faucet.env. Providers need a host name: they do not take a
+# bare IP address in a redirect URI.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -104,6 +117,28 @@ jobs:
           fi
           tail -n 12 ../deploy/Caddyfile
 
+      # The campaign and the sign-ins the repository's variables configure,
+      # appended to the faucet's section of the config: the campaign's lines
+      # first, since they belong to [faucet] itself, then a section for each
+      # provider. No campaign, no sign-ins: the faucet would not start with
+      # a provider and no campaign to pay it in. Client ids are not secret;
+      # the secrets go to the host in faucet.env, below.
+      - name: Configure the faucet's campaign and sign-ins
+        env:
+          CAMPAIGN: ${{ vars.FAUCET_CAMPAIGN }}
+          GITHUB_CLIENT: ${{ vars.FAUCET_GITHUB_CLIENT_ID }}
+          X_CLIENT: ${{ vars.FAUCET_X_CLIENT_ID }}
+        run: |
+          if [ -z "$CAMPAIGN" ]; then
+            echo "FAUCET_CAMPAIGN is not set: the faucet offers welcomes only"
+            exit 0
+          fi
+          {
+            printf '\n%s\n' "$CAMPAIGN"
+            [ -z "$GITHUB_CLIENT" ] || printf '\n[faucet.github]\nclient_id = "%s"\n' "$GITHUB_CLIENT"
+            [ -z "$X_CLIENT" ] || printf '\n[faucet.x]\nclient_id = "%s"\n' "$X_CLIENT"
+          } >> deploy/glass_coins.toml
+
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
       # config (-F), so nothing in the runner's ~/.ssh can send the job to
@@ -139,8 +174,10 @@ jobs:
           GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
           GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
           GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
+          FAUCET_GITHUB_SECRET: ${{ secrets.FAUCET_GITHUB_SECRET }}
+          FAUCET_X_SECRET: ${{ secrets.FAUCET_X_SECRET }}
         run: |
-          trap 'rm -f node.env' EXIT
+          trap 'rm -f node.env faucet.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           # Set this before the shell opens node.env for the redirection below.
@@ -150,8 +187,14 @@ jobs:
             [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
             [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
           ) > node.env
+          # The OAuth client secrets the faucet reads from its environment.
+          # Empty when none is set: the host then keeps the file it has.
+          (
+            [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'GLASS_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
+            [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
+          ) > faucet.env
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
+            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
             app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
@@ -204,13 +247,20 @@ jobs:
             fi
           '
 
-      # The faucet pays welcomes only (no login provider is configured), from
-      # a wallet it mints itself the first time it starts.
+      # The faucet pays welcomes, and the sign-ins configured above, from a
+      # wallet it mints itself the first time it starts.
       - name: Install and restart the faucet
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            stage=${{ env.STAGE }}
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
+            # The client secrets, when the repository sets any; otherwise the
+            # file the host has, if any, stays.
+            if [ -s "$stage/faucet.env" ]; then
+              install -d -m 755 /etc/glasscoins
+              install -m 600 "$stage/faucet.env" /etc/glasscoins/faucet.env
+            fi
             systemctl daemon-reload
             systemctl enable glasscoins-faucet
             systemctl restart glasscoins-faucet
