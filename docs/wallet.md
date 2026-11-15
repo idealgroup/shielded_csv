@@ -1210,9 +1210,21 @@ not carry a wallet request. An unsupported action stays hidden. The web wallet
 lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
 Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
-without checking balance or queue eligibility. After a payment has been
-observed, Recover proof uses that same route to request delivery of the
-existing proof, without issuing another coin. Configured GitHub and X
+without checking balance or queue eligibility. The faucet answers a wallet
+it has already paid by delivering the existing proof again, without issuing
+another coin, so the same button recovers a payment whose proof a restored
+wallet never got. Once a wallet has seen its welcome there is no button for
+this. Instead, a welcome ask the faucet took whose payment has not shown
+after three minutes is submitted again once by the wallet itself, through
+that route, and not a second time: a payment that never comes costs one more
+request. A sign-in's ask is not submitted again this way, because its
+receiver is its own and the welcome route would treat it as a new wallet.
+The one try is spent once it holds the cross-tab submission lock, even if it
+then fails before its ask is saved; a try that finds another tab submitting
+has asked nothing and is made when that tab is done. Under the lock the
+stored ask is checked again, so a second tab that has not yet seen the first
+tab's try makes none.
+Configured GitHub and X
 claims are a button each on the same page, including when no captcha/welcome
 route is configured.
 The faucet decides whether a welcome submission queues a first payment, reuses
@@ -1243,8 +1255,8 @@ An ask of the faucet does not create an Activity transaction: the web wallet
 keeps it in the browser as an Asked Faucet row (Queued, Recovery requested,
 or Not queued with the reason). With exact targets, `redelivering` keeps the row as Recovery
 requested, with Retry available, and does not establish receipt: recovery can
-fail or expire. Recover proof on Request and Retry recovery use the same
-challenged `/welcome-retry` route. Recovery settles only when every exact
+fail or expire. Ask Faucet, the wallet's own retry of a stalled ask and
+Retry recovery use the same challenged `/welcome-retry` route. Recovery settles only when every exact
 target coin is credited, including proofs the wallet already held when
 asking. A completed daily claim cannot replace a different missing welcome
 proof. A preconfirmation alone does not settle recovery. Successful recovery

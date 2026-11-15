@@ -264,12 +264,25 @@ test("a welcome not yet paid is one Ask Faucet button with the fixed amount", ()
   assert.doesNotMatch(html, /Retry welcome|Check faucet status|Sign in to claim/);
 });
 
-test("sign-ins each get a button, and a welcomed wallet can still recover its proof", () => {
+test("sign-ins each get a button, and a welcomed wallet has no button to recover a proof", () => {
   const signIns = offers({ providers: ["github", "x"], welcome: true, amounts: { welcome: 5, claim: 100 } });
   assert.deepEqual(buttons(pane({ offers: signIns })), ["Ask with GitHub", "Ask with X", "Ask Faucet"]);
   const html = pane({ offers: signIns, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
-  assert.deepEqual(buttons(html), ["Ask with GitHub", "Ask with X", "Recover proof"]);
+  assert.deepEqual(buttons(html), ["Ask with GitHub", "Ask with X"]);
   assert.match(html, /B 100/);
+  // With nothing else to ask, a welcomed wallet's pane has no button at all.
+  const welcomeOnly = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
+  const done = pane({ offers: welcomeOnly, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
+  assert.deepEqual(buttons(done), []);
+  assert.match(done, /Welcomed yesterday, nothing more to ask/);
+  // A recovery under way, or one the wallet began by itself, can be retried.
+  const recovering = pane({ offers: welcomeOnly, welcomed: "2026-01-01T00:00:00Z", ask: { state: "recovering", amount: 5, auto: true } });
+  assert.deepEqual(buttons(recovering), ["Retry recovery"]);
+  assert.match(recovering, /had not arrived, so its proof was asked for again/);
+  // So can a recovery that failed, and a failed first ask can be asked again.
+  const failed = pane({ offers: welcomeOnly, welcomed: "2026-01-01T00:00:00Z", ask: { state: "failed", recovery: true, amount: 5 } });
+  assert.deepEqual(buttons(failed), ["Retry recovery"]);
+  assert.deepEqual(buttons(pane({ offers: welcomeOnly, ask: { state: "failed", amount: 5 } })), ["Ask Faucet"]);
 });
 
 test("scheduled recovery remains retryable without offering another welcome", () => {

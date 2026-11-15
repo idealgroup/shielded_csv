@@ -1067,7 +1067,8 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
 
 test("real App faucet: a persisted queued welcome can retry from Activity without removal", async () => {
   const original = { ...request("faucet-wallet-a", "", 5), faucet: true, provider: null,
-    state: "queued", attempt: "before-faucet-restart", before: [] };
+    // Asked just now, so the wallet is not yet due to ask again by itself.
+    state: "queued", attempt: "before-faucet-restart", before: [], created: new Date().toISOString() };
   const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) {
     metadata.activate("wallet-a");
     metadata.setItem("glass_requests", JSON.stringify([original]));
