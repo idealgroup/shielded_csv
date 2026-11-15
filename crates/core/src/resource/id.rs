@@ -108,6 +108,9 @@ pub(crate) mod tag {
     /// signed over: its key and the claim's withdrawal key
     /// (`claim::withdrawal`).
     pub const ACKNOWLEDGEMENT_MESSAGE: u8 = 0x10;
+    /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
+    /// tokens derive from.
+    pub const FAUCET_TOKEN_KEY: u8 = 0x11;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -265,6 +268,23 @@ impl IDSeed {
             SecretKey::from_slice(&hash_bytes(&preimage))
                 .expect("a digest is a valid secret key with overwhelming probability"),
         )
+    }
+
+    /// The secret this seed's faucet claim tokens derive from (their nonces
+    /// and blinds, in the wallet crate's `faucet_tokens`):
+    ///
+    /// ```text
+    /// faucet_token_key = H(0x11 ‖ seed)
+    /// ```
+    ///
+    /// From the seed alone, so a restored wallet asks a faucet for the same
+    /// tokens again. Whoever holds it can redeem the wallet's unspent tokens
+    /// and link them to the sign-in that issued them.
+    pub fn faucet_token_key(&self) -> Digest {
+        let mut preimage = [0u8; 33];
+        preimage[0] = tag::FAUCET_TOKEN_KEY;
+        preimage[1..].copy_from_slice(&self.0);
+        hash_bytes(&preimage)
     }
 
     /// The symmetric key this seed's account backup is encrypted under:
@@ -477,6 +497,10 @@ mod tests {
         assert_eq!(
             hex(&seed.backup_cipher_key()),
             "3ed1fca8106d80c93e97c5d5600983dc24515d2c452171b2e6940c3ca27c18ba"
+        );
+        assert_eq!(
+            hex(&seed.faucet_token_key()),
+            "f52abab02077f4379fd00ae58ed184c784d5774072ccc6698f2941bf8b77232e"
         );
     }
 }

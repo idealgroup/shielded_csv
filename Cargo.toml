@@ -44,6 +44,17 @@ bech32 = "0.11"
 # with PKCE, over the workspace's reqwest.
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"
+# The faucet keys its nullifiers and derives its day keys with HMAC-SHA256.
+hmac = "0.12"
+async-trait = "0.1"
+# The faucet's claim tokens (RFC 9578 privately verifiable tokens, P-384
+# VOPRF): the wallet derives its nonces and blinds from its seed, hence
+# `deterministic-issuance`. A pre-release, pinned. Its blind-rsa-signatures
+# dependency (the publicly verifiable token type, unused here) builds against
+# rsa 0.10.0-rc.19 and not 0.10.0, so Cargo.lock holds rsa there: after a
+# `cargo update`, run `cargo update -p rsa --precise 0.10.0-rc.19`.
+privacypass = { version = "=0.2.0-pre.4", features = ["deterministic-issuance"] }
+p384 = { version = "0.14.0", default-features = false, features = ["oprf"] }
 
 # The browser wallet (scripts/build-wasm.sh): built for size, since the page
 # downloads it. wasm32-unknown-unknown has no unwinding, so abort changes

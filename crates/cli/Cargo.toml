@@ -25,6 +25,9 @@ serde_json.workspace = true
 reqwest.workspace = true
 oauth2.workspace = true
 sha2.workspace = true
+hmac.workspace = true
+async-trait.workspace = true
+privacypass.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
