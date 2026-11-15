@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequestHistory } from "./request-history.js";
+import { createFaucetHistory } from "./faucet-history.js";
 import { createWalletMetadata, removeSavedRequest, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
 
 const scope = ["local", "publisher", "validator"];
@@ -43,7 +44,7 @@ test("metadata cannot be saved before its initial owner registration succeeds", 
   assert.equal(store.getItem(REQUESTS), '["registered"]');
 });
 
-test("reopening preserves all six metadata values until a replacement deletes them", () => {
+test("reopening preserves all owned metadata values until a replacement deletes them", () => {
   const f = fixture(); const store = f.manager(); store.activate("a");
   for (const key of WALLET_METADATA_KEYS) store.setItem(key, `a-${key}`);
   const view = store.bind(); const revision = store.revision; const writes = f.calls.length;
@@ -186,4 +187,31 @@ test("failed request removal reports its error and leaves the saved row for retr
   f.state.payloadWrites = false;
   assert.equal(await removeSavedRequest(history, "one", error => errors.push(error)), true);
   assert.deepEqual(history.read().map(row => row.request), ["two"]);
+});
+
+
+test("binding tokens isolate wallet, network and replacement generation across reloads", () => {
+  const f = fixture(); const first = f.manager(); first.activate("a");
+  const original = first.bind().token;
+  const reloaded = f.manager(); reloaded.activate("a");
+  assert.equal(reloaded.bind().token, original);
+  const otherNetwork = createWalletMetadata({ storage: f.storage, scope: ["another-network"] });
+  otherNetwork.activate("a");
+  assert.notEqual(otherNetwork.bind().token, original);
+  first.activate("b");
+  assert.notEqual(first.bind().token, original);
+  first.activate("a");
+  assert.notEqual(first.bind().token, original);
+});
+
+test("welcome timestamps are preserved only for the same faucet address", async () => {
+  const f = fixture(); const metadata = f.manager(); metadata.activate("a");
+  const history = createFaucetHistory({ storage: metadata.bind() });
+  const save = (address, created) => history.update(rows => ({ rows, welcome: { address, created } }));
+  await save("original-address", "2026-11-14T00:00:00Z");
+  await save("original-address", "2026-11-15T00:00:00Z");
+  assert.equal(history.welcome("original-address"), "2026-11-14T00:00:00Z");
+  await save("replacement-address", "2026-11-15T00:00:00Z");
+  assert.equal(history.welcome("original-address"), null);
+  assert.equal(history.welcome("replacement-address"), "2026-11-15T00:00:00Z");
 });

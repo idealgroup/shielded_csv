@@ -18,7 +18,7 @@ import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
-import { removeSavedRequest } from "./wallet-metadata.js";
+import { FAUCET_WELCOME_KEY, removeSavedRequest } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
@@ -32,8 +32,12 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
-import { GetCoins, useFaucetResult } from "./faucet.jsx";
+import { GATED, askCreate, solve } from "./captcha.js";
+import { FaucetPane, faucetLine, faucetPays, useFaucetOffers } from "./faucet.jsx";
+import { createFaucetHistory } from "./faucet-history.js";
+import { sameFaucetAsk } from "./faucet-asks.js";
+import { useFaucetAsks } from "./use-faucet-asks.js";
+import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, pickFile, useFit } from "./shell.jsx";
 
@@ -164,7 +168,15 @@ function useContacts() {
     [],
   );
   useStoredBy(CONTACTS_KEY, setContacts, {});
-  return [contacts, update];
+  const retainFaucetContacts = useCallback((addresses, current) => setContacts((all) => {
+    if (!current()) return all;
+    const next = Object.fromEntries(Object.entries(all).filter(([address, contact]) =>
+      !contact.faucet || contact.name !== "Faucet" || contact.request || addresses.has(address)));
+    if (Object.keys(next).length === Object.keys(all).length) return all;
+    writeJson(CONTACTS_KEY, next);
+    return next;
+  }), []);
+  return [contacts, update, retainFaucetContacts];
 }
 
 // Keep state kept in `localStorage` under `key` up to date with what the
@@ -487,13 +499,6 @@ else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // so that no coins are minted before.
 let prepared = initialScreen === "login" && !GATED ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
-
-// A wallet just made asks the wallet server for the faucet's welcome
-// (captcha.js), paying the request the faucet pays: best effort, as Get
-// coins stays.
-function claimWelcome() {
-  if (wallet.FAUCET && CAPTCHA) wallet.faucetRequest().then(welcome).catch(() => {});
-}
 
 // Icons (Material Symbols)
 
@@ -974,13 +979,16 @@ function namedContacts(contacts) {
 // a tap instead. Share my contact shows this wallet's own contact card. A
 // contact link opened, scanned or pasted (`offer`) opens the form with it
 // filled in, once (`onOffered`). The list and the views cross-fade.
-function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
+function ContactBook({ contacts, faucetAddress, offer, onOffered, onPick, onChange }) {
   const [open, setOpen] = useState(false);
   // The contact being edited, {} for a new one, or null for the list.
   const [editing, setEditing] = useState(null);
   const [sharing, setSharing] = useState(false);
   const nameField = useRef(null);
-  const named = namedContacts(contacts);
+  // Older wallet addresses retain their Activity labels, but only this
+  // wallet's Faucet belongs in its address book.
+  const listedContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) => !contact.faucet || address === faucetAddress));
+  const named = namedContacts(listedContacts);
   useEffect(() => {
     if (!offer) return;
     setSharing(false);
@@ -1024,6 +1032,7 @@ function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
                 <ContactForm
                   contact={editing}
                   contacts={contacts}
+                  nameContacts={wallet.FAUCET && !faucetAddress ? contacts : listedContacts}
                   nameField={nameField}
                   onSave={(address, contact) => {
                     if (editing.address && editing.address !== address) onChange(editing.address, null);
@@ -1087,7 +1096,7 @@ function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
 // reads one; the request decides the address the contact is kept under,
 // which must not be another contact's, nor may the name (a link could
 // otherwise bring in a second "Alice" paying someone else).
-function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
+function ContactForm({ contact, contacts, nameContacts = contacts, nameField, onSave, onDelete, onBack }) {
   const [name, setName] = useState(contact.name ?? "");
   const [request, setRequest] = useState(contact.request ?? "");
   const [nameError, setNameError] = useState("");
@@ -1102,7 +1111,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
   };
   // Whether another contact than the one at `address` has this name.
   const taken = (address) =>
-    Object.entries(contacts).some(
+    Object.entries(nameContacts).some(
       ([other, c]) => other !== address && other !== contact.address && c.name?.trim().toLowerCase() === name.trim().toLowerCase(),
     );
   const save = async () => {
@@ -1333,7 +1342,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted or scanned), then slide to send;
 // or, for a gift, the amount alone, and the link it makes.
-function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone }) {
   const reduced = useReducedMotion();
   // "pad", "scan", "gift" (the pad making a gift) or "link" (the gift made).
   const [mode, setMode] = useState("pad");
@@ -1592,6 +1601,7 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
         <div className="flex gap-1.5 pt-[20px]">
           <ContactBook
             contacts={contacts}
+            faucetAddress={faucetAddress}
             offer={offer}
             onOffered={() => setOffer(null)}
             onChange={onContact}
@@ -1904,7 +1914,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
+export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2056,8 +2066,15 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     }
     setFilter(value);
   };
-  const named = namedContacts(contacts);
-  const listed = filter.trim() ? named.filter((c) => c.name.toLowerCase().includes(filter.trim().toLowerCase())) : named;
+  // Where the network has a faucet it is a row of its own, not the contact
+  // kept for the address it pays: first while it has something to pay.
+  const nameContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
+    !faucet?.address || !contact.faucet || address === faucet.address));
+  const named = namedContacts(contacts).filter((contact) => !(faucet && contact.faucet));
+  const matches = (name) => !filter.trim() || name.toLowerCase().includes(filter.trim().toLowerCase());
+  const listed = named.filter((c) => matches(c.name));
+  const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
+  const faucetRow = faucet && matches("Faucet") ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
   // The foot above the tab bar, by view; none on the pad, so its room goes
   // to the pane as on Send.
@@ -2190,7 +2207,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
             takes the rest of the top section and the head of the pane,
             which the pad, at the pane's foot, leaves free. */}
         <AnimatePresence initial={false}>
-          {view === "pad" && (
+          {view === "pad" && !picked?.faucet && (
             <motion.div key="message" {...FADE} className="absolute inset-x-0 top-[66px]">
               <MessageBox value={memo} onChange={setMemo} />
             </motion.div>
@@ -2223,7 +2240,26 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
       <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
-          {view === "pad" ? (
+          {view === "pad" && picked?.faucet ? (
+            <Slide key="faucet" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              <FaucetPane
+                offers={faucet.offers}
+                notice={faucet.notice}
+                coordinationAvailable={faucet.coordinationAvailable}
+                asks={faucet.asks}
+                askedAgo={timeAgo}
+                welcomed={faucet.welcomed}
+                welcomedAgo={welcomedAgo}
+                busy={faucet.busy}
+                // The row in Activity says how the ask goes.
+                onWelcome={() => {
+                  faucet.onAsk();
+                  onAsk(null);
+                }}
+                onSignIn={(provider) => faucet.onAsk({ provider })}
+              />
+            </Slide>
+          ) : view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col pt-[58px]">
               {/* The message extends 46 px into this pane. Keep its room,
                   and scroll the pad beneath it on short screens. */}
@@ -2279,7 +2315,14 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
             </Slide>
           ) : mode === "contacts" ? (
             <Slide key="list" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <ContactRows contacts={listed} empty={named.length === 0} onPick={(c) => openPad(c)} onEdit={edit} />
+              <ContactRows
+                contacts={listed}
+                empty={named.length === 0}
+                faucet={faucetRow}
+                onPick={(c) => openPad(c)}
+                onPickFaucet={() => openPad({ faucet: true, name: "Faucet" })}
+                onEdit={edit}
+              />
             </Slide>
           ) : (
             // The card is in the top section, over this pane; the pane only
@@ -2311,6 +2354,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
           <ContactForm
             contact={modalContent.edit}
             contacts={contacts}
+            nameContacts={nameContacts}
             nameField={nameField}
             onSave={(address, contact) => {
               if (modalContent.edit.address && modalContent.edit.address !== address) onContact(modalContent.edit.address, null);
@@ -2566,34 +2610,50 @@ function MessageBox({ value, onChange }) {
 }
 
 // The contacts as rows in Activity's frame, for Request: a tap picks one
-// to ask (only one with a request can be), its pen edits it. The faucet
-// and other contacts kept without a request are dimmed.
-function ContactRows({ contacts, empty, onPick, onEdit }) {
+// to ask (only one with a request can be), its pen edits it; one kept
+// without a request is dimmed. `faucet`: the faucet's row, `{ first, line }`,
+// first while it has something to pay and last otherwise, with no pen.
+function ContactRows({ contacts, empty, faucet, onPick, onPickFaucet, onEdit }) {
+  const faucetRow = faucet && (
+    <div key="faucet" className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+      <PressDepth
+        depth={0}
+        onClick={onPickFaucet}
+        aria-label="Ask Faucet"
+        wrapperClassName="min-w-0 flex-1"
+        className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+      >
+        <span className="w-full truncate text-[14px] font-semibold">Faucet</span>
+        <span className="w-full truncate text-[11.5px]">{faucet.line}</span>
+      </PressDepth>
+    </div>
+  );
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {faucet?.first && faucetRow}
+      {contacts.map((c) => (
+        <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+          <PressDepth
+            depth={0}
+            onClick={() => (c.request ? onPick(c) : onEdit(c))}
+            aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
+            wrapperClassName="min-w-0 flex-1"
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
+          >
+            <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
+          </PressDepth>
+          <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
+            <Icon path={EDIT_ICON} className="size-[16px]" />
+          </PressDepth>
+        </div>
+      ))}
+      {faucet && !faucet.first && faucetRow}
       {empty ? (
         <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
-      ) : contacts.length === 0 ? (
+      ) : contacts.length === 0 && !faucet ? (
         <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
-      ) : (
-        contacts.map((c) => (
-          <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
-            <PressDepth
-              depth={0}
-              onClick={() => (c.request ? onPick(c) : onEdit(c))}
-              aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
-              wrapperClassName="min-w-0 flex-1"
-              className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
-            >
-              <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-              <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
-            </PressDepth>
-            <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
-              <Icon path={EDIT_ICON} className="size-[16px]" />
-            </PressDepth>
-          </div>
-        ))
-      )}
+      ) : null}
     </div>
   );
 }
@@ -2796,12 +2856,10 @@ function useGift() {
   const create = () => {
     const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
     making.then(gifted.resolve, gifted.reject);
-    making.then((fresh) => {
-      if (!fresh) return;
-      milestone("wallet_created");
-      claimWelcome();
-    }, () => {});
+    making.then((fresh) => fresh && milestone("wallet_created"), () => {});
     take(giftLink.secret);
+    // Whether the wallet is one made here, which the faucet has yet to welcome.
+    return making;
   };
 
   return [notice, setNotice, take, create];
@@ -3134,6 +3192,50 @@ function RequestRow({ entry, onShow, onRemove }) {
   );
 }
 
+// The ask of the faucet, among the history, until its payment shows there
+// instead: Queued once the faucet has it, and Not queued, with why and
+// Retry, when it never got there. Queued asks and recovery requests stay
+// retryable: the faucet can lose an unpaid queue or stop proof delivery.
+// The bin drops the row; a payment to it still arrives.
+function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRetry, onRemove }) {
+  const failed = entry.state === "failed";
+  const recovering = entry.state === "recovering";
+  const queued = entry.state === "queued";
+  const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
+  const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
+  const restart = uncertain && entry.provider;
+  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? "Check sign-in" : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : entry.state === "queued" ? "Queued" : "Asking…";
+  return (
+    <>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span className="text-[14px] font-medium">Asked Faucet</span>
+        {!coordinationAvailable && <span className="w-full text-[12px] leading-snug">Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
+        {failed && entry.note && <span className="w-full text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
+        {interrupted && <span className="w-full text-[12px] leading-snug">Retry checks the same request; its payment may still arrive.</span>}
+        {restart && <span className="w-full text-[12px] leading-snug">Sign-in may still be open in another tab. Restart to choose again.</span>}
+        {queued && <span className="w-full text-[12px] leading-snug">Retry if the payment does not arrive; an earlier payment may still arrive.</span>}
+        <span className="text-[12px]">{timeAgo(entry.created)}</span>
+      </div>
+      <div className="flex shrink-0 items-center gap-3">
+        {coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable) && (
+          <PressDepth onClick={onRetry} disabled={busy} className="h-8!">
+            {restart ? "Restart" : "Retry"}
+          </PressDepth>
+        )}
+        <PressDepth aria-label="Remove this ask" onClick={onRemove} className="h-8! w-8! px-0!">
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+        </PressDepth>
+        <div className="text-right tabular-nums">
+          {entry.amount ? <div className="text-[14px] font-medium">{formatBtc(entry.amount)}</div> : null}
+          <div className={`text-[12px] ${failed ? "text-red-600 dark:text-red-400" : ""}`}>
+            <Swap id={state}>{state}</Swap>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
 // A request sent to this wallet, among the history: whom it is from (the
 // contact whose saved card carries the key that signed it, else the address
 // it pays) and what it asks, with its message. A tap, or Pay, opens Send
@@ -3186,7 +3288,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3206,7 +3308,10 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
   }));
   const rows = [...transfers];
   for (const row of [
-    ...requests.map((entry) => ({ id: entry.request, created: entry.created, asked: entry })),
+    ...requests.map((entry) => ({
+      id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
+      created: entry.created, asked: entry,
+    })),
     ...requested.map((entry) => ({ id: `from-${entry.request}`, created: entry.created, requested: entry })),
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
@@ -3230,7 +3335,9 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                 transition={SPRING}
                 className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
-                {tx.asked ? (
+                {tx.asked?.faucet ? (
+                  <FaucetRow entry={tx.asked} busy={faucetBusy} welcomeAvailable={welcomeAvailable} coordinationAvailable={coordinationAvailable} onRetry={() => onRetryFaucet(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
+                ) : tx.asked ? (
                   <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
                 ) : tx.requested ? (
                   <RequestedRow entry={tx.requested} contacts={contacts} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
@@ -3309,6 +3416,8 @@ export function App() {
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
+  const [contactHistory, setContactHistory] = useState(null);
+  const prunedContactHistory = useRef(null);
   const [price, setPrice] = useState(cache.price ?? 0);
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
@@ -3393,14 +3502,20 @@ export function App() {
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
-  const [faucetNotice, setFaucetNotice] = useFaucetResult();
-  const [contacts, updateContact] = useContacts();
+  const [contacts, updateContact, retainFaucetContacts] = useContacts();
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
   const requestHistory = useMemo(() => createRequestHistory({
     storage: metadata.bind(), key: REQUESTS_KEY,
     changed: (list) => { if (metadata.isCurrent(metadataIdentity)) setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list); },
+  }), [metadataIdentity, metadataRevision]);
+  const [savedWelcome, setSavedWelcome] = useState(() => readJson(FAUCET_WELCOME_KEY, null));
+  useStoredBy(FAUCET_WELCOME_KEY, setSavedWelcome, null);
+  const faucetContext = useMemo(() => createFaucetHistory({
+    storage: metadata.bind(),
+    changed: (list) => setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list),
+    welcomeChanged: setSavedWelcome,
   }), [metadataIdentity, metadataRevision]);
   // Requests sent to this wallet: kept here as the wallet lists them, which
   // it does only from the session's courier pulls (its newest 50, fewer
@@ -3432,29 +3547,29 @@ export function App() {
   const readyRequestContext = useRef(null);
   const requestContextWaiters = useRef(new Set());
   useLayoutEffect(() => {
-    readyRequestContext.current = { owner: metadataIdentity, generation: walletGeneration.current, actions: requestActions };
+    readyRequestContext.current = { owner: metadataIdentity, generation: walletGeneration.current, actions: requestActions, faucet: faucetContext };
     const waiters = [...requestContextWaiters.current];
     requestContextWaiters.current.clear();
     for (const resolve of waiters) resolve();
-  }, [metadataIdentity, requestHistory, reconcileRequestPayments]);
+  }, [metadataIdentity, requestHistory, reconcileRequestPayments, faucetContext]);
   // Initial loading may finish after a tap. Wait for the matching committed
   // context, so no address is issued through an inactive history binding.
-  const requestActionsWhenReady = async (owner, generation) => {
+  const requestContextWhenReady = async (owner, generation) => {
     await opened;
     for (;;) {
       const active = metadata.identity;
       if (generation !== walletGeneration.current || (owner && owner !== active)) throw new Error("Wallet changed; retry with the current wallet");
       const context = readyRequestContext.current;
-      if (active && context?.owner === active && context.generation === generation) return context.actions;
+      if (active && context?.owner === active && context.generation === generation) return context;
       await new Promise((resolve) => requestContextWaiters.current.add(resolve));
     }
   };
   const createRequest = async (...args) => {
-    const actions = await requestActionsWhenReady(metadataIdentity, renderedGeneration);
+    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
     return actions.create(...args);
   };
   const askContactRequest = async (...args) => {
-    const actions = await requestActionsWhenReady(metadataIdentity, renderedGeneration);
+    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
     return actions.ask(...args);
   };
   const seen = useRef(null);
@@ -3542,6 +3657,8 @@ export function App() {
       await opened;
       const owner = metadata.identity;
       const generation = walletGeneration.current;
+      const savedAsks = wallet.FAUCET ? readJson(REQUESTS_KEY, []) : [];
+      const pendingFaucets = Array.isArray(savedAsks) ? savedAsks.filter((entry) => entry?.faucet).map((entry) => entry.address) : [];
       const { available } = await wallet.getBalance();
       const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
@@ -3557,6 +3674,7 @@ export function App() {
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
+      if (wallet.FAUCET) setContactHistory({ owner: JSON.stringify([owner, generation]), transfers: history, pendingFaucets });
       writeCache({ balance: available, transfers: history });
       setBackupFailure(wallet.backupError());
       checkGifts();
@@ -3618,23 +3736,6 @@ export function App() {
     };
   }, [screen, refresh]);
 
-  // The faucet in Contacts, under the address of this wallet's that it pays
-  // (`faucetRequest`): named Faucet while no contact is kept there, in place
-  // of the one another wallet here had it pay.
-  useEffect(() => {
-    if (screen !== "wallet" || !wallet.FAUCET) return;
-    opened
-      .then(() => wallet.faucetRequest())
-      .then((request) => wallet.parseRequest(request))
-      .then(({ address }) => {
-        const kept = readJson(CONTACTS_KEY, {});
-        if (kept[address]) return;
-        for (const [other, contact] of Object.entries(kept)) if (contact.faucet) updateContact(other, null);
-        updateContact(address, { name: "Faucet", faucet: true });
-      })
-      .catch(() => {});
-  }, [screen]);
-
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
@@ -3679,6 +3780,33 @@ export function App() {
     if (!contact) return showTab("activity");
     await askContactRequest(contact, amount || null, memo);
   };
+
+  // The faucet's ask stays on record until an actual payment answers it;
+  // admission and proof recovery alone do not establish receipt.
+  const offers = useFaucetOffers();
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice } = useFaucetAsks({
+    offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
+    openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
+  });
+
+  // The canonical address identifies the welcome and Send's Faucet contact.
+  // Keep generated labels only for the current welcome, open asks and visible
+  // Activity. Edited contacts remain under the user's control.
+  useEffect(() => {
+    if (screen !== "wallet" || !wallet.FAUCET || !faucetContactAddress || !faucetContext.current()) return;
+    const kept = readJson(CONTACTS_KEY, {});
+    const addresses = new Set([faucetContactAddress, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean));
+    for (const address of addresses) if (!kept[address]) updateContact(address, { name: "Faucet", faucet: true });
+    if (contactHistory?.owner === JSON.stringify([metadataIdentity, renderedGeneration]) && prunedContactHistory.current !== contactHistory) {
+      // Prune once per successful read, never merely because an ask settled:
+      // Activity may still be waiting for its delayed receipt refresh. Keep
+      // asks present when this read began as well, in case they settled during it.
+      for (const address of contactHistory.pendingFaucets) addresses.add(address);
+      for (const transfer of contactHistory.transfers) if (transfer.direction === "INCOMING") addresses.add(transfer.counterparty);
+      prunedContactHistory.current = contactHistory;
+      retainFaucetContacts(addresses, faucetContext.current);
+    }
+  }, [screen, faucetContext, faucetContactAddress, requests, contacts, contactHistory, metadataIdentity, renderedGeneration, updateContact, retainFaucetContacts]);
 
   // Remembered so the payee, once named, can be paid again.
   const remember = (request) =>
@@ -3869,17 +3997,25 @@ export function App() {
     const generation = renderedGeneration;
     const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
     if (!current()) return;
-    return changeLocally(REQUESTS_KEY, entry.request, (list) => list.filter((saved) => saved.request !== entry.request),
-      () => removeSavedRequest(requestHistory, entry.request, (e) => {
-        if (!current()) return;
-        setFailure({
-          key: Date.now(),
-          title: "Could not remove request",
-          detail: uiError(e, "Browser storage is unavailable"),
-          actionLabel: "Retry removing",
-          action: () => { if (current()) { setFailure(null); removeRequest(entry); } },
-        });
-      }));
+    const failed = (error) => {
+      if (!current()) return;
+      setFailure({
+        key: Date.now(),
+        title: "Could not remove request",
+        detail: uiError(error, "Browser storage is unavailable"),
+        actionLabel: "Retry removing",
+        action: () => { if (current()) { setFailure(null); removeRequest(entry); } },
+      });
+    };
+    // Welcome retries share one request. Removing an older attempt must not
+    // hide or delete a newer ask while the durable removal waits its turn.
+    const remove = (list) => list.filter((saved) => entry.faucet ? !sameFaucetAsk(saved, entry) : saved.request !== entry.request);
+    const operation = entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request;
+    const save = entry.faucet ? async () => {
+      try { await faucetContext.update((list) => ({ rows: remove(list) })); return true; }
+      catch (error) { failed(error); return false; }
+    } : () => removeSavedRequest(requestHistory, entry.request, failed);
+    return changeLocally(REQUESTS_KEY, operation, remove, save);
   };
 
   // A wallet Create takes starts afresh once it is known to be the unused
@@ -3890,9 +4026,9 @@ export function App() {
     taking.then((fresh) => {
       if (!fresh) return;
       milestone("wallet_created");
-      claimWelcome();
       writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
       forget();
+      askFaucet({ first: true });
     }, () => {});
   };
   useEffect(() => {
@@ -3934,6 +4070,10 @@ export function App() {
   };
 
   const banners = [
+    faucetNotice && (
+      <CollapsibleBanner key="faucet" title={faucetNotice.title} description={faucetNotice.description}
+        onDismiss={dismissFaucetNotice} dismissLabel="Dismiss" />
+    ),
     giftNotice && (
       <CollapsibleBanner
         key="gift"
@@ -3941,16 +4081,6 @@ export function App() {
         description={giftNotice.description}
         icon={<Icon path={QR_ICON} className="size-[14px]" />}
         onDismiss={() => setGiftNotice(null)}
-        dismissLabel="Dismiss"
-      />
-    ),
-    faucetNotice && (
-      <CollapsibleBanner
-        key="faucet"
-        title={faucetNotice.title}
-        description={faucetNotice.description}
-        icon={faucetNotice.error && <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
-        onDismiss={() => setFaucetNotice(null)}
         dismissLabel="Dismiss"
       />
     ),
@@ -4037,7 +4167,7 @@ export function App() {
             <GiftLanding
               secret={giftLink.secret}
               onCreate={() => {
-                createGiftWallet();
+                createGiftWallet().then((fresh) => fresh && askFaucet({ first: true }), () => {});
                 setScreen("wallet");
               }}
             />
@@ -4079,10 +4209,7 @@ export function App() {
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners
-                    backup={<BackupWords />}
-                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} onResult={setFaucetNotice} />}
-                  />
+                  <WalletCorners backup={<BackupWords />} />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
@@ -4139,6 +4266,15 @@ export function App() {
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={removeRequest}
                                   onDismissRequested={(entry) => dismissRequested(entry.request)}
+                                  faucetBusy={faucetBusy}
+                                  welcomeAvailable={offers.welcome}
+                                  coordinationAvailable={canCoordinateFaucet}
+                                  // A sign-in is chosen again on Request, where the faucet is.
+                                  onRetryFaucet={(entry) => {
+                                    if (!entry.provider) return askFaucet();
+                                    writeJson(REQUEST_MODE_KEY, "contacts");
+                                    selectTab("request");
+                                  }}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -4164,6 +4300,7 @@ export function App() {
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
+                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet } : null}
                       />
                     )}
                     {tab === "send" && (
@@ -4171,6 +4308,7 @@ export function App() {
                         start={sendStart}
                         header={sendTop}
                         contacts={contacts}
+                        faucetAddress={faucetContactAddress}
                         onContact={updateContact}
                         balance={balance}
                         price={price}

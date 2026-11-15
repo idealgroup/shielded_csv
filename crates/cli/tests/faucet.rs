@@ -476,6 +476,106 @@ async fn welcome(url: &str, request: &str) -> (StatusCode, serde_json::Value) {
     (status, response.json().await.unwrap_or_default())
 }
 
+async fn welcome_status(url: &str, request: &str) -> (StatusCode, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{url}/welcome-status"))
+        .json(&serde_json::json!({ "request": request }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+    (status, response.json().await.unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
+    let dir = std::env::temp_dir().join(format!("glass-welcome-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let public = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
+    let listener = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    let mut recipient = wallet(&nodes.network).await;
+    let to = request(&mut recipient).await;
+    let parsed = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
+    let private_only = reqwest::Client::new()
+        .post(format!("{public}/welcome-status"))
+        .json(&serde_json::json!({ "request": to }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private_only.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        welcome_status(&listener, "invalid").await,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "request" })
+        )
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            welcome_status(&listener, &to).await,
+            (StatusCode::OK, serde_json::json!({ "payment_coins": [] }))
+        );
+    }
+    assert_eq!(
+        faucet.queue_welcome_status(&to),
+        Ok((1, WelcomeStatus::New)),
+        "inspection must not admit a welcome or reserve its coins"
+    );
+    assert_eq!(
+        welcome_status(&listener, &to).await.1["payment_coins"],
+        serde_json::json!([])
+    );
+    faucet.pay_welcomes().await;
+    let made = welcome_status(&listener, &to).await.1;
+    assert_eq!(made["payment_coins"].as_array().unwrap().len(), 1);
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(
+        made,
+        serde_json::json!({ "payment_coins": [hex::encode(recipient.history()[0].coin)] })
+    );
+    assert!(nodes.courier.sweep(u64::MAX).unwrap() > 0);
+    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            welcome_status(&listener, &to).await,
+            (StatusCode::OK, made.clone())
+        );
+    }
+    // A paid address remains inspectable with no balance left, but reading it
+    // must not restart delivery after the courier's stored proof has expired.
+    faucet.settle().await;
+    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    let mut other = wallet(&nodes.network).await;
+    assert_eq!(
+        welcome_status(&listener, &request(&mut other).await).await,
+        (StatusCode::OK, serde_json::json!({ "payment_coins": [] }))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcomes_queue_on_loopback_and_go_out_together() {
     let dir = std::env::temp_dir().join(format!("glass-welcome-{}", std::process::id()));
@@ -530,14 +630,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         assert_eq!(parallel.0, StatusCode::ACCEPTED);
         assert_eq!(
             retry.1,
-            serde_json::json!({ "queued": queued, "payment_status": "pending" })
+            serde_json::json!({ "queued": queued, "payment_status": "pending", "payment_coins": [] })
         );
         assert_eq!(parallel.1["payment_status"], "pending");
         assert_eq!(
             (status, body),
             (
                 StatusCode::ACCEPTED,
-                serde_json::json!({ "queued": queued, "payment_status": "new" })
+                serde_json::json!({ "queued": queued, "payment_status": "new", "payment_coins": [] })
             )
         );
         wallets.push(new);
@@ -805,6 +905,12 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         faucet.queue_welcome_status(&to),
         Ok((0, WelcomeStatus::Pending))
     );
+    let pending_coins = faucet
+        .queue_welcome_receipt(&to)
+        .unwrap()
+        .payment_coins
+        .unwrap();
+    assert_eq!(pending_coins.len(), 1);
     drop(faucet);
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     let mut changed =
@@ -814,6 +920,11 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     assert_eq!(
         faucet.queue_welcome_status(&changed.encode().unwrap()),
         Ok((0, WelcomeStatus::Pending))
+    );
+    assert_eq!(
+        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        Some(pending_coins.clone()),
+        "exact targets are reconstructed from the saved sender history"
     );
     faucet.pay_welcomes().await;
     if failed_submit {
@@ -833,6 +944,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
     let activity = recipient.history().to_vec();
+    assert_eq!(pending_coins, vec![hex::encode(activity[0].coin)]);
     assert_eq!(
         faucet.queue_welcome_status(&to),
         Ok((0, WelcomeStatus::Redelivering))
@@ -1223,6 +1335,18 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
         "deliver the later claim while recovery of the old welcome keeps failing"
     );
     assert_eq!(recipient.balance(), Value(AMOUNT + WELCOME));
+    let mut expected: Vec<_> = recipient
+        .history()
+        .iter()
+        .map(|transfer| hex::encode(transfer.coin))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(
+        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        Some(expected),
+        "a completed daily claim does not replace the welcome in the recovery target set"
+    );
     reject.store(false, Ordering::SeqCst);
     faucet.settle().await;
     assert!(

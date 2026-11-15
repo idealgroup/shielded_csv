@@ -20,6 +20,7 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
     return true;
   }).map((i) => ({
     id: `incoming-${i.coin}`,
+    coin: i.coin,
     direction: "INCOMING",
     amount: Number(i.amount),
     counterparty: i.address,
@@ -32,6 +33,9 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
     const incoming = t.direction === "received";
     return {
       id: String(t.id),
+      // A payment keeps its coin when its preconfirmed row becomes a
+      // wallet transfer with a numeric row ID.
+      coin: t.coin,
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: transferProgress(t, receipt).status,

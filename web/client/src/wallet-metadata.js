@@ -1,8 +1,9 @@
 // These values belong to a wallet, not to the browser origin. Flat keys from
 // older builds have no reliable owner and are never read into a namespace.
+export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
 export const WALLET_METADATA_KEYS = Object.freeze([
   "glass_queued", "glass_requests", "glass_requested", "glass_dismissed",
-  "glass_contact_card", "glass_shown_request",
+  "glass_contact_card", "glass_shown_request", FAUCET_WELCOME_KEY,
 ]);
 const owned = new Set(WALLET_METADATA_KEYS);
 const PREFIX = "glass_wallet_metadata:v1:";
@@ -113,6 +114,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
       if (transact && !writing) throw new Error("Wallet metadata writes require a transaction");
     };
     const view = {
+      token: JSON.stringify([scope, owner, boundGeneration]),
       getItem(key) { assertKey(key); current(); return owner === null ? null : storage.getItem(physicalKey(owner, key)); },
       setItem(key, value) { assertKey(key); writable(); storage.setItem(physicalKey(owner, key), value); },
       removeItem(key) { assertKey(key); writable(); storage.removeItem(physicalKey(owner, key)); },

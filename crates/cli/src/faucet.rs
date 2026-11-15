@@ -31,6 +31,7 @@
 //!
 //! ```text
 //! POST /welcome { request }           202 once queued, to be paid welcome_amount
+//! POST /welcome-status { request }    exact existing payout identities; read-only
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
@@ -100,6 +101,8 @@ pub const DAY: u64 = 24 * 60 * 60;
 pub const MAX_WELCOMES: usize = 1_000;
 /// The most welcomes paid on one sigil.
 pub const WELCOME_BATCH: usize = 100;
+/// Bound optional recovery metadata without ever returning a partial target set.
+const MAX_PAYMENT_COINS: usize = 10_000;
 const COOKIE: &str = "glass_faucet_state";
 
 /// A provider's own endpoints and what the faucet asks of it: `user_id` is
@@ -328,6 +331,27 @@ pub enum WelcomeStatus {
     Redelivering,
 }
 
+/// An accepted welcome and the exact existing payouts its recovery covers.
+/// Coin identities describe sender history, never proof receipt by the payee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WelcomeReceipt {
+    pub queued: usize,
+    pub payment_status: WelcomeStatus,
+    /// Missing only when the complete target set is too large to report.
+    /// An empty list means admission preceded creation of any payout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_coins: Option<Vec<String>>,
+}
+
+/// Existing sender payouts for one request, without admitting a welcome or
+/// scheduling delivery. These identities do not establish recipient credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WelcomeTargets {
+    /// Missing when the complete target set is too large to report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_coins: Option<Vec<String>>,
+}
+
 /// The welcome queue and the addresses the faucet's wallet has paid: its
 /// sent history, kept as a set so a welcome checks it without the wallet.
 /// One lock covers both, so a payout moves a payee from the queue to `paid`
@@ -337,6 +361,8 @@ struct Welcomes {
     queue: VecDeque<PaymentRequest>,
     queued: HashSet<AddressDigest>,
     paid: HashSet<AddressDigest>,
+    /// All sent coin identities per paid address, rebuilt from saved history.
+    payment_coins: HashMap<AddressDigest, HashSet<[u8; 32]>>,
     /// Paid addresses with a sent transfer not yet Delivered: their first
     /// delivery is still under way, so a retry reports it as pending.
     undelivered: HashSet<AddressDigest>,
@@ -350,6 +376,31 @@ struct Welcomes {
 }
 
 impl Welcomes {
+    fn targets(&self, address: AddressDigest) -> WelcomeTargets {
+        let coins = self.payment_coins.get(&address);
+        let payment_coins = if coins.is_some_and(|coins| coins.len() > MAX_PAYMENT_COINS) {
+            None
+        } else {
+            let mut coins: Vec<_> = coins.into_iter().flatten().map(hex::encode).collect();
+            coins.sort_unstable();
+            Some(coins)
+        };
+        WelcomeTargets { payment_coins }
+    }
+
+    fn receipt(
+        &self,
+        address: AddressDigest,
+        queued: usize,
+        payment_status: WelcomeStatus,
+    ) -> WelcomeReceipt {
+        WelcomeReceipt {
+            queued,
+            payment_status,
+            payment_coins: self.targets(address).payment_coins,
+        }
+    }
+
     fn request_recovery(&mut self, address: AddressDigest) -> Result<(), Unwelcome> {
         self.expire_recovery();
         // An active request already covers this address. Do not restart its
@@ -419,6 +470,10 @@ impl Welcomes {
         for t in &wallet.history()[from..] {
             if t.direction == Direction::Sent {
                 self.paid.insert(t.counterparty.0);
+                self.payment_coins
+                    .entry(t.counterparty.0)
+                    .or_default()
+                    .insert(t.coin);
                 if t.status != Status::Delivered {
                     self.undelivered.insert(t.counterparty.0);
                 }
@@ -564,6 +619,7 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
 pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/welcome", post(welcome))
+        .route("/welcome-status", post(welcome_status))
         .with_state(faucet)
 }
 
@@ -958,6 +1014,23 @@ impl Faucet {
 
     /// Admission status describes sender state, never recipient receipt.
     pub fn queue_welcome_status(&self, request: &str) -> Result<(usize, WelcomeStatus), Unwelcome> {
+        self.queue_welcome_receipt(request)
+            .map(|receipt| (receipt.queued, receipt.payment_status))
+    }
+
+    /// Read exact existing payouts without queueing a welcome, reserving
+    /// funds, or starting proof recovery. Admission and this snapshot share
+    /// the same lock, so no partial target set escapes during a payout.
+    pub fn welcome_targets(&self, request: &str) -> Result<WelcomeTargets, Unwelcome> {
+        let request = self
+            .payable(request, self.welcome_amount)
+            .ok_or(Unwelcome::Request)?;
+        Ok(self.welcomes.lock().unwrap().targets(request.address.0))
+    }
+
+    /// Snapshot recovery targets under the admission lock, without waiting
+    /// for the wallet or disclosing any other recipient's payouts.
+    pub fn queue_welcome_receipt(&self, request: &str) -> Result<WelcomeReceipt, Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
@@ -977,12 +1050,17 @@ impl Faucet {
             } else {
                 WelcomeStatus::Redelivering
             };
+            let receipt = welcomes.receipt(request.address.0, 0, status);
             drop(welcomes);
             self.delivery_due.notify_one();
-            return Ok((0, status));
+            return Ok(receipt);
         }
         if welcomes.queued.contains(&request.address.0) {
-            return Ok((welcomes.queue.len(), WelcomeStatus::Pending));
+            return Ok(welcomes.receipt(
+                request.address.0,
+                welcomes.queue.len(),
+                WelcomeStatus::Pending,
+            ));
         }
         if welcomes.queue.len() >= MAX_WELCOMES {
             return Err(Unwelcome::Full);
@@ -997,9 +1075,14 @@ impl Faucet {
         welcomes.queued.insert(request.address.0);
         welcomes.queue.push_back(request);
         let queued = welcomes.queue.len();
+        let receipt = WelcomeReceipt {
+            queued,
+            payment_status: WelcomeStatus::New,
+            payment_coins: Some(Vec::new()),
+        };
         drop(welcomes);
         self.welcomed.notify_one();
-        Ok((queued, WelcomeStatus::New))
+        Ok(receipt)
     }
 
     /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
@@ -1392,19 +1475,32 @@ async fn login(
 
 /// Queue a welcome for the wallet app's server.
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
-    let (status, error) = match faucet.queue_welcome_status(&body.request) {
-        Ok((queued, payment_status)) => {
-            return (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "queued": queued, "payment_status": payment_status })),
-            )
-                .into_response();
+    let (status, error) = match faucet.queue_welcome_receipt(&body.request) {
+        Ok(receipt) => {
+            return (StatusCode::ACCEPTED, Json(receipt)).into_response();
         }
         Err(Unwelcome::Request) => (StatusCode::BAD_REQUEST, "request"),
         Err(Unwelcome::Empty) => (StatusCode::SERVICE_UNAVAILABLE, "empty"),
         Err(Unwelcome::Full) => (StatusCode::SERVICE_UNAVAILABLE, "full"),
     };
     (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// Inspect the sender's known targets without any admission or delivery side
+/// effect. Keep requests out of query strings and responses out of caches.
+async fn welcome_status(
+    State(faucet): State<Arc<Faucet>>,
+    Json(body): Json<WelcomeBody>,
+) -> Response {
+    let response = match faucet.welcome_targets(&body.request) {
+        Ok(targets) => (StatusCode::OK, Json(targets)).into_response(),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "request" })),
+        )
+            .into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 async fn callback(
@@ -1435,6 +1531,58 @@ async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_receipts_cover_all_payouts_to_only_the_requested_address() {
+        let address = [7u8; 32];
+        let other = [8u8; 32];
+        let mut welcomes = Welcomes::default();
+        // Purpose does not alter recovery membership: both a welcome and
+        // a later daily claim are exact targets for this address.
+        let welcome = [1u8; 32];
+        let claim = [2u8; 32];
+        welcomes
+            .payment_coins
+            .insert(address, HashSet::from([claim, welcome]));
+        welcomes
+            .payment_coins
+            .insert(other, HashSet::from([[3u8; 32]]));
+        let receipt = welcomes.receipt(address, 0, WelcomeStatus::Redelivering);
+        assert_eq!(
+            receipt.payment_coins,
+            Some(vec![hex::encode(welcome), hex::encode(claim)])
+        );
+        assert_eq!(
+            welcomes
+                .receipt([9u8; 32], 1, WelcomeStatus::New)
+                .payment_coins,
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn oversized_recovery_target_sets_are_omitted_instead_of_truncated() {
+        let address = [7u8; 32];
+        let mut welcomes = Welcomes::default();
+        welcomes.payment_coins.insert(
+            address,
+            (0..=MAX_PAYMENT_COINS)
+                .map(|i| {
+                    let mut coin = [0u8; 32];
+                    coin[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    coin
+                })
+                .collect(),
+        );
+        let receipt = welcomes.receipt(address, 0, WelcomeStatus::Redelivering);
+        assert!(receipt.payment_coins.is_none());
+        assert!(
+            serde_json::to_value(receipt)
+                .unwrap()
+                .get("payment_coins")
+                .is_none()
+        );
+    }
 
     #[test]
     fn an_upload_acknowledgement_cannot_erase_a_newer_recovery_request() {
