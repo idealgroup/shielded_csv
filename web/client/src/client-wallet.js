@@ -30,6 +30,7 @@ import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
@@ -706,6 +707,12 @@ const faucetTokens = {
   finish: (issuer, provider, keys, responses) => serialized(() => requireWallet().faucet_tokens(issuer, provider, keys, responses)),
 };
 
+// Withdrawals to Bitcoin through the network's bridge (withdraw.js; docs/
+// wallet.md, Withdrawals). `available` is whether this network names a
+// bridge and the key its acknowledgements are checked under. Every
+// operation is bound to the wallet it was begun for (`createWithdrawals`).
+const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain });
+
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
 function courier() {
@@ -864,4 +871,5 @@ export {
   subscribeEvents,
   takeIssuedRequest,
   unlockStored,
+  withdrawals,
 };

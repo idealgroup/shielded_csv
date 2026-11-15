@@ -68,6 +68,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
         React.createElement("h2", null, title), React.createElement("button", { "aria-label": "Close modal", onClick: onClose }), children) };
       if (name === "./motion.jsx") return { Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {} };
+      if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};

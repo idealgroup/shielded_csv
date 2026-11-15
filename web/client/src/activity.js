@@ -47,6 +47,8 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
       type: "TRANSFER",
       created: t.timestamp ? isoTime(t.timestamp) : null,
       memo: transferProgress(t, receipt).memo,
+      // A withdrawal: the script paid and where the bridge's claim stands.
+      withdrawal: t.withdrawal ?? null,
     };
   });
   // Requests sent to this wallet, found in its mailboxes this session.

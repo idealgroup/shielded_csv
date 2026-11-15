@@ -39,7 +39,8 @@ import { sameFaucetAsk } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { WITHDRAWAL_LABELS, WITHDRAWAL_MEMOS, claimWithdrawals, createWithdrawalTokens, isPostAddress, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalRefusal } from "./withdraw.js";
+import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -320,7 +321,21 @@ function registerProtocolHandler() {
 
 // History
 
+// The withdrawal tokens this browser holds (withdraw.js).
+const withdrawalTokens = createWithdrawalTokens({ storage: localStorage });
+// One tab at a time takes a token, so no two are handed the same one.
+const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof navigator === "undefined" ? undefined : navigator.locks);
+// The kept tokens of `gate`, brought in line with what the wallet knows.
+const settleWithdrawalTokens = (owner, gate) => settleTokens({ tokens: withdrawalTokens, owner, gate, used: (token) => wallet.withdrawals.used(owner, token), lock: tokenLock, held: tokenHeld });
+
 function historyDescription(tx) {
+  // The bridge will not take this claim's token and none is kept to try:
+  // the row says what finishes it, and offers it.
+  if (tx.withdrawal?.needsToken) return "A post on X is needed to finish this";
+  // Until the withdrawal's own payment is published there is nothing for
+  // the bridge to act on: the row says that, not that a payout is asked for.
+  if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
+  if (tx.withdrawal) return WITHDRAWAL_MEMOS[tx.withdrawal.state] ?? "";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
 }
@@ -328,6 +343,7 @@ function historyDescription(tx) {
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.withdrawal) return WITHDRAWAL_LABELS[tx.withdrawal.state] ?? "Withdrawing";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
@@ -1342,10 +1358,15 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted or scanned), then slide to send;
 // or, for a gift, the amount alone, and the link it makes.
-function SendFlow({ start, balance, price, header, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
-  // "pad", "scan", "gift" (the pad making a gift) or "link" (the gift made).
+  // "pad", "scan", "gift" (the pad making a gift), "link" (the gift made)
+  // or "unlock" (the post that unlocks withdrawals).
   const [mode, setMode] = useState("pad");
+  // What the bridge pays, with this wallet's identity as `owner`, once a
+  // Bitcoin address is on the pad; null until it answers.
+  const [bridge, setBridge] = useState(null);
+
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
   const [address, setAddress] = useState("");
@@ -1434,6 +1455,38 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
     setAddress(normalized);
     setRecipient(null);
     if (!normalized) return;
+    // A Bitcoin address is a withdrawal through the bridge, made on its own.
+    if (wallet.withdrawals.available && (await wallet.withdrawals.isAddress(normalized).catch(() => false))) {
+      if (read !== reads.current) return;
+      setRecipient({ withdraw: normalized });
+      setStatus("From a demo pool, while it lasts");
+      setBridge(null);
+      wallet.withdrawals.status().then(
+        async (status) => {
+          // The wallet that answered: everything after is asked of it, and
+          // refused if another has been installed since.
+          const owner = status.owner;
+          // What the wallet knows of the kept tokens is known here before
+          // the next one is chosen: those its withdrawals used, and one an
+          // earlier withdrawal reserved and never used.
+          if (status.gate) await settleWithdrawalTokens(owner, status.gate).catch(() => {});
+          if (read === reads.current) setBridge(status);
+        },
+        (e) => {
+          if (read !== reads.current) return;
+          setRecipient(null);
+          setTouched(true);
+          setRecipientError(uiError(e, "The bridge cannot be reached"));
+        },
+      );
+      return;
+    }
+    if (read !== reads.current) return;
+    // Opened for a withdrawal: anything but a Bitcoin address is refused.
+    if (start.withdraw) {
+      setRecipientError("Not a Bitcoin address");
+      return;
+    }
     try {
       const request = await wallet.parseRequest(normalized);
       if (read !== reads.current) return;
@@ -1454,6 +1507,22 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
 
   useEffect(() => {
     if (start.address) resolve(start.address);
+    // Opened to unlock a waiting withdrawal: the post step at once, for the
+    // wallet that answers.
+    if (start.unlock) {
+      wallet.withdrawals.status().then(
+        async (status) => {
+          if (!status.gate) return onDone();
+          await settleWithdrawalTokens(status.owner, status.gate).catch(() => {});
+          setBridge(status);
+          setMode("unlock");
+        },
+        (e) => {
+          setTouched(true);
+          setRecipientError(uiError(e, "The bridge cannot be reached"));
+        },
+      );
+    }
   }, []);
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -1462,6 +1531,11 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
     if (recipient?.link && together) {
       setTouched(true);
       setRecipientError("A payment link is paid on its own");
+      return false;
+    }
+    if (recipient?.withdraw && together) {
+      setTouched(true);
+      setRecipientError("A withdrawal is made on its own");
       return false;
     }
     if (!recipient) {
@@ -1479,6 +1553,16 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
       setStatus("Not enough balance");
       shake();
       return false;
+    }
+    if (recipient.withdraw) {
+      // The bridge's limits are checked before any coin is made: a coin it
+      // will not pay is spent all the same.
+      const refusal = bridge ? withdrawalRefusal(bridge, sats, formatBtc) : "Checking the bridge";
+      if (refusal) {
+        setStatus(refusal);
+        shake();
+        return false;
+      }
     }
     return true;
   };
@@ -1543,6 +1627,17 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
   const confirm = () => {
     if (!many) {
       if (!ready()) return false;
+      if (recipient.withdraw) {
+        // A bridge with a post gate takes one token with each withdrawal;
+        // with none kept, the post that earns them comes first.
+        if (bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
+          setMode("unlock");
+          return false;
+        }
+        onSend({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
+        setSent(true);
+        return true;
+      }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.link ? pending.current : address;
       pending.current = null;
@@ -1565,7 +1660,7 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
     mode === "pad" ? (
       <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
-          label={many ? `Payment ${at + 1} of ${payments.length}` : "Payment request"}
+          label={many ? `Payment ${at + 1} of ${payments.length}` : start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"}
           value={address}
           inputRef={field}
           onChange={(value) => {
@@ -1599,23 +1694,28 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
-          <ContactBook
-            contacts={contacts}
-            faucetAddress={faucetAddress}
-            offer={offer}
-            onOffered={() => setOffer(null)}
-            onChange={onContact}
-            onPick={(request) => {
-              setTouched(true);
-              resolve(request);
-            }}
-          />
+          {/* Opened for a withdrawal: an address is typed, pasted or scanned. */}
+          {!start.withdraw && (
+            <ContactBook
+              contacts={contacts}
+              faucetAddress={faucetAddress}
+              offer={offer}
+              onOffered={() => setOffer(null)}
+              onChange={onContact}
+              onPick={(request) => {
+                setTouched(true);
+                resolve(request);
+              }}
+            />
+          )}
           <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
             <Icon path={SCAN_ICON} className="size-[18px]" />
           </PressDepth>
-          <PressDepth aria-label="Send a gift link" onClick={() => setMode("gift")}>
-            <Icon path={QR_ICON} className="size-[18px]" />
-          </PressDepth>
+          {!start.withdraw && (
+            <PressDepth aria-label="Send a gift link" onClick={() => setMode("gift")}>
+              <Icon path={QR_ICON} className="size-[18px]" />
+            </PressDepth>
+          )}
         </div>
       </Slide>
     ) : (
@@ -1627,12 +1727,14 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
             items={
               mode === "scan"
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
+                : mode === "unlock"
+                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
                 : mode === "gift"
                   ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
                   : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
             }
           />
-          {mode === "gift" && <PressDepth onClick={() => setMode("pad")}>Back</PressDepth>}
+          {(mode === "gift" || mode === "unlock") && <PressDepth onClick={() => (start.unlock ? onDone() : setMode("pad"))}>Back</PressDepth>}
         </div>
       </Slide>
     );
@@ -1670,9 +1772,31 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
             <GiftQr gift={gift} onBack={() => setMode("pad")} />
           </Slide>
         )}
+        {mode === "unlock" && bridge?.gate && (
+          <Slide key="unlock" dir={side} className="flex flex-1 flex-col">
+            <UnlockWithdrawals
+              bridge={bridge}
+              onUnlocked={() => {
+                // For a waiting withdrawal there is nothing more to do
+                // here: Activity claims it with the new token.
+                if (start.unlock) {
+                  onUnlocked?.();
+                  return onDone();
+                }
+                setStatus(`Unlocked: ${withdrawalTokens.left(bridge.owner, bridge.gate)} withdrawals`);
+                setMode("pad");
+              }}
+            />
+          </Slide>
+        )}
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
+              {recipient?.withdraw && mode === "pad" && (
+                <Swap id={`withdraw:${recipient.withdraw}:${!!bridge}`} className="max-w-full">
+                  <WithdrawDetails to={recipient.withdraw} bridge={bridge} />
+                </Swap>
+              )}
               {recipient?.address && (
                 <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
                   <RequestDetails request={recipient} />
@@ -1705,6 +1829,7 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
                     ) : (
                       recipient &&
                       !recipient.link &&
+                      !recipient.withdraw &&
                       sats > 0 && (
                         <motion.span key="add" {...FADE} className="flex">
                           <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
@@ -1737,7 +1862,7 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
             <div className="mt-2">
               <SlideToConfirm
                 onConfirm={mode === "gift" ? makeGift : confirm}
-                label={mode === "gift" ? "Slide to send a gift" : "Slide to send"}
+                label={mode === "gift" ? "Slide to send a gift" : recipient?.withdraw || start.withdraw ? "Slide to withdraw" : "Slide to send"}
                 confirmedLabel={mode === "gift" ? "Made" : "Sent"}
               />
             </div>
@@ -1745,6 +1870,97 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
         )}
       </AnimatePresence>
     </>
+  );
+}
+
+// What a withdrawal on Send's pad is, for the band above the amount: the
+// Bitcoin address it pays (its start and end) and what the bridge pays. The
+// line under the amount says where the money comes from: the pool is
+// whatever the bridge's payout key was funded with, so it promises nothing.
+function WithdrawDetails({ to, bridge }) {
+  const short = to.length > 24 ? `${to.slice(0, 12)}…${to.slice(-8)}` : to;
+  return (
+    <div className="flex flex-col items-center gap-0.5 px-2 text-center text-[12px] text-black dark:text-white">
+      <div className="max-w-full truncate text-[13.5px] font-medium">Bitcoin · {short}</div>
+      <div className="max-w-full truncate">
+        {bridge
+          ? `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
+          : "Checking the bridge"}
+      </div>
+    </div>
+  );
+}
+
+// The post that unlocks withdrawals at a bridge with a post gate: the words
+// to post, with this wallet's code, and the post's link back. The bridge
+// reads the post through X and answers with tokens only this wallet can
+// finish; it is told the post, not where a withdrawal will go.
+function UnlockWithdrawals({ bridge, onUnlocked }) {
+  const { gate, post_code: code, owner } = bridge;
+  const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const unlock = async (post) => {
+    if (!isPostAddress(post)) {
+      setError("Paste the link to your post on X");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const tokens = await wallet.withdrawals.tokens(owner, gate, post.trim());
+      withdrawalTokens.save(owner, gate, post.trim(), tokens);
+      // A restored wallet knows which of them its withdrawals used.
+      await settleWithdrawalTokens(owner, gate);
+      // One account earns one batch: with all of it used here, the post
+      // has nothing more to give until the bridge's next campaign.
+      if (!withdrawalTokens.left(owner, gate)) setError("This post's withdrawals are used up");
+      else onUnlocked();
+    } catch (e) {
+      const said = uiError(e, "The post could not be checked");
+      setError(said.charAt(0).toUpperCase() + said.slice(1));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-1 flex-col justify-center gap-4 px-1">
+      <div className="text-center text-[13.5px]">
+        Withdrawals open with one public post. It must contain <span className="font-semibold">{code}</span>
+        {gate.require?.length ? <> and {gate.require.join(", ")}</> : null}; the rest is yours to write.
+      </div>
+      <div className="flex justify-center">
+        <PressDepth onClick={() => window.open(postIntent(gate, code, location.origin + location.pathname, wallet.withdrawals.l1), "_blank", "noopener")}>Post on X</PressDepth>
+      </div>
+      <FloatingLabelInput
+        label="Link to your post"
+        value={link}
+        onChange={(value) => {
+          setError("");
+          setLink(value);
+        }}
+        autoComplete="off"
+        hint={error}
+        invalid={!!error}
+        trailing={
+          !link && navigator.clipboard?.readText && (
+            <PasteButton
+              compact
+              label="Paste the post's link"
+              onPaste={(text) => {
+                setLink(text.trim());
+                unlock(text.trim());
+              }}
+            />
+          )
+        }
+      />
+      <div className="flex justify-center">
+        <PressDepth disabled={busy || !link} onClick={() => unlock(link)}>
+          {busy ? "Checking the post" : "Unlock withdrawals"}
+        </PressDepth>
+      </div>
+    </div>
   );
 }
 
@@ -3292,7 +3508,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3349,7 +3565,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                   <>
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
-                        {tx.counterparty ? (
+                        {tx.counterparty && !tx.withdrawal ? (
                           <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
@@ -3365,7 +3581,11 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                       ) : tx.gift ? (
                         <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed"} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
-                        !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                        tx.withdrawal?.needsToken ? (
+                          <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
+                        ) : (
+                          !incoming && !tx.withdrawal && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                        )
                       )}
                       <div className="text-right tabular-nums">
                         <div className={`text-[14px] font-medium ${tx.queued || tx.gift ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
@@ -3639,6 +3859,9 @@ export function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // The latest `refresh`, for work started from inside one.
+  const refreshRef = useRef(null);
+
   // Where each gift this wallet made stands, until it is claimed: looked up
   // from the refresh, at most every GIFT_CHECK_MS however often that runs,
   // and never in its way.
@@ -3682,6 +3905,7 @@ export function App() {
       writeCache({ balance: available, transfers: history });
       setBackupFailure(wallet.backupError());
       checkGifts();
+      checkWithdrawals();
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
@@ -3693,6 +3917,51 @@ export function App() {
       if (fresh && live.current.tab === "request") showTab("activity");
     } catch {}
   }, []);
+  refreshRef.current = refresh;
+
+  // Ask the bridge where unsettled withdrawals stand, and make any claim it
+  // does not hold yet. The wallet's own record says which are unsettled, so
+  // one whose payment has left Activity's page is still followed.
+  const withdrawalsChecked = useRef({ checked: 0, retried: 0 });
+  // The withdrawals whose claim the bridge refused for its token with no
+  // kept token left to try, by payment id: Activity offers to unlock.
+  const [needingToken, setNeedingToken] = useState([]);
+  const shownTransfers = useMemo(
+    () => (needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers),
+    [transfers, needingToken],
+  );
+  // After a post is claimed for a waiting withdrawal: claim it now.
+  const claimAfterUnlock = () => {
+    withdrawalsChecked.current = { checked: 0, retried: 0 };
+    refreshRef.current?.();
+  };
+  const checkWithdrawals = async () => {
+    if (!wallet.withdrawals.available) return;
+    try {
+      // One wallet throughout: if another is installed meanwhile, the rest
+      // of this check is refused and left for the next one.
+      const owner = await wallet.withdrawals.owner();
+      const before = await wallet.withdrawals.states(owner);
+      const now = Date.now();
+      if (!withdrawalCheckDue(before, now, withdrawalsChecked.current)) return;
+      withdrawalsChecked.current = { checked: now, retried: now };
+      const list = await claimWithdrawals({
+        list: (token) => wallet.withdrawals.list(owner, token),
+        gate: async () => {
+          const status = await wallet.withdrawals.status();
+          if (!status.gate || status.owner !== owner) return null;
+          await settleWithdrawalTokens(owner, status.gate);
+          return { gate: status.gate, owner };
+        },
+        tokens: withdrawalTokens,
+        lock: tokenLock,
+      });
+      const stuck = list.filter((w) => w.needs_token).map((w) => String(w.id));
+      setNeedingToken((prev) => (prev.join() === stuck.join() ? prev : stuck));
+      // Activity shows a change at once; the next check is a while off.
+      if (list.some((w) => before.some((b) => b.id === w.id && b.state !== w.state))) setTimeout(() => refreshRef.current?.(), 0);
+    } catch {}
+  };
 
   useEffect(() => {
     if (screen !== "wallet") return;
@@ -3748,9 +4017,12 @@ export function App() {
 
   // `amount` and `queued` (its id) when a queued payment is sent again;
   // `contact`, a contact link's, to offer to save.
-  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null) => {
+  // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
+  // `unlock`: straight to the post that unlocks withdrawals, for a claim
+  // waiting on a token.
+  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false) => {
     if (queued && removedQueued.current.has(queued)) return;
-    setSendStart((prev) => ({ address, amount, queued, contact, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -3817,12 +4089,13 @@ export function App() {
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
-  const send = async ({ address: to, amount, queued: resent, batch }) => {
+  const send = async ({ address: to, amount, queued: resent, batch, withdraw }) => {
     let owner = metadata.identity;
     const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
     if (resent && removedQueued.current.has(resent)) return;
     setFailure(null);
     if (batch) return sendBatch(batch);
+    if (withdraw) return sendWithdrawal(withdraw);
     let address = typeof to === "string" ? to : "";
     let before = null;
     try {
@@ -3884,6 +4157,51 @@ export function App() {
       });
     }
     if (current()) refresh();
+  };
+
+  // Withdraw to a Bitcoin address through the bridge, with the next kept
+  // token the bridge will take (`withdrawWithTokens`). Once the coin is made
+  // the token went with it (the wallet keeps it for the claim), so it stays
+  // used whether or not the bridge has the claim yet; the claim not yet with
+  // the bridge is made from Activity's background check.
+  const sendWithdrawal = async ({ to, amount, gate, owner }) => {
+    try {
+      await opened;
+      await withdrawWithTokens({
+        withdraw: (token) => wallet.withdrawals.withdraw(owner, to, amount, token),
+        used: (token) => wallet.withdrawals.used(owner, token),
+        tokens: withdrawalTokens,
+        owner,
+        gate,
+        lock: tokenLock,
+        hold: tokenHold,
+      });
+      refresh();
+    } catch (e) {
+      // A coin this attempt made is followed from Activity, whatever went
+      // wrong after it. Whether it made one is this attempt's own to say:
+      // a payment another tab made meanwhile must not hide a failure that
+      // made nothing, with Send already closed on "Sent".
+      if (e?.withdrawalMade) {
+        refresh();
+        return;
+      }
+      // Another wallet was installed before this one's turn came: nothing
+      // was spent, and the wallet on screen now did not ask for this.
+      if (e?.walletReplaced) return;
+      const landing = /not in the ledger yet/.test(e?.message);
+      setFailure({
+        key: Date.now(),
+        landing,
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Withdrawing ${formatBtc(amount)} failed`,
+        detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : uiError(e, "Could not withdraw"),
+        actionLabel: "Retry",
+        action: () => {
+          setFailure(null);
+          openSend(to, amount);
+        },
+      });
+    }
   };
 
   // The gift link for `amount`: the gift account is paid at once, and the
@@ -4213,7 +4531,7 @@ export function App() {
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords />} />
+                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, null, true)} /> : null} />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
@@ -4237,6 +4555,7 @@ export function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <ActivityLayout
+                        foot={<ExplorerLink />}
                         top={
                           <AnimatePresence initial={false}>
                             {banners.map((banner) => (
@@ -4251,7 +4570,8 @@ export function App() {
                             <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
                               {transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? (
                                 <History
-                                  transfers={transfers}
+                                  transfers={shownTransfers}
+                                  onUnlockWithdrawals={() => openSend("", 0, null, null, true, true)}
                                   queued={shownQueued}
                                   gifts={gifts}
                                   requests={requests}
@@ -4320,6 +4640,7 @@ export function App() {
                         onGift={sendGift}
                         onGiftLink={takeGift}
                         onDone={() => showTab("activity")}
+                        onUnlocked={claimAfterUnlock}
                       />
                     )}
                   </Pane>

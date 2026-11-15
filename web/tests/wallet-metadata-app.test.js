@@ -110,6 +110,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       return value;
     },
     pendingGifts: () => [], isGiftSecret: () => false,
+    // No bridge on this network: Activity offers no withdrawal.
+    withdrawals: { available: false },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: [], publicationFailure: null }),
     backupError: () => null,
@@ -182,8 +184,9 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ActivityLayout: ({ top, history }) => React.createElement("section", null, top, history),
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
-        WalletCorners: () => null, BackupWordsButton: () => null,
+        WalletCorners: () => null, BackupWordsButton: () => null, ExplorerLink: () => null, WithdrawButton: () => null,
       };
+      if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./request-history.js") return require("../client/src/request-history.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");

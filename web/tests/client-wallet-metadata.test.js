@@ -105,6 +105,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
+      if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
       if (name === "./gift-claims.js") return { createGiftClaims: () => ({}), isGiftSecret: () => false };
