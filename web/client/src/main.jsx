@@ -2257,6 +2257,8 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
                   onAsk(null);
                 }}
                 onSignIn={(provider) => faucet.onAsk({ provider })}
+                onClaim={() => faucet.onAsk({ claim: true })}
+                claims={faucet.claims}
               />
             </Slide>
           ) : view === "pad" ? (
@@ -3204,7 +3206,7 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
   const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
   const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
   const restart = uncertain && entry.provider;
-  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? "Check sign-in" : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : entry.state === "queued" ? "Queued" : "Asking…";
+  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : entry.state === "queued" ? "Queued" : "Asking…";
   return (
     <>
       <div className="flex min-w-0 flex-1 flex-col">
@@ -3212,14 +3214,14 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
         {!coordinationAvailable && <span className="w-full text-[12px] leading-snug">Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
         {failed && entry.note && <span className="w-full text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
         {interrupted && <span className="w-full text-[12px] leading-snug">Retry checks the same request; its payment may still arrive.</span>}
-        {restart && <span className="w-full text-[12px] leading-snug">Sign-in may still be open in another tab. Restart to choose again.</span>}
+        {restart && <span className="w-full text-[12px] leading-snug">Ask again to continue.</span>}
         {queued && <span className="w-full text-[12px] leading-snug">Retry if the payment does not arrive; an earlier payment may still arrive.</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </div>
       <div className="flex shrink-0 items-center gap-3">
         {coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable) && (
           <PressDepth onClick={onRetry} disabled={busy} className="h-8!">
-            {restart ? "Restart" : "Retry"}
+            {restart ? "Ask again" : "Retry"}
           </PressDepth>
         )}
         <PressDepth aria-label="Remove this ask" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -3784,7 +3786,7 @@ export function App() {
   // The faucet's ask stays on record until an actual payment answers it;
   // admission and proof recovery alone do not establish receipt.
   const offers = useFaucetOffers();
-  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice } = useFaucetAsks({
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
     offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
   });
@@ -4300,7 +4302,7 @@ export function App() {
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
-                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet } : null}
+                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}
                     {tab === "send" && (

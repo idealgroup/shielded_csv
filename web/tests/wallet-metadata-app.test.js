@@ -9,7 +9,7 @@ import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
-import { createFaucetActions } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import * as faucetAttempts from "../client/src/faucet-attempts.js";
 
@@ -89,6 +89,12 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     hasStoredWallet: () => storedWallet, unlockStored: () => opening,
     createWallet: async () => { await opening; return true; },
     takeWallet: async () => { storedWallet = true; return true; },
+    // The wallet's side of the claim tokens, as plain strings.
+    faucetTokens: {
+      owner: async () => "wallet",
+      requests: async (issuer, provider, keys) => `ask:${provider}:${keys.length}`,
+      finish: async (issuer, provider, keys) => keys.map(({ day }) => ({ day, token: `${provider}-${day}` })),
+    },
     faucetRequest: async ({ provider = null, reuse = null } = {}) => {
       assert.ok(metadata.identity, "faucetRequest needs an active wallet");
       let value = `faucet-${metadata.identity}`;
@@ -182,7 +188,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");
       if (name === "./faucet-attempts.js") return faucetAttempts;
-      if (name === "./get-coins.js") return { createFaucetActions, inspectFaucetPayment: async request => {
+      if (name === "./get-coins.js") return { createFaucetActions, createTokenStore, inspectFaucetPayment: async request => {
         if (!faucet?.inspect) throw new Error("Faucet status unavailable");
         return faucet.inspect(request);
       } };
@@ -1105,6 +1111,10 @@ test("real App faucet: a queued sign-in can return to Request for a later claim 
 });
 
 test("real App faucet: a delayed welcome keeps its label and ownership after a cancelled sign-in", async () => {
+  // A sign-in reads the faucet's campaign and keys before it leaves.
+  const priorFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ providers: ["github"], issuer: "https://faucet.test",
+    today: 20771, campaign: { start: 20771, days: 2 }, token_keys: [{ day: 0, key: "k0" }, { day: 20772, key: "k2" }] }) });
   const app = await harness({ faucet: {} });
   try {
     await app.activate("wallet-a");
@@ -1115,7 +1125,10 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     assert.notEqual(claim.address, welcome.address, "the sign-in cannot reuse a welcome address with a payout still in flight");
     assert.equal(app.faucetState().address, welcome.address, "the contact book and welcome provenance keep the canonical address");
     assert.equal(JSON.parse(app.metadata.getItem("glass_requests")).length, 2);
-    assert.equal(new URL(app.faucetNavigations[0], "https://wallet.test").searchParams.get("request"), claim.request);
+    // The sign-in carries the wallet's token requests, never the receiver.
+    const login = new URL(app.faucetNavigations[0], "https://wallet.test");
+    assert.equal(login.searchParams.get("request"), null);
+    assert.ok(login.searchParams.get("tokens"), app.faucetNavigations[0]);
     await act(async () => { window.dispatchEvent(new window.PageTransitionEvent("pageshow", { persisted: true })); await tick(); });
     assert.equal(app.faucetState().ask.state, "failed");
     assert.deepEqual(Array.from(app.faucetState().asks, row => row.attempt), [claim.attempt, welcome.attempt],
@@ -1136,7 +1149,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const rows = [...app.host.querySelectorAll("button")].filter(button => button.textContent.startsWith("Faucet"));
     assert.equal(rows.length, 1, "only the canonical Faucet appears in Send's contact book");
     assert.doesNotMatch(app.host.textContent, new RegExp(claim.address));
-  } finally { await app.close(); }
+  } finally { globalThis.fetch = priorFetch; await app.close(); }
 });
 
 test("real App faucet: a stale tab's contact edit cannot erase a settled welcome across reload", async () => {
@@ -1492,13 +1505,13 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
     await ask("github");
     const github = app.faucetState().ask;
     await cancel();
-    await ask("google");
-    const google = app.faucetState().ask;
+    await ask("x");
+    const x = app.faucetState().ask;
     await cancel();
     assert.notEqual(github.address, welcome.address);
-    assert.notEqual(google.address, github.address);
-    for (const provider of ["github", "google", "github", "google", "github"]) {
-      const original = provider === "github" ? github : google;
+    assert.notEqual(x.address, github.address);
+    for (const provider of ["github", "x", "github", "x", "github"]) {
+      const original = provider === "github" ? github : x;
       await ask(provider);
       const retried = app.faucetState().ask;
       assert.equal(retried.request, original.request, "restarting the same unfinished claim cannot issue another address");
@@ -1511,7 +1524,7 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
     const rows = JSON.parse(app.metadata.getItem("glass_requests"));
     assert.equal(rows.length, 3, "retries replace their logical claim while preserving the other provider and welcome");
     assert.equal(rows.find(row => row.attempt === welcome.attempt).state, "queued");
-    assert.deepEqual(Object.keys(JSON.parse(app.stored.get("glass_contacts"))).sort(), [welcome.address, github.address, google.address].sort(),
+    assert.deepEqual(Object.keys(JSON.parse(app.stored.get("glass_contacts"))).sort(), [welcome.address, github.address, x.address].sort(),
       "cancelled attempts cannot accumulate hidden Faucet contacts");
     await app.click("Send"); await app.click("Contacts");
     assert.equal([...app.host.querySelectorAll("button")].filter(button => button.textContent.startsWith("Faucet")).length, 1);
@@ -1535,7 +1548,7 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
     await app.emit();
     const bounded = JSON.parse(app.stored.get("glass_contacts"));
     assert.equal(bounded[github.address], undefined, "a paid claim outside Activity no longer leaves a hidden contact");
-    for (const address of [welcome.address, google.address, nextClaim.address]) assert.equal(bounded[address].faucet, true);
+    for (const address of [welcome.address, x.address, nextClaim.address]) assert.equal(bounded[address].faucet, true);
     await app.activate("wallet-b");
     await app.emit();
     assert.deepEqual(Object.keys(JSON.parse(app.stored.get("glass_contacts"))), ["faucet-wallet-b"],
