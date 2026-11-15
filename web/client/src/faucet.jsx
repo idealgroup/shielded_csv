@@ -14,6 +14,7 @@ import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
 import { discoverFaucetActions } from "./get-coins.js";
+import { STALLED, faucetAskStalled } from "./faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { formatBtc } from "./shell.jsx";
@@ -94,15 +95,36 @@ export function faucetLine({ offers, welcomed, welcomedAgo, claims }) {
   return welcomed ? `Welcomed ${welcomedAgo}` : "Nothing to ask for now";
 }
 
+// Render again when the next queued ask among `asks` becomes stalled, so
+// its wording changes without waiting for some other update.
+export function useFaucetStalled(asks) {
+  const [, tick] = useState(0);
+  const due = asks.filter((entry) => entry.state === "queued" && !faucetAskStalled(entry))
+    .map((entry) => Date.parse(entry.created) + STALLED).filter(Number.isFinite);
+  const next = due.length ? Math.min(...due) : null;
+  useEffect(() => {
+    if (next === null) return;
+    const timer = setTimeout(() => tick((count) => count + 1), Math.max(0, next - Date.now()) + 50);
+    return () => clearTimeout(timer);
+  }, [next]);
+}
+
 // Retained welcomes and sign-ins have independent status and retry actions.
+// A queued ask whose payment has not arrived after a few minutes says so,
+// rather than reading as queued indefinitely.
 // Admission does not promise payment; queued asks remain explicitly retryable.
 // A sign-in's ask also says where it has got to after the sign-in (`step`:
 // "claiming" while its tokens are fetched and the first is redeemed).
 // `claims` is what the kept tokens leave to ask for.
+// There is no button to recover a proof otherwise: a wallet the faucet has not
+// paid asks with Ask Faucet, which recovers an earlier payment to it just the
+// same, and an ask whose payment does not arrive asks again by itself
+// (use-faucet-asks.js, marked `auto`).
 export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, welcomed, welcomedAgo, busy, onWelcome, onSignIn, onClaim, claims, notice, coordinationAvailable = true }) {
   const canWelcome = offers.welcome && !welcomed;
   const claimable = Boolean(claims?.claimable);
   const signIns = signable(offers, claims);
+  useFaucetStalled(asks);
   const states = asks.map((entry) => {
     const recovering = entry.state === "recovering";
     const recovery = entry.recovery || recovering;
@@ -121,10 +143,14 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
           ? "Getting coins…"
         : entry.state === "asked"
           ? "Asking the faucet…"
+          : faucetAskStalled(entry)
+            ? `Asked ${ago}. The payment hasn't arrived yet. ${entry.provider ? "Ask again with its sign-in." : "Retry to ask the faucet again."}`
           : entry.state === "queued"
             ? `Asked ${ago}. Its payment may still arrive. Retry if it does not.`
             : recovering
-              ? "Proof recovery requested. Retry if the coins do not arrive."
+              ? entry.auto
+                ? "The payment had not arrived, so its proof was asked for again. Retry if the coins do not arrive."
+                : "Proof recovery requested. Retry if the coins do not arrive."
               : recovery
                 ? "Recover the existing payment proof. This does not create another coin."
                 : null;
@@ -149,9 +175,7 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
       : offers.providers.length
         ? "Today's coins are claimed. Come back tomorrow."
         : welcomed
-          ? offers.welcome
-            ? `Welcomed ${welcomedAgo}. Recover its proof if the payment is missing.`
-            : `Welcomed ${welcomedAgo}, nothing more to ask`
+          ? `Welcomed ${welcomedAgo}, nothing more to ask`
           : "The faucet has nothing to pay right now.";
   return (
     <div className="flex min-h-0 flex-1 flex-col justify-end">
@@ -184,9 +208,9 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
               Ask with {FAUCET_PROVIDERS[provider]}
             </PressDepth>
           ))}
-          {offers.welcome && (
+          {offers.welcome && (canWelcome || welcome?.recovery || welcome?.interrupted || welcome?.entry.state === "queued") && (
             <PressDepth onClick={onWelcome} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              {welcome?.recovery ? "Retry recovery" : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : welcomed ? "Recover proof" : "Ask Faucet"}
+              {welcome?.recovery ? "Retry recovery" : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : "Ask Faucet"}
             </PressDepth>
           )}
         </div>

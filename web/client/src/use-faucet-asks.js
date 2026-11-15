@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import * as wallet from "./client-wallet.js";
 import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha.js";
 import { clearFaucetOutcome, faucetOutcome } from "./faucet.jsx";
-import { faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+
+export { STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
 import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./get-coins.js";
 
@@ -51,6 +53,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const [submittingBusy, setBusy] = useState(false);
   const [sharedBusy, setSharedBusy] = useState(() => Boolean(globalThis.navigator?.locks));
   const busy = submittingBusy || sharedBusy;
+  live.current.busy = busy;
   const [notice, setNotice] = useState(null);
   const [claims, setClaims] = useState(null);
   const claimsNow = useRef(null);
@@ -307,7 +310,20 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     }
   };
 
-  const onAsk = async ({ provider = null, first = false, claim = false } = {}) => {
+  // The one automatic try per stalled welcome is spent once it holds the
+  // submission lock, whether or not it then gets as far as saving its mark:
+  // a failure after that must not ask again at once, while a try that never
+  // got the lock has asked nothing and stays owed.
+  const autoTried = useRef(new Set());
+  const autoKey = (entry) => JSON.stringify([context.token, entry.attempt, entry.request, entry.created]);
+
+  const onAsk = async ({ provider = null, first = false, claim = false, auto = false } = {}) => {
+    // Asking again by itself needs the retry route, and says nothing when
+    // there is none: the ask stays as it is.
+    // Only a welcome is asked again this way. A sign-in's ask has its own
+    // receiver, which the welcome route would take for a new wallet.
+    const stalled = auto ? requests.find((entry) => entry.faucet && !entry.provider) : null;
+    if (auto && (provider || claim || !offers.welcome || stalled?.state !== "queued" || stalled.auto)) return;
     if (!wallet.FAUCET || (first && !CAPTCHA) || submitting.current) return;
     // A claim is the ask of the sign-in its token came from, again.
     if (claim) provider = claimsNow.current?.provider ?? null;
@@ -329,6 +345,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     let bound, entry, saved = false, completed = false;
     try {
       const acquired = await withFaucetSubmission(globalThis.navigator?.locks, async () => {
+        if (auto) autoTried.current.add(autoKey(stalled));
         bound = await ready();
         requireCurrent(bound);
         setNotice(null);
@@ -369,14 +386,20 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         requireCurrent(bound);
         const logical = (item) => item.faucet && (item.provider ?? null) === provider && item.address === address;
         const previous = bound.read().find(logical);
+        // Rendered state can lag another tab. Under the submission lock, ask
+        // again only if the stored ask is still the stalled one, unmarked.
+        if (auto && (!previous || !sameFaucetAsk(previous, stalled) || previous.state !== "queued" || previous.auto)) return;
         if (provider && preferred?.request === request && !previous) throw new Error("This faucet claim changed. Retry with the current wallet.");
         const previousWelcome = bound.welcome(address);
         entry = rememberFaucetAttempt(sessionStorage, {
           scope: bound.token, request, address,
-          amount: askAmount(live.current.offers.amounts, { provider, claim }, firstClaim) ?? null,
+          amount: (auto ? stalled.amount : null) ?? askAmount(live.current.offers.amounts, { provider, claim }, firstClaim) ?? null,
           memo: "", created: provider && previous ? previous.created : new Date().toISOString(), paid: 0, to: "Faucet", faucet: true, provider,
           ...(provider ? { isolated: true } : {}),
           ...(claim ? { claim: true } : {}),
+          // Marked so it is not asked again by itself. A manual retry of
+          // that ask keeps the mark: one automatic try per stalled welcome.
+          ...(auto || (!provider && previous?.auto) ? { auto: true } : {}),
           recovery: !provider && Boolean(previousWelcome || previous?.recovery || previous?.state === "recovering"),
           state: "asked", before: provider && previous ? previous.before ?? [] : faucetPaymentIds(baseline, address),
         });
@@ -418,7 +441,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         await (claim ? actions.claim(provider) : provider ? actions.signIn(provider) : actions.welcome());
         completed = true;
       });
-      if (!acquired.acquired && submitting.current === operation) setNotice((previous) => previous?.error ? previous : {
+      if (!acquired.acquired && !auto && submitting.current === operation) setNotice((previous) => previous?.error ? previous : {
         title: "Faucet request in progress", description: "Another tab is submitting this wallet's request. Wait for it to finish.",
       });
     } catch (error) {
@@ -676,6 +699,34 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     };
     execute().catch((error) => { if (sameContext(context)) report(error); });
   }, [context, transfers, requests, busy, fullHistory, inspectionRevision]);
+
+  // Ask again, once, for a queued welcome whose payment has not arrived:
+  // the same request, through the welcome retry, which the faucet answers
+  // by queueing nothing new and delivering the proofs of what it has paid
+  // this address. The ask that replaces it is marked `auto` and is not asked
+  // again by itself, so a payment that never comes costs one more request,
+  // not a loop. A sign-in's ask is left to its own Retry.
+  const stalledWelcome = asks.find((entry) => !entry.provider) ?? null;
+  const askAgain = useRef(onAsk);
+  askAgain.current = onAsk;
+  const stalledKey = stalledWelcome && autoKey(stalledWelcome);
+  useEffect(() => {
+    if (stalledWelcome?.state !== "queued" || stalledWelcome.auto || !coordinationAvailable || !offers.welcome) return;
+    if (autoTried.current.has(stalledKey)) return;
+    let timer, active = true;
+    const due = async () => {
+      // Behind a submission under way, here or in another tab: look again
+      // shortly rather than drop the one try. That includes a try that
+      // found the lock held when this tab had not yet seen it taken.
+      // `busy` is read as it stands, not depended on: a try sets it itself,
+      // and restarting on that would retry at once instead of waiting.
+      if (!submitting.current && !live.current.busy) await askAgain.current({ auto: true });
+      if (active && !autoTried.current.has(stalledKey)) timer = setTimeout(due, 5_000);
+    };
+    const created = Date.parse(stalledWelcome.created);
+    timer = setTimeout(due, Math.max(0, (Number.isNaN(created) ? Date.now() : created) + STALLED - Date.now()));
+    return () => { active = false; clearTimeout(timer); };
+  }, [stalledKey, stalledWelcome?.state, stalledWelcome?.auto, coordinationAvailable, offers.welcome]);
 
   return { ask, asks, address: activeAddress, welcomed, busy, coordinationAvailable, onAsk, claims, notice, dismissNotice: () => {
     if (notice?.inspection) dismissedInspections.current.set(notice.inspection, notice.description);

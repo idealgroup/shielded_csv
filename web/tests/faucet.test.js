@@ -9,6 +9,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { createFaucetActions, createTokenStore, discoverFaucetActions } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
+import * as faucetAsks from "../client/src/faucet-asks.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -50,6 +51,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name.includes("get-coins")) return { discoverFaucetActions };
       if (name.includes("faucet-providers")) return require("../client/src/faucet-providers.js");
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
+      if (name.includes("faucet-asks")) return faucetAsks;
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) };
       return { formatBtc: amount => `B ${amount}` };
     },
@@ -301,6 +303,7 @@ function outcomePage(href) {
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { discoverFaucetActions };
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
+      if (name.includes("faucet-asks")) return faucetAsks;
       if (name.includes("press-depth")) return { PressDepth() {} };
       return { formatBtc: value => String(value) };
     },

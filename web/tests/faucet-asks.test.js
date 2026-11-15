@@ -40,6 +40,7 @@ function callbackPage(returnUrl) {
       if (name.includes("get-coins")) return { discoverFaucetActions() {} };
       if (name.includes("faucet-providers")) return faucetProviders;
       if (name.includes("faucet-attempts")) return attempts;
+      if (name.includes("faucet-asks")) return helpers;
       if (name.includes("press-depth")) return { PressDepth() {} };
       if (name.includes("shell")) return { formatBtc: value => String(value) };
       throw new Error(`Unexpected faucet dependency ${name}`);
@@ -221,8 +222,14 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
     storage.setItem("glass_faucet_welcome", JSON.stringify({ address, created: welcomed }));
   }
   failWrite = failInitialWrite;
+  // Timers run when a test says time has passed (`elapse`), not by the
+  // clock: the hook's only one is the wait before a stalled ask is retried.
+  const timers = new Map();
+  let timerId = 0;
   const vmContext = {
     module: { exports: {} }, window: tabWindow, sessionStorage: tabSession, localStorage: tokenStorage,
+    setTimeout: (run, delay) => { timers.set(++timerId, { run, delay }); return timerId; },
+    clearTimeout: (id) => { timers.delete(id); },
     navigator: { locks: locks?.forTab?.(tabIdentity) }, AbortController,
     performance: { getEntriesByType: () => [{ type: navigationType }] },
     location: { assign: (url) => {
@@ -291,7 +298,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
     const [requests, setRequests] = React.useState(() => storedRows(storage));
     const [welcome, setWelcome] = React.useState(() => JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null"));
     React.useEffect(() => {
-      tabView.sync = () => { try { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null")); } catch {} };
+      tabView.sync = () => { if (tabView.held) return; try { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null")); } catch {} };
       tabView.welcome = setWelcome;
       browserViews.get(rawStorage).add(tabView);
       return () => browserViews.get(rawStorage).delete(tabView);
@@ -343,6 +350,20 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
       await act(async () => { for (const listener of [...walletListeners]) listener(event); await tick(); });
     },
     emitWalletEvent(event) { for (const listener of [...walletListeners]) listener(event); },
+    // Let `ms` pass: run the timers due by then.
+    async elapse(ms) {
+      await act(async () => {
+        for (const [id, timer] of [...timers]) {
+          if (timer.delay > ms) continue;
+          timers.delete(id);
+          await timer.run();
+        }
+        await tick(); await tick();
+      });
+    },
+    waiting: () => [...timers.values()].map((timer) => timer.delay),
+    // Stop this tab from seeing what other tabs store, as a delayed storage event would.
+    holdSync() { tabView.held = true; },
     async offers(next) { suppliedOffers = next; await render(uiHistory); },
     failNextWrite() { failWrite = true; },
     failWrites(value = true) { writesBlocked = value; },
@@ -2516,4 +2537,155 @@ test("a claim or a sign-in that never came back is not taken up by itself", asyn
       assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/redeem")), []);
     } finally { await app.close(); }
   }
+});
+
+
+const queuedRow = (overrides = {}) => ({
+  faucet: true, request, address, attempt: "stalled", state: "queued", amount: 5, provider: null, before: [],
+  to: "Faucet", memo: "", paid: 0, created: new Date(Date.now() - 10 * 60_000).toISOString(), ...overrides,
+});
+
+test("a queued ask whose payment has not arrived is asked again once, by itself", async () => {
+  dom.window.localStorage.clear();
+  const app = await harness({ rows: [queuedRow()], submit: async () => receipt("redelivering", ["welcome-coin"]) });
+  try {
+    assert.equal(app.submitted.length, 0, "nothing is asked until the wait is over");
+    await app.elapse(0);
+    assert.deepEqual(app.submitted, [request]);
+    // The faucet had paid: the wallet now waits for that payment's proof.
+    assert.equal(app.state().ask.state, "recovering");
+    assert.equal(app.state().ask.auto, true);
+    assert.equal(app.state().busy, false);
+    // Asked once: time passing does not ask again.
+    await app.elapse(60 * 60_000);
+    assert.equal(app.submitted.length, 1);
+    await app.history(received());
+    assert.equal(app.state().ask, null, "the recovered payment settles the ask");
+    assert.ok(app.state().welcomed);
+  } finally { await app.close(); }
+});
+
+test("an ask just queued waits three minutes before it is asked again", async () => {
+  dom.window.localStorage.clear();
+  const app = await harness({ rows: [queuedRow({ created: new Date().toISOString() })], submit: async () => receipt("pending") });
+  try {
+    await app.elapse(2 * 60_000);
+    assert.equal(app.submitted.length, 0);
+    assert.ok(app.waiting().some((delay) => delay > 2 * 60_000 && delay <= 3 * 60_000));
+    // The faucet still has it queued: it stays queued, and is left alone.
+    await app.elapse(3 * 60_000);
+    assert.equal(app.submitted.length, 1);
+    assert.equal(app.state().ask.state, "queued");
+    assert.equal(app.state().ask.auto, true);
+    await app.elapse(60 * 60_000);
+    assert.equal(app.submitted.length, 1);
+    // A manual retry keeps the mark, so it does not earn another automatic one.
+    await app.ask();
+    assert.equal(app.submitted.length, 2);
+    assert.deepEqual([app.state().ask.state, app.state().ask.auto], ["queued", true]);
+    await app.elapse(60 * 60_000);
+    assert.equal(app.submitted.length, 2);
+    // A payment that arrives first leaves nothing to ask again.
+  } finally { await app.close(); }
+  dom.window.localStorage.clear();
+  const paid = await harness({ rows: [queuedRow({ created: new Date().toISOString() })] });
+  try {
+    await paid.history(received());
+    assert.equal(paid.state().ask, null);
+    await paid.elapse(60 * 60_000);
+    assert.equal(paid.submitted.length, 0);
+  } finally { await paid.close(); }
+});
+
+test("a stalled sign-in's ask is not asked again by itself", async () => {
+  dom.window.localStorage.clear();
+  // Its receiver is its own: the welcome route would take it for a new wallet.
+  const app = await harness({ rows: [queuedRow({ provider: "github", amount: 100, isolated: true })], welcomed: "2026-01-01T00:00:00Z" });
+  try {
+    await app.elapse(60 * 60_000);
+    assert.deepEqual(app.submitted, []);
+    assert.deepEqual(app.navigations, [], "no provider is visited");
+    const ask = app.state().ask;
+    assert.deepEqual([ask.state, ask.provider, ask.amount, ask.auto], ["queued", "github", 100, undefined]);
+  } finally { await app.close(); }
+});
+
+test("nothing is asked again where the retry route is unavailable, or after the one try failed", async () => {
+  dom.window.localStorage.clear();
+  const none = await harness({ rows: [queuedRow()], offered: { ...offers, welcome: false } });
+  try {
+    await none.elapse(60 * 60_000);
+    assert.equal(none.submitted.length, 0);
+    assert.equal(none.state().ask.state, "queued");
+  } finally { await none.close(); }
+  dom.window.localStorage.clear();
+  const failing = await harness({ rows: [queuedRow()], submit: async () => { throw new Error("offline"); } });
+  try {
+    await failing.elapse(0);
+    assert.equal(failing.submitted.length, 1);
+    // It failed, visibly, and is left for the user to retry.
+    assert.equal(failing.state().ask.state, "failed");
+    await failing.elapse(60 * 60_000);
+    assert.equal(failing.submitted.length, 1);
+  } finally { await failing.close(); }
+});
+
+test("a try that fails before its ask is saved is still the one automatic try", async () => {
+  dom.window.localStorage.clear();
+  let reads = 0;
+  const app = await harness({ rows: [queuedRow()], wallet: { getHistory: async () => { reads += 1; throw new Error("Could not read wallet history"); } } });
+  try {
+    await app.elapse(0);
+    const afterFirst = reads;
+    assert.ok(afterFirst > 0, "the try began");
+    assert.equal(app.submitted.length, 0);
+    assert.equal(app.state().ask.auto, undefined, "the mark was never saved");
+    for (let i = 0; i < 3; i += 1) await app.elapse(60 * 60_000);
+    assert.equal(reads, afterFirst, "the overdue, unmarked ask is not tried again");
+    assert.equal(app.submitted.length, 0);
+  } finally { await app.close(); }
+});
+
+test("a tab that has not yet seen another tab's automatic try does not make a second", async () => {
+  dom.window.localStorage.clear();
+  const first = await harness({ rows: [queuedRow()], submit: async () => receipt("pending") });
+  const second = await harness({ submit: async () => receipt("pending") });
+  try {
+    second.holdSync();
+    await first.elapse(0);
+    assert.equal(first.submitted.length, 1);
+    assert.equal(second.state().ask.auto, undefined, "the second tab still renders the unmarked ask");
+    await second.elapse(0);
+    await second.elapse(60 * 60_000);
+    assert.equal(second.submitted.length, 0, "the stored ask is checked under the submission lock");
+  } finally { await first.close(); await second.close(); }
+});
+
+test("a try that finds another tab submitting is not spent, and is made once that tab is done", async () => {
+  dom.window.localStorage.clear();
+  const real = locksFor(dom.window.localStorage);
+  // This tab does not see the lock as held, as when its busy state lags.
+  let denied = 0;
+  const unseen = { ...real, forTab: (owner) => { const tab = real.forTab(owner); return { ...tab, query: async () => ({ held: [], pending: [] }),
+    // Answered a moment later, as a browser does, so the hook's own busy state is rendered meanwhile.
+    request: async (name, options, operation) => { if (options.ifAvailable) await tick(); return tab.request(name, options, (lock) => { if (options.ifAvailable && !lock) denied += 1; return operation(lock); }); } }; } };
+  const app = await harness({ rows: [queuedRow()], locks: unseen, submit: async () => receipt("pending") });
+  let release;
+  const other = real.forTab("other-tab").request(attempts.FAUCET_SUBMISSION_LOCK, { ifAvailable: true },
+    () => new Promise((resolve) => { release = resolve; }));
+  try {
+    await app.elapse(0);
+    assert.equal(app.submitted.length, 0, "the other tab holds the submission lock");
+    assert.equal(app.state().notice, null, "a try nobody pressed says nothing");
+    // Its own busy change does not bring the next look forward.
+    for (let i = 0; i < 3; i += 1) await app.elapse(0);
+    assert.equal(denied, 1, "the next look waits five seconds");
+    assert.deepEqual(app.waiting().filter((delay) => delay < 5_000), []);
+    release(); await other;
+    await app.elapse(5_000);
+    assert.equal(app.submitted.length, 1, "the try is still owed, and made");
+    assert.equal(app.state().ask.auto, true);
+    await app.elapse(60 * 60_000);
+    assert.equal(app.submitted.length, 1);
+  } finally { release?.(); await app.close(); }
 });
