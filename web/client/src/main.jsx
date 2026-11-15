@@ -33,9 +33,9 @@ import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { GATED, askCreate, solve } from "./captcha.js";
-import { FaucetPane, faucetLine, faucetPays, useFaucetOffers } from "./faucet.jsx";
+import { FaucetPane, faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
-import { sameFaucetAsk } from "./faucet-asks.js";
+import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
@@ -3198,15 +3198,19 @@ function RequestRow({ entry, onShow, onRemove }) {
 // instead: Queued once the faucet has it, and Not queued, with why and
 // Retry, when it never got there. Queued asks and recovery requests stay
 // retryable: the faucet can lose an unpaid queue or stop proof delivery.
+// A queued ask whose payment has not arrived after a few minutes reads
+// No payment yet rather than Queued, so a stalled ask does not look fine.
 // The bin drops the row; a payment to it still arrives.
 function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRetry, onRemove }) {
   const failed = entry.state === "failed";
   const recovering = entry.state === "recovering";
   const queued = entry.state === "queued";
+  useFaucetStalled([entry]);
+  const stalled = faucetAskStalled(entry);
   const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
   const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
   const restart = uncertain && entry.provider;
-  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : entry.state === "queued" ? "Queued" : "Asking…";
+  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : stalled ? "No payment yet" : entry.state === "queued" ? "Queued" : "Asking…";
   return (
     <>
       <div className="flex min-w-0 flex-1 flex-col">
@@ -3215,7 +3219,7 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
         {failed && entry.note && <span className="w-full text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
         {interrupted && <span className="w-full text-[12px] leading-snug">Retry checks the same request; its payment may still arrive.</span>}
         {restart && <span className="w-full text-[12px] leading-snug">Ask again to continue.</span>}
-        {queued && <span className="w-full text-[12px] leading-snug">Retry if the payment does not arrive; an earlier payment may still arrive.</span>}
+        {queued && <span className="w-full text-[12px] leading-snug">{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </div>
       <div className="flex shrink-0 items-center gap-3">

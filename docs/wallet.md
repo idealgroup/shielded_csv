@@ -1253,7 +1253,11 @@ signing, keyfile, consensus, or protocol encoding.
 
 An ask of the faucet does not create an Activity transaction: the web wallet
 keeps it in the browser as an Asked Faucet row (Queued, Recovery requested,
-or Not queued with the reason). With exact targets, `redelivering` keeps the row as Recovery
+or Not queued with the reason). A queued ask whose payment has not shown
+after those three minutes, or that the wallet has already asked again by
+itself, reads No payment yet and says the payment has not arrived, on the
+row and on the Faucet's pane, so a stalled ask does not look like one still
+on its way; Retry stays beside it. With exact targets, `redelivering` keeps the row as Recovery
 requested, with Retry available, and does not establish receipt: recovery can
 fail or expire. Ask Faucet, the wallet's own retry of a stalled ask and
 Retry recovery use the same challenged `/welcome-retry` route. Recovery settles only when every exact

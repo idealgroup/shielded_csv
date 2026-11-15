@@ -151,7 +151,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
         faucetOutcome: faucet?.outcome ?? null,
         clearFaucetOutcome() {},
-        FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "",
+        FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
       if (name === "./use-faucet-asks.js") return { useFaucetAsks: () => ({
@@ -1101,7 +1101,9 @@ test("real App faucet: a queued sign-in can return to Request for a later claim 
   } });
   try {
     await app.activate("wallet-a");
-    assert.match(app.host.textContent, /Queued/);
+    // Asked long ago with no payment: the row says so rather than Queued.
+    assert.match(app.host.textContent, /No payment yet/);
+    assert.match(app.host.textContent, /The payment hasn't arrived yet/);
     assert.ok(app.button("Retry"));
     await app.click("Retry");
     assert.equal(app.stored.get("glass_request_mode"), '"contacts"');

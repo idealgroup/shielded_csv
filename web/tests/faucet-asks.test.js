@@ -40,6 +40,7 @@ function callbackPage(returnUrl) {
       if (name.includes("get-coins")) return { discoverFaucetActions() {} };
       if (name.includes("faucet-providers")) return faucetProviders;
       if (name.includes("faucet-attempts")) return attempts;
+      if (name.includes("faucet-asks")) return helpers;
       if (name.includes("press-depth")) return { PressDepth() {} };
       if (name.includes("shell")) return { formatBtc: value => String(value) };
       throw new Error(`Unexpected faucet dependency ${name}`);

@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
 import { createGetCoinsAction, createFaucetActions, createTokenStore, discoverFaucetActions, inspectFaucetPayment } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
+import * as faucetAsks from "../client/src/faucet-asks.js";
 
 function action(overrides = {}) {
   const results = [], busy = [], submitted = [];
@@ -235,6 +236,7 @@ function components() {
       if (name.includes("get-coins")) return { discoverFaucetActions };
       if (name.includes("faucet-providers")) return require("../client/src/faucet-providers.js");
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
+      if (name.includes("faucet-asks")) return faucetAsks;
       if (name.includes("press-depth")) return { PressDepth: ({ children, wrapperClassName, ...props }) => React.createElement("button", props, children) };
       if (name.includes("shell")) return { formatBtc: amount => `B ${amount}` };
       throw new Error(`Unexpected dependency ${name}`);
@@ -283,6 +285,19 @@ test("sign-ins each get a button, and a welcomed wallet has no button to recover
   const failed = pane({ offers: welcomeOnly, welcomed: "2026-01-01T00:00:00Z", ask: { state: "failed", recovery: true, amount: 5 } });
   assert.deepEqual(buttons(failed), ["Retry recovery"]);
   assert.deepEqual(buttons(pane({ offers: welcomeOnly, ask: { state: "failed", amount: 5 } })), ["Ask Faucet"]);
+});
+
+test("a queued ask whose payment has not arrived says so", () => {
+  const welcomeOnly = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
+  const fresh = pane({ offers: welcomeOnly, askedAgo: "just now", ask: { state: "queued", amount: 5, created: new Date().toISOString() } });
+  assert.match(fresh, /Its payment may still arrive/);
+  assert.doesNotMatch(fresh, /arrived yet/);
+  const old = pane({ offers: welcomeOnly, askedAgo: "5 min ago", ask: { state: "queued", amount: 5, created: new Date(Date.now() - 5 * 60_000).toISOString() } });
+  assert.match(old, /The payment hasn(&#x27;|')t arrived yet\. Retry to ask the faucet again\./);
+  assert.deepEqual(buttons(old), ["Retry welcome"]);
+  // After the wallet's own retry nothing more happens by itself, so it says so at once.
+  const spent = pane({ offers: welcomeOnly, askedAgo: "just now", ask: { state: "queued", auto: true, amount: 5, created: new Date().toISOString() } });
+  assert.match(spent, /arrived yet/);
 });
 
 test("scheduled recovery remains retryable without offering another welcome", () => {

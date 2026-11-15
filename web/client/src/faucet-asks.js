@@ -6,6 +6,19 @@ function paymentIds(transfer) {
   return transfer.coin ? [transfer.id, `incoming-${transfer.coin}`] : [transfer.id];
 }
 
+// How long a queued ask waits for its payment before the wallet treats it
+// as stalled. A payment lands in seconds; one that has not shown by now was
+// held up, or its proof never reached this wallet.
+export const STALLED = 3 * 60_000;
+
+// Whether a queued ask has waited long enough to say so: past [`STALLED`],
+// or already asked again by the wallet itself (`auto`), after which nothing
+// more happens unless someone retries.
+export function faucetAskStalled(ask, now = Date.now()) {
+  if (ask?.state !== "queued") return false;
+  return Boolean(ask.auto) || now - Date.parse(ask.created) >= STALLED;
+}
+
 export function faucetPaymentIds(transfers, address) {
   return [...new Set(transfers
     .filter((transfer) => transfer.direction === "INCOMING" && transfer.counterparty === address)

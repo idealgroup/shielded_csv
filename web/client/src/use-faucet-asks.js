@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import * as wallet from "./client-wallet.js";
 import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha.js";
 import { clearFaucetOutcome, faucetOutcome } from "./faucet.jsx";
-import { faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+
+export { STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
 import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./get-coins.js";
 
@@ -12,11 +14,6 @@ import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./g
 const askAmount = (amounts, entry, first) => (!entry.provider ? amounts.welcome
   : entry.claim && !first ? amounts.claim
   : amounts.first ?? amounts.claim);
-
-// How long a queued ask waits for its payment before the wallet asks the
-// faucet again by itself. A payment lands in seconds; one that has not
-// shown by now was held up, or its proof never reached this wallet.
-export const STALLED = 3 * 60_000;
 
 function needsPaymentHistory(entry) {
   if (entry.ambiguous && !entry.provider && entry.state === "queued" && !entry.payment_coins?.length) return true;
