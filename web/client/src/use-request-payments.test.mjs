@@ -77,6 +77,22 @@ for (const failure of ["write", "read"]) {
   });
 }
 
+test("background reconciliation saves ordinary receipts without crediting or changing a faucet ask", async () => {
+  const faucet = { request: "faucet", address: "shared-faucet-address", faucet: true, amount: 5, paid: 0,
+    state: "recovering", payment_coins: ["missing-proof"], before: ["older-payment"] };
+  const oldFaucetPayment = { ...payment, id: "older-payment", counterparty: faucet.address, amount: 100 };
+  const app = await harness("write", [...initial, faucet], [payment, oldFaucetPayment]);
+  try {
+    app.recover();
+    await app.retry();
+    assert.equal(app.persisted()[0].paid, 5);
+    assert.deepEqual(app.persisted()[1], faucet);
+    assert.equal(app.host.querySelector('[role="alert"]'), null);
+    await app.render([{ ...oldFaucetPayment }]);
+    assert.deepEqual(app.persisted()[1], faucet, "later polls leave recovery to exact-coin matching");
+  } finally { await app.close(); }
+});
+
 test("receipts arriving during an asynchronous save survive an overlapping failed save", async () => {
   let saved = initial;
   const writes = [];

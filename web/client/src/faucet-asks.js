@@ -18,6 +18,16 @@ export function sameFaucetAsk(entry, candidate) {
     : !entry.attempt && entry.request === candidate.request && entry.created === candidate.created));
 }
 
+// Old asks can share an address without identifying which in-flight coin
+// belongs to which attempt. Remember that ambiguity even after one row is
+// removed or acknowledged; its payment may still arrive later.
+export function preserveFaucetOwnership(rows) {
+  const counts = new Map();
+  for (const entry of rows) if (entry.faucet) counts.set(entry.address, (counts.get(entry.address) ?? 0) + 1);
+  return rows.map((entry) => entry.faucet && counts.get(entry.address) > 1 && !entry.ambiguous
+    ? { ...entry, ambiguous: true } : entry);
+}
+
 export function faucetAskPayment(ask, transfers) {
   if (!ask) return null;
   const recovering = ask.recovery || ask.state === "recovering";
@@ -30,6 +40,7 @@ export function faucetAskPayment(ask, transfers) {
       .map((transfer) => [transfer.coin, transfer]));
     return ask.payment_coins.every((coin) => received.has(coin)) ? received.get(ask.payment_coins[0]) : null;
   }
+  if (ask.ambiguous) return null;
   const before = new Set(ask.before ?? []);
   return transfers.find((transfer) => transfer.direction === "INCOMING"
     && transfer.counterparty === ask.address

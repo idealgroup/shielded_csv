@@ -27,6 +27,8 @@ export function useRequestPayments(history, transfers, walletScope = history) {
     try {
       const observed = [...snapshot.values()];
       await history.update((list) => {
+        // withPayments leaves faucet attempts to their separate receipt
+        // matching; keepRequestHistory retains those unresolved rows too.
         const next = keepRequestHistory(list.map((entry) => withPayments(entry, observed)));
         return next.length === list.length && next.every((entry, i) => entry === list[i]) ? list : next;
       });

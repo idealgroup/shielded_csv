@@ -1,5 +1,6 @@
 // Completed requests have a rolling history. Requests whose delivery might
-// have happened stay separately until confirmed or explicitly removed.
+// have happened stay separately until confirmed or explicitly removed. A
+// faucet ask stays until its own receipt matching settles or removes it.
 export const REQUEST_HISTORY_LIMIT = 50;
 export const UNCONFIRMED_REQUEST_LIMIT = 50;
 const fulfilled = (entry) => (entry.paid ?? 0) > 0 && (!entry.amount || entry.paid >= entry.amount);
@@ -10,7 +11,7 @@ const resolvePaidDelivery = (entry) => fulfilled(entry) && (entry.delivery === "
 
 export function keepRequestHistory(entries) {
   let completed = 0;
-  return entries.map(resolvePaidDelivery).filter((entry) => unconfirmed(entry) || completed++ < REQUEST_HISTORY_LIMIT);
+  return entries.map(resolvePaidDelivery).filter((entry) => entry.faucet || unconfirmed(entry) || completed++ < REQUEST_HISTORY_LIMIT);
 }
 
 // Complete the durable write before asking a courier. Bound wallet storage
@@ -159,6 +160,9 @@ export function createRequestActions({ wallet, ready, history, beforeAsk = () =>
 // `entry` with the payments among `transfers` it has not kept yet: it has an
 // address of its own, so the payments received on that address answer it.
 export function withPayments(entry, transfers) {
+  // Faucet attempts reuse one address. Their baseline and recovery targets,
+  // rather than an address's accumulated payments, decide completion.
+  if (entry.faucet) return entry;
   const fresh = transfers.filter(
     (t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})),
   );

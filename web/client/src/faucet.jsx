@@ -9,9 +9,8 @@ import { WELCOME_RETRY } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
 import { discoverFaucetActions } from "./get-coins.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
+import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { formatBtc } from "./shell.jsx";
-
-const PROVIDERS = { github: "GitHub", google: "Google", x: "X" };
 
 // What the faucet offers: its sign-ins (`providers`), whether the wallet
 // server passes welcomes on (`welcome`), and what each pays (`amounts`,
@@ -67,70 +66,75 @@ export function faucetLine({ offers, welcomed, welcomedAgo }) {
   return welcomed ? `Welcomed ${welcomedAgo}` : "Nothing to ask for now";
 }
 
-// The pane of a picked Faucet: what it pays is fixed, so there is no pad
-// and no message, only where the ask stands and, while there is something
-// to ask, a button: Ask Faucet for the welcome, one per sign-in for a
-// sign-in faucet's daily coins. `ask`: the ask on record (`state`: "asked"
-// while it is on its way to the faucet, "queued" once the faucet has it,
-// "failed" with a `note` when it never got there, "interrupted" when its
-// page returned before admission answered, "recovering" when proof recovery
-// was requested), or null. Scheduling recovery does not confirm receipt,
-// and a stopped recovery can be requested again.
-export function FaucetPane({ offers, ask, askedAgo, welcomed, welcomedAgo, busy, onWelcome, onSignIn, notice, coordinationAvailable = true }) {
+// Retained welcomes and sign-ins have independent status and retry actions.
+// Admission does not promise payment; queued asks remain explicitly retryable.
+export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, welcomed, welcomedAgo, busy, onWelcome, onSignIn, notice, coordinationAvailable = true }) {
   const canWelcome = offers.welcome && !welcomed;
-  const recovering = ask?.state === "recovering";
-  const recovery = ask?.recovery || recovering;
-  const uncertain = coordinationAvailable && faucetAskIsUncertain(ask, busy);
-  const interrupted = ask?.state === "interrupted" || (uncertain && !ask.provider);
-  const restart = uncertain && ask.provider;
-  const waiting = ask && ((ask.state === "asked" && !uncertain) || ask.state === "queued");
-  const amount = ask?.amount ?? (canWelcome ? offers.amounts.welcome : offers.providers.length ? offers.amounts.claim : null);
+  const states = asks.map((entry) => {
+    const recovering = entry.state === "recovering";
+    const recovery = entry.recovery || recovering;
+    const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
+    const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
+    const restart = uncertain && entry.provider;
+    const ago = typeof askedAgo === "function" ? askedAgo(entry.created) : askedAgo;
+    const line = restart
+      ? "Sign-in may still be open in another tab. Restart it to choose a sign-in again."
+      : interrupted
+        ? entry.note || "Welcome submission may have been interrupted. Retry checks the same request."
+        : entry.state === "asked"
+          ? "Asking the faucet…"
+          : entry.state === "queued"
+            ? `Asked ${ago}. Its payment may still arrive. Retry if it does not.`
+            : recovering
+              ? "Proof recovery requested. Retry if the coins do not arrive."
+              : recovery
+                ? "Recover the existing payment proof. This does not create another coin."
+                : null;
+    return { entry, recovery, interrupted, restart, line, waiting: entry.state === "asked" && !uncertain };
+  });
+  const welcome = states.find(({ entry }) => !entry.provider);
+  const waiting = states.some((state) => state.waiting);
+  const amount = asks[0]?.amount ?? (canWelcome ? offers.amounts.welcome : offers.providers.length ? offers.amounts.claim : null);
   const line = !coordinationAvailable
     ? "This browser cannot coordinate faucet requests across tabs. Use HTTPS and an up-to-date browser."
-    : restart
-    ? "Sign-in may still be open in another tab. Restart it to choose a sign-in again."
-    : interrupted
-    ? ask.note || "Welcome submission may have been interrupted. Retry checks the same request."
-    : ask?.state === "asked"
-      ? "Asking the faucet…"
-      : ask?.state === "queued"
-        ? `Asked ${askedAgo}. The coins show in Activity once the faucet's payment lands.`
-        : recovering
-          ? "Proof recovery requested. Retry if the coins do not arrive."
-          : recovery
-            ? "Recover the existing payment proof. This does not create another coin."
-            : canWelcome
-              ? "The faucet pays each new wallet once."
-              : offers.providers.length
-                ? "Sign in to ask: the faucet pays each account once a day."
-                : welcomed
-                  ? offers.welcome
-                    ? `Welcomed ${welcomedAgo}. Recover its proof if the payment is missing.`
-                    : `Welcomed ${welcomedAgo}, nothing more to ask`
-                  : "The faucet has nothing to pay right now.";
+    : canWelcome
+      ? "The faucet pays each new wallet once."
+      : offers.providers.length
+        ? "Sign in to ask: the faucet pays each account once a day."
+        : welcomed
+          ? offers.welcome
+            ? `Welcomed ${welcomedAgo}. Recover its proof if the payment is missing.`
+            : `Welcomed ${welcomedAgo}, nothing more to ask`
+          : "The faucet has nothing to pay right now.";
   return (
     <div className="flex min-h-0 flex-1 flex-col justify-end">
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-3 text-center">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto px-3 text-center">
         {amount ? <div className="text-[34px] font-semibold leading-tight tracking-tight tabular-nums">{formatBtc(amount)}</div> : null}
-        {ask?.state === "failed" && <p className="text-[13px] leading-snug text-red-600 dark:text-red-400">Not queued: {ask.note || "the faucet did not take the ask"}</p>}
         {notice && (
           <div role={notice.error ? "alert" : "status"} className={`text-[13px] leading-snug ${notice.error ? "text-red-600 dark:text-red-400" : ""}`}>
             <p className="font-semibold">{notice.title}</p>
             {notice.description && <p>{notice.description}</p>}
           </div>
         )}
-        <p className="text-[13px] leading-snug">{line}</p>
+        {coordinationAvailable && states.map(({ entry, line }, index) => (
+          <div key={entry.attempt ?? entry.request ?? index} className="text-[13px] leading-snug">
+            {states.length > 1 && <p className="font-semibold">{entry.provider ? FAUCET_PROVIDERS[entry.provider] ?? entry.provider : "Welcome"}</p>}
+            {entry.state === "failed" && <p className="text-red-600 dark:text-red-400">Not queued: {entry.note || "the faucet did not take the ask"}</p>}
+            {line && <p>{line}</p>}
+          </div>
+        ))}
+        {(!coordinationAvailable || !states.some((state) => state.line)) && <p className="text-[13px] leading-snug">{line}</p>}
       </div>
       {coordinationAvailable && !waiting && (
         <div className="flex flex-col gap-2">
           {offers.providers.map(provider => (
             <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              {restart ? "Restart with" : "Ask with"} {PROVIDERS[provider]}
+              {states.find(({ entry }) => entry.provider === provider)?.restart ? "Restart with" : "Ask with"} {FAUCET_PROVIDERS[provider]}
             </PressDepth>
           ))}
           {offers.welcome && (
             <PressDepth onClick={onWelcome} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              {recovery ? "Retry recovery" : interrupted ? "Retry welcome" : welcomed ? "Recover proof" : "Ask Faucet"}
+              {welcome?.recovery ? "Retry recovery" : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : welcomed ? "Recover proof" : "Ask Faucet"}
             </PressDepth>
           )}
         </div>
@@ -150,15 +154,13 @@ const OUTCOMES = {
   failed: "The sign-in or the payment failed",
 };
 
+const callbackParams = new URLSearchParams(location.search);
+
 function readOutcome() {
-  const params = new URLSearchParams(location.search);
+  const params = callbackParams;
   const outcome = params.get("faucet");
   if (!outcome) return null;
   const next = Number(params.get("next"));
-  params.delete("faucet");
-  params.delete("next");
-  const query = params.toString();
-  history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
   if (outcome === "paid") return { state: "queued", note: "" };
   if (outcome === "claimed") {
     const hours = Math.max(1, Math.ceil((next * 1000 - Date.now()) / 3_600_000));
@@ -167,6 +169,16 @@ function readOutcome() {
   return { state: "failed", note: OUTCOMES[outcome] ?? OUTCOMES.failed };
 }
 
-// Read as the page loads, and taken out of the address bar: `{ state, note }`
-// for the ask on record, or null.
+// Keep the public callback in the URL until the ask update succeeds, so a
+// failed browser-storage write can be retried by reloading the page.
 export const faucetOutcome = readOutcome();
+
+export function clearFaucetOutcome() {
+  if (!faucetOutcome) return;
+  const params = new URLSearchParams(location.search);
+  if (params.get("faucet") !== callbackParams.get("faucet") || params.get("next") !== callbackParams.get("next")) return;
+  params.delete("faucet");
+  params.delete("next");
+  const query = params.toString();
+  history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+}

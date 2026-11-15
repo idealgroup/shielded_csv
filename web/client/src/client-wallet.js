@@ -26,6 +26,7 @@
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { startingBalance } from "./demo.js";
+import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
@@ -627,17 +628,59 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// The request the faucet pays, its welcome and its sign-ins alike: on one
-// address of this wallet's, kept in this browser, so that all the faucet
-// pays shows under one contact (main.jsx names it). A fresh one when the
-// kept one is not this wallet's (another has replaced it). It names this
-// network's own courier, which the faucet pays through, whichever courier
-// is chosen: the wallet always pulls from it.
+// Welcome and proof recovery keep one receiving address in this browser;
+// another wallet gets a new one. Each provider keeps one unfinished claim
+// request, separate from the welcome and the other providers. A retry reuses
+// that receiver until its payment is observed; only then is it retired.
+// Both name this network's own courier whichever courier is chosen: the
+// wallet always pulls from it.
 const FAUCET_REQUEST_KEY = "glass_faucet_request";
+const FAUCET_CLAIM_REQUEST_PREFIX = "glass_faucet_claim_request:";
+// A successful SDK issuance is retained while a failed cache write is retried.
+// Nothing is returned for OAuth until that public request is durable too.
+const unsavedClaimRequests = new Map();
 // The call under way: two at once would each take an address.
 let faucetRequesting = null;
 
-function faucetRequest() {
+function faucetRequest({ provider = null, reuse = null } = {}) {
+  if (provider !== null) {
+    if (!isFaucetProvider(provider)) return Promise.reject(new Error("This sign-in provider is unavailable."));
+    return serialized(async () => {
+      const w = requireWallet();
+      const key = FAUCET_CLAIM_REQUEST_PREFIX + provider;
+      // The read must succeed before issuance: a denied read is not evidence
+      // that an earlier unfinished receiver does not exist.
+      const stored = localStorage.getItem(key);
+      const canonical = localStorage.getItem(FAUCET_REQUEST_KEY);
+      let welcomeAddress = null;
+      try { welcomeAddress = canonical && GlassWallet.parse_request(network, canonical).address; } catch {}
+      const pendingKey = JSON.stringify([metadata.bind().token, provider]);
+      const addresses = new Set(w.addresses());
+      const paid = new Set([
+        ...w.history().filter((transfer) => transfer.direction === "received").map((transfer) => transfer.counterparty),
+        ...w.incoming().map((transfer) => transfer.address),
+      ]);
+      const reusable = (request) => {
+        if (!request) return false;
+        try {
+          const { address } = GlassWallet.parse_request(network, request);
+          return address !== welcomeAddress && addresses.has(address) && !paid.has(address);
+        } catch { return false; }
+      };
+      const pending = unsavedClaimRequests.get(pendingKey);
+      // Existing isolated Activity rows can seed this cache after upgrade.
+      // An already committed provider cache wins over an older UI hint.
+      let request = reusable(stored) ? stored : reusable(pending) ? pending : reusable(reuse) ? reuse : null;
+      if (!request) {
+        request = await w.new_request(undefined, undefined);
+        unsavedClaimRequests.set(pendingKey, request);
+      }
+      request = GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+      if (request !== stored) localStorage.setItem(key, request);
+      unsavedClaimRequests.delete(pendingKey);
+      return request;
+    });
+  }
   faucetRequesting ??= keptFaucetRequest().finally(() => (faucetRequesting = null));
   return faucetRequesting;
 }

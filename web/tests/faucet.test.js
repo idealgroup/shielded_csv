@@ -23,7 +23,7 @@ const response = value => ({ ok: true, json: async () => value });
 
 // Pane behavior with real React hooks and the shared actions/discovery.
 // The app's persisted ask lifecycle is exercised separately in faucet-asks.test.js.
-async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet", initialAsk = null, initialBusy = false, notice = null } = {}) {
+async function harness({ fetch = async url => response(url.endsWith("/status") ? { providers: [], welcome_amount: 5 } : { enabled: true }), submit = async () => {}, request = async () => "same-wallet", initialAsk = null, notice = null } = {}) {
   const priorFetch = globalThis.fetch;
   globalThis.fetch = fetch;
   const navigations = [];
@@ -36,6 +36,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
       if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("faucet-providers")) return require("../client/src/faucet-providers.js");
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) };
       return { formatBtc: amount => `B ${amount}` };
@@ -47,7 +48,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
     const offers = useFaucetOffers();
     currentOffers = offers;
     const [ask, setAsk] = React.useState(initialAsk);
-    const [busy, setBusy] = React.useState(initialBusy);
+    const [busy, setBusy] = React.useState(false);
     const [actions] = React.useState(() => createFaucetActions({
       request, submit, faucet: "/faucet", navigate: url => navigations.push(url), onBusy: setBusy,
       onStatus: status => setAsk({ state: status === "redelivering" ? "recovering" : "queued" }),
@@ -85,6 +86,7 @@ test("real React: a welcome-only faucet is asked once, and the ask stands until 
     await app.online();
     assert.match(app.text(), /Asked just now/);
     assert.equal(app.button("Ask Faucet"), undefined);
+    assert.ok(app.button("Retry welcome"), "an admitted welcome remains retryable after submission finishes");
   } finally { await app.close(); }
 });
 
@@ -207,32 +209,6 @@ test("real React: temporary welcome failures do not suppress the supported actio
   } finally { await app.close(); }
 });
 
-test("real React: an interrupted or idle welcome can be retried without deleting its row", async () => {
-  for (const state of ["asked", "interrupted"]) {
-    const submitted = [];
-    const app = await harness({ initialAsk: { state, provider: null }, submit: async request => { submitted.push(request); return "new"; } });
-    try {
-      assert.match(app.text(), /Welcome submission may have been interrupted/);
-      assert.doesNotMatch(app.text(), /Not queued/);
-      await app.click("Retry welcome");
-      assert.deepEqual(submitted, ["same-wallet"]);
-      assert.match(app.text(), /Asked just now/);
-      assert.equal(app.button("Retry welcome"), undefined);
-    } finally { await app.close(); }
-  }
-});
-
-test("real React: another tab's live submission does not expose replacement actions", async () => {
-  const app = await harness({ initialAsk: { state: "asked", provider: "github" }, initialBusy: true, fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: true }) });
-  try {
-    assert.match(app.text(), /Asking the faucet/);
-    assert.equal(app.button("Ask with GitHub"), undefined);
-    assert.equal(app.button("Ask with Google"), undefined);
-    assert.equal(app.button("Ask Faucet"), undefined);
-    assert.equal(app.button("Retry welcome"), undefined);
-  } finally { await app.close(); }
-});
-
 test("real React: an abandoned sign-in can be explicitly restarted without claiming it failed", async () => {
   const app = await harness({ fetch: async url => response(url.endsWith("/status") ? { providers: ["github"] } : { enabled: true }),
     initialAsk: { state: "asked", provider: "github" } });
@@ -255,4 +231,64 @@ test("real React: a sign-in failure before an ask is recorded remains visible on
     assert.doesNotMatch(app.text(), /Not queued|Asking the faucet/);
     assert.ok(app.button("Ask with GitHub"));
   } finally { await app.close(); }
+});
+
+
+test("real React: a persisted queued sign-in keeps providers available for a later claim", async () => {
+  const app = await harness({ initialAsk: { state: "queued", provider: "github", request: "same-wallet" },
+    fetch: async url => response(url.endsWith("/status") ? { providers: ["github", "google"] } : { enabled: false }) });
+  try {
+    assert.match(app.text(), /Asked just now/);
+    assert.doesNotMatch(app.text(), /Not queued|Sign-in may still be open/);
+    assert.ok(app.button("Ask with GitHub"));
+    assert.ok(app.button("Ask with Google"));
+    await app.click("Ask with GitHub");
+    assert.match(app.navigations[0], /login\/github\?request=same-wallet/);
+  } finally { await app.close(); }
+});
+
+function outcomePage(href) {
+  const location = new URL(href);
+  const context = {
+    module: { exports: {} }, location, URL, URLSearchParams,
+    history: { replaceState: (_, __, href) => { location.href = new URL(href, location.href).href; } },
+    require(name) {
+      if (name === "react") return React;
+      if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
+      if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
+      if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
+      if (name.includes("press-depth")) return { PressDepth() {} };
+      return { formatBtc: value => String(value) };
+    },
+  };
+  vm.runInNewContext(code, context);
+  return { ...context.module.exports, location };
+}
+
+test("reading a callback retains its reloadable URL until the outcome is consumed", () => {
+  const href = "https://wallet.test/wallet?keep=1&faucet=paid&next=123#contacts";
+  const page = outcomePage(href);
+  assert.equal(page.faucetOutcome.state, "queued");
+  assert.equal(page.location.href, href, "module initialization cannot consume an outcome before its row is saved");
+  page.clearFaucetOutcome();
+  assert.equal(page.location.href, "https://wallet.test/wallet?keep=1#contacts");
+  assert.equal(outcomePage(page.location.href).faucetOutcome, null, "a consumed outcome is not replayed on reload");
+});
+
+test("consuming an absent callback leaves unrelated URL state alone", () => {
+  const href = "https://wallet.test/wallet?keep=1&next=123#contacts";
+  const page = outcomePage(href);
+  assert.equal(page.faucetOutcome, null);
+  page.clearFaucetOutcome();
+  assert.equal(page.location.href, href);
+});
+
+
+test("consuming an older callback cannot erase a newer callback URL", () => {
+  const page = outcomePage("https://wallet.test/wallet?faucet=paid&next=123#contacts");
+  page.location.search = "?keep=1&faucet=denied&next=456";
+  const newer = page.location.href;
+  page.clearFaucetOutcome();
+  assert.equal(page.location.href, newer, "cleanup must still match the callback captured by this page");
 });

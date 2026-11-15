@@ -13,8 +13,9 @@ const ownerA = "a".repeat(64);
 const ownerB = "b".repeat(64);
 const ownerC = "c".repeat(64);
 const scope = ["local", "publisher", "validator", "l1"];
+const fixtureWalletStates = new WeakMap();
 
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null } = {}) {
   let tail = Promise.resolve();
   let holding = false;
   const runLocked = (body) => {
@@ -28,21 +29,28 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA } =
   };
   const metadataWrites = [];
   let current = currentOwner;
-  let request = 0;
   let registryWritesBlocked = false;
   let registryReadsBlocked = false;
+  let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null;
   const locks = [];
+  const courierCalls = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
+  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map() });
+  const fixture = fixtureWalletStates.get(values);
+  const requestOwners = fixture.requestOwners;
+  if (chosenCourier) values.set("glass_courier", JSON.stringify({ courier: chosenCourier }));
   const session = new Map();
   const storage = {
     get length() { return values.size; },
     key: index => [...values.keys()][index] ?? null,
     getItem(key) {
       if (registryReadsBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new Error("Registry reads blocked");
+      if (claimReadsBlocked && key.startsWith("glass_faucet_claim_request:")) throw new Error("Claim cache reads blocked");
       return values.get(key) ?? null;
     },
     setItem(key, value) {
       if (registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new DOMException("Wallet registry is full", "QuotaExceededError");
+      if (claimWritesBlocked && key.startsWith("glass_faucet_claim_request:")) throw new DOMException("Claim cache is full", "QuotaExceededError");
       if (key.startsWith("glass_wallet_metadata:v1:")) metadataWrites.push({ key, holding });
       values.set(key, String(value));
     },
@@ -57,7 +65,16 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA } =
       observed.push(identity);
     },
     subscribe() {}, free() {}, back_up: async () => {}, balance: () => 5,
-    new_request: async () => `fixture-request-${++request}`,
+    new_request: async () => {
+      assert.ok(holding, "receiving addresses are issued under the wallet lock");
+      if (requestFailure) { const error = requestFailure; requestFailure = null; throw error; }
+      const value = `fixture-request-${++fixture.nextRequest}`;
+      requestOwners.set(value, identity);
+      return value;
+    },
+    addresses: () => [...requestOwners].filter(([, owner]) => owner === identity).map(([request]) => request),
+    history: () => fixture.history.get(identity) ?? [],
+    incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => instance(current),
   });
   const GlassWallet = {
@@ -67,12 +84,14 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA } =
     create: async () => { storage.setItem(KEYFILE, "fixture-created-keyfile"); return { wallet: instance(current), mnemonic: "fixture words" }; },
     clear_keyfile: () => storage.removeItem(KEYFILE),
     import_keyfile() { current = ownerB; storage.setItem(KEYFILE, "fixture-restored-keyfile"); },
-    with_courier: (network, value) => value,
+    with_courier: (network, value, courier) => { courierCalls.push({ value, courier }); return value; },
+    with_terms: (network, value) => value,
+    parse_request: (network, value) => ({ address: value }),
   };
   const context = {
     module: { exports: {} }, URL, Date, Math, JSON, Promise, Uint8Array,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
-    document: { visibilityState: "hidden", getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1" }) }) },
+    document: { visibilityState: "hidden", getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
     localStorage: storage,
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key) },
     navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } } }, addEventListener() {}, setTimeout: () => 1, clearTimeout() {},
@@ -85,6 +104,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA } =
       if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => {}, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
+      if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
       if (name === "./gift-claims.js") return { createGiftClaims: () => ({}), isGiftSecret: () => false };
@@ -97,9 +117,14 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA } =
   };
   vm.runInNewContext(code, context);
   return {
-    adapter: context.module.exports, observed, storage, values, locks, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, storage, values, locks, courierCalls, requestOwners, metadataWrites, runLocked,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
+    blockClaimReads(blocked) { claimReadsBlocked = blocked; },
+    blockClaimWrites(blocked) { claimWritesBlocked = blocked; },
+    failNextRequest(error = new Error("Could not save the issued address")) { requestFailure = error; },
+    receive(request) { fixture.history.set(current, [...(fixture.history.get(current) ?? []), { direction: "received", counterparty: request }]); },
+    preconfirm(request) { fixture.incoming.set(current, [...(fixture.incoming.get(current) ?? []), { address: request }]); },
     replaceInAnotherTab(identity) { current = identity; storage.setItem(KEYFILE, `fixture-keyfile-${identity[0]}`); },
   };
 }
@@ -130,6 +155,166 @@ test("client adapter activates the new wallet's metadata before issuing requests
   await adapter.createWallet({ mint: false });
   assert.equal(adapter.metadata.identity, ownerA);
   assert.equal(adapter.metadata.getItem("glass_contact_card"), null);
+});
+
+test("provider retries reuse one unfinished receiver while providers and the welcome stay separate", async () => {
+  const standard = "https://network-courier.test";
+  const app = harness({ courier: standard, chosenCourier: "https://chosen-courier.test" });
+  await app.adapter.unlockStored();
+  const welcome = await app.adapter.faucetRequest();
+  await app.adapter.getBalance();
+  const before = app.requestOwners.size;
+  assert.equal(app.storage.getItem("glass_faucet_request"), welcome);
+  const [first, retry, second] = await Promise.all([
+    app.adapter.faucetRequest({ provider: "github" }),
+    app.adapter.faucetRequest({ provider: "github" }),
+    app.adapter.faucetRequest({ provider: "google" }),
+  ]);
+  assert.equal(first, retry, "concurrent retries must preserve the unfinished logical claim");
+  assert.notEqual(first, second, "different providers cannot answer one another's claims");
+  assert.notEqual(first, welcome);
+  assert.notEqual(second, welcome);
+  for (const request of [first, second]) {
+    assert.equal(app.requestOwners.get(request), ownerA);
+    assert.equal(app.courierCalls.filter(call => call.value === request).at(-1).courier, standard);
+  }
+  assert.equal(app.adapter.courier().current, "https://chosen-courier.test");
+  assert.equal(app.storage.getItem("glass_faucet_request"), welcome, "sign-ins cannot overwrite the persisted recovery address");
+  assert.equal(await app.adapter.faucetRequest(), welcome, "welcome retries retain their canonical address");
+  for (let retry = 0; retry < 25; retry++) assert.equal(await app.adapter.faucetRequest({ provider: "github" }), first);
+  assert.equal(app.requestOwners.size, before + 2, "cancelled or refused sign-in retries cannot add permanent polling addresses");
+});
+
+test("a provider request queued behind wallet replacement belongs to the replacement wallet", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const welcome = await app.adapter.faucetRequest();
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const replacing = app.runLocked(async () => {
+    await waiting;
+    app.replaceInAnotherTab(ownerB);
+  });
+  const fresh = app.adapter.faucetRequest({ provider: "github" });
+  release();
+  await replacing;
+  const request = await fresh;
+  assert.equal(app.adapter.metadata.identity, ownerB);
+  assert.equal(app.requestOwners.get(request), ownerB, "issuance must follow the wallet reloaded under the lock");
+  assert.equal(app.storage.getItem("glass_faucet_request"), welcome, "claim issuance does not mutate the canonical request even during replacement");
+});
+
+test("an unfinished provider receiver survives reload and a missing Activity row", async () => {
+  const first = harness();
+  await first.adapter.unlockStored();
+  const request = await first.adapter.faucetRequest({ provider: "github" });
+  // The receiver cache is independent of the Activity save, which may fail
+  // or be removed. A second tab/reload sees the same SDK-issued address.
+  const reloaded = harness({ sharedValues: first.values });
+  await reloaded.adapter.unlockStored();
+  const before = reloaded.requestOwners.size;
+  assert.equal(await reloaded.adapter.faucetRequest({ provider: "github" }), request);
+  assert.equal(reloaded.requestOwners.size, before, "reopening a missing-row claim must not issue another receiver");
+});
+
+test("received and preconfirmed claims retire their receiver before another logical claim", async () => {
+  for (const payment of ["receive", "preconfirm"]) {
+    const app = harness();
+    await app.adapter.unlockStored();
+    const before = app.requestOwners.size;
+    const first = await app.adapter.faucetRequest({ provider: "github" });
+    app[payment](first);
+    const second = await app.adapter.faucetRequest({ provider: "github" });
+    assert.notEqual(second, first, `${payment} must retire the earlier claim's address`);
+    assert.equal(await app.adapter.faucetRequest({ provider: "github" }), second,
+      "another late payment to the retired address cannot retire or answer the new receiver");
+    assert.equal(app.requestOwners.size, before + 2);
+    const reloaded = harness({ sharedValues: app.values });
+    await reloaded.adapter.unlockStored();
+    const reloadedBefore = reloaded.requestOwners.size;
+    assert.equal(await reloaded.adapter.faucetRequest({ provider: "github" }), second);
+    assert.equal(reloaded.requestOwners.size, reloadedBefore);
+  }
+});
+
+test("a failed provider-cache save retries the successful issuance before allocating another address", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const before = app.requestOwners.size;
+  app.blockClaimWrites(true);
+  await assert.rejects(app.adapter.faucetRequest({ provider: "github" }), /Claim cache is full/);
+  await assert.rejects(app.adapter.faucetRequest({ provider: "github" }), /Claim cache is full/);
+  assert.equal(app.requestOwners.size, before + 1);
+  const issued = [...app.requestOwners.keys()].at(-1);
+  app.blockClaimWrites(false);
+  assert.equal(await app.adapter.faucetRequest({ provider: "github" }), issued);
+  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), issued);
+  assert.equal(app.requestOwners.size, before + 1);
+});
+
+test("provider cache read failures and invalid providers stop before issuing addresses", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const before = app.requestOwners.size;
+  app.blockClaimReads(true);
+  await assert.rejects(app.adapter.faucetRequest({ provider: "github" }), /Claim cache reads blocked/);
+  app.blockClaimReads(false);
+  await assert.rejects(app.adapter.faucetRequest({ provider: "other" }), /provider is unavailable/);
+  assert.equal(app.requestOwners.size, before);
+});
+
+test("an unsuccessful SDK issuance is never cached or returned for a provider", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const before = app.requestOwners.size;
+  app.failNextRequest();
+  await assert.rejects(app.adapter.faucetRequest({ provider: "github" }), /Could not save the issued address/);
+  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), null);
+  const issued = await app.adapter.faucetRequest({ provider: "github" });
+  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), issued);
+  assert.equal(app.requestOwners.size, before + 1);
+});
+
+test("a provider cache never reuses a receiver from a replacement wallet", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const old = await app.adapter.faucetRequest({ provider: "github" });
+  app.replaceInAnotherTab(ownerB);
+  const replacement = await app.adapter.faucetRequest({ provider: "github" });
+  assert.notEqual(replacement, old);
+  assert.equal(app.requestOwners.get(old), ownerA);
+  assert.equal(app.requestOwners.get(replacement), ownerB);
+  assert.equal(await app.adapter.faucetRequest({ provider: "github" }), replacement);
+});
+
+test("an earlier isolated claim can seed the provider cache without issuing another address", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  // This request represents a pending isolated claim from the previous build,
+  // before provider caches existed. Only that request is handed to the faucet.
+  const earlier = await app.adapter.createRequest();
+  await app.adapter.getBalance();
+  const before = app.requestOwners.size;
+  assert.equal(await app.adapter.faucetRequest({ provider: "github", reuse: earlier }), earlier);
+  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), earlier);
+  assert.equal(app.requestOwners.size, before);
+
+  const newerHint = await app.adapter.createRequest();
+  await app.adapter.getBalance();
+  const afterOtherRequest = app.requestOwners.size;
+  assert.equal(await app.adapter.faucetRequest({ provider: "github", reuse: newerHint }), earlier,
+    "a stale UI hint cannot replace another tab's live provider receiver");
+  assert.equal(app.requestOwners.size, afterOtherRequest);
+});
+
+test("a migration hint cannot make a provider reuse the canonical welcome receiver", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const welcome = await app.adapter.faucetRequest();
+  const claim = await app.adapter.faucetRequest({ provider: "github", reuse: welcome });
+  assert.notEqual(claim, welcome);
+  assert.equal(app.storage.getItem("glass_faucet_request"), welcome);
+  assert.equal(await app.adapter.faucetRequest({ provider: "github" }), claim);
 });
 
 test("metadata cleanup reloads a reopened wallet before retrying an unsaved retirement", async () => {

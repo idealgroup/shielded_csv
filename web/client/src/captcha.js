@@ -19,8 +19,10 @@ export const CAPTCHA = network.captcha ?? null;
 // Whether Create waits for the server before it makes the wallet.
 export const GATED = Boolean(CAPTCHA && !network.faucet);
 
-// The app server’s separate welcome retry endpoint.
-export const WELCOME_RETRY = CAPTCHA ? new URL("welcome-retry", new URL(CAPTCHA, location.href)).href : null;
+// Welcome endpoints share the configured app-server origin and path prefix.
+const welcomeBase = CAPTCHA ? new URL(CAPTCHA, location.href) : null;
+export const WELCOME_RETRY = welcomeBase ? new URL("welcome-retry", welcomeBase).href : null;
+export const WELCOME_STATUS = welcomeBase ? new URL("welcome-status", welcomeBase).href : "/welcome-status";
 
 // The server response, including a creation challenge or welcome result;
 // `solved` is one solved, `{ challenge, solution }`, and `request` the new

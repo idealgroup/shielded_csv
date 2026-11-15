@@ -22,6 +22,19 @@ function harness(entries = []) {
 }
 const fullHistory = () => Array.from({ length: 50 }, (_, i) => ({ request: `kept-${i}`, paid: 0 }));
 
+test("rolling history retains unresolved faucet asks and contact deliveries in their existing order", () => {
+  const ordinary = [...fullHistory(), { request: "oldest-ordinary", paid: 0 }];
+  for (const state of ["asked", "queued", "recovering", "interrupted", "failed", "acknowledged"]) {
+    const faucet = { request: "faucet", faucet: true, state, amount: 5, paid: 0, payment_coins: ["missing-proof"] };
+    const contact = { request: "contact", delivery: "unconfirmed", paid: 0 };
+    const entries = [ordinary[0], contact, ...ordinary.slice(1), faucet];
+    const kept = keepRequestHistory(entries);
+    assert.deepEqual(kept, [ordinary[0], contact, ...ordinary.slice(1, 50), faucet]);
+    assert.equal(kept.at(-1), faucet, `${state} faucet metadata stays intact`);
+    assert.equal(kept.length, 52);
+  }
+});
+
 test("editing the oldest contact request preserves its row, history limit and payment attribution", async () => {
   for (const delivery of [undefined, "sent", "sending", "unconfirmed"]) {
     const original = { request: "asked-alice", address: "alice-owed", to: "Alice", amount: 5, delivery };

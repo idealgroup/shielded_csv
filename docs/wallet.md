@@ -1052,7 +1052,7 @@ configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
 not carry a wallet request. An unsupported action stays hidden. The web wallet
 lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
-Faucet there (or Retry on a failed ask's row in Activity) submits the saved
+Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
 without checking balance or queue eligibility. After a payment has been
 observed, Recover proof uses that same route to request delivery of the
@@ -1102,30 +1102,146 @@ targets is acknowledged the same way on load, without another request or
 captcha. Previously cached identities and arbitrary received payments cannot
 establish that the current recovery completed. Known-target recovery keeps
 the exact-proof requirement above.
+A failed settlement save (the welcome marker or the row's removal) reports
+its own error for that ask and keeps the row and its return record. It cannot
+replace an unrelated error such as an unsaved OAuth result, and that ask's
+later settlement or removal clears it.
+Acknowledgement notices preserve unrelated errors, including unsaved OAuth
+results. A failed acknowledgement save retains its row and reports its own
+error; a successful retry replaces only that error with the acknowledgement.
+Amount-backfill failures belong to the affected ask: saving its amount or
+removing its row clears the warning. Acknowledging that same recovery may
+replace its amount-save warning, while errors for other work remain visible.
 An accepted legacy reply with neither a status nor target identities, or
 with `pending` but no target list, is likewise acknowledged without leaving
 a permanently pending row. The notice confirms acceptance, not coin receipt.
 
+Welcome and recovery reuse the saved faucet request. Each provider instead
+keeps one unpaid claim receiver under `glass_faucet_claim_request:<provider>`,
+separate from the welcome and other providers. The wallet lock covers its
+read, network/ownership check, issuance and cache write. Retrying an unfinished
+claim preserves its request, creation time and original payment baseline while
+rotating the OAuth attempt ID. Existing isolated Activity requests can seed the
+cache after upgrade, and a failed Activity write or row removal does not lose
+the cached receiver. A successful SDK issuance whose cache write fails remains
+available for the next write attempt in that tab. SDK receipt or preconfirmation
+retires the receiver; a later logical claim gets a fresh one, so an additional
+late payment cannot settle its replacement. All requests name the network
+courier without changing the saved welcome request. These are ordinary SDK
+requests and change no signed or keyfile format.
+A pending welcome or another provider's sign-in keeps its own Activity row
+when a sign-in starts, and every retained ask is reconciled. A delayed welcome therefore
+cannot settle a cancelled sign-in, in either payment order or after reload.
+The canonical welcome address still controls welcome provenance and Send's
+single Faucet contact. Request receives every retained ask and shows each
+welcome or provider's status independently; a newer failed sign-in does not
+hide a queued welcome or change its Retry welcome action. Provider discovery,
+receiving-request validation and button labels share one supported-provider
+catalog.
+Generated Faucet contacts are kept only for the active welcome, outstanding
+asks and the current twenty-transfer Activity view. Cleanup waits for a
+successful history read for the current wallet and generation, preserving
+visible payment labels while history is loading or unavailable. It prunes once
+per successful snapshot, keeping asks present when that read began so settlement
+cannot discard a label before Activity's delayed receipt refresh. Paid claims
+that leave Activity and earlier wallets' generated labels are pruned; edited
+names and contacts with a saved payment request remain under user control.
+
 Each attempt snapshots the wallet’s full SDK history after opening, rather
-than the visible Activity cache. Recovery reloads that full history when
-its target identities arrive, even if the proofs arrived before the response.
+than the visible Activity cache. Settlement reads full SDK history for retained
+asks that can still settle, including failed isolated sign-ins whose delayed
+payment may arrive. Ambiguous legacy provider asks without exact recovery
+targets cannot settle and do not trigger snapshots. Reconciliation waits
+for a snapshot bound to the active wallet; persisted Activity rows are display
+cache only and never count as receipt evidence. Receipt, incoming-mail,
+balance and wallet-reload events refresh that snapshot even when the latest
+twenty Activity rows remain unchanged. Publication/backup events do not trigger
+that refresh. A failed snapshot read shows a payment-check error and retries
+on focus or reconnect even when Activity is unchanged; success clears only
+that read's error. Background history failures preserve an existing faucet
+error, including a failed OAuth-result save. Dismissing a history error keeps
+the unchanged failure dismissed across wallet events and return retries;
+a different failure can still appear. A successful snapshot, wallet replacement,
+or removal of the last settleable ask clears that dismissal.
+Recovery also reloads when its target identities arrive,
+even if the proofs arrived before the response.
 Payments retain their coin identity when
 their preconfirmed row becomes a received transfer, so an earlier payment
 already in the wallet’s history cannot settle a later ask as Activity loads
 or changes rows. Only removing the same welcome
 attempt after observing its payment records the welcome time, including a
 recovery answered by its exact proofs. A paid sign-in claim settles its own
-ask without stamping `welcomed`. The faucet deduplicates
-all sent payouts to the shared address, including claims, so a successful
-sign-in claim does not guarantee a separate welcome payout afterward. Request
-acceptance or a duplicate proof creates no additional received entry.
+ask without stamping `welcomed`. Older saved asks may still share an address.
+When several such asks can own a payment, the app waits for exact recovery
+targets instead of guessing from its amount or arrival order. All recovered
+coin identities are excluded from the other same-address asks. Ambiguity
+remains recorded even after an overlapping ask is acknowledged or removed;
+restoring an older provider marker without its row cannot establish that
+its shared address was exclusive. New sign-in markers record their isolated
+receiving address. These optional fields affect browser UI metadata only.
+When an ambiguous accepted welcome observes a newly credited coin, the app
+reads `POST /welcome-status` for exact sender targets and settles only when
+every target is credited. Its endpoint shares the configured captcha API's
+origin and path prefix with welcome retry; without that configuration it uses
+the same-origin status route. Each public lookup first solves a single-use
+ALTCHA challenge with the existing worker. Its signed data binds the request,
+and a separate HMAC domain prevents welcome-admission proofs from authorizing
+lookups. Invalid, expired and replayed proofs disclose no targets; the proxy
+does not contact the private listener until verification succeeds. Bounded
+replay tracking refuses lookups when full instead of evicting live proofs.
+This adds work per lookup and does not verify wallet ownership: knowing an
+address still permits reading its targets after solving the challenge.
+Inspection admits no payment, requests no redelivery, and spends no free
+creation. It is deduplicated by observed coin
+identities; reconnect or focus can retry a failed read. Dismissing a lookup
+failure keeps the same ask's unchanged error dismissed across those retries;
+a different error remains visible, and success clears the dismissal.
+Inspection failures preserve an unrelated existing faucet error, including an unsaved
+OAuth-result warning; inspection recovery cannot clear that unrelated error.
+A newer inspection
+supersedes older replies and queued writes, so a delayed response cannot shrink
+known targets or replace a newer result with an old error. A successful
+inspection clears an earlier failure belonging to that ask even when newly
+received coins changed its evidence key, while unrelated notices remain.
+Unknown, malformed
+or oversized targets retain the row with a visible error. A failed target save
+reuses the read identities when storage recovers. An older faucet without the
+read-only endpoint remains safe: an explicit welcome retry can still obtain
+exact recovery targets. Targets establish receipt at this address, not payout
+purpose; a legacy claim can have suppressed the separate welcome payout.
+The faucet deduplicates every payout kind to an address, including historical claims,
+so recovery of an older shared address does not promise another welcome.
+Request acceptance or a duplicate proof creates no additional received entry.
+
+Welcome provenance is saved separately from contact labels as
+`{ address, created }` in the wallet-scoped `glass_faucet_welcome` metadata
+entry. The same bound wallet transaction saves it before removing the ask;
+a failed marker write retains the ask, and a failed row removal preserves
+the already saved time for retry. An existing time is retained only for the
+same faucet address. Cross-tab storage events and reloads hydrate this entry.
+The browser-wide contact map and any legacy `welcomed` annotation there are
+not authoritative, so a stale contact edit cannot erase the marker. Wallet
+replacement cleanup and pinned-network scoping apply to it like the other
+owned metadata. Keyfiles, proofs and payment encodings are unchanged.
 
 A sign-in's public ask and attempt ID are saved in that tab's `sessionStorage`
 before leaving, alongside the shared Activity row. The callback outcome
-updates only the matching attempt. If its row disappeared, the saved public
-ask can restore it; without a matching saved ask, the outcome remains visible
+updates only the matching attempt. The public callback query stays in the
+URL until the Activity update succeeds, allowing a failed write followed
+by reload to replay the outcome without another sign-in. Successful handling
+removes the callback parameters while keeping unrelated query values and
+the fragment. Before a replacement starts, the app first saves any pending
+callback through the same return processor. A failed callback write leaves
+the old query and marker intact and prevents replacement; if the callback
+saves but the replacement row fails, the original row retains its result.
+If its row disappeared, the saved public ask can restore it; without a
+matching saved ask, the outcome remains visible
 as a notice. A return owned by that tab can mark its unfinished attempt
 interrupted; an unrelated tab does not invent a failure.
+An error saving the callback stays visible if another tab denies a new ask
+the submission lock. Only an operation already saving that same outcome
+suppresses the earlier save's error and takes responsibility for reporting
+its own failure; an informational lock-contention notice cannot replace it.
 
 With a complete Web Locks API, a separate faucet lock serializes preflight and
 HTTP submission across tabs. Other tabs probe it and wait for release before
@@ -1144,8 +1260,14 @@ request. Existing wallet proof receipt and ask reconciliation continue.
 Errors before the row can be written are shown to the user. Permanent request
 or configuration refusals hide welcome actions until the next capability
 check, without hiding working sign-ins. Queued asks can still outlive their
-server’s queue: there is no status route to reconcile them without another
-challenged ask.
+server’s queue: the read-only status route identifies existing payouts but
+cannot confirm that an unpaid queue entry still exists. Re-admission needs
+another explicit challenged ask. They keep Retry in Activity and the submission actions on
+Request after the submission lock is released, including after reload.
+Retry welcome uses the same saved address; a queued sign-in lets the user
+choose a provider again on its same unfinished receiver. Other providers'
+asks remain until their own payments arrive or the user removes them. The app does not invent a
+refusal, and the earlier payment may still arrive.
 
 Wallet keyfile and backup format 20 add withdrawal openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
