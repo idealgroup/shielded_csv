@@ -437,6 +437,8 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 | 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
+| 9 | signer | optional 64 bytes: the public opening $Q\,\|\,b$ of the address whose key signed the request, when that is not the address in type 2 |
+| 11 | signature | optional 64 bytes: BIP340 signature by the signer’s address key |
 
 Types appear in strictly increasing order, once each.
 
@@ -447,6 +449,16 @@ Requests may contain up to 1023 characters. Exceeding 90 characters slightly red
 A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo; such a request carries no address key, so nothing about it can be authenticated.
 
 Without a courier, the payer delivers the coin proof directly.
+
+**Signed requests.** A request is signed by the key of its **signer address**: the address opened in type 9, or the request’s own address in type 2 when type 9 is absent. The signature is over
+
+$$
+\mathsf{H}_{\mathsf{req}}(s),
+$$
+
+where $\mathsf{H}_{\mathsf{req}}$ is a domain-separated hash and $s$ is the request’s lowercase bech32m text without the signature record. $s$ covers the network’s human-readable part and every other record as received, including unknown odd records. A request with type 9 but no signature is refused.
+
+A signature that verifies shows that the owner of the signer address made the request, with exactly its fields: nobody can change the courier, amount or memo of a signed request, or the address it pays, without the signer’s key. Signing with the request’s own address key proves that the request comes from the payee. Signing with the key of another address, such as the one on a contact card, lets a payer recognise the sender while paying a fresh address. The signature vouches for the request, not for who owns the address in type 2, and every request signed under one signer address is linkable to it.
 
 #### Integer bounds
 
@@ -1109,7 +1121,7 @@ The wallet derives each address’s key and blinding randomness from its seed an
 A signature by an address key is used where a party must show that it owns an address, and no circuit enforces these uses:
 
 * **Mailbox access.** A service that holds data for an address, such as a courier, releases or deletes it only on a signature by the address’s key over a domain-separated message naming the service and a fresh challenge, checked against the public opening. Anyone may still post to an address.
-* **Signed requests.** A request signed by the key its address commits to is provably from that address’s owner. A party forwarding someone else’s request cannot pair its address with a key of its own, because the address would no longer open.
+* **Signed requests** (see [Invoices and payment requests](#invoices-and-payment-requests)). A payer that saved a contact’s card names a request as that contact’s only when the request’s signer address is the card’s address. The key is bound to that address, so a party forwarding the card cannot substitute a key of its own and sign requests in the contact’s name.
 
 A party verifying a signature learns $Q$ and $b$, which identify one address and nothing more.
 
