@@ -721,11 +721,15 @@ the hash of the backup it replaces (all zero for the first), a BIP340
 signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
 the backup. The courier replaces only the backup the upload names, so an
 older signed upload (the backups are public) cannot be replayed over a newer
-one. Like `deliver_pending`, `back_up` is best effort and kept out of the payment
-flows, so a slow courier never holds a payment up: the CLI calls it after each
+one. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
 command, the web app after each background cycle (but not for the wallet its
 login screen makes ahead, until Create takes it), and a failed upload is tried
-again on the next call. The courier keeps a backup for a year after its last
+again on the next call. It runs inside a payment at one point only:
+`publish` uploads the backup once it has signed and saved a new sigil and
+before it submits it, so the backup holds the sigil before the publisher
+does and a device lost after the submission is restored with it. That
+upload is best effort too: a courier that fails does not stop the payment,
+and one that is slow holds it for at most the transport's timeout. The courier keeps a backup for a year after its last
 upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
@@ -771,8 +775,8 @@ next key is already spent and its exclusion check fails: `publish` then
 looks the key up, and where the ledger holds a sigil under it fails with
 `Error::StaleWallet`, which says the wallet is behind its account, instead
 of a failed range proof. No courier fault is needed for this: a device lost
-after its sigil reached the publisher and before the wallet's next backup
-leaves the same older backup. While that sigil has not landed, the restored
+after its sigil reached the publisher leaves the same older backup, where
+the upload `publish` makes before submitting did not reach the courier. While that sigil has not landed, the restored
 wallet cannot tell: it signs another sigil under the same key, which the
 publisher refuses as a conflict while it holds the first. Backups are not
 priced, so anyone can fill the courier's backup cap, after which new backups

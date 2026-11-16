@@ -1273,6 +1273,61 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A device lost after its sigil reached the publisher and before the
+/// wallet's next backup is restored with that sigil: the backup is uploaded
+/// before the sigil is submitted.
+#[tokio::test]
+async fn a_backup_holds_a_sigil_before_the_publisher_does() {
+    let mut nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let (bob, _) = nodes.wallet().await;
+    let to = PaymentRequest::new(Chain::Local, bob.address());
+    let (mut alice, _) = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    alice.mint(Value(10)).await.unwrap();
+    alice.back_up().await.unwrap();
+    alice
+        .pay(
+            vec![recipient(&to, Some(3), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let signed = *alice.wallet().pending_sigil().unwrap();
+    // The device is lost here: nothing more is backed up.
+    drop(alice);
+    let mut restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.wallet().pending_sigil(), Some(&signed));
+    assert_eq!(restored.history().len(), 1);
+    assert_eq!(restored.balance(), Value(7));
+    // It sends the same sigil again and carries on.
+    assert!(restored.publish().await.unwrap().resubmitted);
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        restored.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A wallet restored from a backup made before its last sigil landed
 /// cannot sign: its next key is spent. It says so, rather than that a range
 /// proof failed, and signs nothing.

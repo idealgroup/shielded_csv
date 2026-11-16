@@ -2347,6 +2347,10 @@ impl WalletService {
     /// the same version, `A` and `B`; a publisher on another, or one that
     /// cannot be asked, leaves the state unsigned.
     ///
+    /// A sigil just signed is uploaded in the wallet's backup, where a
+    /// backup courier is configured, before it is submitted
+    /// ([`Self::back_up`], best effort).
+    ///
     /// A fresh signing first proves the next nullifier unspent over the
     /// key's lifetime and moves the wallet onto the root that range reaches,
     /// so the sigil anchors where its exclusion evidence was checked; the
@@ -2389,6 +2393,7 @@ impl WalletService {
         let mut resubmitted = false;
         let mut checks = None;
         let (tx, already_published) = loop {
+            let mut signed_now = false;
             let tx = match self.wallet.pending_transaction() {
                 // An earlier attempt signed this sigil and could not confirm
                 // the publisher took it: send exactly that sigil again.
@@ -2419,6 +2424,7 @@ impl WalletService {
                         }
                     };
                     checks = Some(fresh);
+                    signed_now = true;
                     self.wallet
                         .finalise(range, self.network.consensus.uniqueness_window)?
                 }
@@ -2427,6 +2433,15 @@ impl WalletService {
             // not in storage. Every attempt must establish its durability
             // before the publisher can receive it, including retries.
             self.persist().await?;
+            // A sigil just signed goes to the backup before the publisher:
+            // a wallet restored from a backup without it, once the publisher
+            // has it, would sign another under the same key or find the key
+            // spent ([`Error::StaleWallet`]). Best effort: an upload that
+            // fails does not hold the payment up, and leaves that window
+            // open until the next backup.
+            if signed_now {
+                let _ = self.back_up().await;
+            }
             match publisher.submit(&tx).await {
                 // The receipt: the promise that consensus will accept this
                 // sigil, which preconfirms it.
