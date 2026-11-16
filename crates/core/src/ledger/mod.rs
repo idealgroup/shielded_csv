@@ -283,8 +283,10 @@ pub struct BlockOutcome {
 /// The history MMR leaf for one nullifier-bearing block:
 ///
 /// ```text
-/// leaf = H(height_le ‖ smt_root ‖ sigil_root)   // 4 + 32 + 32 = 68 bytes
+/// leaf = H(0x27 ‖ height_le ‖ smt_root ‖ sigil_root)   // 1 + 4 + 32 + 32 = 69 bytes
 /// ```
+///
+/// under the tag [`tag::HISTORY_LEAF`](crate::resource::id::tag::HISTORY_LEAF).
 ///
 /// `height` names the block, `smt_root` is the window SMT after it (what
 /// historical non-inclusion verifies against), and `sigil_root` is the root of
@@ -295,10 +297,11 @@ pub struct BlockOutcome {
 /// `height` is the block's own (nullifier-bearing) height: blocks without
 /// accepted sigils leave no leaf, so it can lag the last ingested DA height.
 pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Digest {
-    let mut preimage = [0u8; 68];
-    preimage[..4].copy_from_slice(&height.to_le_bytes());
-    preimage[4..36].copy_from_slice(smt_root);
-    preimage[36..].copy_from_slice(sigil_root);
+    let mut preimage = [0u8; 69];
+    preimage[0] = crate::resource::id::tag::HISTORY_LEAF;
+    preimage[1..5].copy_from_slice(&height.to_le_bytes());
+    preimage[5..37].copy_from_slice(smt_root);
+    preimage[37..].copy_from_slice(sigil_root);
     crate::hash::hash_bytes(&preimage)
 }
 

@@ -14,7 +14,7 @@ validator signs — the **history MMR** root, and nothing else.
 The history MMR holds one leaf per nullifier-bearing block:
 
 ```
-history_leaf = H(height ‖ smt_root ‖ sigil_root)
+history_leaf = H(0x27 ‖ height ‖ smt_root ‖ sigil_root)
 ```
 
 so it transitively commits to every accepted sigil *and* every historical window
@@ -44,7 +44,7 @@ Three structures hang off that one root:
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
-   `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
+   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
    (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
    fixed by the leaf count, with no duplicated trailing node — and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.

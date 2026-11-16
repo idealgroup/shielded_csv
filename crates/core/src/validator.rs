@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash_bytes(&preimage));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "b207eb830e4fd1ffcb98a576e55c4761b6ea9103489c6e4d2c1095a99b91e865"
+            "a5f1b333b741a04cf3e660d8d092145b8a82ec3cac0ae510b9c9dc2bfb32019e"
         );
     }
 

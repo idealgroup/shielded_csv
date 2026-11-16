@@ -18,7 +18,7 @@ rotates keys.
 The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
-(`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
+(`bundle_signing_message`, protocol format: `0x26 ‖ publisher ‖ count_le ‖ sigil…`, each
 sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
 fails, exactly like an undecodable one. In the permissioned iteration ingest also
@@ -173,16 +173,16 @@ issued indices.) Receiving the *same* coin twice stays a separate check, unaffec
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
 what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
-`H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
+`H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
 (`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
 the spec's recipient-unique identifier with no prescribed derivation.
 The account's two coin sets are **accumulators over coin leaves**,
 and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
 and the **finalised index**, so the sigil signs a state's coins' terms onto
 DA through them. A coin has two leaf forms, both protocol format: its
-**outgoing leaf** `H(identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
+**outgoing leaf** `H(0x24 ‖ identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
 immutable and untimed, which the sender's accumulator holds and a coin proof
-opens; and its **received leaf** `H(identifier ‖ payee ‖ amount ‖ anchor)`
+opens; and its **received leaf** `H(0x23 ‖ identifier ‖ payee ‖ amount ‖ anchor)`
 (`Coin::received_leaf`), the coin as credited, time included, which the
 receiver's accumulator holds. `received_coins` (the spec's `receivedCoins`) is a
 sparse Merkle tree keyed by `key_of(identifier)` and holding each coin's
@@ -482,3 +482,31 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   (`ledger/mmr.rs`); binding the count prevents a proof from relabelling a
   leaf's ordinal by claiming another MMR size. This changes every non-empty
   MMR root, including ledger genesis, and is identified by consensus version 3.
+- **Every byte string hashed opens with a tag of its own.** `hash_bytes`
+  separates a byte string from a node merge, not one byte string from
+  another, so each protocol preimage starts with one byte from the registry
+  in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
+  such as a sparse Merkle tree base node and a sigil's signing message at 65
+  bytes each, are then different hashes whatever their contents. Values
+  `0x01` to `0x10` are the account-side derivations, receipts, backups,
+  requests, the MMR root and withdrawals, given where each is described;
+  the ledger-side ones are:
+
+  | Tag | Preimage after the tag | Function |
+  |---|---|---|
+  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le | `AccountState::commit`, the commitment `cm(σ)` a sigil signs |
+  | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountState::hash`, the base of coin identifiers |
+  | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
+  | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
+  | `0x24` | identifier ‖ recipient ‖ amount_le | `Coin::outgoing_leaf` |
+  | `0x25` | nullifier ‖ cm(σ) ‖ sig ‖ publisher | `inclusion_leaf`, a sigil's leaf in its block's tree |
+  | `0x26` | publisher ‖ count_le32 ‖ sigil… | `bundle_signing_message` |
+  | `0x27` | height_le32 ‖ smt_root ‖ sigil_root | `history_leaf` |
+  | `0x28` | the bytes the tree writes | every digest of the sparse Merkle trees (`KeccakSmtHasher`) |
+  | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |
+  | `0x2a` | item | an MMR leaf (`ledger/mmr.rs`) |
+
+  The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
+  (`0x24`); the tags keep the two apart. None of the untagged forms these
+  replace was known to collide with another; the tags remove the reliance on
+  lengths happening to differ.

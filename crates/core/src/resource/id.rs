@@ -118,6 +118,58 @@ pub(crate) mod tag {
     /// over: the consensus version, the block's ordinal, its bundle and
     /// its root (`crate::validator`).
     pub const BLOCK_MESSAGE: u8 = 0x13;
+
+    // The ledger-side preimages. They start at 0x20, leaving the values
+    // below for account-side tags.
+
+    /// [`AccountState::commit`] — the account-state commitment a sigil
+    /// signs.
+    ///
+    /// [`AccountState::commit`]: crate::account::AccountState::commit
+    pub const ACCOUNT_COMMITMENT: u8 = 0x20;
+    /// [`AccountState::hash`] — the account-state hash coin identifiers are
+    /// built on.
+    ///
+    /// [`AccountState::hash`]: crate::account::AccountState::hash
+    pub const ACCOUNT_STATE_HASH: u8 = 0x21;
+    /// [`coin_identifier`] — a coin's identifier.
+    ///
+    /// [`coin_identifier`]: crate::claim::coin::coin_identifier
+    pub const COIN_IDENTIFIER: u8 = 0x22;
+    /// [`Coin::received_leaf`] — a coin's leaf in its receiver's
+    /// accumulator.
+    ///
+    /// [`Coin::received_leaf`]: crate::claim::coin::Coin::received_leaf
+    pub const RECEIVED_LEAF: u8 = 0x23;
+    /// [`Coin::outgoing_leaf`] — a coin's leaf in its sender's accumulator.
+    ///
+    /// [`Coin::outgoing_leaf`]: crate::claim::coin::Coin::outgoing_leaf
+    pub const OUTGOING_LEAF: u8 = 0x24;
+    /// [`inclusion_leaf`] — an accepted sigil's leaf in its block's sigil
+    /// tree.
+    ///
+    /// [`inclusion_leaf`]: crate::claim::sigil::inclusion_leaf
+    pub const INCLUSION_LEAF: u8 = 0x25;
+    /// [`bundle_signing_message`] — the message a publisher's bundle
+    /// signature is over.
+    ///
+    /// [`bundle_signing_message`]: crate::claim::sigil::bundle_signing_message
+    pub const BUNDLE_MESSAGE: u8 = 0x26;
+    /// [`history_leaf`] — a block's leaf in the history MMR.
+    ///
+    /// [`history_leaf`]: crate::ledger::history_leaf
+    pub const HISTORY_LEAF: u8 = 0x27;
+    /// A node of the window sparse Merkle tree: every digest its hasher
+    /// produces ([`KeccakSmtHasher`]).
+    ///
+    /// [`KeccakSmtHasher`]: crate::hash::KeccakSmtHasher
+    pub const SMT_NODE: u8 = 0x28;
+    /// [`key_of`] — the sparse Merkle tree key an item is stored under.
+    ///
+    /// [`key_of`]: crate::ledger::smt::key_of
+    pub const SMT_KEY: u8 = 0x29;
+    /// An MMR leaf: the hash of an appended item (`crate::ledger::mmr`).
+    pub const MMR_LEAF: u8 = 0x2a;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -451,6 +503,136 @@ mod tests {
         assert_ne!(seed.ephemeral_privkey(&a, 1), seed.ephemeral_privkey(&a, 2));
         assert_eq!(seed.ephemeral_privkey(&a, 0), seed.genesis_privkey(&a));
         assert_ne!(seed.identity(&a), seed.identity(&b));
+    }
+
+    /// Every ledger-side preimage opens with a tag of its own, so two of
+    /// them of one length are still different hashes. Each is recomputed
+    /// here from its documented layout.
+    #[test]
+    fn the_ledger_side_preimages_open_with_their_tags() {
+        use crate::claim::coin::{Coin, coin_identifier};
+        use crate::claim::sigil::{bundle_signing_message, inclusion_leaf};
+        use crate::ledger::accumulator::Accumulator;
+        use crate::ledger::mmr::MmrAccumulator;
+        use crate::ledger::{StateRoot, history_leaf, smt::key_of};
+        use crate::resource::value::Value;
+        use crate::testing::{genesis_account_state, sigil, test_publisher};
+
+        let tagged = |tag: u8, parts: &[&[u8]]| {
+            let mut preimage = vec![tag];
+            for part in parts {
+                preimage.extend_from_slice(part);
+            }
+            hash_bytes(&preimage)
+        };
+
+        let state = genesis_account_state();
+        let blind = 7u128;
+        assert_eq!(
+            state.commit(blind).0,
+            tagged(
+                tag::ACCOUNT_COMMITMENT,
+                &[
+                    &state.identity,
+                    &state.balance.0.to_le_bytes(),
+                    &state.pubkey.to_bytes(),
+                    &state.nullifier_pubkey.to_bytes(),
+                    &state.ledger_state.digest(),
+                    &state.anchor.digest(),
+                    &state.received_root().digest(),
+                    &state.sent_root().digest(),
+                    &state.finalised_index.to_le_bytes(),
+                    &blind.to_le_bytes(),
+                ]
+            )
+        );
+        assert_eq!(
+            state.hash(),
+            tagged(
+                tag::ACCOUNT_STATE_HASH,
+                &[
+                    &state.identity,
+                    &state.balance.0.to_le_bytes(),
+                    &state.pubkey.to_bytes(),
+                ]
+            )
+        );
+
+        let recipient = Address([3; 32]);
+        let identifier = coin_identifier([1; 32], 2, recipient, Value(5));
+        assert_eq!(
+            identifier,
+            tagged(
+                tag::COIN_IDENTIFIER,
+                &[
+                    &[1; 32],
+                    &2u64.to_be_bytes(),
+                    &recipient.to_bytes(),
+                    &5u64.to_le_bytes(),
+                ]
+            )
+        );
+        let coin = Coin {
+            identifier,
+            recipient,
+            amount: Value(5),
+            anchor: StateRoot([9; 32]),
+        };
+        assert_eq!(
+            coin.received_leaf(),
+            tagged(tag::RECEIVED_LEAF, &[&coin.to_bytes()])
+        );
+        assert_eq!(
+            coin.outgoing_leaf(),
+            tagged(tag::OUTGOING_LEAF, &[&coin.to_bytes()[..72]])
+        );
+
+        let sigil = sigil(1);
+        let publisher = test_publisher().public();
+        assert_eq!(
+            inclusion_leaf(&sigil.nullifier(), &sigil.msg, &sigil.sig, &publisher),
+            tagged(
+                tag::INCLUSION_LEAF,
+                &[
+                    &sigil.nullifier().0,
+                    &sigil.msg.0,
+                    &sigil.sig.0.serialize(),
+                    &publisher.to_bytes(),
+                ]
+            )
+        );
+        assert_eq!(
+            bundle_signing_message(&publisher, &[sigil]).as_ref(),
+            &tagged(
+                tag::BUNDLE_MESSAGE,
+                &[
+                    &publisher.to_bytes(),
+                    &1u32.to_le_bytes(),
+                    &sigil.canonical_bytes(),
+                ]
+            )
+        );
+
+        assert_eq!(
+            history_leaf(4, &[5; 32], &[6; 32]),
+            tagged(
+                tag::HISTORY_LEAF,
+                &[&4u32.to_le_bytes(), &[5; 32], &[6; 32]]
+            )
+        );
+        assert_eq!(key_of(&[8; 32]), tagged(tag::SMT_KEY, &[&[8; 32]]));
+
+        // A lone MMR leaf is the tree's only peak, so its hash is the bagged
+        // digest the counted root binds.
+        let mut mmr = MmrAccumulator::new();
+        mmr.append([8; 32]);
+        let leaf = tagged(tag::MMR_LEAF, &[&[8; 32]]);
+        assert_eq!(
+            mmr.get_root(),
+            tagged(tag::MMR_ROOT, &[&1u64.to_le_bytes(), &leaf])
+        );
+        // The same 32 bytes as an SMT key and as an MMR leaf are two hashes.
+        assert_ne!(key_of(&[8; 32]), leaf);
     }
 
     /// The account-side derivations are protocol format — a circuit and

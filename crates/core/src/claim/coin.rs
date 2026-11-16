@@ -7,7 +7,10 @@
 use crate::{
     hash::{Digest, hash_bytes},
     ledger::StateRoot,
-    resource::{id::Address, value::Value},
+    resource::{
+        id::{Address, tag},
+        value::Value,
+    },
 };
 
 /// A coin's unique identifier (a 32-byte digest).
@@ -46,11 +49,12 @@ pub fn coin_identifier(
     recipient: Address,
     amount: Value,
 ) -> CoinId {
-    let mut preimage = [0u8; 80];
-    preimage[..32].copy_from_slice(&account_state_hash);
-    preimage[32..40].copy_from_slice(&index.to_be_bytes());
-    preimage[40..72].copy_from_slice(&recipient.to_bytes());
-    preimage[72..].copy_from_slice(&amount.0.to_le_bytes());
+    let mut preimage = [0u8; 81];
+    preimage[0] = tag::COIN_IDENTIFIER;
+    preimage[1..33].copy_from_slice(&account_state_hash);
+    preimage[33..41].copy_from_slice(&index.to_be_bytes());
+    preimage[41..73].copy_from_slice(&recipient.to_bytes());
+    preimage[73..].copy_from_slice(&amount.0.to_le_bytes());
     hash_bytes(&preimage)
 }
 
@@ -122,18 +126,27 @@ impl Coin {
         bytes
     }
 
-    /// The coin's leaf in its receiver's accumulator: the tagged hash of
-    /// [`Self::to_bytes`]. Protocol format.
-    pub fn received_leaf(&self) -> Digest {
-        crate::hash::hash_bytes(&self.to_bytes())
-    }
-
-    /// The coin's immutable leaf in its sender's accumulator: the tagged
-    /// hash of
+    /// The coin's leaf in its receiver's accumulator: the hash of
+    /// [`Self::to_bytes`] under [`tag::RECEIVED_LEAF`],
     ///
     /// ```text
-    /// identifier ‖ recipient ‖ amount_le
-    /// //  32     ‖ 32        ‖ 8
+    /// H(0x23 ‖ identifier ‖ recipient ‖ amount_le ‖ anchor)
+    /// ```
+    ///
+    /// **Protocol format.**
+    pub fn received_leaf(&self) -> Digest {
+        let mut preimage = [0u8; 105];
+        preimage[0] = tag::RECEIVED_LEAF;
+        preimage[1..].copy_from_slice(&self.to_bytes());
+        hash_bytes(&preimage)
+    }
+
+    /// The coin's immutable leaf in its sender's accumulator: the hash,
+    /// under [`tag::OUTGOING_LEAF`], of
+    ///
+    /// ```text
+    /// 0x24 ‖ identifier ‖ recipient ‖ amount_le
+    /// // 1 ‖  32        ‖ 32        ‖ 8
     /// ```
     ///
     /// with no time, which a coin proof supplies instead. **Protocol
@@ -141,11 +154,12 @@ impl Coin {
     /// [`AccountState::commit`](crate::account::AccountState::commit) does
     /// too, and a coin proof that opens a leaf pins all three.
     pub fn outgoing_leaf(&self) -> Digest {
-        let mut bytes = [0u8; 72];
-        bytes[..32].copy_from_slice(&self.identifier);
-        bytes[32..64].copy_from_slice(&self.recipient.to_bytes());
-        bytes[64..].copy_from_slice(&self.amount.0.to_le_bytes());
-        crate::hash::hash_bytes(&bytes)
+        let mut bytes = [0u8; 73];
+        bytes[0] = tag::OUTGOING_LEAF;
+        bytes[1..33].copy_from_slice(&self.identifier);
+        bytes[33..65].copy_from_slice(&self.recipient.to_bytes());
+        bytes[65..].copy_from_slice(&self.amount.0.to_le_bytes());
+        hash_bytes(&bytes)
     }
 
     /// This coin with its time set to `anchor` — what a ratchet finalises it

@@ -38,8 +38,10 @@ pub struct Signature(pub schnorr::Signature);
 /// ```
 ///
 /// binding the account-state commitment to the anchor under a domain tag of
-/// its own ([`tag::SIGIL_MESSAGE`]), so a sigil's message can coincide with
-/// no accumulator node or other protocol digest. **Protocol format.**
+/// its own ([`tag::SIGIL_MESSAGE`]). Every other protocol preimage opens
+/// with a different tag, the sparse Merkle tree's nodes included
+/// ([`tag::SMT_NODE`]), so a sigil's message coincides with another
+/// protocol digest only through a hash collision. **Protocol format.**
 fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Message {
     let mut preimage = [0u8; 65];
     preimage[0] = tag::SIGIL_MESSAGE;
@@ -150,8 +152,10 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 /// spec's `(sigil, publisher)` tuple:
 ///
 /// ```text
-/// leaf = H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)   // 32+32+64+32 = 160 bytes
+/// leaf = H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)   // 1+32+32+64+32 = 161 bytes
 /// ```
+///
+/// under the tag [`tag::INCLUSION_LEAF`].
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the four
@@ -175,18 +179,20 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 /// All four components are fixed-width, so concatenating them is already
 /// unambiguous — nesting would buy nothing and cost extra compressions.
 /// [`hash_bytes`] additionally tags and length-prefixes the preimage, so a leaf
-/// can never collide with a tree's internal node (see [`crate::hash`]).
+/// can never collide with a tree's internal node (see [`crate::hash`]), and
+/// the leaf's own tag keeps it apart from every other byte-string hash.
 pub fn inclusion_leaf(
     nullifier: &Nullifier,
     commitment: &AccountStateCommitment,
     signature: &Signature,
     publisher: &PublicKey,
 ) -> Digest {
-    let mut preimage = [0u8; 160];
-    preimage[..32].copy_from_slice(&nullifier.0);
-    preimage[32..64].copy_from_slice(&commitment.0);
-    preimage[64..128].copy_from_slice(&signature.0.serialize());
-    preimage[128..].copy_from_slice(&publisher.to_bytes());
+    let mut preimage = [0u8; 161];
+    preimage[0] = tag::INCLUSION_LEAF;
+    preimage[1..33].copy_from_slice(&nullifier.0);
+    preimage[33..65].copy_from_slice(&commitment.0);
+    preimage[65..129].copy_from_slice(&signature.0.serialize());
+    preimage[129..].copy_from_slice(&publisher.to_bytes());
     hash_bytes(&preimage)
 }
 
@@ -222,16 +228,18 @@ pub struct Bundle {
 /// over the canonical encoding
 ///
 /// ```text
-/// publisher ‖ count_le_u32 ‖ sigil_0 ‖ … ‖ sigil_{count-1}
-/// //   32   ‖      4       ‖  160 each
+/// 0x26 ‖ publisher ‖ count_le_u32 ‖ sigil_0 ‖ … ‖ sigil_{count-1}
+/// // 1 ‖    32     ‖      4       ‖  160 each
 /// ```
 ///
-/// with each sigil in its [`Sigil::canonical_bytes`] form. **This layout is
+/// with each sigil in its [`Sigil::canonical_bytes`] form, under the tag
+/// [`tag::BUNDLE_MESSAGE`]. **This layout is
 /// protocol format.** The count is prefixed so a bundle's sigils cannot be
 /// re-split or re-grouped under the same signature, and the publisher key is
 /// inside the preimage so a signature cannot be lifted onto another identity.
 pub fn bundle_signing_message(publisher: &PublicKey, sigils: &[Sigil]) -> Message {
-    let mut preimage = Vec::with_capacity(36 + sigils.len() * SIGIL_BYTES);
+    let mut preimage = Vec::with_capacity(37 + sigils.len() * SIGIL_BYTES);
+    preimage.push(tag::BUNDLE_MESSAGE);
     preimage.extend_from_slice(&publisher.to_bytes());
     preimage.extend_from_slice(&(sigils.len() as u32).to_le_bytes());
     for sigil in sigils {
@@ -420,9 +428,9 @@ impl PrivateKey {
 /// lifted onto another publisher. **Protocol format.**
 ///
 /// The publisher signs bundles with the same key, so a receipt must never
-/// pass for a signed bundle: this message hashes 193 bytes, a
-/// [`bundle_signing_message`] `36 + 160·n`, and [`hash_bytes`] absorbs the
-/// length, so the two can only coincide through a hash collision.
+/// pass for a signed bundle: the two messages open with different tags
+/// ([`tag::RECEIPT_MESSAGE`], [`tag::BUNDLE_MESSAGE`]), so they can only
+/// coincide through a hash collision.
 pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
     let mut preimage = [0u8; 1 + 32 + SIGIL_BYTES];
     preimage[0] = tag::RECEIPT_MESSAGE;
@@ -496,7 +504,7 @@ mod tests {
                 &signature,
                 &publisher,
             )),
-            "f7afca6fb7e65dfbc576aeb7cfb77c028ad733db527e6b0227dbca6f21d90e45"
+            "d07eb747dee3f2066bcd822d393d67ac8a4ee37ac46ca8adf943a5f083ec6fc3"
         );
     }
 
@@ -534,7 +542,7 @@ mod tests {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "f547a8c984c50f38332430cab0a05543c2b2e4cb9c4958c617456fedb6dbf765"
+            "34363b6a033067a662bed92d1b64f964bd27d42cebdecfe900dfbf90c2a8da82"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));

@@ -20,7 +20,7 @@ use crate::ledger::StateRoot;
 use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof, MmrPeaks};
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
-use crate::resource::id::{Address, PublicKey};
+use crate::resource::id::{Address, PublicKey, tag};
 use crate::resource::value::Value;
 
 /// Why a balance operation was rejected.
@@ -202,14 +202,16 @@ impl AccountState {
     /// state-transition proof will eventually open.
     ///
     /// Every field is fixed-width, so the preimage needs no framing beyond
-    /// the length prefix the hash itself applies.
+    /// its tag ([`tag::ACCOUNT_COMMITMENT`]) and the length prefix the hash
+    /// itself applies.
     ///
     /// `blind` hides the *state*, and is a different secret from the per-index
     /// address blinds
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
         let mut preimage = Vec::with_capacity(
-            32 // identity
+            1 // tag
+            + 32 // identity
             + 8 // balance
             + 32 // pubkey
             + 32 // nullifier_pubkey
@@ -219,6 +221,7 @@ impl AccountState {
             + 8 // finalised_index
             + 16, // blind
         );
+        preimage.push(tag::ACCOUNT_COMMITMENT);
         preimage.extend_from_slice(&self.identity);
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&self.pubkey.to_bytes());
@@ -233,9 +236,11 @@ impl AccountState {
     }
 
     /// A hash of the account state — identity, balance, and current public
-    /// key — used as the base preimage for coin identifiers.
+    /// key, under [`tag::ACCOUNT_STATE_HASH`] — used as the base preimage for
+    /// coin identifiers.
     pub fn hash(&self) -> [u8; 32] {
-        let mut preimage = Vec::with_capacity(72);
+        let mut preimage = Vec::with_capacity(73);
+        preimage.push(tag::ACCOUNT_STATE_HASH);
         preimage.extend_from_slice(&self.identity);
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&self.pubkey.to_bytes());
