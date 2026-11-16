@@ -874,7 +874,12 @@ last line on startup, and refuses malformed complete lines. A log write failure
 blocks further appends until restart and makes `/health` return HTTP 503.
 Depth counts only from a verified L1 location carrying the complete canonical
 block at the coin proof's anchor. A pending handoff must also name a sigil in
-that block; partial carriers and orphaned locations do not count.
+that block; partial carriers and orphaned locations do not count. Of several
+complete locations the earliest still on the chain is the one counted from:
+anyone can post a copy of a signed bundle or batch in a later DA block, and a
+copy that moved the location forward would hold a withdrawal below depth for
+as long as it was repeated. After a reorganisation orphans the earliest
+location, the next one takes its place.
 The default depth is 1: this provides no reorg margin, and a paid record is
 final. Configure a larger depth for a confirmation margin. Bridge policy from
 `/status` is unsigned and depends on the configured endpoint's transport integrity;

@@ -793,7 +793,11 @@ mod tests {
         assert_eq!(rows[0]["number"], 2);
         assert_eq!(rows[0]["root"], hex::encode(second.root.0));
         assert_eq!(rows[1]["number"], 1);
-        assert_eq!(rows[1]["height"], 3);
+        assert_eq!(
+            rows[1]["height"], 1,
+            "a copy of the batch at height 3 does not move the block"
+        );
+        assert_eq!(rows[1]["confirmations"], 3);
         assert_eq!(rows[1]["state"], "l1_confirmed");
         index.rewind_after(2).unwrap();
         drop(index);
@@ -806,7 +810,7 @@ mod tests {
         assert_eq!(restored[1].1.root, hex::encode(first.root.0));
         assert_eq!(
             restored[1].1.height, 1,
-            "rewind restores the older canonical carrier"
+            "the rewind orphans the copy, not the canonical carrier"
         );
         // Oversized historical pages must be bounded before cloning records,
         // including the scan-only fallback (no publisher L2 source).

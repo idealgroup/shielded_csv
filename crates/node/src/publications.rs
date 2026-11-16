@@ -4,16 +4,20 @@
 //!
 //! The scan loop records individual sigil locations and separately verifies
 //! whether their carriers contain a complete canonical ledger block. Only
-//! complete locations satisfy a root-level lookup. The JSON-lines index also
+//! complete locations satisfy a root-level lookup, and of several the
+//! earliest still on the chain does: confirmation depth is counted from it,
+//! so a copy of the carrier in a later block (anyone can post one) changes
+//! where a sigil is shown, not how deep its block is. The JSON-lines index also
 //! records reorganisation rewinds, so orphaned locations stay invalid after
 //! restart. The memory DA supplies synthetic publication handles rather than
 //! Bitcoin transaction IDs.
 //!
 //! Routes (merged into the vRPC and archive routers, JSON):
 //! - `GET /publication/{nullifier}` — `{ txid, height, block_hash }` of the
-//!   transaction carrying the sigil with that nullifier.
+//!   latest transaction carrying the sigil with that nullifier.
 //! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
-//!   complete canonical ledger block whose publication root is `root`.
+//!   earliest location of the complete canonical ledger block whose
+//!   publication root is `root`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -223,8 +227,9 @@ pub struct PublicationLocation {
     pub number: usize,
 }
 
-/// `GET /publications/{root}`: the latest verified DA location carrying the
-/// complete canonical ledger block whose publication root is `root`.
+/// `GET /publications/{root}`: the earliest verified DA location, among
+/// those not orphaned, carrying the complete canonical ledger block whose
+/// publication root is `root`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockPublications {
     pub height: u32,
@@ -251,9 +256,12 @@ struct Inner {
     blocks: Vec<PublishedBlock>,
     /// Local idempotence keys, not protocol commitments.
     seen: HashSet<Digest>,
-    /// Root hex → the latest entry carrying the complete canonical block.
-    /// Individual sigil relocations cannot replace that evidence.
+    /// Root hex → the earliest entry, by DA height, still indexed that
+    /// carries the complete canonical block: what confirmation depth is
+    /// counted from. Neither a later copy of the carrier nor an individual
+    /// sigil relocation replaces it; only a rewind removes it.
     by_root: HashMap<String, usize>,
+    /// L2 ordinal → the same earliest complete entry.
     by_ordinal: BTreeMap<u64, usize>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
@@ -362,7 +370,9 @@ impl PublicationIndex {
         Ok(())
     }
 
-    /// The transaction carrying the sigil with this nullifier.
+    /// The transaction carrying the sigil with this nullifier: the latest
+    /// one scanned, so a re-land or a copy moves it. A display location, not
+    /// depth evidence ([`publication_in_block`](Self::publication_in_block)).
     pub fn publication(&self, nullifier: &[u8; 32]) -> Option<PublicationLocation> {
         let inner = self.0.lock().unwrap();
         let &(b, t) = inner.by_nullifier.get(&hex::encode(nullifier))?;
@@ -375,7 +385,9 @@ impl PublicationIndex {
         })
     }
 
-    /// A DA block carrying the complete canonical ledger block at `root`.
+    /// The earliest DA block still indexed that carries the complete
+    /// canonical ledger block at `root`: the location confirmation depth is
+    /// counted from, which a later copy of the carrier cannot move forward.
     /// Partial sigil relocations do not establish this fact.
     pub fn publications_at(&self, root: &StateRoot) -> Option<BlockPublications> {
         let inner = self.0.lock().unwrap();
@@ -388,8 +400,10 @@ impl PublicationIndex {
         })
     }
 
-    /// The exact sigil's carrier within a verified complete block. This
-    /// avoids using another sigil's transaction as withdrawal depth evidence.
+    /// The exact sigil's carrier within the earliest verified complete
+    /// block ([`publications_at`](Self::publications_at)). This avoids using
+    /// another sigil's transaction, or a later copy, as withdrawal depth
+    /// evidence.
     pub fn publication_in_block(
         &self,
         root: &StateRoot,
@@ -552,18 +566,30 @@ impl Inner {
         let b = self.blocks.len();
         self.blocks.push(block);
         let block = &self.blocks[b];
-        if let Some(ordinal) = block.ordinal.filter(|_| block.complete) {
-            self.by_ordinal.insert(ordinal, b);
-        }
         if block.complete {
-            self.by_root.insert(block.root.clone(), b);
+            // The earliest location still indexed is the evidence: a copy of
+            // the carrier in a later DA block, which anyone can post, must
+            // not make the block look younger. Rewinds re-insert what they
+            // retain, so the next location takes over once this one is
+            // orphaned. A newer record of the same DA block has the same
+            // depth and replaces the older one.
+            let earlier =
+                |at: Option<&usize>| at.is_some_and(|&at| self.blocks[at].height < block.height);
+            if !earlier(self.by_root.get(&block.root)) {
+                self.by_root.insert(block.root.clone(), b);
+            }
+            if let Some(ordinal) = block.ordinal
+                && !earlier(self.by_ordinal.get(&ordinal))
+            {
+                self.by_ordinal.insert(ordinal, b);
+            }
         }
         // Earlier blocks a bundle here lands again, which may no longer hold
         // one that lands there.
         let mut relanded = Vec::new();
         for (t, tx) in block.txs.iter().enumerate() {
-            // Individual locations may move independently. They never
-            // replace the complete-block evidence stored in by_root.
+            // Individual locations follow the latest carrier and move
+            // independently of the complete-block evidence in by_root.
             for nullifier in &tx.nullifiers {
                 if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
                     && earlier < b
@@ -801,11 +827,15 @@ mod tests {
         );
     }
 
-    /// A bundle republished in a new transaction, or copied, replaces its
-    /// transaction under the root instead of being listed beside it.
+    /// An exact copy of a complete block's carrier in a later DA block moves
+    /// the sigil's own location, which follows the latest carrier, but not
+    /// the root's: that is the depth evidence a bridge counts confirmations
+    /// from, and anyone can post a copy.
     #[test]
-    fn a_republished_bundle_replaces_its_transaction() {
-        let index = PublicationIndex::default();
+    fn a_replayed_carrier_does_not_move_the_complete_block_evidence() {
+        let dir = std::env::temp_dir().join(format!("replayed-carrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
         index.record(block(1, 0xa1)).unwrap();
         let payload = bundle(&[sigil(1)]);
         let copies = PublishedBlock::scanned(
@@ -815,21 +845,67 @@ mod tests {
             &TestLedger::new(&[(1, 0xa1)]),
         );
         for copy in copies {
+            assert!(copy.complete);
             index.record(copy).unwrap();
         }
 
-        assert_eq!(
-            index.publications_at(&StateRoot([0xa1; 32])),
-            Some(BlockPublications {
-                height: 5,
-                block_hash: hex::encode([5u8; 32]),
-                txids: vec![format!("{:064x}", 6)],
-            })
-        );
-        assert_eq!(
-            index.publication(&sigil(1).nullifier().0).unwrap().txid,
-            format!("{:064x}", 6)
-        );
+        let root = StateRoot([0xa1; 32]);
+        let nullifier = sigil(1).nullifier().0;
+        let first = BlockPublications {
+            height: 1,
+            block_hash: hex::encode([1u8; 32]),
+            txids: vec![format!("{:064x}", 1)],
+        };
+        let check = |index: &PublicationIndex| {
+            assert_eq!(index.publications_at(&root), Some(first.clone()));
+            let evidence = index.publication_in_block(&root, &nullifier).unwrap();
+            assert_eq!((evidence.height, &evidence.txid), (1, &first.txids[0]));
+            // Two copies in one DA block are one location: the later one.
+            let latest = index.publication(&nullifier).unwrap();
+            assert_eq!((latest.height, latest.txid), (5, format!("{:064x}", 6)));
+        };
+        check(&index);
+        drop(index);
+        check(&PublicationIndex::open(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Once a reorganisation orphans the earliest complete location, the
+    /// next one still on the chain is the evidence, and a block rescanned
+    /// below it takes over again.
+    #[test]
+    fn a_rewind_falls_back_to_the_next_complete_location() {
+        let dir = std::env::temp_dir().join(format!("replay-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        let at = |height: u32| {
+            let mut copy = block(1, 0xa1);
+            copy.height = height;
+            copy.block_hash = hex::encode([height as u8; 32]);
+            copy
+        };
+        index.record(at(3)).unwrap();
+        index.record(at(5)).unwrap();
+        index.record(at(8)).unwrap();
+        let root = StateRoot([0xa1; 32]);
+        let height = |index: &PublicationIndex| index.publications_at(&root).map(|b| b.height);
+        assert_eq!(height(&index), Some(3));
+
+        // Heights 4 and up are orphaned; the copy at 3 survives.
+        index.rewind_after(3).unwrap();
+        assert_eq!(height(&index), Some(3));
+        index.record(at(6)).unwrap();
+        assert_eq!(height(&index), Some(3));
+
+        // The earliest is orphaned too: the rescan's first copy is next.
+        index.rewind_after(2).unwrap();
+        assert_eq!(height(&index), None);
+        index.record(at(7)).unwrap();
+        index.record(at(4)).unwrap();
+        assert_eq!(height(&index), Some(4), "the lowest height, in any order");
+        drop(index);
+        assert_eq!(height(&PublicationIndex::open(&dir).unwrap()), Some(4));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The numbering a listing reads is kept as blocks are recorded, a
@@ -1125,23 +1201,30 @@ mod tests {
                 .txid,
             "canonical"
         );
-        // Replay changes no ledger state, but still relocates the complete carrier.
+        // A replay changes no ledger state and is a valid complete carrier,
+        // but the earliest one stays the block's location: only the sigil's
+        // own lookup follows the copy.
         assert_eq!(ledger.ingest_block(12, [&payload]).accepted, 0);
         for indexed in PublishedBlock::scanned(
             12,
             [12; 32],
-            [("relocated".into(), payload.as_slice())],
+            [("replayed".into(), payload.as_slice())],
             &ledger,
         ) {
+            assert!(indexed.complete);
             index.record(indexed).unwrap();
         }
-        assert_eq!(index.publications_at(&block.root).unwrap().height, 12);
+        assert_eq!(index.publications_at(&block.root).unwrap().height, 11);
         assert_eq!(
             index
                 .publication_in_block(&block.root, &sigil(2).nullifier().0)
                 .unwrap()
                 .txid,
-            "relocated"
+            "canonical"
+        );
+        assert_eq!(
+            index.publication(&sigil(2).nullifier().0).unwrap().txid,
+            "replayed"
         );
     }
 
