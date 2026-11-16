@@ -133,6 +133,18 @@ those of the earliest DA block still on the chain that carries its batch
 block or lower its confirmations. Under L1 sequencing `/blocks` and
 `/publication/{nullifier}` keep following the latest carrier.
 
+On a Bitcoin DA `/bundle/{txid}` reads the transaction through the backend client
+the scanner also depends on, and anyone can ask for any 64-hex string with the
+marker. The node therefore remembers its answers (a publication for 5 minutes, in a cache
+bounded by entries and by the bytes they hold, payload and framing; an
+answer larger than that bound is served but not kept; an absence for 30 seconds) and rations the lookups that reach the
+backend across all callers: a burst of 10, then one per second. Beyond that a txid
+it holds no recent answer for gets `429`; retry later. A publication is not kept
+longer because a txid does not commit to the witness that carries it: the signer
+can make two transactions with one txid and different publications, and the
+answer is read again in case the backend now holds the other. A txid without the marker never
+costs a lookup.
+
 Raw `/bundle/{txid}` bundle and batch responses include `verification: "not_checked"`.
 This route decodes DA bytes, including malformed-signature data, and never
 attests validator acceptance. Neither this route nor `/block/{ordinal}`

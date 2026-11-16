@@ -224,13 +224,19 @@ impl AnnexDa {
         &self.backend
     }
 
+    /// Whether `txid` carries this network's marker, which every publication
+    /// does: one without it is not fetched.
+    pub fn has_marker(&self, txid: &Txid) -> bool {
+        txid_matches_marker(txid, &self.marker_prefix)
+    }
+
     /// The publication in transaction `txid`, read from the chain: which
     /// carrier it used and its bytes as mined, whatever this node's own
     /// carrier is. `None` unless the transaction exists, has our txid marker
     /// and carries a publication. An RPC backend needs the block hash (or
     /// `txindex=1`) to find a confirmed transaction, which this does not pass.
     pub async fn carried(&self, txid: Txid) -> Result<Option<Carried>, DaError> {
-        if !txid_matches_marker(&txid, &self.marker_prefix) {
+        if !self.has_marker(&txid) {
             return Ok(None);
         }
         let tx = self.backend.transaction(txid, None).await?;
