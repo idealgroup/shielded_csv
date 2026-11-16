@@ -1273,6 +1273,79 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A wallet restored from a backup made before its last sigil landed
+/// cannot sign: its next key is spent. It says so, rather than that a range
+/// proof failed, and signs nothing.
+#[tokio::test]
+async fn a_wallet_restored_from_a_stale_backup_says_so() {
+    let mut nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let (bob, _) = nodes.wallet().await;
+    let to = PaymentRequest::new(Chain::Local, bob.address());
+    let pay = |amount| {
+        vec![recipient(
+            &to,
+            Some(amount),
+            Some(Destination::FileDownload),
+        )]
+    };
+
+    let (mut carol, _) = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    let words = carol.wallet().mnemonic().unwrap().to_string();
+    carol.mint(Value(10)).await.unwrap();
+    carol.back_up().await.unwrap();
+    // It pays with no backup courier in reach, and the sigil lands.
+    let storage = MemoryStorage::new();
+    storage.save(&carol.wallet().to_keyfile()).await.unwrap();
+    drop(carol);
+    let mut carol = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    carol
+        .pay(pay(3), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    drop(carol);
+
+    let mut stale = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert!(!stale.ratchet_pending());
+    assert_eq!(stale.balance(), Value(10));
+    let refused = stale
+        .pay(pay(1), Duration::from_secs(1), |_| async {})
+        .await;
+    assert!(
+        matches!(refused, Err(Error::StaleWallet)),
+        "{:?}",
+        refused.err()
+    );
+    // Nothing was signed, and the coin was unmade.
+    assert!(!stale.ratchet_pending());
+    assert!(stale.history().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
     let nodes = Nodes::start().await;

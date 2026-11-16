@@ -575,6 +575,11 @@ pub enum Error {
     /// The ledger holds a different sigil under this account's key: another
     /// copy of the wallet published first. The pending sigil can never land.
     SpentByAnotherCopy,
+    /// The ledger already holds a sigil under the key this wallet would
+    /// sign with next: the wallet is an older state of its account than one
+    /// that published, as a wallet restored from a backup made before its
+    /// last sigil is. It can sign nothing.
+    StaleWallet,
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
@@ -699,6 +704,13 @@ impl std::fmt::Display for Error {
                 "the ledger holds a different sigil under this account's key — another copy of \
                  this wallet published first, so this copy's pending sigil can never land; \
                  continue from that copy (its keyfile, or its backup)"
+            ),
+            Error::StaleWallet => write!(
+                f,
+                "the ledger already holds a sigil under this account's next key: this wallet is \
+                 an older state of the account than the one that published it (a backup made \
+                 before its last payment, or a copy left behind), and cannot sign; continue \
+                 from the newer keyfile or backup"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
@@ -2389,7 +2401,23 @@ impl WalletService {
                         "vrpc, validator and validator_url are required to publish: the next \
                          nullifier has to be proven unspent before it is signed",
                     ))?;
-                    let (fresh, range) = self.check_lifetime_uniqueness(&proofs).await?;
+                    let (fresh, range) = match self.check_lifetime_uniqueness(&proofs).await {
+                        Ok(checked) => checked,
+                        // The key cannot be shown unspent. Where that is
+                        // because the ledger holds a sigil under it, say so:
+                        // this wallet is behind its own account, and no
+                        // retry will sign.
+                        Err(e) => {
+                            let spent =
+                                Self::attested_inclusion(&proofs, &self.wallet.next_nullifier())
+                                    .await;
+                            return Err(if matches!(spent, Ok(true)) {
+                                Error::StaleWallet
+                            } else {
+                                e
+                            });
+                        }
+                    };
                     checks = Some(fresh);
                     self.wallet
                         .finalise(range, self.network.consensus.uniqueness_window)?

@@ -767,7 +767,14 @@ account, its addresses or its balance. It can withhold or lose a backup, or
 serve an older one it kept. That restores an older state of the account: coins
 received since are missing until their proofs are received again, and once the
 newer state has published a sigil, the older one cannot spend, since its
-next key is already spent and its exclusion check fails. Backups are not
+next key is already spent and its exclusion check fails: `publish` then
+looks the key up, and where the ledger holds a sigil under it fails with
+`Error::StaleWallet`, which says the wallet is behind its account, instead
+of a failed range proof. No courier fault is needed for this: a device lost
+after its sigil reached the publisher and before the wallet's next backup
+leaves the same older backup. While that sigil has not landed, the restored
+wallet cannot tell: it signs another sigil under the same key, which the
+publisher refuses as a conflict while it holds the first. Backups are not
 priced, so anyone can fill the courier's backup cap, after which new backups
 are refused (`507`) until some expire; the cap is apart from the mailboxes',
 so this never stops deliveries. A wallet no session opens for a year loses its
