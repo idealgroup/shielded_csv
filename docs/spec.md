@@ -181,7 +181,7 @@ Light clients treat L2 confirmation as final under the [validator trust assumpti
 A sigil is **preconfirmed** when the **admitting party** returns a signed [receipt](#receipt) promising that consensus will accept it. This party is the publisher under L1 sequencing and the validator under validator sequencing. Wallets pin its **receipt key**.
 
 1. The sender signs its sigil, records it as its account’s single live sigil, and submits it to the publisher. Under validator sequencing, the publisher forwards it to the validator.
-2. The admitting party checks that consensus would accept the sigil in the next L2 block, admitting at most one sigil per nullifier. It durably records the sigil and signs a receipt, which the publisher returns to the sender.
+2. The admitting party checks that consensus would accept the sigil in the next L2 block, admitting at most one live sigil per nullifier. An unpublished sigil stops being live once its anchor is inadmissible for the next block, and the sender may then replace it under the same key (see [Signing and retries](#signing-and-retries)). It durably records the sigil and signs a receipt, which the publisher returns to the sender.
 3. The sender verifies the receipt against its live sigil and pinned receipt key, then stores it. The payment is now preconfirmed. Recipients receive the same assurance through the [payment handoff](#payment-flow).
 4. The sigil is posted to the DA layer in a bundle or L2 block. If publication is lost, the responsible [publisher](#publisher) or [validator](#validator) resubmits the same bytes.
 
