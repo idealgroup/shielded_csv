@@ -505,6 +505,7 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x28` | the bytes the tree writes | every digest of the sparse Merkle trees (`KeccakSmtHasher`) |
   | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |
   | `0x2a` | item | an MMR leaf (`ledger/mmr.rs`) |
+  | `0x2b` | leaf_count_le32 ‖ tree_root | a block's sigil root (`ledger/block_tree.rs`) |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these

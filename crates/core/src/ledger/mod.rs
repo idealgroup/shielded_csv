@@ -2193,8 +2193,10 @@ mod tests {
         let root = node.root();
         let leaves = node.history_leaf_count();
         let ordinal = leaves - 1;
-        // A single-sigil block's tree roots as its one leaf.
-        let sigil_root = sigil(10).inclusion_leaf(&crate::testing::test_publisher().public());
+        // A single-sigil block's sigil root: its one leaf, bound to the count.
+        let sigil_root = block_tree::root(&[
+            sigil(10).inclusion_leaf(&crate::testing::test_publisher().public())
+        ]);
         let leaf = history_leaf(
             node.last_height().unwrap(),
             &node.window().smt().get_root(),

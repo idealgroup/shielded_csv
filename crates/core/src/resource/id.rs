@@ -170,6 +170,9 @@ pub(crate) mod tag {
     pub const SMT_KEY: u8 = 0x29;
     /// An MMR leaf: the hash of an appended item (`crate::ledger::mmr`).
     pub const MMR_LEAF: u8 = 0x2a;
+    /// A block's sigil root: its sigil tree's root bound to the leaf count
+    /// (`crate::ledger::block_tree`).
+    pub const SIGIL_ROOT: u8 = 0x2b;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

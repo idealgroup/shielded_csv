@@ -45,9 +45,15 @@ Three structures hang off that one root:
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
    `H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
-   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
-   fixed by the leaf count, with no duplicated trailing node — and
+   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree,
+   with no duplicated trailing node, and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
+   The block's sigil root is the tree's root bound to the sigil count,
+   `H(0x2b ‖ leaf_count_le32 ‖ tree_root)`: a path alone is laid out by its
+   leaf's node in the tree's heap, which leaf 1 of 4, leaf 2 of 3 and leaf 0
+   of 5 all share, so the tree's own root would let a proof restate a sigil's
+   position and its block's size. A proof's `leaf_count` therefore has to be
+   the block's, and the path then fixes its `index`.
    Answers "was this ever accepted?" → **finality**.
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
    `uniqueness_window` (**B**), its post-block root in that block's history leaf.
