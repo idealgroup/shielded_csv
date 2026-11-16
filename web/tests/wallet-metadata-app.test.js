@@ -512,6 +512,8 @@ for (const existing of [false, true]) {
 
 test("real App: finishing initial wallet loading preserves a typed Send draft", async () => {
   const app = await harness();
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
   try {
     await app.click("Send");
     await app.payTo("payee-before-loading");
@@ -519,8 +521,57 @@ test("real App: finishing initial wallet loading preserves a typed Send draft", 
     await app.activate("wallet-a");
     assert.ok(app.button("Change the payment to payee-befo…re-loading"), "the payment typed before loading stays listed");
     assert.match(app.host.textContent, /₿ 5/);
+    await app.click("Activity"); await app.click("Send");
+    assert.ok(app.button("Change the payment to payee-befo…re-loading"), "the initial draft also survives reopening Send");
+    await app.click("Slide to send");
+    assert.deepEqual(paid, [{ to: "payee-before-loading", amount: 5 }]);
   } finally { await app.close(); }
 });
+
+test("real App: returning to Send preserves the current wallet's scheduled payments", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const paid = [];
+  app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Add another payment");
+    await app.payTo("bob"); await app.click("3");
+    await app.click("Activity"); await app.click("Send");
+    assert.ok(app.button("Change the payment to alice…alice"));
+    assert.ok(app.button("Change the payment to bob…bob"));
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(paid, [[{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }]]);
+  } finally { await app.close(); }
+});
+
+for (const replacement of ["identity", "generation"]) {
+  for (const leaveSend of [false, true]) {
+    test(`real App: replacing the wallet ${replacement} clears its Send draft ${leaveSend ? "after leaving Send" : "while Send is open"}`, async () => {
+      const app = await harness({ initiallyActive: "wallet-a" });
+      try {
+        await app.activate("wallet-a");
+        await app.click("Send"); await app.payTo("old-payee"); await app.click("5");
+        if (leaveSend) await app.click("Activity");
+        if (replacement === "generation") {
+          const other = createWalletMetadata({ scope: ["app-test"], storage: {
+            getItem: key => app.stored.get(key) ?? null,
+            setItem: (key, value) => app.stored.set(key, value),
+            removeItem: key => app.stored.delete(key),
+          } });
+          other.activate("wallet-a"); other.activate("wallet-b"); other.activate("wallet-a");
+        }
+        await app.activate(replacement === "identity" ? "wallet-b" : "wallet-a");
+        await app.click("Send");
+        assert.equal(Boolean(app.button("Change the payment to old-payee…old-payee")), false, "the previous wallet lifetime's payment must not be restored");
+        assert.equal(Boolean(app.button("Slide to send")), false, "the replacement starts by choosing a payee");
+        assert.ok(app.button("Scan"));
+        assert.ok(app.button("Paste"));
+        assert.ok(app.button("Gift"));
+      } finally { await app.close(); }
+    });
+  }
+}
 
 test("real App: finishing initial wallet loading preserves a typed Request draft", async () => {
   const app = await harness();
@@ -682,8 +733,140 @@ test("real App: a restored same-identity generation resets the old contact view 
   } finally { await app.close(); }
 });
 
+test("real App: a queued Send draft retains its queue association across tabs and removes the paid item", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  let paid = 0;
+  app.wallet.transferCount = async () => paid;
+  app.wallet.pay = async () => { paid++; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Activity"); await app.click("Send");
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.equal(paid, 1);
+    assert.equal(Boolean(app.button("Queued payment")), false, "the paid draft's original queue item must not remain sendable");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+  } finally { await app.close(); }
+});
+
+test("real App: replacing a queued payee in Send preserves the original queue item", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Remove the payment to payee…payee");
+    await app.payTo("other-payee"); await app.click("3");
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.deepEqual(paid, [{ to: "other-payee", amount: 3 }]);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment]);
+    assert.ok(app.button("Queued payment"), "paying the replacement must not complete the original queued intent");
+  } finally { await app.close(); }
+});
+
 for (const lostReply of [false, true]) {
-  test(`real App: a ${lostReply ? "recorded payment with a lost reply" : "successful payment"} stays unsendable while its saved queue removal fails`, async () => {
+  test(`real App: a restored batch ${lostReply ? "recorded before a lost reply" : "paid successfully"} completes its original queue item`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.transferCount = async () => paid.length;
+    app.wallet.payMany = async batch => {
+      paid.push(Array.from(batch, payment => ({ ...payment })));
+      if (lostReply) throw new Error("Publisher reply was lost");
+    };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Add another payment");
+      await app.payTo("other-payee"); await app.click("3");
+      await app.click("Activity"); await app.click("Send");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      assert.deepEqual(paid, [[{ to: "payee", amount: 5 }, { to: "other-payee", amount: 3 }]]);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+      assert.equal(Boolean(app.button("Queued payment")), false, "a completed batch must retire the queued intent it paid");
+    } finally { await app.close(); }
+  });
+}
+
+for (const batch of [false, true]) {
+  test(`real App: a queued item removed while its ${batch ? "batch" : "single payment"} draft is closed cannot be paid on return`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    let paid = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = app.wallet.payMany = async () => { paid++; };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      if (batch) {
+        await app.click("Add another payment");
+        await app.payTo("other-payee"); await app.click("3");
+      }
+      await app.click("Activity");
+      await app.click("Queued payment"); await app.click("Remove");
+      await app.click("Send");
+      const confirm = app.button(batch ? "Slide to send 2 payments" : "Slide to send");
+      if (confirm) await app.click(confirm);
+      assert.equal(paid, 0, "a removed queued intent cannot be revived by an old draft");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+    } finally { await app.close(); }
+  });
+}
+
+for (const removeOriginal of [false, true]) {
+  test(`real App: queueing a failed restored batch ${removeOriginal ? "does not recreate its removed queued payee" : "updates its queued payee without duplication"}`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    let attempts = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async () => { attempts++; throw new Error("Last payment not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Delete"); await app.click("3");
+      await app.click("Add another payment");
+      await app.payTo("other-payee"); await app.click("2");
+      await app.click("Activity"); await app.click("Send");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      if (removeOriginal) {
+        await app.click("Queued payment"); await app.click("Remove");
+      }
+      await app.click("Queue");
+      const queued = JSON.parse(app.metadata.getItem("glass_queued"));
+      assert.equal(attempts, 1);
+      assert.equal(queued.length, removeOriginal ? 1 : 2, "only the new payee needs another queue item");
+      assert.deepEqual(queued.filter(row => row.address === "payee"), removeOriginal ? [] : [{ ...payment, amount: 3 }], "the existing intent keeps its identity and edited amount unless removed");
+      assert.deepEqual(queued.filter(row => row.address === "other-payee").map(({ address, amount }) => ({ address, amount })), [{ address: "other-payee", amount: 2 }]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const { restoredDraft, lostReply } of [
+  { restoredDraft: false, lostReply: false },
+  { restoredDraft: false, lostReply: true },
+  { restoredDraft: true, lostReply: false },
+  { restoredDraft: true, lostReply: true },
+]) {
+  test(`real App: a ${lostReply ? "recorded payment with a lost reply" : "successful payment"}${restoredDraft ? " from a reopened Send draft" : ""} stays unsendable while its saved queue removal fails`, async () => {
     const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
     const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
       metadata.activate("wallet-a");
@@ -708,6 +891,9 @@ for (const lostReply of [false, true]) {
       await app.activate("wallet-a");
       await app.click("Queued payment");
       await app.click("Send");
+      if (restoredDraft) {
+        await app.click("Activity"); await app.click("Send");
+      }
       await app.click("Slide to send");
       await app.click("Activity");
       assert.equal(paid, 1);

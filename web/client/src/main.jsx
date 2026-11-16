@@ -1297,12 +1297,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const [requested, setRequested] = useState(null);
   const [sent, setSent] = useState(false);
   // Every payment the slide makes, all on one sigil: `[{ id, address,
-  // amount, recipient }]`, the one at `at` on the pad (or on the first step,
-  // being chosen), which holds its request and amount while it is on show;
-  // its entry here is updated when the pad moves on.
+  // amount, recipient, queued? }]`, with a queue ID on a payment opened
+  // from Activity. The one at `at` is on the pad (or being chosen on the
+  // first step); its entry is updated when the pad moves on.
   const ids = useRef(restored ? Math.max(...restored.list.map((p) => p.id)) + 1 : 1);
   const fresh = () => ({ id: ids.current++, address: "", amount: 0, recipient: null });
-  const [payments, setPayments] = useState(() => restored?.list ?? [fresh()]);
+  const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued }]);
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
   const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
@@ -1541,6 +1541,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // render, since a Send opened again while this one slides away reads it
   // during its first render, before this one is gone.
   useEffect(() => {
+    if (!present) return;
     const leaving = sent ? null : { list: mode === "pad" ? withPad() : payments, at };
     draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
   });
@@ -1637,7 +1638,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.link ? pending.current : address;
       pending.current = null;
-      onSend({ address: to, amount: sats, queued: start.queued });
+      onSend({ address: to, amount: sats, queued: payments[at].queued });
       setSent(true);
       return true;
     }
@@ -3669,8 +3670,9 @@ export function App() {
   // Reduced motion: panes only fade.
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
-  // The payments Send had scheduled when its tab was left, for its return.
-  const sendDraft = useRef(null);
+  // Each wallet session owns a draft holder. Exiting panes retain the old
+  // holder, so their late effects cannot restore the replaced wallet's draft.
+  const sendDraft = useRef({ current: null });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   // Paid or successfully removed rows must not become sendable again from
   // stale hydration or an earlier queued-add retry during this wallet session.
@@ -3850,6 +3852,7 @@ export function App() {
       seen.current = null;
       if (switched) {
         walletGeneration.current++;
+        sendDraft.current = { current: null };
         removedQueued.current.clear();
         localChanges.current.clear();
         setPendingChanges(new Map());
@@ -4048,6 +4051,10 @@ export function App() {
   // waiting on a token.
   const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false) => {
     if (queued && removedQueued.current.has(queued)) return;
+    // A completed or removed queue item must not return through its draft.
+    if (sendDraft.current.current?.list.some((p) => p.queued && removedQueued.current.has(p.queued))) {
+      sendDraft.current.current = null;
+    }
     setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
@@ -4253,6 +4260,8 @@ export function App() {
   const sendBatch = async (batch) => {
     let owner = metadata.identity;
     const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
+    const removed = () => batch.some((b) => b.queued && removedQueued.current.has(b.queued));
+    if (removed()) return;
     const total = batch.reduce((sum, b) => sum + b.amount, 0);
     let before = null;
     try {
@@ -4261,9 +4270,13 @@ export function App() {
       if (!current()) return;
       before = await wallet.transferCount();
       if (!current()) return;
+      if (removed()) return;
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
       if (!current()) return;
-      batch.forEach((b) => remember(b.address));
+      batch.forEach((b) => {
+        completeQueued(b.queued);
+        remember(b.address);
+      });
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
@@ -4274,7 +4287,10 @@ export function App() {
       const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
       if (owner && !current()) return;
       if (!landing && before !== null && after > before) {
-        batch.forEach((b) => remember(b.address));
+        batch.forEach((b) => {
+          completeQueued(b.queued);
+          remember(b.address);
+        });
         setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
           landing: true,
@@ -4285,8 +4301,9 @@ export function App() {
         return;
       }
       const created = new Date().toISOString();
-      const queuedPayments = batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
-      // Either way the payees are kept: queued, each to send on its own later.
+      const queuedPayments = batch.filter((b) => !b.queued).map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
+      // Keep existing queue IDs and their edited terms; only new payees
+      // need new queued rows. Removed items are never recreated.
       setFailure({
         key: Date.now(),
         landing,
@@ -4297,7 +4314,10 @@ export function App() {
           if (!current()) return;
           setFailure(null);
           updateQueued(`add:${queuedPayments.map((q) => q.id).join(":")}`, (list) => [
-            ...list,
+            ...list.map((saved) => {
+              const payment = batch.find((b) => b.queued === saved.id);
+              return payment ? { ...saved, address: payment.address, amount: payment.amount } : saved;
+            }),
             ...queuedPayments.filter((q) => !list.some((saved) => saved.id === q.id)),
           ]);
         },
@@ -4658,7 +4678,7 @@ export function App() {
                     {tab === "send" && (
                       <SendFlow
                         start={sendStart}
-                        draft={sendDraft}
+                        draft={sendDraft.current}
                         header={sendTop}
                         foot={sendFoot}
                         onFoot={setSendHasFoot}
