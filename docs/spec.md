@@ -520,15 +520,11 @@ A ledger-history proof establishes that one root is a prefix of another. Prefix 
 
 Start with the [shared verification rules](#shared-verification-rules), which establish root authentication and state binding. The [subroutines](#subroutines) provide reusable checks for the [account transitions](#account-transitions). The final group describes [sigil preparation and coin proofs](#sigil-preparation-and-coin-proofs), connecting ledger evidence to the coins recipients can credit.
 
-The notation $h(\ell)$ and the consensus rules the relations rely on are those of [Consensus rules](#consensus-rules).
-
-The relations are grouped into [shared verification rules](#shared-verification-rules), [subroutines](#subroutines), [account transitions](#account-transitions), and [sigil preparation and coin proofs](#sigil-preparation-and-coin-proofs). Transition inputs implicitly include the predecessor proofs described under [Account-proof binding](#account-proof-binding).
+The notation $h(\ell)$ and the consensus rules the relations rely on are those of [Consensus rules](#consensus-rules). Transition inputs implicitly include the predecessor proofs described under [Account-proof binding](#account-proof-binding).
 
 ### Shared verification rules
 
 [Root authentication](#root-authentication) explains why a proof of history extension needs an authenticated endpoint. [Account-proof binding](#account-proof-binding) then defines what every recursive account proof must certify. Both rules apply to all the relations below.
-
-These rules authenticate ledger roots, bind account proofs to states, and define the subroutines used below.
 
 #### Root authentication
 
@@ -718,7 +714,6 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
 The wallet must avoid reusing a coin tag for the same recipient. The recipient cannot consume both coins.
 
 <a id="ratchet"></a>
-<a id="3-applysigil"></a>
 
 #### 4. Ratchet
 
@@ -800,8 +795,6 @@ The history check always places the coin anchor in the history of the output acc
 ### Sigil preparation and coin proofs
 
 [Prepare sigil](#1-prepare-sigil) certifies the committed state before publication. [Publication proofs](#2-publication-proofs) and [exclusion proofs](#3-exclusion-proofs) establish finalisation, and [coin proofs](#4-coin-proofs) let recipients credit the finalised coins. Read preparation first to understand what can be proved before the sigil lands.
-
-Preparation certifies the committed state before publication. Publication and exclusion proofs establish finalisation; coin proofs let recipients receive the finalised coins.
 
 <a id="prepare-sigil"></a>
 
