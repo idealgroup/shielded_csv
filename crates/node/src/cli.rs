@@ -1083,6 +1083,17 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
         publisher
             .persist(dir)
             .context("opening the publisher's queue and publication log")?;
+        let at_risk = publisher.queued_past_admission_bound();
+        if at_risk > 0 {
+            eprintln!(
+                "warning: {at_risk} of the {} queued sigils were admitted, and given receipts, \
+                 under a bound that [publisher] bundle = {} no longer meets: with fewer sigils \
+                 per bundle they wait behind more blocks than their anchors stay fresh for, and \
+                 would be dropped. Restore the previous, larger [publisher] bundle.",
+                publisher.pending(),
+                config.max_bundle_size,
+            );
+        }
     }
     Ok(Arc::new(Mutex::new(publisher)))
 }

@@ -115,7 +115,9 @@ pub struct PublisherSection {
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
     /// Maximum sigils per published bundle; defaults to the most that always
-    /// fit one DA payload.
+    /// fit one DA payload. Receipts for queued sigils count on it: lowering
+    /// it over a non-empty persisted queue can expire some, which the node
+    /// reports at startup.
     pub bundle: Option<usize>,
     /// Maximum sigils the queue holds; beyond it submissions are answered
     /// `429 backlogged`. Defaults to 10 000.
