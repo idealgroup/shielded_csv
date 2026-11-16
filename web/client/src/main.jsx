@@ -10,12 +10,15 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
+import { createRequestActions, createRequestHistory } from "./request-history.js";
+import { useRequestPayments } from "./use-request-payments.js";
+import { FAUCET_WELCOME_KEY, removeSavedRequest } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
@@ -29,10 +32,17 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
-import { GetCoins, useFaucetResult } from "./faucet.jsx";
+import { GATED, askCreate, solve } from "./captcha.js";
+import { FaucetPane, faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
+import { createFaucetHistory } from "./faucet-history.js";
+import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
+import { useFaucetAsks } from "./use-faucet-asks.js";
+import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
+import { WITHDRAWAL_LABELS, WITHDRAWAL_MEMOS, claimWithdrawals, createWithdrawalTokens, isPostAddress, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalRefusal } from "./withdraw.js";
+import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+
+const metadata = wallet.metadata;
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -74,7 +84,7 @@ const QR_SIZE = 220;
 
 function readJson(key, fallback) {
   try {
-    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+    return JSON.parse((metadata.owns(key) ? metadata : localStorage).getItem(key)) ?? fallback;
   } catch {
     return fallback;
   }
@@ -82,7 +92,9 @@ function readJson(key, fallback) {
 
 function writeJson(key, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    if (metadata.owns(key)) {
+      metadata.bind().transact((view) => view.setItem(key, JSON.stringify(value))).catch(() => {});
+    } else localStorage.setItem(key, JSON.stringify(value));
   } catch {}
 }
 
@@ -157,17 +169,67 @@ function useContacts() {
     [],
   );
   useStoredBy(CONTACTS_KEY, setContacts, {});
-  return [contacts, update];
+  const retainFaucetContacts = useCallback((addresses, current) => setContacts((all) => {
+    if (!current()) return all;
+    const next = Object.fromEntries(Object.entries(all).filter(([address, contact]) =>
+      !contact.faucet || contact.name !== "Faucet" || contact.request || addresses.has(address)));
+    if (Object.keys(next).length === Object.keys(all).length) return all;
+    writeJson(CONTACTS_KEY, next);
+    return next;
+  }), []);
+  return [contacts, update, retainFaucetContacts];
 }
 
 // Keep state kept in `localStorage` under `key` up to date with what the
 // wallet's other tabs write there.
 function useStoredBy(key, set, fallback) {
   useEffect(() => {
-    const sync = (event) => event.key === key && set(readJson(key, fallback));
-    addEventListener("storage", sync);
-    return () => removeEventListener("storage", sync);
+    const owned = metadata.owns(key);
+    const sync = () => set(readJson(key, fallback));
+    const stored = (event) => (owned ? metadata.handlesStorageEvent(event, key) : event.key === key) && sync();
+    addEventListener("storage", stored);
+    const unsubscribe = owned ? metadata.subscribe(sync) : () => {};
+    // Identity may have become available before this effect subscribed.
+    if (owned) sync();
+    return () => { removeEventListener("storage", stored); unsubscribe(); };
   }, []);
+}
+
+// A display fallback after a failed read is not an empty saved list. Read
+// the bound namespace before every mutation and persist outside React's
+// updater, which may be evaluated more than once in development mode.
+async function updateWalletList(set, key, change, failed) {
+  const owner = metadata.identity;
+  if (!metadata.isCurrent(owner)) return false;
+  const storage = metadata.bind();
+  const read = (view) => {
+    const list = JSON.parse(view.getItem(key) ?? "[]");
+    if (!Array.isArray(list)) throw new Error("Saved wallet list could not be read");
+    return list;
+  };
+  const publish = (list) => set((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list);
+  try {
+    // Background refreshes can hydrate unchanged data without joining the
+    // network queue. User intents still run in order: a queued removal may
+    // depend on an addition that has not reached storage yet.
+    if (key === REQUESTED_KEY) {
+      const list = read(storage);
+      if (JSON.stringify(change(list)) === JSON.stringify(list)) {
+        publish(list);
+        return true;
+      }
+    }
+    await storage.transact((view) => {
+      const list = read(view);
+      const next = change(list);
+      if (JSON.stringify(next) !== JSON.stringify(list)) view.setItem(key, JSON.stringify(next));
+      publish(next);
+    });
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
 }
 
 // Payment links
@@ -259,7 +321,21 @@ function registerProtocolHandler() {
 
 // History
 
+// The withdrawal tokens this browser holds (withdraw.js).
+const withdrawalTokens = createWithdrawalTokens({ storage: localStorage });
+// One tab at a time takes a token, so no two are handed the same one.
+const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof navigator === "undefined" ? undefined : navigator.locks);
+// The kept tokens of `gate`, brought in line with what the wallet knows.
+const settleWithdrawalTokens = (owner, gate) => settleTokens({ tokens: withdrawalTokens, owner, gate, used: (token) => wallet.withdrawals.used(owner, token), lock: tokenLock, held: tokenHeld });
+
 function historyDescription(tx) {
+  // The bridge will not take this claim's token and none is kept to try:
+  // the row says what finishes it, and offers it.
+  if (tx.withdrawal?.needsToken) return "A post on X is needed to finish this";
+  // Until the withdrawal's own payment is published there is nothing for
+  // the bridge to act on: the row says that, not that a payout is asked for.
+  if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
+  if (tx.withdrawal) return WITHDRAWAL_MEMOS[tx.withdrawal.state] ?? "";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
 }
@@ -267,6 +343,7 @@ function historyDescription(tx) {
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.withdrawal) return WITHDRAWAL_LABELS[tx.withdrawal.state] ?? "Withdrawing";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
@@ -439,13 +516,6 @@ else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 let prepared = initialScreen === "login" && !GATED ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
 
-// A wallet just made asks the wallet server for the faucet's welcome
-// (captcha.js), paying the request the faucet pays: best effort, as Get
-// coins stays.
-function claimWelcome() {
-  if (wallet.FAUCET && CAPTCHA) wallet.faucetRequest().then(welcome).catch(() => {});
-}
-
 // Icons (Material Symbols)
 
 function Icon({ path, className = "size-5" }) {
@@ -496,15 +566,15 @@ function CopyPress({ value, label = "Copy", disabled, copier }) {
 }
 
 // Small, inside an empty field: one tap pastes the clipboard. Just the icon
-// where the field is narrowed (`compact`); without a frame in a `quiet` one.
-function PasteButton({ onPaste, compact, quiet, label = "Paste payment request" }) {
+// where the field is narrowed (`compact`).
+function PasteButton({ onPaste, compact, label = "Paste payment request" }) {
   const paste = async () => {
     try {
       onPaste(await navigator.clipboard.readText());
     } catch {}
   };
   return (
-    <PressDepth onClick={paste} depth={quiet ? 0 : 2} aria-label={label} className={`h-6! gap-1! text-[11px]! ${quiet ? "border-0! px-1.5!" : "px-2!"}`}>
+    <PressDepth onClick={paste} depth={2} aria-label={label} className="h-6! gap-1! px-2! text-[11px]!">
       <Icon path={PASTE_ICON} className="size-[12px]" />
       {!compact && "Paste"}
     </PressDepth>
@@ -922,7 +992,7 @@ function namedContacts(contacts) {
 // reads one; the request decides the address the contact is kept under,
 // which must not be another contact's, nor may the name (a link could
 // otherwise bring in a second "Alice" paying someone else).
-function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
+function ContactForm({ contact, contacts, nameContacts = contacts, nameField, onSave, onDelete, onBack }) {
   const [name, setName] = useState(contact.name ?? "");
   const [request, setRequest] = useState(contact.request ?? "");
   const [nameError, setNameError] = useState("");
@@ -937,7 +1007,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
   };
   // Whether another contact than the one at `address` has this name.
   const taken = (address) =>
-    Object.entries(contacts).some(
+    Object.entries(nameContacts).some(
       ([other, c]) => other !== address && other !== contact.address && c.name?.trim().toLowerCase() === name.trim().toLowerCase(),
     );
   const save = async () => {
@@ -1026,45 +1096,106 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
 // of its own that this wallet keeps pulling. The card is kept in this
 // browser (`CARD_KEY`), so a link forwarded on keeps reaching this wallet.
 function MyContact({ onBack }) {
-  const [card, setCard] = useState(() => readJson(CARD_KEY, null));
-  const [name, setName] = useState(card?.name ?? "");
+  const initialOwner = useRef(metadata.identity).current;
+  const storage = useRef(null);
+  const card = useRef(null);
+  const issued = useRef(null);
+  const [name, setName] = useState("");
+  const currentName = useRef("");
+  const editedName = useRef(false);
+  const mounted = useRef(true);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
   // The card as handed out, with its courier and contact key.
   const [shared, setShared] = useState("");
   const link = shared && contactUrl(shared, name);
   const { copy, status } = useCopyToClipboard();
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   useEffect(() => {
-    if (card) return;
-    let live = true;
-    (async () => {
-      await opened;
-      const request = await wallet.createRequest(0, "");
-      if (live) setCard({ request });
-    })().catch(() => {});
-    return () => void (live = false);
-  }, [card]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
-    if (!card) return;
     let live = true;
+    setBusy(true);
+    setError(null);
     (async () => {
       await opened;
-      const request = await wallet.contactRequest(card.request);
+      // Retry activation under the SDK lock too, so a recovered browser
+      // store does not depend on a background refresh to become usable.
+      if (attempt) await wallet.cleanupMetadata();
+      if (!live) return;
+      const owner = initialOwner ?? metadata.identity;
+      if (!metadata.isCurrent(owner)) return;
+      const bound = metadata.bind(owner);
+      // Initial loading is not a wallet replacement. Read its actual saved
+      // card before issuing an address, including when mounted before WASM.
+      let saved = JSON.parse(bound.getItem(CARD_KEY) ?? "null");
+      if (!saved) {
+        // Retain an issued address if its first save fails, so retrying the
+        // card does not consume another address.
+        issued.current ??= { request: await wallet.createRequest(0, "") };
+        if (!live) return;
+      }
+      // Recheck and install under the wallet lock: another tab may have
+      // saved a card while issuance waited. An unreadable card is never
+      // treated as a missing card, either here or on an explicit retry.
+      saved = await bound.transact((view) => {
+        const existing = JSON.parse(view.getItem(CARD_KEY) ?? "null");
+        const next = existing ?? issued.current;
+        if (!next) throw new Error("Your contact card changed; please retry");
+        const updated = editedName.current ? { ...next, name: currentName.current.trim() } : next;
+        if (!existing || JSON.stringify(updated) !== JSON.stringify(existing)) view.setItem(CARD_KEY, JSON.stringify(updated));
+        return updated;
+      });
+      if (!live) return;
+      storage.current = bound;
+      card.current = saved;
+      issued.current = null;
+      if (!editedName.current) {
+        currentName.current = saved.name ?? "";
+        setName(currentName.current);
+      }
+      const request = await wallet.contactRequest(saved.request);
+      bound.getItem(CARD_KEY); // A replaced wallet invalidates this binding.
       if (live) setShared(request);
-    })().catch(() => {});
+    })().catch((failure) => {
+      if (live) setError({ stage: "load", message: uiError(failure, "Your contact card could not be loaded") });
+    }).finally(() => { if (live) setBusy(false); });
     return () => void (live = false);
-  }, [card]);
-  useEffect(() => {
-    if (card) writeJson(CARD_KEY, { request: card.request, name: name.trim() });
-  }, [card, name]);
+  }, [attempt]);
+  const changeName = (value) => {
+    editedName.current = true;
+    currentName.current = value;
+    setName(value);
+    if (!card.current) return;
+    const request = card.current.request;
+    storage.current.transact((view) => {
+      const saved = JSON.parse(view.getItem(CARD_KEY) ?? "null");
+      if (saved?.request !== request) throw new Error("Your contact card changed; please retry");
+      view.setItem(CARD_KEY, JSON.stringify({ ...saved, name: currentName.current.trim() }));
+    }).then(() => {
+      if (mounted.current) setError((previous) => previous?.stage === "save" ? null : previous);
+    }).catch((failure) => {
+      if (mounted.current) setError({ stage: "save", message: uiError(failure, "Your name could not be saved") });
+    });
+  };
   return (
     <div className="flex flex-col gap-2">
       <FloatingLabelInput
         label="Your name"
         value={name}
-        onChange={setName}
+        onChange={changeName}
         maxLength={40}
         autoComplete="off"
       />
+      {error && (
+        <div role="alert" className="flex flex-col gap-2 text-[12.5px] leading-snug">
+          <p>{error.stage === "save" ? "Contact name not saved." : "Contact card unavailable."} {error.message}</p>
+          <PressDepth onClick={() => setAttempt((value) => value + 1)} disabled={busy}>Retry contact card</PressDepth>
+        </div>
+      )}
       <div className="flex flex-col items-center gap-2.5 pt-1">
         <QrCanvas text={link} onClick={() => link && copy(link)} label="Copy contact link" size={200} />
         <div className="flex items-center whitespace-nowrap text-[12.5px]">
@@ -1106,7 +1237,7 @@ function Steps({ items }) {
 
 // A mode's place in Send, so a change of mode slides forward (from the
 // right) or back.
-const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, link: 3 };
+const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
 
 // Send, in two steps: first who to pay (a payment request pasted or
 // scanned, or a contact), then the amount on the number pad, and slide to
@@ -1116,15 +1247,18 @@ const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, link: 3 };
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
-  const [restored] = useState(() => (!start.address && draft.current) || null);
+  const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
-  // making a gift) or "link" (the gift made), and the side the view it
-  // brought came in from.
+  // making a gift), "link" (the gift made) or "unlock" (the post that
+  // unlocks withdrawals), and the side the view it brought came in from.
   const [view, setView] = useState({ mode: start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
   const { mode, side } = view;
   const go = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
+  // What the bridge pays, with this wallet's identity as `owner`, once a
+  // Bitcoin address is on the pad; null until it answers.
+  const [bridge, setBridge] = useState(null);
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
   const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
@@ -1138,7 +1272,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // The contact being edited, {} for a new one, or null for the card.
   const [editing, setEditing] = useState(null);
   const nameField = useRef(null);
-  const named = namedContacts(contacts);
+  // Older wallet addresses retain their Activity labels, but only this
+  // wallet's Faucet belongs among its contacts.
+  const listedContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) => !contact.faucet || address === faucetAddress));
+  const named = namedContacts(listedContacts);
   const contactView = editing ? (editing.address ? "edit" : "add") : "card";
   // A request typed where the clipboard cannot be read.
   const [typing, setTyping] = useState(false);
@@ -1232,6 +1369,40 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setAddress(normalized);
     setRecipient(null);
     if (!normalized) return false;
+    // A Bitcoin address is a withdrawal through the bridge, made on its own.
+    if (wallet.withdrawals.available && (await wallet.withdrawals.isAddress(normalized).catch(() => false))) {
+      if (read !== reads.current) return;
+      setRecipient({ withdraw: normalized });
+      setStatus("From a demo pool, while it lasts");
+      setBridge(null);
+      go("pad");
+      wallet.withdrawals.status().then(
+        async (status) => {
+          // The wallet that answered: everything after is asked of it, and
+          // refused if another has been installed since.
+          const owner = status.owner;
+          // What the wallet knows of the kept tokens is known here before
+          // the next one is chosen: those its withdrawals used, and one an
+          // earlier withdrawal reserved and never used.
+          if (status.gate) await settleWithdrawalTokens(owner, status.gate).catch(() => {});
+          if (read === reads.current) setBridge(status);
+        },
+        (e) => {
+          if (read !== reads.current) return;
+          setRecipient(null);
+          setRecipientError(uiError(e, "The bridge cannot be reached"));
+          go("to");
+        },
+      );
+      return true;
+    }
+    if (read !== reads.current) return;
+    // Opened for a withdrawal: anything but a Bitcoin address is refused.
+    if (start.withdraw) {
+      setRecipientError("Not a Bitcoin address");
+      go("to");
+      return false;
+    }
     try {
       const request = await wallet.parseRequest(normalized);
       if (read !== reads.current) return;
@@ -1256,6 +1427,19 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   useEffect(() => {
     if (start.address) resolve(start.address);
     else if (restored) show(restored.at, restored.list);
+    // Opened to unlock a waiting withdrawal: the post step at once, for the
+    // wallet that answers.
+    if (start.unlock) {
+      wallet.withdrawals.status().then(
+        async (status) => {
+          if (!status.gate) return onDone();
+          await settleWithdrawalTokens(status.owner, status.gate).catch(() => {});
+          setBridge(status);
+          go("unlock");
+        },
+        (e) => setRecipientError(uiError(e, "The bridge cannot be reached")),
+      );
+    }
   }, []);
 
   useEffect(() => {
@@ -1266,7 +1450,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   }, [offer]);
 
   useEffect(() => {
-    onFoot(mode === "to");
+    onFoot(mode === "to" && !start.withdraw);
   }, [mode]);
 
   // The list's height: from the top of the top section to 8px above the
@@ -1304,7 +1488,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setTyping(true);
       return;
     }
-    if (!text.trim()) return setRecipientError("Enter a payment request");
+    if (!text.trim()) return setRecipientError(start.withdraw ? "Enter a Bitcoin address" : "Enter a payment request");
     resolve(text.trim());
   };
 
@@ -1313,6 +1497,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const ready = (together = many) => {
     if (recipient?.link && together) {
       setStatus("A payment link is paid on its own");
+      shake();
+      return false;
+    }
+    if (recipient?.withdraw && together) {
+      setStatus("A withdrawal is made on its own");
       shake();
       return false;
     }
@@ -1330,6 +1519,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setStatus("Not enough balance");
       shake();
       return false;
+    }
+    if (recipient.withdraw) {
+      // The bridge's limits are checked before any coin is made: a coin it
+      // will not pay is spent all the same.
+      const refusal = bridge ? withdrawalRefusal(bridge, sats, formatBtc) : "Checking the bridge";
+      if (refusal) {
+        setStatus(refusal);
+        shake();
+        return false;
+      }
     }
     return true;
   };
@@ -1424,6 +1623,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const confirm = () => {
     if (!ready()) return false;
     if (!many) {
+      if (recipient.withdraw) {
+        // A bridge with a post gate takes one token with each withdrawal;
+        // with none kept, the post that earns them comes first.
+        if (bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
+          go("unlock");
+          return false;
+        }
+        onSend({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
+        setSent(true);
+        return true;
+      }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.link ? pending.current : address;
       pending.current = null;
@@ -1440,6 +1650,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // A listed payment's name: its contact's, or the address it pays.
   const label = (p) => {
     if (p.recipient?.link) return "Payment link";
+    if (p.recipient?.withdraw) return `Bitcoin · ${shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
     return (to && contacts[to]?.name) || shortAddress(to || p.address);
   };
@@ -1449,6 +1660,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const details = (p) => {
     const request = p.recipient;
     if (request?.link) return "Waiting for the request";
+    // A withdrawal is made on its own, so the bridge is the pad's.
+    if (request?.withdraw) {
+      return bridge
+        ? `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
+        : "Checking the bridge";
+    }
     if (!request?.address) return "";
     const via = request.courier ? hostOf(request.courier) : "No courier";
     return [shortAddress(request.address), via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
@@ -1501,18 +1718,23 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         </Slide>
       )
     ) : (
-      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
+      // Above the body: on a short screen the steps and Back reach past
+      // the header's box, and the pad below would take Back's presses.
+      <Slide key={mode} dir={side} className="absolute inset-0 z-10 grid place-items-center pb-4">
         <div className="flex flex-col items-center gap-3">
           <Steps
             items={
               mode === "scan"
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
-                : mode === "gift"
-                  ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
-                  : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
+                : mode === "unlock"
+                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
+                  : mode === "gift"
+                    ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
+                    : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
             }
           />
           {mode === "gift" && <PressDepth onClick={() => go("to")}>Back</PressDepth>}
+          {mode === "unlock" && <PressDepth onClick={() => (start.unlock ? onDone() : go("pad"))}>Back</PressDepth>}
         </div>
       </Slide>
     );
@@ -1551,7 +1773,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <div className={`grid gap-2 ${listed.length ? "grid-cols-2" : "grid-cols-3"}`}>
+            <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
               <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
                 <Icon path={SCAN_ICON} className="size-[26px]" />
                 Scan
@@ -1560,8 +1782,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                 <Icon path={PASTE_ICON} className="size-[26px]" />
                 Paste
               </PressDepth>
-              {/* A gift is made on its own, not among payments kept. */}
-              {!listed.length && (
+              {/* A gift is made on its own, not among payments kept, and
+                  not when Send is opened for a withdrawal. */}
+              {!listed.length && !start.withdraw && (
                 <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
                   <Icon path={QR_ICON} className="size-[26px]" />
                   Gift
@@ -1575,9 +1798,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                 </Collapse>
               )}
             </AnimatePresence>
-            <div className="flex min-h-0 flex-1 flex-col pt-3">
-              <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
-            </div>
+            {/* Opened for a withdrawal: an address is pasted or scanned. */}
+            {!start.withdraw && (
+              <div className="flex min-h-0 flex-1 flex-col pt-3">
+                <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
+              </div>
+            )}
           </Slide>
         )}
         {mode === "scan" && (
@@ -1595,6 +1821,23 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         {mode === "link" && (
           <Slide key="link" dir={side} className="flex flex-1 flex-col">
             <GiftQr gift={gift} onBack={() => go("to")} />
+          </Slide>
+        )}
+        {mode === "unlock" && bridge?.gate && (
+          <Slide key="unlock" dir={side} className="flex flex-1 flex-col">
+            <UnlockWithdrawals
+              bridge={bridge}
+              onUnlocked={() => {
+                // For a waiting withdrawal there is nothing more to do
+                // here: Activity claims it with the new token.
+                if (start.unlock) {
+                  onUnlocked?.();
+                  return onDone();
+                }
+                setStatus(`Unlocked: ${withdrawalTokens.left(bridge.owner, bridge.gate)} withdrawals`);
+                go("pad");
+              }}
+            />
           </Slide>
         )}
         {(mode === "pad" || mode === "gift") && (
@@ -1619,11 +1862,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                 )
               }
             />
-            <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} compact />
+            <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} />
             <div className="mt-2">
               <SlideToConfirm
                 onConfirm={mode === "gift" ? makeGift : confirm}
-                label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : "Slide to send"}
+                label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
                 confirmedLabel={mode === "gift" ? "Made" : "Sent"}
               />
             </div>
@@ -1636,6 +1879,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           <ContactForm
             contact={editing}
             contacts={contacts}
+            nameContacts={wallet.FAUCET && !faucetAddress ? contacts : listedContacts}
             nameField={nameField}
             onSave={(address, contact) => {
               if (editing.address && editing.address !== address) onContact(editing.address, null);
@@ -1652,23 +1896,96 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           <MyContact onBack={() => setContactOpen(false)} />
         )}
       </Modal>
-      <Modal open={typing} onClose={() => setTyping(false)} title="Payment request">
+      <Modal open={typing} onClose={() => setTyping(false)} title={start.withdraw ? "Bitcoin address" : "Payment request"}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
             setTyping(false);
             if (typed.trim()) resolve(typed.trim());
-            else setRecipientError("Enter a payment request");
+            else setRecipientError(start.withdraw ? "Enter a Bitcoin address" : "Enter a payment request");
           }}
           className="flex flex-col gap-2"
         >
-          <FloatingLabelInput label="Payment request" value={typed} onChange={setTyped} autoComplete="off" hintRow={false} />
+          <FloatingLabelInput label={start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={setTyped} autoComplete="off" hintRow={false} />
           <PressDepth type="submit" wrapperClassName="self-end">
             Done
           </PressDepth>
         </form>
       </Modal>
     </>
+  );
+}
+
+// The post that unlocks withdrawals at a bridge with a post gate: the words
+// to post, with this wallet's code, and the post's link back. The bridge
+// reads the post through X and answers with tokens only this wallet can
+// finish; it is told the post, not where a withdrawal will go.
+function UnlockWithdrawals({ bridge, onUnlocked }) {
+  const { gate, post_code: code, owner } = bridge;
+  const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const unlock = async (post) => {
+    if (!isPostAddress(post)) {
+      setError("Paste the link to your post on X");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const tokens = await wallet.withdrawals.tokens(owner, gate, post.trim());
+      withdrawalTokens.save(owner, gate, post.trim(), tokens);
+      // A restored wallet knows which of them its withdrawals used.
+      await settleWithdrawalTokens(owner, gate);
+      // One account earns one batch: with all of it used here, the post
+      // has nothing more to give until the bridge's next campaign.
+      if (!withdrawalTokens.left(owner, gate)) setError("This post's withdrawals are used up");
+      else onUnlocked();
+    } catch (e) {
+      const said = uiError(e, "The post could not be checked");
+      setError(said.charAt(0).toUpperCase() + said.slice(1));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-1 flex-col justify-center gap-4 px-1">
+      <div className="text-center text-[13.5px]">
+        Withdrawals open with one public post. It must contain <span className="font-semibold">{code}</span>
+        {gate.require?.length ? <> and {gate.require.join(", ")}</> : null}; the rest is yours to write.
+      </div>
+      <div className="flex justify-center">
+        <PressDepth onClick={() => window.open(postIntent(gate, code, location.origin + location.pathname, wallet.withdrawals.l1), "_blank", "noopener")}>Post on X</PressDepth>
+      </div>
+      <FloatingLabelInput
+        label="Link to your post"
+        value={link}
+        onChange={(value) => {
+          setError("");
+          setLink(value);
+        }}
+        autoComplete="off"
+        hint={error}
+        invalid={!!error}
+        trailing={
+          !link && navigator.clipboard?.readText && (
+            <PasteButton
+              compact
+              label="Paste the post's link"
+              onPaste={(text) => {
+                setLink(text.trim());
+                unlock(text.trim());
+              }}
+            />
+          )
+        }
+      />
+      <div className="flex justify-center">
+        <PressDepth disabled={busy || !link} onClick={() => unlock(link)}>
+          {busy ? "Checking the post" : "Unlock withdrawals"}
+        </PressDepth>
+      </div>
+    </div>
   );
 }
 
@@ -1752,11 +2069,9 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// `compact` keys are a little shorter. The empty corner beside 0 takes a
-// check key (`onDone`: Request's way back to its QR) or a + key (`onAdd`:
-// Send's next payment), styled like delete.
-function Keypad({ onPress, onDone, onAdd, compact }) {
-  const corner = onDone ? { label: "Done", icon: CHECK_ICON, onClick: onDone } : onAdd ? { label: "Add another payment", icon: ADD_ICON, onClick: onAdd } : null;
+// Digits and delete; `onAdd` puts a + key in the corner beside 0, styled
+// like delete: Send's next payment.
+function Keypad({ onPress, onAdd }) {
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1769,9 +2084,9 @@ function Keypad({ onPress, onDone, onAdd, compact }) {
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
-        ) : corner ? (
-          <PressDepth key="corner" aria-label={corner.label} onClick={corner.onClick} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
-            <Icon path={corner.icon} className="size-6" />
+        ) : onAdd ? (
+          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full">
+            <Icon path={ADD_ICON} className="size-6" />
           </PressDepth>
         ) : (
           <span key="blank" />
@@ -1804,19 +2119,6 @@ function Typed({ text }) {
   );
 }
 
-// `entry` with the payments among `transfers` it has not kept yet: it has an
-// address of its own, so the payments received on that address answer it.
-function withPayments(entry, transfers) {
-  const fresh = transfers.filter(
-    (t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})),
-  );
-  if (!fresh.length) return entry;
-  const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
-  // An entry kept before payments were kept per transfer may know of more.
-  const sum = Object.values(payments).reduce((total, amount) => total + amount, 0);
-  return { ...entry, payments, paid: Math.max(entry.paid ?? 0, sum) };
-}
-
 function requestState(entry) {
   const paid = entry.paid ?? 0;
   if (!entry.amount) return paid > 0 ? "Paid" : "Open";
@@ -1847,15 +2149,21 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-function RequestPanel({ request, link, shown, contacts, price, header, foot, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
+export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
-  const [mode, setModeState] = useState(() => (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const page = useRef({ mode, view: "show" });
   const setMode = (next) => {
+    page.current.mode = next;
     writeJson(REQUEST_MODE_KEY, next);
     setModeState(next);
   };
   // "show" (the code, or the list), "pad", "settings" or "courier".
-  const [view, setView] = useState("show");
+  const [view, setViewState] = useState("show");
+  const setView = (next) => {
+    page.current.view = next;
+    setViewState(next);
+  };
   // The contact picked in contacts mode, on the pad.
   const [picked, setPicked] = useState(null);
   const [filter, setFilter] = useState("");
@@ -1885,7 +2193,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
-      const entry = amount || memo ? await onCreate(amount || null, memo, replaces) : null;
+      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
       made.current = entry?.request ?? null;
       setShown(entry);
     });
@@ -1898,6 +2206,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   // What the code asks while the wallet makes the request for it: shown
   // at once, in the tag, with the placeholder in place of the code.
   const [taking, setTaking] = useState(null);
+  const takeVersion = useRef(0);
   const [error, setError] = useState("");
   // Sent to a contact: the button says so for a moment before Activity.
   const [asked, setAsked] = useState(false);
@@ -1913,8 +2222,8 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
 
   // The pad: for the code, from the request on show; for a contact, empty.
   const openPad = (contact = null) => {
-    amount.set(contact ? 0 : (shown?.amount ?? 0));
-    setMemo(contact ? "" : (shown?.memo ?? ""));
+    amount.set(contact ? 0 : askedAmount);
+    setMemo(contact ? "" : askedMemo);
     setPicked(contact);
     setError("");
     setView("pad");
@@ -1923,11 +2232,20 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   const showCode = () => {
     const text = memo.trim().slice(0, 60);
     setView("show");
-    if ((amount.sats || 0) === (shown?.amount || 0) && text === (shown?.memo ?? "")) return;
+    if ((amount.sats || 0) === (askedAmount || 0) && text === askedMemo) return;
+    const version = ++takeVersion.current;
+    setError("");
     setTaking({ amount: amount.sats, memo: text });
     ask(amount.sats, text)
-      .catch(() => {})
-      .finally(() => setTaking(null));
+      .catch((e) => {
+        if (takeVersion.current !== version) return;
+        setError(uiError(e, "Could not save request"));
+        // A failed save must not undo navigation made while it waited.
+        if (page.current.view === "show" && page.current.mode === "qr") setView("pad");
+      })
+      .finally(() => {
+        if (takeVersion.current === version) setTaking(null);
+      });
   };
   // Ask Alice: a request for the amount and message, sent to the contact.
   const [busy, setBusy] = useState(false);
@@ -1960,6 +2278,10 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
   // Contact book views, in a modal: adding (`{}` or a link's card), editing
   // a contact, or this wallet's own card.
   const [modal, setModal] = useState(null);
+  // Preserve the descriptor while Modal animates out after open becomes false.
+  const lastModal = useRef(null);
+  if (modal) lastModal.current = modal;
+  const modalContent = modal ?? lastModal.current;
   const nameField = useRef(null);
   useEffect(() => {
     if (!offer) return;
@@ -1979,8 +2301,15 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
     }
     setFilter(value);
   };
-  const named = namedContacts(contacts);
-  const listed = filter.trim() ? named.filter((c) => c.name.toLowerCase().includes(filter.trim().toLowerCase())) : named;
+  // Where the network has a faucet it is a row of its own, not the contact
+  // kept for the address it pays: first while it has something to pay.
+  const nameContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
+    !faucet?.address || !contact.faucet || address === faucet.address));
+  const named = namedContacts(contacts).filter((contact) => !(faucet && contact.faucet));
+  const matches = (name) => !filter.trim() || name.toLowerCase().includes(filter.trim().toLowerCase());
+  const listed = named.filter((c) => matches(c.name));
+  const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
+  const faucetRow = faucet && matches("Faucet") ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
   // The foot above the tab bar, by view; none on the pad, so its room goes
   // to the pane as on Send.
@@ -2113,7 +2442,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
             takes the rest of the top section and the head of the pane,
             which the pad, at the pane's foot, leaves free. */}
         <AnimatePresence initial={false}>
-          {view === "pad" && (
+          {view === "pad" && !picked?.faucet && (
             <motion.div key="message" {...FADE} className="absolute inset-x-0 top-[66px]">
               <MessageBox value={memo} onChange={setMemo} />
             </motion.div>
@@ -2144,35 +2473,65 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
           foot,
         )}
       <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
+        {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
-          {view === "pad" ? (
-            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end">
-              <AmountLine
-                amount={amount}
-                price={price}
-                sub={
-                  <span className="truncate">
-                    <Swap id={error || (amount.sats ? "amount" : "any")}>
-                      {error ? <span className="text-red-600 dark:text-red-400">{error}</span> : amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "") : "Any amount"}
-                    </Swap>
-                  </span>
-                }
+          {view === "pad" && picked?.faucet ? (
+            <Slide key="faucet" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              <FaucetPane
+                offers={faucet.offers}
+                notice={faucet.notice}
+                coordinationAvailable={faucet.coordinationAvailable}
+                asks={faucet.asks}
+                askedAgo={timeAgo}
+                welcomed={faucet.welcomed}
+                welcomedAgo={welcomedAgo}
+                busy={faucet.busy}
+                // The row in Activity says how the ask goes.
+                onWelcome={() => {
+                  faucet.onAsk();
+                  onAsk(null);
+                }}
+                onSignIn={(provider) => faucet.onAsk({ provider })}
+                onClaim={() => faucet.onAsk({ claim: true })}
+                claims={faucet.claims}
               />
-              <Keypad onPress={amount.press} />
-              <div className="mt-2">
-                {picked ? (
-                  <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
-                    <Swap id={asked ? "asked" : "ask"} className="gap-2">
-                      <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px]" />
-                      {asked ? "Asked" : `Ask ${picked.name}`}
-                    </Swap>
-                  </PressDepth>
-                ) : (
-                  <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
-                    <Icon path={QR_ICON} className="size-[16px]" />
-                    Show QR
-                  </PressDepth>
-                )}
+            </Slide>
+          ) : view === "pad" ? (
+            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col pt-[58px]">
+              {/* The message extends 46 px into this pane. Keep its room,
+                  and scroll the pad beneath it on short screens. */}
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+                <div className="flex min-h-full flex-col justify-end">
+                  <div className="shrink-0">
+                    <AmountLine
+                      amount={amount}
+                      price={price}
+                      sub={
+                        <span className="truncate">
+                          <Swap id={error || (amount.sats ? "amount" : "any")}>
+                            {error ? <span className="text-red-600 dark:text-red-400">{error}</span> : amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "") : "Any amount"}
+                          </Swap>
+                        </span>
+                      }
+                    />
+                    <Keypad onPress={amount.press} />
+                    <div className="mt-2">
+                      {picked ? (
+                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
+                          <Swap id={asked ? "asked" : "ask"} className="gap-2">
+                            <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px]" />
+                            {asked ? "Asked" : `Ask ${picked.name}`}
+                          </Swap>
+                        </PressDepth>
+                      ) : (
+                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
+                          <Icon path={QR_ICON} className="size-[16px]" />
+                          Show QR
+                        </PressDepth>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
             </Slide>
           ) : view === "settings" ? (
@@ -2193,7 +2552,14 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
             </Slide>
           ) : mode === "contacts" ? (
             <Slide key="list" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <ContactRows contacts={listed} empty={named.length === 0} onPick={(c) => openPad(c)} onEdit={edit} />
+              <ContactRows
+                contacts={listed}
+                empty={named.length === 0}
+                faucet={faucetRow}
+                onPick={(c) => openPad(c)}
+                onPickFaucet={() => openPad({ faucet: true, name: "Faucet" })}
+                onEdit={edit}
+              />
             </Slide>
           ) : (
             // The card is in the top section, over this pane; the pane only
@@ -2206,11 +2572,11 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
       <Modal
         open={!!modal}
         onClose={() => setModal(null)}
-        title={modal?.card ? "Share my contact" : modal?.courier ? "Add a courier" : modal?.edit?.address ? "Edit contact" : "Add contact"}
+        title={modalContent?.card ? "Share my contact" : modalContent?.courier ? "Add a courier" : modalContent?.edit?.address ? "Edit contact" : "Add contact"}
       >
-        {modal?.card ? (
+        {modalContent?.card ? (
           <MyContact onBack={() => setModal(null)} />
-        ) : modal?.courier ? (
+        ) : modalContent?.courier ? (
           <AddCourier
             onAdd={async (url) => {
               await wallet.checkCourier(url);
@@ -2221,18 +2587,19 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onF
               setModal(null);
             }}
           />
-        ) : modal?.edit ? (
+        ) : modalContent?.edit ? (
           <ContactForm
-            contact={modal.edit}
+            contact={modalContent.edit}
             contacts={contacts}
+            nameContacts={nameContacts}
             nameField={nameField}
             onSave={(address, contact) => {
-              if (modal.edit.address && modal.edit.address !== address) onContact(modal.edit.address, null);
+              if (modalContent.edit.address && modalContent.edit.address !== address) onContact(modalContent.edit.address, null);
               onContact(address, contact);
               setModal(null);
             }}
             onDelete={() => {
-              onContact(modal.edit.address, null);
+              onContact(modalContent.edit.address, null);
               setModal(null);
             }}
             onBack={() => setModal(null)}
@@ -2479,35 +2846,51 @@ function MessageBox({ value, onChange }) {
   );
 }
 
-// The contacts as rows in Activity's frame, for Request: a tap picks one
-// to ask (only one with a request can be), its pen edits it. The faucet
-// and other contacts kept without a request are dimmed.
-function ContactRows({ contacts, empty, verb = "Ask", onPick, onEdit }) {
+// The contacts as rows in Activity's frame, for Request and Send: a tap
+// picks one to ask or pay (`verb`; only one with a request can be), its pen
+// edits it; one kept without a request is dimmed. `faucet`: the faucet's row, `{ first, line }`,
+// first while it has something to pay and last otherwise, with no pen.
+function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit }) {
+  const faucetRow = faucet && (
+    <div key="faucet" className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+      <PressDepth
+        depth={0}
+        onClick={onPickFaucet}
+        aria-label="Ask Faucet"
+        wrapperClassName="min-w-0 flex-1"
+        className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+      >
+        <span className="w-full truncate text-[14px] font-semibold">Faucet</span>
+        <span className="w-full truncate text-[11.5px]">{faucet.line}</span>
+      </PressDepth>
+    </div>
+  );
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {faucet?.first && faucetRow}
+      {contacts.map((c) => (
+        <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+          <PressDepth
+            depth={0}
+            onClick={() => (c.request ? onPick(c) : onEdit(c))}
+            aria-label={c.request ? `${verb} ${c.name}` : `Edit ${c.name}`}
+            wrapperClassName="min-w-0 flex-1"
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
+          >
+            <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
+          </PressDepth>
+          <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
+            <Icon path={EDIT_ICON} className="size-[16px]" />
+          </PressDepth>
+        </div>
+      ))}
+      {faucet && !faucet.first && faucetRow}
       {empty ? (
         <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
-      ) : contacts.length === 0 ? (
+      ) : contacts.length === 0 && !faucet ? (
         <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
-      ) : (
-        contacts.map((c) => (
-          <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
-            <PressDepth
-              depth={0}
-              onClick={() => (c.request ? onPick(c) : onEdit(c))}
-              aria-label={c.request ? `${verb} ${c.name}` : `Edit ${c.name}`}
-              wrapperClassName="min-w-0 flex-1"
-              className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
-            >
-              <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-              <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
-            </PressDepth>
-            <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
-              <Icon path={EDIT_ICON} className="size-[16px]" />
-            </PressDepth>
-          </div>
-        ))
-      )}
+      ) : null}
     </div>
   );
 }
@@ -2710,12 +3093,10 @@ function useGift() {
   const create = () => {
     const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
     making.then(gifted.resolve, gifted.reject);
-    making.then((fresh) => {
-      if (!fresh) return;
-      milestone("wallet_created");
-      claimWelcome();
-    }, () => {});
+    making.then((fresh) => fresh && milestone("wallet_created"), () => {});
     take(giftLink.secret);
+    // Whether the wallet is one made here, which the faucet has yet to welcome.
+    return making;
   };
 
   return [notice, setNotice, take, create];
@@ -3027,8 +3408,10 @@ function RequestRow({ entry, onShow, onRemove }) {
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
-        <span className="text-[14px] font-medium">{entry.to ? `Asked ${entry.to}` : "Request"}</span>
+        <span className="text-[14px] font-medium">{entry.to ? `${entry.delivery === "sending" || entry.delivery === "unconfirmed" ? "Request to" : "Asked"} ${entry.to}` : "Request"}</span>
         {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
+        {(entry.delivery === "sending" || entry.delivery === "unconfirmed") && <span className="text-[12px]">Delivery unconfirmed</span>}
+        {entry.delivery === "unconfirmed" && entry.lastDeliveryError && <span className="w-full break-words text-[12px]">{entry.lastDeliveryError}</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </PressDepth>
       <div className="flex shrink-0 items-center gap-3">
@@ -3038,6 +3421,54 @@ function RequestRow({ entry, onShow, onRemove }) {
         <div className="text-right tabular-nums">
           <div className="text-[14px] font-medium">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
           <div className="text-[12px]">
+            <Swap id={state}>{state}</Swap>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// The ask of the faucet, among the history, until its payment shows there
+// instead: Queued once the faucet has it, and Not queued, with why and
+// Retry, when it never got there. Queued asks and recovery requests stay
+// retryable: the faucet can lose an unpaid queue or stop proof delivery.
+// A queued ask whose payment has not arrived after a few minutes reads
+// No payment yet rather than Queued, so a stalled ask does not look fine.
+// The bin drops the row; a payment to it still arrives.
+function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRetry, onRemove }) {
+  const failed = entry.state === "failed";
+  const recovering = entry.state === "recovering";
+  const queued = entry.state === "queued";
+  useFaucetStalled([entry]);
+  const stalled = faucetAskStalled(entry);
+  const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
+  const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
+  const restart = uncertain && entry.provider;
+  const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : stalled ? "No payment yet" : entry.state === "queued" ? "Queued" : "Asking…";
+  return (
+    <>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span className="text-[14px] font-medium">Asked Faucet</span>
+        {!coordinationAvailable && <span className="w-full text-[12px] leading-snug">Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
+        {failed && entry.note && <span className="w-full text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
+        {interrupted && <span className="w-full text-[12px] leading-snug">Retry checks the same request; its payment may still arrive.</span>}
+        {restart && <span className="w-full text-[12px] leading-snug">Ask again to continue.</span>}
+        {queued && <span className="w-full text-[12px] leading-snug">{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
+        <span className="text-[12px]">{timeAgo(entry.created)}</span>
+      </div>
+      <div className="flex shrink-0 items-center gap-3">
+        {coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable) && (
+          <PressDepth onClick={onRetry} disabled={busy} className="h-8!">
+            {restart ? "Ask again" : "Retry"}
+          </PressDepth>
+        )}
+        <PressDepth aria-label="Remove this ask" onClick={onRemove} className="h-8! w-8! px-0!">
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+        </PressDepth>
+        <div className="text-right tabular-nums">
+          {entry.amount ? <div className="text-[14px] font-medium">{formatBtc(entry.amount)}</div> : null}
+          <div className={`text-[12px] ${failed ? "text-red-600 dark:text-red-400" : ""}`}>
             <Swap id={state}>{state}</Swap>
           </div>
         </div>
@@ -3098,7 +3529,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3118,7 +3549,10 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
   }));
   const rows = [...transfers];
   for (const row of [
-    ...requests.map((entry) => ({ id: entry.request, created: entry.created, asked: entry })),
+    ...requests.map((entry) => ({
+      id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
+      created: entry.created, asked: entry,
+    })),
     ...requested.map((entry) => ({ id: `from-${entry.request}`, created: entry.created, requested: entry })),
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
@@ -3142,7 +3576,9 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                 transition={SPRING}
                 className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
-                {tx.asked ? (
+                {tx.asked?.faucet ? (
+                  <FaucetRow entry={tx.asked} busy={faucetBusy} welcomeAvailable={welcomeAvailable} coordinationAvailable={coordinationAvailable} onRetry={() => onRetryFaucet(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
+                ) : tx.asked ? (
                   <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
                 ) : tx.requested ? (
                   <RequestedRow entry={tx.requested} contacts={contacts} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
@@ -3150,7 +3586,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                   <>
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
-                        {tx.counterparty ? (
+                        {tx.counterparty && !tx.withdrawal ? (
                           <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
@@ -3166,7 +3602,11 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                       ) : tx.gift ? (
                         <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed"} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
-                        !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                        tx.withdrawal?.needsToken ? (
+                          <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
+                        ) : (
+                          !incoming && !tx.withdrawal && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                        )
                       )}
                       <div className="text-right tabular-nums">
                         <div className={`text-[14px] font-medium ${tx.queued || tx.gift ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
@@ -3187,11 +3627,42 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
   );
 }
 
-function App() {
+export function App() {
+  const [metadataIdentity, setMetadataIdentity] = useState(() => metadata.identity);
+  const [metadataRevision, setMetadataRevision] = useState(() => metadata.revision);
+  const lastMetadataIdentity = useRef(metadata.identity);
+  const lastMetadataGeneration = useRef(metadata.generation);
+  const walletGeneration = useRef(0);
+  const [walletFrameKey, setWalletFrameKey] = useState(0);
+  const renderedGeneration = walletGeneration.current;
+  // Local taps take effect while their durable mutations wait behind SDK
+  // traffic. Keep these changes separate from saved state so rehydration
+  // cannot resurrect a pending removal, and failure can restore the row.
+  const localChanges = useRef(new Map());
+  const [pendingChanges, setPendingChanges] = useState(new Map());
+  const shownList = (key, saved) => [...pendingChanges.values()].reduce(
+    (list, pending) => pending.key === key ? pending.change(list) : list, saved);
+  const changeLocally = (key, operation, change, save) => {
+    const id = JSON.stringify([metadata.identity, walletGeneration.current, key, operation]);
+    const existing = localChanges.current.get(id);
+    if (existing) return existing.promise;
+    const pending = { key, change };
+    localChanges.current.set(id, pending);
+    setPendingChanges(new Map(localChanges.current));
+    // Start now, capturing the wallet binding before any await or switch.
+    pending.promise = save().finally(() => {
+      if (localChanges.current.get(id) !== pending) return;
+      localChanges.current.delete(id);
+      setPendingChanges(new Map(localChanges.current));
+    });
+    return pending.promise;
+  };
   const [screen, setScreen] = useState(initialScreen);
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
+  const [contactHistory, setContactHistory] = useState(null);
+  const prunedContactHistory = useRef(null);
   const [price, setPrice] = useState(cache.price ?? 0);
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
@@ -3201,13 +3672,24 @@ function App() {
   // The payments Send had scheduled when its tab was left, for its return.
   const sendDraft = useRef(null);
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
+  // Paid or successfully removed rows must not become sendable again from
+  // stale hydration or an earlier queued-add retry during this wallet session.
+  const removedQueued = useRef(new Set());
+  const shownQueued = shownList(QUEUED_KEY, queued).filter((entry) => !removedQueued.current.has(entry.id));
   // Written only on a change: each write wakes every other tab.
-  const updateQueued = (change) =>
-    setQueued((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(QUEUED_KEY, next);
-      return next;
-    });
+  const updateQueued = (operation, change, onSaved) => updateSavedList(setQueued, QUEUED_KEY, operation, (list) => {
+    const next = change(list);
+    return operation.startsWith("add:") ? next.filter((entry) => !removedQueued.current.has(entry.id)) : next;
+  }, onSaved);
+  const removeQueued = (id) => updateQueued(`remove:${id}`,
+    (list) => list.some((entry) => entry.id === id) ? list.filter((entry) => entry.id !== id) : list,
+    () => removedQueued.current.add(id));
+  const completeQueued = (id) => {
+    if (!id) return;
+    removedQueued.current.add(id);
+    setQueued((list) => list.filter((entry) => entry.id !== id));
+    removeQueued(id);
+  };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
   useEffect(() => {
@@ -3219,6 +3701,8 @@ function App() {
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
+  // Activity opens a code for this visit without changing the preferred mode.
+  const [requestInitialMode, setRequestInitialMode] = useState(null);
   // The top section above the tab bar: Send puts the balance or the payments there.
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
@@ -3231,62 +3715,112 @@ function App() {
   const [sendHasFoot, setSendHasFoot] = useState(false);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
+  const [metadataFailures, setMetadataFailures] = useState({});
+  const updateSavedList = (set, key, operation, change, onSaved) => {
+    const save = async () => {
+      const owner = metadata.identity;
+      const generation = walletGeneration.current;
+      const current = () => metadata.isCurrent(owner) && generation === walletGeneration.current;
+      // Repeated taps retry one intent; different intents keep their own retry.
+      // A dismissed background failure stays hidden until storage recovers.
+      const id = JSON.stringify([owner, key, operation]);
+      const saved = await updateWalletList(set, key, change, (error) => setMetadataFailures((all) => {
+        if (!current()) return all;
+        return { ...all, [id]: {
+          key: id,
+          dismissed: key === REQUESTED_KEY && all[id]?.dismissed,
+          title: "Could not save wallet data",
+          detail: uiError(error, "Browser storage is unavailable"),
+          action: () => {
+            if (!current()) return;
+            updateSavedList(set, key, operation, change, onSaved);
+          },
+        } };
+      }));
+      // Retried removals must cancel earlier queued additions too. Apply
+      // completion bookkeeping only while this wallet is still current.
+      if (saved && current()) onSaved?.();
+      if (saved) setMetadataFailures((all) => {
+        if (!current() || !(id in all)) return all;
+        const { [id]: resolved, ...remaining } = all;
+        return remaining;
+      });
+      return saved;
+    };
+    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save);
+  };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
-  const [faucetNotice, setFaucetNotice] = useFaucetResult();
-  const [contacts, updateContact] = useContacts();
-  const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  const [contacts, updateContact, retainFaucetContacts] = useContacts();
+  const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
+  const requestHistory = useMemo(() => createRequestHistory({
+    storage: metadata.bind(), key: REQUESTS_KEY,
+    changed: (list) => { if (metadata.isCurrent(metadataIdentity)) setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list); },
+  }), [metadataIdentity, metadataRevision]);
+  const [savedWelcome, setSavedWelcome] = useState(() => readJson(FAUCET_WELCOME_KEY, null));
+  useStoredBy(FAUCET_WELCOME_KEY, setSavedWelcome, null);
+  const faucetContext = useMemo(() => createFaucetHistory({
+    storage: metadata.bind(),
+    changed: (list) => setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list),
+    welcomeChanged: setSavedWelcome,
+  }), [metadataIdentity, metadataRevision]);
   // Requests sent to this wallet: kept here as the wallet lists them, which
   // it does only from the session's courier pulls (its newest 50, fewer
   // than kept here), and their dismissals kept apart, so that one a later
   // pull brings back stays dismissed.
   const [requested, setRequested] = useState(() => readJson(REQUESTED_KEY, []));
   useStoredBy(REQUESTED_KEY, setRequested, []);
-  const updateRequested = (change) =>
-    setRequested((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(REQUESTED_KEY, next);
-      return next;
-    });
+  const updateRequested = (change) => updateSavedList(setRequested, REQUESTED_KEY, "refresh", change);
   const [dismissed, setDismissed] = useState(() => readJson(DISMISSED_KEY, []));
   useStoredBy(DISMISSED_KEY, setDismissed, []);
-  const updateDismissed = (change) =>
-    setDismissed((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(DISMISSED_KEY, next);
-      return next;
-    });
-  const shownRequested = requested.filter((entry) => !dismissed.includes(entry.request));
+  const dismissRequested = (request) => updateSavedList(setDismissed, DISMISSED_KEY, request, (list) =>
+    list.includes(request) ? list : [request, ...list].slice(0, 100));
+  const shownDismissed = shownList(DISMISSED_KEY, dismissed);
+  const shownRequested = requested.filter((entry) => !shownDismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
-  const updateRequests = (change) =>
-    setRequests((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(REQUESTS_KEY, next);
-      return next;
-    });
   // The request asked that Request shows (its `request`), or null for the
   // any-amount one; picked there or from its row in Activity.
   const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
-  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shownRequest), [shownRequest]);
-  // What each request has received, kept with it: the history the wallet
-  // hands out is the latest twenty transfers, and a request stays paid.
-  useEffect(() => {
-    updateRequests((list) => {
-      const next = list.map((entry) => withPayments(entry, transfers));
-      return next.every((entry, i) => entry === list[i]) ? list : next;
-    });
-  }, [transfers]);
-  // `replaces`: the request on show it was asked from, which leaves the list
-  // unless it has been paid (a payment to it still arrives).
-  const createRequest = async (amount, memo, replaces) => {
+  useStoredBy(SHOWN_REQUEST_KEY, setShownRequest, null);
+  const showRequest = (request) => {
+    if (renderedGeneration !== walletGeneration.current || !metadata.identity || (metadataIdentity && !metadata.isCurrent(metadataIdentity))) return;
+    writeJson(SHOWN_REQUEST_KEY, request);
+    setShownRequest(request);
+  };
+  // Storage failures while matching payments leave the wallet open and
+  // expose a retry, while asks still require persistence before sending.
+  const { error: requestHistoryError, retry: retryRequestHistory, flush: reconcileRequestPayments } = useRequestPayments(requestHistory, transfers, JSON.stringify([metadataIdentity, walletGeneration.current]));
+  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory, beforeAsk: reconcileRequestPayments });
+  const readyRequestContext = useRef(null);
+  const requestContextWaiters = useRef(new Set());
+  useLayoutEffect(() => {
+    readyRequestContext.current = { owner: metadataIdentity, generation: walletGeneration.current, actions: requestActions, faucet: faucetContext };
+    const waiters = [...requestContextWaiters.current];
+    requestContextWaiters.current.clear();
+    for (const resolve of waiters) resolve();
+  }, [metadataIdentity, requestHistory, reconcileRequestPayments, faucetContext]);
+  // Initial loading may finish after a tap. Wait for the matching committed
+  // context, so no address is issued through an inactive history binding.
+  const requestContextWhenReady = async (owner, generation) => {
     await opened;
-    const request = await wallet.createRequest(amount, memo);
-    const { address } = await wallet.parseRequest(request);
-    const entry = { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
-    updateRequests((list) => [entry, ...list.filter((e) => e.request !== replaces || e.paid)].slice(0, 50));
-    return entry;
+    for (;;) {
+      const active = metadata.identity;
+      if (generation !== walletGeneration.current || (owner && owner !== active)) throw new Error("Wallet changed; retry with the current wallet");
+      const context = readyRequestContext.current;
+      if (active && context?.owner === active && context.generation === generation) return context;
+      await new Promise((resolve) => requestContextWaiters.current.add(resolve));
+    }
+  };
+  const createRequest = async (...args) => {
+    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
+    return actions.create(...args);
+  };
+  const askContactRequest = async (...args) => {
+    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
+    return actions.ask(...args);
   };
   const seen = useRef(null);
   // The balance shown from the cache is replaced by the wallet's first
@@ -3295,6 +3829,44 @@ function App() {
   const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
   live.current = { tab };
+
+  useEffect(() => {
+    const sync = () => {
+      const owner = metadata.identity;
+      const previous = lastMetadataIdentity.current;
+      const previousGeneration = lastMetadataGeneration.current;
+      const generationChanged = previousGeneration !== null && metadata.generation !== null && previousGeneration !== metadata.generation;
+      lastMetadataIdentity.current = owner;
+      lastMetadataGeneration.current = metadata.generation;
+      setMetadataIdentity(owner);
+      setMetadataRevision(metadata.revision);
+      // Same-owner cleanup notifications rehydrate the owned lists through
+      // useStoredBy; they must not restore another wallet's display cache.
+      if (previous === owner && !generationChanged) return;
+      const switched = previous && (previous !== owner || generationChanged);
+      const cached = switched ? {} : readJson(CACHE_KEY, {});
+      setBalance(cached.balance ?? null);
+      setTransfers(cached.transfers ?? []);
+      seen.current = null;
+      if (switched) {
+        walletGeneration.current++;
+        removedQueued.current.clear();
+        localChanges.current.clear();
+        setPendingChanges(new Map());
+        setWalletFrameKey(walletGeneration.current);
+        setRequest("");
+        setRequestLink("");
+        requestUsed.current = false;
+        setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
+        setView({ tab: "activity", dir: 1 });
+        setFailure(null);
+        setMetadataFailures({});
+      }
+    };
+    const unsubscribe = metadata.subscribe(sync);
+    sync();
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     const fetchPrice = async () => {
@@ -3312,6 +3884,9 @@ function App() {
     const timer = setInterval(fetchPrice, PRICE_POLL_MS);
     return () => clearInterval(timer);
   }, []);
+
+  // The latest `refresh`, for work started from inside one.
+  const refreshRef = useRef(null);
 
   // Where each gift this wallet made stands, until it is claimed: looked up
   // from the refresh, at most every GIFT_CHECK_MS however often that runs,
@@ -3333,8 +3908,13 @@ function App() {
   const refresh = useCallback(async () => {
     try {
       await opened;
+      const owner = metadata.identity;
+      const generation = walletGeneration.current;
+      const savedAsks = wallet.FAUCET ? readJson(REQUESTS_KEY, []) : [];
+      const pendingFaucets = Array.isArray(savedAsks) ? savedAsks.filter((entry) => entry?.faucet).map((entry) => entry.address) : [];
       const { available } = await wallet.getBalance();
       const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
+      if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
       // New requests first; one this wallet has paid stays paid.
       updateRequested((list) => {
@@ -3347,9 +3927,11 @@ function App() {
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
+      if (wallet.FAUCET) setContactHistory({ owner: JSON.stringify([owner, generation]), transfers: history, pendingFaucets });
       writeCache({ balance: available, transfers: history });
       setBackupFailure(wallet.backupError());
       checkGifts();
+      checkWithdrawals();
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
@@ -3361,6 +3943,51 @@ function App() {
       if (fresh && live.current.tab === "request") showTab("activity");
     } catch {}
   }, []);
+  refreshRef.current = refresh;
+
+  // Ask the bridge where unsettled withdrawals stand, and make any claim it
+  // does not hold yet. The wallet's own record says which are unsettled, so
+  // one whose payment has left Activity's page is still followed.
+  const withdrawalsChecked = useRef({ checked: 0, retried: 0 });
+  // The withdrawals whose claim the bridge refused for its token with no
+  // kept token left to try, by payment id: Activity offers to unlock.
+  const [needingToken, setNeedingToken] = useState([]);
+  const shownTransfers = useMemo(
+    () => (needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers),
+    [transfers, needingToken],
+  );
+  // After a post is claimed for a waiting withdrawal: claim it now.
+  const claimAfterUnlock = () => {
+    withdrawalsChecked.current = { checked: 0, retried: 0 };
+    refreshRef.current?.();
+  };
+  const checkWithdrawals = async () => {
+    if (!wallet.withdrawals.available) return;
+    try {
+      // One wallet throughout: if another is installed meanwhile, the rest
+      // of this check is refused and left for the next one.
+      const owner = await wallet.withdrawals.owner();
+      const before = await wallet.withdrawals.states(owner);
+      const now = Date.now();
+      if (!withdrawalCheckDue(before, now, withdrawalsChecked.current)) return;
+      withdrawalsChecked.current = { checked: now, retried: now };
+      const list = await claimWithdrawals({
+        list: (token) => wallet.withdrawals.list(owner, token),
+        gate: async () => {
+          const status = await wallet.withdrawals.status();
+          if (!status.gate || status.owner !== owner) return null;
+          await settleWithdrawalTokens(owner, status.gate);
+          return { gate: status.gate, owner };
+        },
+        tokens: withdrawalTokens,
+        lock: tokenLock,
+      });
+      const stuck = list.filter((w) => w.needs_token).map((w) => String(w.id));
+      setNeedingToken((prev) => (prev.join() === stuck.join() ? prev : stuck));
+      // Activity shows a change at once; the next check is a while off.
+      if (list.some((w) => before.some((b) => b.id === w.id && b.state !== w.state))) setTimeout(() => refreshRef.current?.(), 0);
+    } catch {}
+  };
 
   useEffect(() => {
     if (screen !== "wallet") return;
@@ -3408,23 +4035,6 @@ function App() {
     };
   }, [screen, refresh]);
 
-  // The faucet in Contacts, under the address of this wallet's that it pays
-  // (`faucetRequest`): named Faucet while no contact is kept there, in place
-  // of the one another wallet here had it pay.
-  useEffect(() => {
-    if (screen !== "wallet" || !wallet.FAUCET) return;
-    opened
-      .then(() => wallet.faucetRequest())
-      .then((request) => wallet.parseRequest(request))
-      .then(({ address }) => {
-        const kept = readJson(CONTACTS_KEY, {});
-        if (kept[address]) return;
-        for (const [other, contact] of Object.entries(kept)) if (contact.faucet) updateContact(other, null);
-        updateContact(address, { name: "Faucet", faucet: true });
-      })
-      .catch(() => {});
-  }, [screen]);
-
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
@@ -3433,8 +4043,12 @@ function App() {
 
   // `amount` and `queued` (its id) when a queued payment is sent again;
   // `contact`, a contact link's, to offer to save.
-  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null) => {
-    setSendStart((prev) => ({ address, amount, queued, contact, key: prev.key + 1 }));
+  // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
+  // `unlock`: straight to the post that unlocks withdrawals, for a claim
+  // waiting on a token.
+  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false) => {
+    if (queued && removedQueued.current.has(queued)) return;
+    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -3446,7 +4060,8 @@ function App() {
     if (payment || contact) openSend(payment, 0, null, contact);
   }, [screen, openSend]);
 
-  const openRequest = () => {
+  const openRequest = (initialMode = null) => {
+    setRequestInitialMode(initialMode);
     // The request shown last time stays until a payment comes in: each
     // address issued is one more for every sync to look up.
     if (request && !requestUsed.current) return showTab("request");
@@ -3465,45 +4080,76 @@ function App() {
   // no contact, the ask is over: Activity shows its row.
   const askContact = async (contact, amount, memo) => {
     if (!contact) return showTab("activity");
-    const entry = await createRequest(amount || null, memo);
-    try {
-      await wallet.sendRequest(contact.request, entry.request);
-    } catch (e) {
-      // Never sent: no row for it.
-      updateRequests((list) => list.filter((item) => item.request !== entry.request));
-      throw e;
-    }
-    updateRequests((list) => list.map((e) => (e.request === entry.request ? { ...e, to: contact.name } : e)));
+    await askContactRequest(contact, amount || null, memo);
   };
+
+  // The faucet's ask stays on record until an actual payment answers it;
+  // admission and proof recovery alone do not establish receipt.
+  const offers = useFaucetOffers();
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
+    offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
+    openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
+  });
+
+  // The canonical address identifies the welcome and Send's Faucet contact.
+  // Keep generated labels only for the current welcome, open asks and visible
+  // Activity. Edited contacts remain under the user's control.
+  useEffect(() => {
+    if (screen !== "wallet" || !wallet.FAUCET || !faucetContactAddress || !faucetContext.current()) return;
+    const kept = readJson(CONTACTS_KEY, {});
+    const addresses = new Set([faucetContactAddress, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean));
+    for (const address of addresses) if (!kept[address]) updateContact(address, { name: "Faucet", faucet: true });
+    if (contactHistory?.owner === JSON.stringify([metadataIdentity, renderedGeneration]) && prunedContactHistory.current !== contactHistory) {
+      // Prune once per successful read, never merely because an ask settled:
+      // Activity may still be waiting for its delayed receipt refresh. Keep
+      // asks present when this read began as well, in case they settled during it.
+      for (const address of contactHistory.pendingFaucets) addresses.add(address);
+      for (const transfer of contactHistory.transfers) if (transfer.direction === "INCOMING") addresses.add(transfer.counterparty);
+      prunedContactHistory.current = contactHistory;
+      retainFaucetContacts(addresses, faucetContext.current);
+    }
+  }, [screen, faucetContext, faucetContactAddress, requests, contacts, contactHistory, metadataIdentity, renderedGeneration, updateContact, retainFaucetContacts]);
 
   // Remembered so the payee, once named, can be paid again.
   const remember = (request) =>
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
-  const send = async ({ address: to, amount, queued: resent, batch }) => {
+  const send = async ({ address: to, amount, queued: resent, batch, withdraw }) => {
+    let owner = metadata.identity;
+    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
+    if (resent && removedQueued.current.has(resent)) return;
     setFailure(null);
     if (batch) return sendBatch(batch);
+    if (withdraw) return sendWithdrawal(withdraw);
     let address = typeof to === "string" ? to : "";
     let before = null;
     try {
       address = await to;
       await opened;
+      owner ??= metadata.identity;
+      if (!current()) return;
       before = await wallet.transferCount();
+      if (!current()) return;
+      if (resent && removedQueued.current.has(resent)) return;
       await wallet.pay(address, amount);
-      if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+      if (!current()) return;
+      completeQueued(resent);
       remember(address);
       // The payee hears of it once the pending row is on screen.
-      refresh().then(() => wallet.deliverPending());
+      refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
+      if (owner && !current()) return;
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
       // A made payment must not be created twice. Lost answers are retried
       // in the background; permanent refusals use the publication pause.
-      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
-        if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
+      if (owner && !current()) return;
+      if (!landing && before !== null && after > before) {
+        completeQueued(resent);
         remember(address);
         setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
@@ -3517,12 +4163,15 @@ function App() {
       // A queued payment stays queued.
       const queueable = landing && !resent;
       const retry = () => {
+        if (!current()) return;
         setFailure(null);
         openSend(address, amount, resent);
       };
+      const queuedPayment = { id: randomToken(8), address, amount, created: new Date().toISOString() };
       const queue = () => {
+        if (!current()) return;
         setFailure(null);
-        updateQueued((list) => [...list, { id: randomToken(8), address, amount, created: new Date().toISOString() }]);
+        updateQueued(`add:${queuedPayment.id}`, (list) => list.some((q) => q.id === queuedPayment.id) ? list : [...list, queuedPayment]);
       };
       setFailure({
         key: Date.now(),
@@ -3533,7 +4182,52 @@ function App() {
         action: queueable ? queue : retry,
       });
     }
-    refresh();
+    if (current()) refresh();
+  };
+
+  // Withdraw to a Bitcoin address through the bridge, with the next kept
+  // token the bridge will take (`withdrawWithTokens`). Once the coin is made
+  // the token went with it (the wallet keeps it for the claim), so it stays
+  // used whether or not the bridge has the claim yet; the claim not yet with
+  // the bridge is made from Activity's background check.
+  const sendWithdrawal = async ({ to, amount, gate, owner }) => {
+    try {
+      await opened;
+      await withdrawWithTokens({
+        withdraw: (token) => wallet.withdrawals.withdraw(owner, to, amount, token),
+        used: (token) => wallet.withdrawals.used(owner, token),
+        tokens: withdrawalTokens,
+        owner,
+        gate,
+        lock: tokenLock,
+        hold: tokenHold,
+      });
+      refresh();
+    } catch (e) {
+      // A coin this attempt made is followed from Activity, whatever went
+      // wrong after it. Whether it made one is this attempt's own to say:
+      // a payment another tab made meanwhile must not hide a failure that
+      // made nothing, with Send already closed on "Sent".
+      if (e?.withdrawalMade) {
+        refresh();
+        return;
+      }
+      // Another wallet was installed before this one's turn came: nothing
+      // was spent, and the wallet on screen now did not ask for this.
+      if (e?.walletReplaced) return;
+      const landing = /not in the ledger yet/.test(e?.message);
+      setFailure({
+        key: Date.now(),
+        landing,
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Withdrawing ${formatBtc(amount)} failed`,
+        detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : uiError(e, "Could not withdraw"),
+        actionLabel: "Retry",
+        action: () => {
+          setFailure(null);
+          openSend(to, amount);
+        },
+      });
+    }
   };
 
   // The gift link for `amount`: the gift account is paid at once, and the
@@ -3557,20 +4251,29 @@ function App() {
   // While the last payment lands, the payees can be queued, one row each;
   // any other failure only says what went wrong.
   const sendBatch = async (batch) => {
+    let owner = metadata.identity;
+    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
     const total = batch.reduce((sum, b) => sum + b.amount, 0);
     let before = null;
     try {
       await opened;
+      owner ??= metadata.identity;
+      if (!current()) return;
       before = await wallet.transferCount();
+      if (!current()) return;
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
+      if (!current()) return;
       batch.forEach((b) => remember(b.address));
-      refresh().then(() => wallet.deliverPending());
+      refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
+      if (owner && !current()) return;
       const landing = /not in the ledger yet/.test(e?.message);
       // As for one payment: preserve created coins and surface any permanent
       // refusal through the saved publication pause.
-      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
+      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
+      if (owner && !current()) return;
+      if (!landing && before !== null && after > before) {
         batch.forEach((b) => remember(b.address));
         setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
@@ -3582,6 +4285,7 @@ function App() {
         return;
       }
       const created = new Date().toISOString();
+      const queuedPayments = batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
       // Either way the payees are kept: queued, each to send on its own later.
       setFailure({
         key: Date.now(),
@@ -3590,15 +4294,16 @@ function App() {
         detail: landing ? "" : uiError(e, "Could not send payment"),
         actionLabel: "Queue",
         action: () => {
+          if (!current()) return;
           setFailure(null);
-          updateQueued((list) => [
+          updateQueued(`add:${queuedPayments.map((q) => q.id).join(":")}`, (list) => [
             ...list,
-            ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
+            ...queuedPayments.filter((q) => !list.some((saved) => saved.id === q.id)),
           ]);
         },
       });
     }
-    refresh();
+    if (current()) refresh();
   };
 
   // Taps on the prerendered screens before the app took over (index.html).
@@ -3607,14 +4312,58 @@ function App() {
     if (early) selectTab(early.value);
   }, []);
 
-  // What this browser kept for another wallet: its queued payments, the
-  // requests it asked and was sent, and its contact card.
-  const forget = () => {
-    updateQueued(() => []);
-    updateRequests(() => []);
-    updateRequested(() => []);
-    updateDismissed(() => []);
-    writeJson(CARD_KEY, null);
+  // Report cleanup failures while retries remain limited to obsolete flat
+  // keys and explicitly retired namespaces, never the new wallet's data.
+  const reportCleanup = (cleanup) => {
+    if (cleanup.failures.length) setFailure({
+      key: Date.now(),
+      title: "Could not clear previous wallet data",
+      detail: uiError(cleanup.failures[0], "Browser storage is unavailable"),
+      actionLabel: "Retry clearing",
+      action: () => { setFailure(null); forget(); },
+    });
+  };
+  // Owned metadata is already isolated by wallet identity. Cleanup removes
+  // legacy flat keys and the namespaces of wallets that were replaced.
+  const forget = async () => {
+    const owner = metadata.identity;
+    const generation = walletGeneration.current;
+    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
+    try {
+      const cleanup = await wallet.cleanupMetadata();
+      if (current()) reportCleanup(cleanup);
+    } catch (error) {
+      if (current()) reportCleanup({ failures: [error] });
+    }
+  };
+  useEffect(() => {
+    if (metadataIdentity) forget();
+  }, [metadataIdentity]);
+
+  const removeRequest = (entry) => {
+    const owner = metadataIdentity;
+    const generation = renderedGeneration;
+    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
+    if (!current()) return;
+    const failed = (error) => {
+      if (!current()) return;
+      setFailure({
+        key: Date.now(),
+        title: "Could not remove request",
+        detail: uiError(error, "Browser storage is unavailable"),
+        actionLabel: "Retry removing",
+        action: () => { if (current()) { setFailure(null); removeRequest(entry); } },
+      });
+    };
+    // Welcome retries share one request. Removing an older attempt must not
+    // hide or delete a newer ask while the durable removal waits its turn.
+    const remove = (list) => list.filter((saved) => entry.faucet ? !sameFaucetAsk(saved, entry) : saved.request !== entry.request);
+    const operation = entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request;
+    const save = entry.faucet ? async () => {
+      try { await faucetContext.update((list) => ({ rows: remove(list) })); return true; }
+      catch (error) { failed(error); return false; }
+    } : () => removeSavedRequest(requestHistory, entry.request, failed);
+    return changeLocally(REQUESTS_KEY, operation, remove, save);
   };
 
   // A wallet Create takes starts afresh once it is known to be the unused
@@ -3625,9 +4374,9 @@ function App() {
     taking.then((fresh) => {
       if (!fresh) return;
       milestone("wallet_created");
-      claimWelcome();
       writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
       forget();
+      askFaucet({ first: true });
     }, () => {});
   };
   useEffect(() => {
@@ -3669,6 +4418,10 @@ function App() {
   };
 
   const banners = [
+    faucetNotice && (
+      <CollapsibleBanner key="faucet" title={faucetNotice.title} description={faucetNotice.description}
+        onDismiss={dismissFaucetNotice} dismissLabel="Dismiss" />
+    ),
     giftNotice && (
       <CollapsibleBanner
         key="gift"
@@ -3676,16 +4429,6 @@ function App() {
         description={giftNotice.description}
         icon={<Icon path={QR_ICON} className="size-[14px]" />}
         onDismiss={() => setGiftNotice(null)}
-        dismissLabel="Dismiss"
-      />
-    ),
-    faucetNotice && (
-      <CollapsibleBanner
-        key="faucet"
-        title={faucetNotice.title}
-        description={faucetNotice.description}
-        icon={faucetNotice.error && <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
-        onDismiss={() => setFaucetNotice(null)}
         dismissLabel="Dismiss"
       />
     ),
@@ -3712,6 +4455,17 @@ function App() {
         dismissLabel="Dismiss"
       />
     ),
+    ...Object.values(metadataFailures).filter((error) => !error.dismissed).map((error) => (
+      <CollapsibleBanner
+        key={`metadata-${error.key}`}
+        title={error.title}
+        description={error.detail}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        onDismiss={() => setMetadataFailures((all) => all[error.key] ? { ...all, [error.key]: { ...all[error.key], dismissed: true } } : all)}
+        dismissLabel="Dismiss save error"
+        action={<PressDepth className="h-8!" onClick={error.action}>Retry saving</PressDepth>}
+      />
+    )),
     publicationFailure && (
       <CollapsibleBanner
         key="publication"
@@ -3727,6 +4481,16 @@ function App() {
           }
           refresh();
         }}>Retry publication</PressDepth>}
+      />
+    ),
+    requestHistoryError && (
+      <CollapsibleBanner
+        key="request-history"
+        title="Request history not saved"
+        description="Payments remain in your wallet. Free some browser storage, then retry saving their request status."
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+        action={<PressDepth className="h-8!" onClick={retryRequestHistory}>Retry saving</PressDepth>}
       />
     ),
     backupFailure && (
@@ -3751,7 +4515,7 @@ function App() {
             <GiftLanding
               secret={giftLink.secret}
               onCreate={() => {
-                createGiftWallet();
+                createGiftWallet().then((fresh) => fresh && askFaucet({ first: true }), () => {});
                 setScreen("wallet");
               }}
             />
@@ -3787,15 +4551,13 @@ function App() {
         ) : (
           <motion.div key="wallet" {...FADE}>
             <WalletFrame
+              key={walletFrameKey}
               tab={tab}
               dir={shift}
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners
-                    backup={<BackupWords />}
-                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} onResult={setFaucetNotice} />}
-                  />
+                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, null, true)} /> : null} />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
@@ -3821,6 +4583,7 @@ function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <ActivityLayout
+                        foot={<ExplorerLink />}
                         top={
                           <AnimatePresence initial={false}>
                             {banners.map((banner) => (
@@ -3832,11 +4595,12 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? (
+                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? (
                                 <History
-                                  transfers={transfers}
-                                  queued={queued}
+                                  transfers={shownTransfers}
+                                  onUnlockWithdrawals={() => openSend("", 0, null, null, true, true)}
+                                  queued={shownQueued}
                                   gifts={gifts}
                                   requests={requests}
                                   requested={shownRequested}
@@ -3845,17 +4609,24 @@ function App() {
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
-                                  onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                  onRemove={(q) => removeQueued(q.id)}
                                   onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
                                   onShowRequest={(entry) => {
-                                    // Its code, whichever mode Request was left in.
-                                    writeJson(REQUEST_MODE_KEY, "qr");
-                                    setShownRequest(entry.request);
-                                    selectTab("request");
+                                    showRequest(entry.request);
+                                    openRequest("qr");
                                   }}
                                   // The one on show gives way to the any-amount request.
-                                  onRemoveRequest={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
-                                  onDismissRequested={(entry) => updateDismissed((list) => [entry.request, ...list].slice(0, 100))}
+                                  onRemoveRequest={removeRequest}
+                                  onDismissRequested={(entry) => dismissRequested(entry.request)}
+                                  faucetBusy={faucetBusy}
+                                  welcomeAvailable={offers.welcome}
+                                  coordinationAvailable={canCoordinateFaucet}
+                                  // A sign-in is chosen again on Request, where the faucet is.
+                                  onRetryFaucet={(entry) => {
+                                    if (!entry.provider) return askFaucet();
+                                    writeJson(REQUEST_MODE_KEY, "contacts");
+                                    selectTab("request");
+                                  }}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -3872,14 +4643,16 @@ function App() {
                         shown={requests.find((entry) => entry.request === shownRequest) ?? null}
                         contacts={contacts}
                         price={price}
+                        initialMode={requestInitialMode}
                         header={requestTop}
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
-                        onShow={setShownRequest}
+                        onShow={showRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
+                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}
                     {tab === "send" && (
@@ -3890,6 +4663,7 @@ function App() {
                         foot={sendFoot}
                         onFoot={setSendHasFoot}
                         contacts={contacts}
+                        faucetAddress={faucetContactAddress}
                         onContact={updateContact}
                         balance={balance}
                         price={price}
@@ -3897,6 +4671,7 @@ function App() {
                         onGift={sendGift}
                         onGiftLink={takeGift}
                         onDone={() => showTab("activity")}
+                        onUnlocked={claimAfterUnlock}
                       />
                     )}
                   </Pane>

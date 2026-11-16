@@ -12,13 +12,17 @@
 // it lets a new wallet through, has the faucet pay its request a welcome
 // (`welcome`).
 
+import { faucetReceipt } from "./get-coins.js";
+
 const network = JSON.parse(document.getElementById("network").textContent);
 export const CAPTCHA = network.captcha ?? null;
 // Whether Create waits for the server before it makes the wallet.
 export const GATED = Boolean(CAPTCHA && !network.faucet);
 
-// The app server’s separate welcome retry endpoint.
-export const WELCOME_RETRY = CAPTCHA ? new URL("welcome-retry", new URL(CAPTCHA, location.href)).href : null;
+// Welcome endpoints share the configured app-server origin and path prefix.
+const welcomeBase = CAPTCHA ? new URL(CAPTCHA, location.href) : null;
+export const WELCOME_RETRY = welcomeBase ? new URL("welcome-retry", welcomeBase).href : null;
+export const WELCOME_STATUS = welcomeBase ? new URL("welcome-status", welcomeBase).href : "/welcome-status";
 
 // The server response, including a creation challenge or welcome result;
 // `solved` is one solved, `{ challenge, solution }`, and `request` the new
@@ -75,18 +79,22 @@ export function solve(challenge) {
 // Ask the server to have the faucet welcome a wallet just made, paying
 // `request`, solving the challenge first when it asks for one: a wallet
 // already made has nothing to wait for, so no one is asked to tap.
-export async function welcome(request) {
+// Callers tracking exact payment targets opt into details; older callers
+// retain the status-string result.
+export async function welcome(request, { details = false } = {}) {
   let answer = await createAnswer(undefined, request);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
-  return answer.payment_status;
+  const receipt = faucetReceipt(answer);
+  return details ? receipt : receipt.payment_status;
 }
 
 // Retries always solve a challenge and never spend a free wallet creation.
-export async function retryWelcome(request) {
+export async function retryWelcome(request, { details = false } = {}) {
   if (!WELCOME_RETRY) throw welcomeFailure("disabled");
   let answer = await createAnswer(undefined, request, WELCOME_RETRY);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
-  return answer.payment_status;
+  const receipt = faucetReceipt(answer);
+  return details ? receipt : receipt.payment_status;
 }

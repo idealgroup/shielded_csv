@@ -1,9 +1,51 @@
-const PROVIDERS = new Set(["github", "google", "x"]);
+import { isFaucetProvider } from "./faucet-providers.js";
+const PAYMENT_STATUSES = new Set(["new", "pending", "redelivering"]);
+const MAX_PAYMENT_COINS = 10_000;
+
+// Optional admission metadata never proves receipt. Unknown/malformed target
+// lists stay absent: an empty trusted list and an unknown list differ.
+export function faucetReceipt(value) {
+  const source = typeof value === "string" ? { payment_status: value } : value;
+  const receipt = {};
+  if (!source || typeof source !== "object" || Array.isArray(source)) return receipt;
+  if (PAYMENT_STATUSES.has(source.payment_status)) receipt.payment_status = source.payment_status;
+  if (Array.isArray(source.payment_coins) && source.payment_coins.length <= MAX_PAYMENT_COINS
+    && source.payment_coins.every((coin) => typeof coin === "string" && /^[0-9a-f]{64}$/i.test(coin))) {
+    receipt.payment_coins = [...new Set(source.payment_coins.map((coin) => coin.toLowerCase()))];
+  }
+  return receipt;
+}
+
+// Reading exact sender history neither admits another payment nor asks for
+// proof redelivery. The public proxy requires its own captcha; inject the
+// existing worker solver so this helper does not depend on browser setup.
+// An older server can lack this additive endpoint.
+export async function inspectFaucetPayment(request, url = "/welcome-status", solveChallenge) {
+  const lookup = async (solved) => {
+    const res = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...solved, request }), cache: "no-store", signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error("Could not check the faucet payment. Retry welcome when the faucet status service is available.");
+    return res.json();
+  };
+  let answer = await lookup();
+  if (answer?.challenge) {
+    if (typeof solveChallenge !== "function") throw new Error("Could not verify the faucet lookup challenge. Retry welcome to reconcile its proof.");
+    answer = await lookup(await solveChallenge(answer.challenge));
+    if (answer?.challenge) throw new Error("Could not verify the faucet lookup challenge. Retry welcome to reconcile its proof.");
+  }
+  const { payment_coins } = faucetReceipt(answer);
+  if (!payment_coins?.length) throw new Error("The faucet did not identify this payment. Retry welcome to reconcile its proof.");
+  return payment_coins;
+}
 
 // Discover login and welcome support independently. A missing captcha endpoint
 // must not hide configured login providers, and a status failure must not gate
-// idempotent welcome recovery on balance or queue capacity.
-export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome }) {
+// idempotent welcome recovery on balance or queue capacity. `onAmounts` hears
+// what the faucet says it pays, `{ welcome, claim, first }`, where it says,
+// and `onFaucet` its whole status, which the claim tokens are read from.
+export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome, onAmounts = () => {}, onFaucet = () => {} }) {
   await Promise.all([
     (async () => {
       if (!faucet) return onProviders([]);
@@ -11,7 +53,10 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
         const res = await fetch(`${faucet}/status`, { signal: AbortSignal.timeout(8000) });
         if (!res.ok) throw new Error();
         const status = await res.json();
-        onProviders(Array.isArray(status?.providers) ? [...new Set(status.providers.filter(p => PROVIDERS.has(p)))] : []);
+        onProviders(Array.isArray(status?.providers) ? [...new Set(status.providers.filter(isFaucetProvider))] : []);
+        const amount = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
+        onAmounts({ welcome: amount(status?.welcome_amount), claim: amount(status?.amount), first: amount(status?.first_amount) });
+        onFaucet(status);
       } catch { onProvidersError(); }
     })(),
     (async () => {
@@ -24,10 +69,212 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
   ]);
 }
 
-// One shared in-flight guard covers welcome and provider actions. The wallet's
+// The day the faucet lists its first tokens' key under.
+export const FIRST = 0;
+
+// The claim tokens this browser holds (docs/wallet.md, Faucet). The faucet
+// pays claims during a campaign of a fixed run of days: a sign-in with a
+// provider gets a first token, good on any of them, and one for each day
+// after the sign-in, and a claim spends one. Kept per wallet (`owner`, its
+// identity) and issuer, so another wallet or another faucet starts with
+// none; a restored wallet fetches its own again (`restore` below).
+// `campaign` is the first day of the campaign a sign-in was for: while that
+// campaign runs, signing in with that provider again gets nothing new.
+export function createTokenStore({ storage, key = "glass_faucet_tokens" }) {
+  const read = (owner, issuer) => {
+    try {
+      const kept = JSON.parse(storage.getItem(key));
+      if (kept?.owner === owner && kept?.issuer === issuer && kept.held && typeof kept.held === "object") return kept.held;
+    } catch {}
+    return {};
+  };
+  const write = (owner, issuer, held) => storage.setItem(key, JSON.stringify({ owner, issuer, held }));
+  return {
+    // Keep the tokens a sign-in with `provider` got for the campaign that
+    // began on `campaign`: the first, unless spent, and those from `today`.
+    save(owner, issuer, provider, tokens, today, campaign) {
+      const held = read(owner, issuer);
+      const earlier = held[provider]?.campaign === campaign ? held[provider] : null;
+      held[provider] = {
+        campaign,
+        tokens: tokens.filter(t => (t.day === FIRST ? !earlier?.first : t.day >= today && !(earlier?.claimed >= t.day))),
+        claimed: earlier?.claimed,
+        first: earlier?.first,
+      };
+      write(owner, issuer, held);
+    },
+    // A token to claim with on `today`, with the provider it came from and
+    // the day it is for: a first token before the day's own, of the
+    // provider `only` if one is named. Only tokens
+    // of the campaign that began on `campaign`: an earlier campaign's are
+    // signed with keys the faucet no longer has.
+    today(owner, issuer, today, campaign, only = null) {
+      const entries = Object.entries(read(owner, issuer))
+        .filter(([provider, entry]) => entry.campaign === campaign && (only === null || provider === only));
+      for (const day of [FIRST, today]) {
+        for (const [provider, entry] of entries) {
+          const token = entry.tokens?.find(t => t.day === day)?.token;
+          if (token) return { provider, token, day };
+        }
+      }
+      return null;
+    },
+    // `provider`'s token for `day` is spent on `today`: drop it, and any
+    // day's token now past.
+    spend(owner, issuer, provider, day, today) {
+      const held = read(owner, issuer);
+      const entry = held[provider];
+      // Nothing of this wallet's is kept: perhaps another wallet's is, and
+      // an answer that comes late for this one must leave that alone.
+      if (!entry) return;
+      if (day === FIRST) entry.first = true;
+      else entry.claimed = day;
+      entry.tokens = entry.tokens.filter(t => (t.day === FIRST ? day !== FIRST : t.day >= today && t.day !== day));
+      write(owner, issuer, held);
+    },
+    // The faucet does not know `provider`'s tokens: forget them.
+    drop(owner, issuer, provider) {
+      const held = read(owner, issuer);
+      // As for `spend`: only what is kept for this wallet is touched. Since
+      // one wallet's tokens are kept at a time, writing here for a wallet
+      // that has none would erase whichever wallet's are.
+      if (!(provider in held)) return;
+      delete held[provider];
+      write(owner, issuer, held);
+    },
+    // Whether a sign-in with `provider` was made for the campaign that
+    // began on `campaign`.
+    covers(owner, issuer, provider, campaign) {
+      return read(owner, issuer)[provider]?.campaign === campaign;
+    },
+    // Whether the faucet answered today that it has no tokens of
+    // `provider` on record for this wallet.
+    asked(owner, issuer, provider, today) {
+      let kept = {};
+      try { kept = JSON.parse(storage.getItem(`${key}_asked`)) ?? {}; } catch {}
+      return kept[`${owner} ${issuer} ${provider}`] === today;
+    },
+    // The faucet answered: it need not be asked again today. Not noted
+    // for a request that never got an answer, which may be tried again.
+    answered(owner, issuer, provider, today) {
+      let kept = {};
+      try { kept = JSON.parse(storage.getItem(`${key}_asked`)) ?? {}; } catch {}
+      const id = `${owner} ${issuer} ${provider}`;
+      storage.setItem(`${key}_asked`, JSON.stringify({ ...Object.fromEntries(Object.entries(kept).filter(([, day]) => day === today)), [id]: today }));
+    },
+  };
+}
+
+const REDEEMED = {
+  paid: { title: "Coins on the way", description: "They show here once the faucet's payment lands." },
+  spent: { title: "Already claimed", description: "These coins were claimed already. Come back tomorrow.", error: true },
+  pending: { title: "Claim under way", description: "The faucet is still paying this claim. If the coins do not show in Activity in a few minutes, claim again.", error: true },
+  token: { title: "Could not get coins", description: "The faucet no longer accepts this wallet's claim.", error: true },
+  request: { title: "Could not get coins", description: "The faucet could not pay this wallet's request.", error: true },
+  empty: { title: "The faucet is empty", description: "It has too few coins left to pay you. The claim is kept for when it is refilled.", error: true },
+  busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
+  failed: { title: "Could not get coins", description: "The payment failed. Try again.", error: true },
+};
+
+async function faucetStatus(faucet) {
+  const res = await fetch(`${faucet.replace(/\/$/, "")}/status`, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
+  const status = await res.json();
+  if (typeof status?.issuer !== "string" || !Number.isInteger(status.today) || !Array.isArray(status.token_keys) || !status.token_keys.length) {
+    throw new Error("This faucet does not offer sign-in claims.");
+  }
+  return status;
+}
+
+// The keys of the tokens a sign-in on `day` gets: the first tokens' and
+// those of the days after it.
+const signedIn = (status, day) => status.token_keys.filter(key => key.day === FIRST || key.day > day);
+
+// The campaign's first day, if `status` says one is running today.
+const running = status => {
+  const { start, days } = status?.campaign ?? {};
+  return Number.isInteger(start) && status.today >= start && status.today < start + days ? start : null;
+};
+
+const post = (url, body) => fetch(url, {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  // A claim may wait two minutes for the faucet's last payout to land.
+  signal: AbortSignal.timeout(150_000),
+});
+
+// One shared in-flight guard covers welcome, sign-in and claim actions. The wallet's
 // saved request is reused; admission and payment decisions stay on the server.
-export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate }) {
+// `onStatus` hears the faucet's own word for an accepted welcome ("new",
+// "pending", "redelivering", or none from an older server), followed by
+// sanitized receipt metadata, including exact target coins where supplied.
+// Callback saves finish before this action releases its guard. A failed save
+// after admission rejects without describing the accepted request as refused.
+// `onPaid` hears that a claim's payment was accepted. `tokens` is the
+// wallet's side of the claim tokens (`{ owner, requests, finish }`,
+// client-wallet.js) and `store` where they are kept; `onTokens` is told
+// whenever what is kept may have changed.
+export function createFaucetActions({ request, submit, onBusy, onResult, onStatus = () => {}, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, onPaid = () => {} }) {
   let busy = false;
+  const base = () => faucet.replace(/\/$/, "");
+  // Fetch the tokens a sign-in with `provider` put on record for this
+  // wallet, and keep them; false if the faucet has none on record. The
+  // wallet asks with a request for every key the faucet publishes, since a
+  // wallet restored here does not know when its sign-in was, and the faucet
+  // answers those of the sign-in it has on record, saying which day it was.
+  const fetchTokens = async (owner, status, provider) => {
+    const asked = await tokens.requests(status.issuer, provider, status.token_keys);
+    const res = await post(`${base()}/tokens`, { tokens: asked });
+    if (res.status === 404) return false;
+    if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
+    const { start, tokens: answered } = await res.json();
+    const days = signedIn(status, start);
+    // Fails if the faucet signed with other keys than it published.
+    const mine = await tokens.finish(status.issuer, provider, days, answered);
+    store.save(owner, status.issuer, provider, mine, status.today, status.campaign?.start);
+    return true;
+  };
+  // Spend a token of `provider`, if one for today is kept, on this wallet's
+  // request. `again` is a claim taken up a second time, after a page that
+  // was making it went away: the first try may have paid, or be paying
+  // still, and either is the claim made, not a claim refused.
+  const redeem = async (owner, status, provider, { again = false } = {}) => {
+    const kept = store.today(owner, status.issuer, status.today, running(status), provider);
+    // What is taken up again is the sign-in's own claim, its first token.
+    // With that spent already the claim was made, and a later day's token
+    // that happens to be kept is not spent in its place: that is another
+    // claim, for the user to make.
+    const held = again && kept?.day !== FIRST ? null : kept;
+    if (!held && again) { await onPaid(); return onResult(REDEEMED.paid); }
+    if (!held) return onResult({ title: "Nothing to claim today", description: "Choose a sign-in from the Faucet.", error: true });
+    const res = await post(`${base()}/redeem`, { token: held.token, request: await request() });
+    const outcome = (await res.json().catch(() => null))?.outcome;
+    if (outcome === "paid" || outcome === "spent") store.spend(owner, status.issuer, held.provider, held.day, status.today);
+    const made = outcome === "paid" || (again && (outcome === "spent" || outcome === "pending"));
+    if (made) await onPaid();
+    if (outcome === "token") store.drop(owner, status.issuer, held.provider);
+    await onResult(made ? REDEEMED.paid : REDEEMED[outcome] ?? REDEEMED.failed);
+  };
+  // What the Faucet offers this wallet now: whether a claim is ready, and
+  // the providers a sign-in would get new tokens from.
+  const view = async (status, providers) => {
+    if (!tokens || !store || typeof status?.issuer !== "string") return { claimable: false, first: false, provider: null, signable: providers };
+    const owner = await tokens.owner();
+    const campaign = running(status);
+    const held = campaign === null ? null : store.today(owner, status.issuer, status.today, campaign);
+    return {
+      claimable: Boolean(held),
+      // Whether the claim on offer is the sign-in's first, which pays more,
+      // and the sign-in it came from.
+      first: held?.day === FIRST,
+      provider: held?.provider ?? null,
+      // Whether this wallet signed in for the campaign under way.
+      enrolled: campaign !== null && providers.some(provider => store.covers(owner, status.issuer, provider, campaign)),
+      // No sign-in outside the campaign, when today's places are taken, or
+      // with a provider already used for it.
+      signable: campaign === null || status.places === 0 ? []
+        : providers.filter(provider => !store.covers(owner, status.issuer, provider, campaign)),
+    };
+  };
   const run = async operation => {
     if (busy) return;
     busy = true;
@@ -37,31 +284,89 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
   };
   return {
     welcome: () => run(async () => {
-      onResult(null);
+      await onResult(null);
+      let receipt;
       try {
-        const status = await submit(await request());
-        // Re-delivery of a delivered proof is silent: Activity already shows it.
-        if (status === "redelivering") return onResult(null);
-        const results = {
-          new: { title: "Welcome payment queued", description: "The faucet has queued your first welcome payment. Coins appear in your balance once the payment completes and its proof arrives." },
-          pending: { title: "Welcome payment pending", description: "Your welcome payment is already under way. No additional payment was created. Coins appear once the payment completes and its proof arrives." },
-        };
-        onResult(results[status] ?? { title: "Coin request accepted", description: "The faucet did not report a payment status. Delivery is not confirmed." });
+        receipt = faucetReceipt(await submit(await request()));
       } catch (error) {
-        if (error?.permanent) onUnavailable(error.reason);
-        onResult({ title: "Could not get coins", description: error?.message || "Try Get coins again.", error: true });
+        try {
+          if (error?.permanent) await onUnavailable(error.reason);
+        } finally {
+          await onResult({ title: "Could not get coins", description: error?.message || "Ask the faucet again.", error: true });
+        }
+        return;
       }
+      const status = receipt.payment_status;
+      await onStatus(status, receipt);
+      // Recovery is tracked through onStatus; scheduling it does not
+      // establish receipt and needs no separate result notice.
+      if (status === "redelivering") return onResult(null);
+      const results = {
+        new: { title: "Welcome payment queued", description: "The faucet has queued your first welcome payment. Coins appear in your balance once the payment completes and its proof arrives." },
+        pending: { title: "Welcome payment pending", description: "Your welcome payment is already under way. No additional payment was created. Coins appear once the payment completes and its proof arrives." },
+      };
+      await onResult(results[status] ?? { title: "Coin request accepted", description: "The faucet did not report a payment status. Delivery is not confirmed." });
     }),
+    // Sign in with `provider` for the campaign's tokens. The faucet is sent
+    // the wallet's blinded token requests and no address.
     signIn: provider => run(async () => {
+      if (isFaucetProvider(provider)) await onResult({ title: "Opening sign-in…" });
       try {
-        if (!PROVIDERS.has(provider)) throw new Error("This sign-in provider is unavailable.");
-        onResult({ title: "Opening sign-in…" });
-        const to = await request();
-        navigate(`${faucet.replace(/\/$/, "")}/login/${provider}?request=${encodeURIComponent(to)}`);
+        if (!isFaucetProvider(provider)) throw new Error("This sign-in provider is unavailable.");
+        const status = await faucetStatus(faucet);
+        if (running(status) === null) throw new Error("The faucet is not taking sign-ins now.");
+        const asked = await tokens.requests(status.issuer, provider, signedIn(status, status.today));
+        await navigate(`${base()}/login/${provider}?tokens=${asked}&first=${status.today}`);
       } catch (error) {
-        onResult({ title: "Could not start sign-in", description: error?.message || "Choose the provider again from Get coins.", error: true });
+        await onResult({ title: "Could not start sign-in", description: error?.message || "Choose the sign-in again.", error: true });
       }
     }),
+    // Back from a sign-in with `provider`: fetch its tokens and claim the
+    // first at once. `again` takes it up where a page that went away left
+    // it.
+    resume: (provider, { again = false } = {}) => run(async () => {
+      try {
+        if (!isFaucetProvider(provider)) throw new Error("This sign-in provider is unavailable.");
+        await onResult({ title: "Getting coins…", step: "claiming" });
+        const [owner, status] = [await tokens.owner(), await faucetStatus(faucet)];
+        if (!(await fetchTokens(owner, status, provider))) throw new Error("The sign-in did not complete. Choose the provider again from the Faucet.");
+        await redeem(owner, status, provider, { again });
+      } catch (error) {
+        await onResult({ title: "Could not get coins", description: error?.message || "Choose the provider again from the Faucet.", error: true });
+      } finally { onTokens(); }
+    }),
+    // Claim today's coins with a token of `provider` already kept: no
+    // sign-in.
+    claim: provider => run(async () => {
+      try {
+        await onResult(null);
+        await redeem(await tokens.owner(), await faucetStatus(faucet), provider ?? null);
+      } catch (error) {
+        await onResult({ title: "Could not get coins", description: error?.message || "Ask the Faucet again.", error: true });
+      } finally { onTokens(); }
+    }),
+    // Fetch again the tokens this wallet's earlier sign-ins put on record,
+    // for a wallet restored here: quiet, outside the busy guard, and asked
+    // of the faucet once a day at most once it has answered. Whether it
+    // ran to the end: false when the wallet was not open or the faucet
+    // could not be reached, to be tried again. `force` asks even where the
+    // faucet answered today that it had none: after a sign-in it does.
+    restore: async (status, providers, { force = false } = {}) => {
+      if (!tokens || !store || typeof status?.issuer !== "string") return false;
+      try {
+        const owner = await tokens.owner();
+        for (const provider of providers) {
+          if (running(status) === null || store.covers(owner, status.issuer, provider, running(status))) continue;
+          if (!force && store.asked(owner, status.issuer, provider, status.today)) continue;
+          // Throws when the faucet did not answer: then nothing is noted
+          // and the next try asks again.
+          await fetchTokens(owner, status, provider);
+          store.answered(owner, status.issuer, provider, status.today);
+        }
+        return true;
+      } catch { return false; } finally { onTokens(); }
+    },
+    view,
   };
 }
 

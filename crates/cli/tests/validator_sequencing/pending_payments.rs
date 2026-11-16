@@ -93,7 +93,28 @@ impl Payments {
     /// replacement. This is not behaviour an honest issuer is meant to allow.
     async fn withheld(&self, payee: &WalletService, amounts: &[u64]) -> WalletService {
         let mut network = self.node.network.clone();
-        network.publisher = "http://127.0.0.1:1".into();
+        // On the wallet's consensus, so the sigil is signed for it, and
+        // taking none.
+        network.publisher = glass_node::testing::spawn_router(
+            axum::Router::new()
+                .route(
+                    "/status",
+                    axum::routing::get(|| async {
+                        axum::Json(glass_wallet::publisher::PublisherStatus {
+                            consensus_version: CONSENSUS.version,
+                            pending: 0,
+                            uniqueness_window: CONSENSUS.uniqueness_window,
+                            max_anchor_age: CONSENSUS.max_anchor_age,
+                            sequencing: CONSENSUS.sequencing,
+                        })
+                    }),
+                )
+                .route(
+                    "/tx",
+                    axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+                ),
+        )
+        .await;
         let mut sender = WalletService::create(
             network,
             ReqwestTransport::shared(),

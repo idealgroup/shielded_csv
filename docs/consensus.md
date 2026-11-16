@@ -302,9 +302,9 @@ The consensus travels with every root a wallet relies on and every status:
 - The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
   `uniqueness_window`, `marker` and `scan_start_height` in `/status`.
   `WalletService::publish` compares the publisher's consensus with the wallet's
-  once per process, after
-  signing and before its first submission, and refuses a mismatch
-  (`Error::OtherConsensus`).
+  once per process, before it signs anything for that publisher, and refuses
+  a mismatch (`Error::OtherConsensus`): a sigil signed and then not
+  submitted would hold the account until its anchor aged out.
 
 A wallet's version is always the build's `CONSENSUS_VERSION`; its `A` and `B`
 come from its configuration.
@@ -598,7 +598,9 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile and backup format 20 add withdrawal openings and outcomes to
+Wallet keyfile and backup format 21 add the withdrawal token an
+unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
+openings and outcomes to
 format 19's prepared handoffs, independent confirmation and delivery tracking,
 plus the link-refresh cursor, retry attempt counts and next eligible lookup
 times introduced in format 14.

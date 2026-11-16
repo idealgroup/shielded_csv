@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod bridge;
 pub mod courier;
+pub mod faucet_tokens;
 pub mod history;
 pub mod publisher;
 pub mod request;
@@ -16,6 +17,7 @@ pub mod transport;
 pub mod validator;
 pub mod vrpc;
 mod wallet;
+pub mod withdrawal_tokens;
 
 pub use service::{Network, WalletService};
 pub use wallet::*;

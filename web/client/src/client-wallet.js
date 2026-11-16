@@ -26,12 +26,22 @@
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { startingBalance } from "./demo.js";
+import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
+import { createWalletMetadata } from "./wallet-metadata.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// Browser-only UI metadata belongs to the public wallet identity and pinned
+// network. Keyfiles and signed payment state remain in their existing stores.
+const metadata = createWalletMetadata({
+  storage: localStorage,
+  scope: [network.chain, network.publisher_key, network.validator, network.sequencing],
+  transact: (change) => serialized(change),
+});
 // The courier this wallet's requests name: the network's by default, one
 // the user set, or none (`null`), when payers hand proofs over by file.
 // Kept as `{ courier }`; every courier set is kept too, since a payment to
@@ -86,6 +96,7 @@ const { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGi
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(),
+  walletIdentity: () => metadata.identity,
 });
 const { pendingGifts, giftStatus, claimGift } = createGiftClaims({
   storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
@@ -182,6 +193,10 @@ function locked(fn) {
       emitWalletEvent({ type: "wallet_reloaded" });
     }
     loaded = before;
+    // Metadata activation may have failed while this keyfile still opened.
+    // Retry under the wallet lock, including after another tab changed only
+    // the metadata generation or storage recovered without a keyfile change.
+    if (wallet) metadata.activate(wallet.identity());
     try {
       return await fn();
     } finally {
@@ -231,12 +246,22 @@ async function storedMnemonic() {
 }
 
 function load(instance) {
+  metadata.activate(instance.identity());
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // The wasm defers each event to a microtask, which can run while the call
   // that raised it still holds the wallet: subscribers call back only through
   // the queue.
   wallet.subscribe(forwardEvent);
+}
+
+// Cleanup runs against the same latest keyfile as wallet calls. A retry in
+// an older tab must reconcile a replacement before retiring UI metadata.
+async function cleanupMetadata() {
+  return serialized(() => {
+    metadata.activate(requireWallet().identity());
+    return metadata.cleanup();
+  });
 }
 
 function attach(instance) {
@@ -605,17 +630,59 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// The request the faucet pays, its welcome and Get coins alike: on one
-// address of this wallet's, kept in this browser, so that all the faucet
-// pays shows under one contact (main.jsx names it). A fresh one when the
-// kept one is not this wallet's (another has replaced it). It names this
-// network's own courier, which the faucet pays through, whichever courier
-// is chosen: the wallet always pulls from it.
+// Welcome and proof recovery keep one receiving address in this browser;
+// another wallet gets a new one. Each provider keeps one unfinished claim
+// request, separate from the welcome and the other providers. A retry reuses
+// that receiver until its payment is observed; only then is it retired.
+// Both name this network's own courier whichever courier is chosen: the
+// wallet always pulls from it.
 const FAUCET_REQUEST_KEY = "glass_faucet_request";
+const FAUCET_CLAIM_REQUEST_PREFIX = "glass_faucet_claim_request:";
+// A successful SDK issuance is retained while a failed cache write is retried.
+// Nothing is returned for OAuth until that public request is durable too.
+const unsavedClaimRequests = new Map();
 // The call under way: two at once would each take an address.
 let faucetRequesting = null;
 
-function faucetRequest() {
+function faucetRequest({ provider = null, reuse = null } = {}) {
+  if (provider !== null) {
+    if (!isFaucetProvider(provider)) return Promise.reject(new Error("This sign-in provider is unavailable."));
+    return serialized(async () => {
+      const w = requireWallet();
+      const key = FAUCET_CLAIM_REQUEST_PREFIX + provider;
+      // The read must succeed before issuance: a denied read is not evidence
+      // that an earlier unfinished receiver does not exist.
+      const stored = localStorage.getItem(key);
+      const canonical = localStorage.getItem(FAUCET_REQUEST_KEY);
+      let welcomeAddress = null;
+      try { welcomeAddress = canonical && GlassWallet.parse_request(network, canonical).address; } catch {}
+      const pendingKey = JSON.stringify([metadata.bind().token, provider]);
+      const addresses = new Set(w.addresses());
+      const paid = new Set([
+        ...w.history().filter((transfer) => transfer.direction === "received").map((transfer) => transfer.counterparty),
+        ...w.incoming().map((transfer) => transfer.address),
+      ]);
+      const reusable = (request) => {
+        if (!request) return false;
+        try {
+          const { address } = GlassWallet.parse_request(network, request);
+          return address !== welcomeAddress && addresses.has(address) && !paid.has(address);
+        } catch { return false; }
+      };
+      const pending = unsavedClaimRequests.get(pendingKey);
+      // Existing isolated Activity rows can seed this cache after upgrade.
+      // An already committed provider cache wins over an older UI hint.
+      let request = reusable(stored) ? stored : reusable(pending) ? pending : reusable(reuse) ? reuse : null;
+      if (!request) {
+        request = await w.new_request(undefined, undefined);
+        unsavedClaimRequests.set(pendingKey, request);
+      }
+      request = GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+      if (request !== stored) localStorage.setItem(key, request);
+      unsavedClaimRequests.delete(pendingKey);
+      return request;
+    });
+  }
   faucetRequesting ??= keptFaucetRequest().finally(() => (faucetRequesting = null));
   return faucetRequesting;
 }
@@ -630,6 +697,22 @@ async function keptFaucetRequest() {
   }
   return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
 }
+
+// The wallet's side of the faucet's claim tokens (get-coins.js): its token
+// requests and the tokens the faucet's responses complete, both derived
+// from the seed inside the wallet, and the identity the kept tokens are
+// filed under.
+const faucetTokens = {
+  owner: () => serialized(() => requireWallet().identity()),
+  requests: (issuer, provider, keys) => serialized(() => requireWallet().faucet_token_requests(issuer, provider, keys)),
+  finish: (issuer, provider, keys, responses) => serialized(() => requireWallet().faucet_tokens(issuer, provider, keys, responses)),
+};
+
+// Withdrawals to Bitcoin through the network's bridge (withdraw.js; docs/
+// wallet.md, Withdrawals). `available` is whether this network names a
+// bridge and the key its acknowledgements are checked under. Every
+// operation is bound to the wallet it was begun for (`createWithdrawals`).
+const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
@@ -749,6 +832,8 @@ ensureReady().catch(() => {});
 export {
   DEMO_STARTING_BALANCE,
   FAUCET,
+  metadata,
+  cleanupMetadata,
   backupError,
   coinProof,
   createLightningInvoice,
@@ -761,6 +846,7 @@ export {
   transferCount,
   createWallet,
   faucetRequest,
+  faucetTokens,
   giftStatus,
   giveGift,
   isGiftSecret,
@@ -786,4 +872,5 @@ export {
   subscribeEvents,
   takeIssuedRequest,
   unlockStored,
+  withdrawals,
 };

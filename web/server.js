@@ -11,6 +11,7 @@ dotenv.config({ path: ".env.local" });
 import { CappedMap, createChallenge, randomInt, verifySolution } from "altcha-lib";
 import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
 import crypto from "node:crypto";
+import { isIP } from "node:net";
 import http from "node:http";
 import https from "node:https";
 import { createAdmissionHandler, json } from "./create-handler.js";
@@ -83,25 +84,109 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 // Signs the challenges. Without CAPTCHA_HMAC_KEY a key is made at start, and
 // a challenge handed out before a restart no longer verifies.
 const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
+// Status proofs cannot authorize creation/recovery, or vice versa.
+const STATUS_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("welcome-status").digest("hex");
 // The challenges solved, by nonce, so none counts twice. A challenge expires
 // after ten minutes; beyond 10 000 the oldest are forgotten.
 const solved = new CappedMap({ maxSize: 10_000 });
+// Keep status nonces until every challenge this process could have issued
+// for them has expired. A full cache refuses reads rather than permitting
+// an unexpired proof to be replayed after eviction.
+const statusSolved = new Map();
+const statusClients = new Map();
+// One IPv6 subscriber usually holds a whole /64, so its addresses share a
+// quota: rotating within the prefix cannot multiply it. IPv4, and IPv4
+// mapped into IPv6, count by address.
+function statusClientKey(address) {
+  if (isIP(address ?? "") !== 6) return address;
+  const bare = address.split("%")[0].toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(bare);
+  if (mapped) return mapped[1];
+  const [head, tail = null] = bare.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  // A dotted IPv4 tail stands for two groups.
+  const zeros = tail === null ? 0 : 8 - left.length - right.length - (right.at(-1)?.includes(".") ? 1 : 0);
+  const prefix = [...left, ...Array(zeros).fill("0"), ...right].slice(0, 4);
+  return `${prefix.map(group => parseInt(group, 16).toString(16)).join(":")}::/64`;
+}
+function statusClient(req) {
+  const peer = req.socket.remoteAddress;
+  // Only the explicitly trusted local reverse proxy can supply a client IP.
+  // Caddy appends the actual peer as the last forwarded address.
+  if (process.env.TRUST_PROXY === "loopback" && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer)) {
+    const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim();
+    if (isIP(forwarded ?? "")) return statusClientKey(forwarded);
+  }
+  return statusClientKey(peer);
+}
+function statusHasCapacity(client, res) {
+  const now = Date.now();
+  for (const [nonce, { expires, client }] of statusSolved) {
+    if (expires > now) break;
+    statusSolved.delete(nonce);
+    const remaining = statusClients.get(client) - 1;
+    if (remaining) statusClients.set(client, remaining);
+    else statusClients.delete(client);
+  }
+  if ((statusClients.get(client) ?? 0) >= 100) {
+    res.setHeader("Retry-After", "600");
+    json(res, 429, { error: "rate_limited" });
+    return false;
+  }
+  if (statusSolved.size >= 10_000) {
+    json(res, 503, { error: "unavailable" });
+    return false;
+  }
+  return true;
+}
 // The faucet's welcome listener (`glass faucet`, [faucet] welcome_addr), on
 // this host: it pays each new wallet let through a welcome.
 const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
 
-// Whether `payload` (`{ challenge, solution }`) solves a challenge signed
-// here that has not expired and was not solved before.
-async function solvedOnce(payload) {
+// The read-only sibling is a separate route: an older faucet returning 404
+// cannot accidentally interpret inspection as another welcome submission.
+const welcomeStatusUrl = () => {
+  const url = new URL(WELCOME_URL);
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/[^/]*$/, "welcome-status");
+  return url;
+};
+
+// A complete optional target set, shared by admission and read-only lookup.
+// Unknown and malformed metadata remain absent rather than invented empty.
+function paymentTargets(answer) {
+  const coins = answer?.payment_coins;
+  return Array.isArray(coins) && coins.length <= 10_000
+    && coins.every(coin => typeof coin === "string" && /^[0-9a-f]{64}$/i.test(coin))
+    ? { payment_coins: [...new Set(coins.map(coin => coin.toLowerCase()))] } : {};
+}
+
+// Whether `payload` (`{ challenge, solution }`) solves an unexpired challenge
+// signed for this purpose. Each caller consumes its nonce before proceeding.
+async function verifiedSolution(payload, secret) {
   if (!payload?.challenge || !payload.solution) return false;
   const { verified } = await verifySolution({
     challenge: payload.challenge,
     solution: payload.solution,
     deriveKey,
-    hmacSignatureSecret: CAPTCHA_KEY,
+    hmacSignatureSecret: secret,
   }).catch(() => ({ verified: false }));
-  return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
+  return verified;
 }
+
+async function solvedOnce(payload) {
+  return await verifiedSolution(payload, CAPTCHA_KEY) && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
+}
+
+const captchaChallenge = (secret = CAPTCHA_KEY, data) => createChallenge({
+  algorithm: "PBKDF2/SHA-256",
+  cost: 1000,
+  counter: randomInt(4000, 2000),
+  deriveKey,
+  expiresAt: new Date(Date.now() + 600_000),
+  hmacSignatureSecret: secret,
+  data,
+});
 
 // Keep listener refusal classes, never arbitrary response text. The app can
 // distinguish invalid/configuration errors from capacity that must change.
@@ -116,13 +201,57 @@ async function welcome(request) {
       signal: AbortSignal.timeout(5000),
     });
     const answer = await res.json().catch(() => null);
-    if (res.ok) return { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
+    if (res.ok) {
+      const receipt = { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
+      return { ...receipt, ...paymentTargets(answer) };
+    }
     const error = ["empty", "full", "request"].includes(answer?.error)
       ? answer.error : "unavailable";
     return { welcome: false, error };
   } catch {
     return { welcome: false, error: "unavailable" };
   }
+}
+
+// Each inspection needs fresh proof of work, bound to this request. This
+// does not authenticate wallet ownership or touch free creates, admission,
+// or proof delivery. JSON POST avoids requests in URLs; no CORS preflight
+// is granted by this server.
+async function welcomeStatus(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
+  if (!WELCOME_URL) return json(res, 503, { error: "disabled" });
+  let raw = "", bytes = 0, body;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > 8192) return json(res, 400, { error: "request" });
+    raw += chunk;
+  }
+  try { body = JSON.parse(raw); } catch {}
+  if (typeof body?.request !== "string") return json(res, 400, { error: "request" });
+  const client = statusClient(req);
+  if (!statusHasCapacity(client, res)) return;
+  const data = { request: crypto.createHash("sha256").update(body.request).digest("hex") };
+  if (body.challenge?.parameters?.data?.request !== data.request || !(await verifiedSolution(body, STATUS_CAPTCHA_KEY))) {
+    return json(res, 200, { challenge: await captchaChallenge(STATUS_CAPTCHA_KEY, data) });
+  }
+  // Verification yields. Reserve the nonce before any lookup, checking
+  // capacity again so concurrent solutions cannot overfill this bound.
+  if (!statusHasCapacity(client, res)) return;
+  const nonce = body.challenge.parameters.nonce;
+  if (statusSolved.has(nonce)) return json(res, 200, { challenge: await captchaChallenge(STATUS_CAPTCHA_KEY, data) });
+  statusSolved.set(nonce, { expires: Date.now() + 600_000, client });
+  statusClients.set(client, (statusClients.get(client) ?? 0) + 1);
+  try {
+    const answer = await fetch(welcomeStatusUrl(), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: body.request }), signal: AbortSignal.timeout(5000),
+    });
+    const value = await answer.json().catch(() => null);
+    if (answer.ok) return json(res, 200, paymentTargets(value));
+    if (answer.status === 400 && value?.error === "request") return json(res, 400, { error: "request" });
+  } catch {}
+  return json(res, 503, { error: "unavailable" });
 }
 
 // `POST /create` with `{ request }`, the new wallet's request for the
@@ -135,14 +264,7 @@ const create = createAdmissionHandler({
   welcomeEnabled: Boolean(WELCOME_URL),
   solvedOnce,
   welcome,
-  createChallenge: () => createChallenge({
-    algorithm: "PBKDF2/SHA-256",
-    cost: 1000,
-    counter: randomInt(4000, 2000),
-    deriveKey,
-    expiresAt: new Date(Date.now() + 600_000),
-    hmacSignatureSecret: CAPTCHA_KEY,
-  }),
+  createChallenge: () => captchaChallenge(),
 });
 
 // Static file serving: hashed files under assets/ are cached for good,
@@ -222,6 +344,7 @@ async function route(req, res) {
     if (req.method === "GET") return json(res, 200, { enabled: Boolean(WELCOME_URL) });
     if (req.method === "POST") return create(req, res, true);
   }
+  if (req.method === "POST" && requestUrl.pathname === "/welcome-status") return welcomeStatus(req, res);
   if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
   const root = STATIC_ROOT;
   const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);

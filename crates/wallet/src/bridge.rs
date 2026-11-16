@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
+use crate::withdrawal_tokens::Gate;
 use glass_core::claim::sigil::Signature;
 use glass_core::claim::withdrawal::{ScriptType, WithdrawalClaim, WithdrawalPolicy};
 use glass_core::hash::Digest;
@@ -31,6 +32,9 @@ pub struct BridgeStatus {
     pub bridge: PublicKey,
     pub depth: u32,
     pub policy: WithdrawalPolicy,
+    /// The bridge's post gate, when a coin it holds no claim for needs a
+    /// withdrawal token ([`crate::withdrawal_tokens`]).
+    pub gate: Option<Gate>,
 }
 
 /// A recorded payout: what the L1 transaction the demo bridge does not make
@@ -90,6 +94,15 @@ pub enum ClientError {
         message: String,
     },
     Malformed,
+    /// The bridge's post gate would not issue tokens for the post, with its
+    /// reason: no such post, or one without the wallet's code or the text
+    /// the bridge requires, or an account that has had its tokens.
+    Post(String),
+    /// The bridge's post gate would not admit a coin with the token it was
+    /// given, or with none (`403`), with its reason: none sent, spent on
+    /// another coin, or not a token of its epoch. The status says so, not
+    /// the reason's words; the claim may be made again with another token.
+    Token(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -102,6 +115,8 @@ impl std::fmt::Display for ClientError {
             } => write!(f, "the bridge refused the claim: {message}"),
             Self::Rejected { status, message } => write!(f, "bridge returned {status}: {message}"),
             Self::Malformed => write!(f, "bridge returned a malformed response"),
+            Self::Post(reason) => f.write_str(reason),
+            Self::Token(reason) => f.write_str(reason),
         }
     }
 }
@@ -126,6 +141,17 @@ fn body(response: Response) -> Result<Vec<u8>, ClientError> {
                 .take(REJECTION_CHARS)
                 .collect(),
         })
+    }
+}
+
+/// A `403` is the bridge refusing for the withdrawal token.
+fn token_refusal(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Rejected {
+            status: 403,
+            message,
+        } => ClientError::Token(message),
+        other => other,
     }
 }
 
@@ -168,6 +194,15 @@ struct WireStatus {
     depth: u32,
     scripts: Vec<String>,
     min_value: u64,
+    #[serde(default)]
+    max_value: Option<u64>,
+    #[serde(default)]
+    gate: Option<Gate>,
+}
+
+#[derive(Deserialize)]
+struct WireTokens {
+    responses: String,
 }
 
 impl BridgeClient {
@@ -204,25 +239,96 @@ impl BridgeClient {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| ClientError::Malformed)?,
                 min_value: Value(status.min_value),
+                max_value: status.max_value.map(Value),
             },
+            gate: status.gate,
         })
+    }
+
+    /// Claim the post at `post` with its `secret`: the bridge's responses to
+    /// `requests` ([`crate::withdrawal_tokens::requests`]), to be finished
+    /// with [`crate::withdrawal_tokens::tokens`].
+    pub async fn tokens(
+        &self,
+        post: &str,
+        secret: &Digest,
+        requests: &[u8],
+    ) -> Result<Vec<u8>, ClientError> {
+        let request = serde_json::json!({
+            "post": post,
+            "secret": hex::encode(secret),
+            "requests": hex::encode(requests),
+        });
+        let response = self
+            .http
+            .transport()
+            .post(
+                &self.http.url("tokens"),
+                "application/json",
+                request.to_string().into_bytes(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        let answer = body(response).map_err(|e| match e {
+            ClientError::Rejected {
+                status: 400 | 422,
+                message,
+            } => ClientError::Post(message),
+            other => other,
+        })?;
+        let tokens: WireTokens =
+            serde_json::from_slice(&answer).map_err(|_| ClientError::Malformed)?;
+        hex::decode(tokens.responses).map_err(|_| ClientError::Malformed)
+    }
+
+    /// Ask whether `token` would admit a coin the bridge holds no claim for
+    /// (`POST /tokens/check`): `Ok` if so, [`ClientError::Token`] with the
+    /// bridge's reason if not. The answer reserves nothing.
+    pub async fn check_token(&self, token: &[u8]) -> Result<(), ClientError> {
+        let response = self
+            .http
+            .transport()
+            .post(
+                &self.http.url("tokens/check"),
+                "application/octet-stream",
+                token.to_vec(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        body(response).map(|_| ()).map_err(token_refusal)
     }
 
     /// Submit `claim`. The bridge verifies it and answers with its
     /// acknowledgement, the same one for a claim it already holds.
     pub async fn submit(&self, claim: &WithdrawalClaim) -> Result<Acknowledged, ClientError> {
+        self.submit_with(claim, None).await
+    }
+
+    /// [`Self::submit`], with the withdrawal token a gated bridge needs to
+    /// admit a coin it holds no claim for: the token and then the claim, to
+    /// `POST /gated-claims`.
+    pub async fn submit_with(
+        &self,
+        claim: &WithdrawalClaim,
+        token: Option<&[u8]>,
+    ) -> Result<Acknowledged, ClientError> {
+        let (route, payload) = match token {
+            Some(token) => ("gated-claims", [token, &wire::encode(claim)].concat()),
+            None => ("claims", wire::encode(claim)),
+        };
         let response = self
             .http
             .transport()
             .post(
-                &self.http.url("claims"),
+                &self.http.url(route),
                 "application/octet-stream",
-                wire::encode(claim),
+                payload,
                 MAX_RESPONSE_BYTES,
             )
             .await?;
         let acknowledged: WireAcknowledged =
-            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+            serde_json::from_slice(&body(response).map_err(token_refusal)?)
+                .map_err(|_| ClientError::Malformed)?;
         Ok(Acknowledged {
             key: digest(&acknowledged.key)?,
             acknowledgement: signature(&acknowledged.acknowledgement)?,

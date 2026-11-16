@@ -70,7 +70,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
 
 function giftGiver(context) {
   return createWalletDriver({
-    locked: context.serialized, getWallet: context.requireWallet,
+    locked: context.serialized, getWallet: context.requireWallet, walletIdentity: () => null,
     publicationRetries: { record: () => {} },
     ensureReady: context.ensureReady, defaultCourier: context.DEFAULT_COURIER,
     giftSecret: () => context.GlassWallet.gift_secret(),

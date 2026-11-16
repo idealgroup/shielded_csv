@@ -131,7 +131,10 @@ style. The ledger takes the most capable shape any enabled role needs:
   `[bridge] payout_secret` on a Bitcoin DA (`mutinynet` or `regtest`) one hot key stands in for
   them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
-  ([API](../API.md#payout-transactions)).
+  ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
+  With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
+  admitted only with a withdrawal token, issued blind for a public post on X
+  ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

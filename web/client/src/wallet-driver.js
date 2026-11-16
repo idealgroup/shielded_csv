@@ -5,7 +5,7 @@ import { activityHistory } from "./activity.js";
 // Signed account transitions and persistence remain in WalletService.
 export function createWalletDriver({
   locked, getWallet, publicationRetries, network, couriersUsed, emitWalletEvent,
-  parseRequest, ensureReady, defaultCourier, giftSecret,
+  parseRequest, ensureReady, defaultCourier, giftSecret, walletIdentity,
 }) {
   let queue = Promise.resolve();
 
@@ -34,6 +34,31 @@ export function createWalletDriver({
     const wallet = getWallet();
     if (!wallet) {
       throw new Error("Wallet is locked");
+    }
+    return wallet;
+  }
+
+  // The wallet a payment was asked of, read as the call begins and before
+  // anything is awaited: its identity, or null where no wallet is open yet
+  // (the app showing its cached view while the stored wallet opens). It is
+  // the identity noted when the wallet was installed (`walletIdentity`), not
+  // asked of the wallet here: outside its turn the wallet refuses to answer
+  // while another call holds it, as the background cycle does for as long as
+  // it waits on the network, and the check must not lapse then.
+  function acting() {
+    return walletIdentity() ?? null;
+  }
+
+  // The wallet under the lock, if it is still the one a payment was asked
+  // of. A turn takes the latest keyfile, which is right for two tabs on one
+  // wallet; but a wallet made on the login screen may be replaced by another
+  // tab's restore until this tab has taken it, and coins the user meant to
+  // send from the wallet shown must not leave the one that replaced it. The
+  // identity derives from the seed, so the same wallet reopened passes.
+  function walletActedOn(owner) {
+    const wallet = requireWallet();
+    if (owner !== null && wallet.identity() !== owner) {
+      throw Object.assign(new Error("This wallet was replaced: check the wallet shown and send again"), { walletReplaced: true });
     }
     return wallet;
   }
@@ -118,31 +143,34 @@ export function createWalletDriver({
   }
 
   async function pay(request, sats) {
+    const owner = acting();
     if (!request) throw new Error("a payment request is required");
     const amount = Number(sats || 0);
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
     const to = String(request).trim();
     const parsed = await parseRequest(to);
     const payment = await serialized(() =>
-      requireWallet().pay([{ to, amount, download: !parsed.courier }], 0),
+      walletActedOn(owner).pay([{ to, amount, download: !parsed.courier }], 0),
     );
     return String(payment.ids[0]);
   }
 
   async function payMany(recipients) {
+    const owner = acting();
     const items = await Promise.all(
       recipients.map(async ({ to, amount }) => {
         const request = await parseRequest(to);
         return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
       }),
     );
-    const payment = await serialized(() => requireWallet().pay(items, 0));
+    const payment = await serialized(() => walletActedOn(owner).pay(items, 0));
     return payment.ids.map(String);
   }
 
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
   async function giveGift(sats, onSecret) {
+    const owner = acting();
     const amount = Number(sats || 0);
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
     if (!defaultCourier) throw new Error("This network has no courier to send a gift through");
@@ -152,7 +180,9 @@ export function createWalletDriver({
     return serialized(async () => {
       // Keep the baseline, payment and failure check in one wallet turn.
       // Another tab's unrelated payment must not look like this gift's send.
-      const w = requireWallet();
+      // A wallet that replaced the giver's pays nothing: the entry saved
+      // above stays, unfunded, to be removed from Activity.
+      const w = walletActedOn(owner);
       const sent = () => w.history().filter((t) => t.direction === "sent").length;
       const before = sent();
       try {
