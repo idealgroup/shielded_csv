@@ -16,7 +16,10 @@
 //!
 //! - checks the claim as a payee checks a handoff, plus the opening and its
 //!   script policy ([`WithdrawalClaim::verify`]), and the receipt against
-//!   the key its network pins; a completed proof's anchor must be a root
+//!   the key its network pins; a pending coin's exclusion root must be at
+//!   its stated ordinal in this node's own ledger, which is what orders
+//!   replacements and expires a claim that never lands; a completed proof's
+//!   anchor must be a root
 //!   this node's own ledger has had — never a validator's signature alone,
 //!   since a validator that signed a root with an invalid sigil could
 //!   otherwise have coins under it paid out;
@@ -420,6 +423,13 @@ pub enum SubmitError {
     BadToken,
     /// The withdrawal token was spent on another coin.
     TokenSpent,
+    /// A pending coin whose exclusion root (`prepared.end`) this node's
+    /// ledger has not had, so its ordinal cannot be told. A ledger that is
+    /// behind the wallet's has it later.
+    UnknownEnd,
+    /// A pending coin whose stated `prepared.end_ordinal` is not where this
+    /// node's ledger has its exclusion root.
+    WrongOrdinal,
     /// The coin is worth less than `min` satoshis: a payout's own fee plus
     /// the script's dust limit ([`Payer::minimum_value`]), so no transaction
     /// could pay it.
@@ -448,6 +458,12 @@ impl std::fmt::Display for SubmitError {
             Self::TokenRequired => f.write_str("a withdrawal token is required"),
             Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
             Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
+            Self::UnknownEnd => {
+                f.write_str("the sigil's exclusion root is not a root this ledger has had")
+            }
+            Self::WrongOrdinal => f.write_str(
+                "the sigil's exclusion root is not at its stated ordinal in this ledger",
+            ),
             Self::Unpayable { min } => write!(
                 f,
                 "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
@@ -676,6 +692,17 @@ impl<S: SigilStore> Bridge<S> {
                 ) {
                     return Err(SubmitError::BadReceipt);
                 }
+                // The handoff binds the sigil's anchor to `end`'s digest but
+                // nothing binds `end_ordinal` (the recursive proof that
+                // would is a stub), and both replacement and expiry turn on
+                // it. So it is this ledger's to say, not the claim's.
+                match self.end_ordinal(&pending.prepared.end).await {
+                    None => return Err(SubmitError::UnknownEnd),
+                    Some(ordinal) if ordinal != pending.prepared.end_ordinal => {
+                        return Err(SubmitError::WrongOrdinal);
+                    }
+                    Some(_) => {}
+                }
             }
             CoinHandoff::Proof(proof) => {
                 if !self.ledger_had(&proof.anchor).await {
@@ -725,6 +752,10 @@ impl<S: SigilStore> Bridge<S> {
                 ClaimState::Acknowledged | ClaimState::Expired | ClaimState::Rejected { .. }
                     if match (&held.claim.handoff, &claim.handoff) {
                         (CoinHandoff::Pending(old), CoinHandoff::Pending(new)) => {
+                            // `new`'s ordinal is the ledger's, checked above,
+                            // and its receipt is over a sigil anchored at
+                            // that root: a later handoff takes another
+                            // receipt, not another number.
                             new.prepared.end_ordinal > old.prepared.end_ordinal
                         }
                         (CoinHandoff::Proof(old), CoinHandoff::Proof(new)) => {
@@ -781,6 +812,14 @@ impl<S: SigilStore> Bridge<S> {
         *root == tip || ledger.root_consistency_between(root, &tip).is_some()
     }
 
+    /// The ordinal of `end`'s newest block in this node's ledger: one less
+    /// than the leaf count its history had at that root, the genesis leaf
+    /// being ordinal 0. `None` for a root the ledger has not had.
+    async fn end_ordinal(&self, end: &StateRoot) -> Option<u64> {
+        let ledger = self.ledger.lock().await;
+        ordinal_of(&ledger, end)
+    }
+
     /// One settlement pass over every acknowledged claim: complete the coin
     /// proof of each whose sigil has landed, and pay those whose block has
     /// depth. Each outcome is logged before it is applied.
@@ -808,8 +847,14 @@ impl<S: SigilStore> Bridge<S> {
                 CoinHandoff::Proof(proof) => Outcome::Proven((**proof).clone()),
                 CoinHandoff::Pending(pending) => match ledger.inclusion(pending.nullifier()) {
                     None => {
-                        if tip_ordinal.saturating_sub(pending.prepared.end_ordinal) > max_anchor_age
-                        {
+                        // Admission checked the stated ordinal against this
+                        // ledger. Ask again all the same: a claim in a log
+                        // written before that check states what it likes.
+                        // The stated one stands only while the ledger lacks
+                        // the root, as it may while replaying a reorg.
+                        let end_ordinal = ordinal_of(&ledger, &pending.prepared.end)
+                            .unwrap_or(pending.prepared.end_ordinal);
+                        if tip_ordinal.saturating_sub(end_ordinal) > max_anchor_age {
                             Outcome::Expired
                         } else {
                             Outcome::Waiting
@@ -1169,6 +1214,17 @@ impl<S: SigilStore> Bridge<S> {
         }
         Ok(sent)
     }
+}
+
+/// The ordinal of `root`'s newest block in `ledger`'s history, if the
+/// ledger has had `root`.
+fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Option<u64> {
+    ledger
+        .ledger()
+        .lock()
+        .unwrap()
+        .history_leaf_count_of(&root.digest())?
+        .checked_sub(1)
 }
 
 enum Outcome {
@@ -2771,6 +2827,105 @@ mod tests {
         // The least coin a payout can carry is admitted.
         let (_, least) = claim_of(minimum);
         assert!(bridge.submit(least).await.unwrap().new);
+    }
+
+    /// Regression: the ordinal of a pending coin's exclusion root is this
+    /// ledger's to say. Nothing in the handoff binds the stated one (the
+    /// receipt is over the sigil, whose anchor is the root's digest), so it
+    /// used to be taken on trust: one receipt's holder could resubmit the
+    /// claim at ever higher ordinals, each a "later" replacement appended to
+    /// the log, and at `u64::MAX` a claim that never lands never expired.
+    #[tokio::test]
+    async fn a_pending_claims_ordinal_is_its_exclusion_roots_in_this_ledger() {
+        let (opening, coin) = withdrawal(p2wpkh(23), 23, 5_000, 23);
+        let (vrpc, pending, _) = sender(&[coin], 0);
+        let stated = pending.prepared.end_ordinal;
+        let claim_at = |ordinal: u64| {
+            let mut pending = pending.clone();
+            pending.prepared.end_ordinal = ordinal;
+            WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening: opening.clone(),
+            }
+        };
+        let honest = claim_at(stated);
+        // Every one of them verifies as a handoff and carries the receipt.
+        assert_eq!(
+            claim_at(u64::MAX).verify(&WithdrawalPolicy::default()),
+            Ok(())
+        );
+        let dir = temp_dir("stated-ordinal");
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let bridge = Bridge::open(
+            config(1),
+            vrpc.clone(),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .unwrap();
+        let claimed = || {
+            std::fs::read_to_string(dir.join(LOG_FILE))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""event":"claimed""#))
+                .count()
+        };
+
+        assert_eq!(
+            bridge.submit(claim_at(u64::MAX)).await,
+            Err(SubmitError::WrongOrdinal)
+        );
+        assert!(bridge.records().is_empty());
+        assert!(bridge.submit(honest.clone()).await.unwrap().new);
+        for later in [stated + 1, stated + 2, u64::MAX] {
+            assert_eq!(
+                bridge.submit(claim_at(later)).await,
+                Err(SubmitError::WrongOrdinal),
+                "one receipt admits one claim, not a replacement per ordinal"
+            );
+        }
+        assert_eq!(bridge.record(&honest.key()).unwrap().claim, honest);
+        assert_eq!(claimed(), 1);
+
+        // A root this ledger has not had has no ordinal here.
+        let behind = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(range_vrpc())),
+            PublicationIndex::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            behind.submit(honest.clone()).await,
+            Err(SubmitError::UnknownEnd)
+        );
+
+        // A claim held from a log written before the check expires by the
+        // ledger's ordinal for its root, not by the one it states.
+        let (old_opening, old_coin) = withdrawal(p2wpkh(24), 24, 5_000, 24);
+        let (_, mut old_pending, _) = sender(&[old_coin], 0);
+        old_pending.prepared.end_ordinal = u64::MAX;
+        let old = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(old_pending)),
+            opening: old_opening,
+        };
+        hold(&bridge, &old);
+        let a = glass_core::parameters::MAX_ANCHOR_AGE;
+        for height in 2..(a + 10) {
+            let mut vrpc = vrpc.lock().await;
+            let root = vrpc.ledger().lock().unwrap().root();
+            vrpc.ingest_block(
+                height,
+                [bundle(&[sigil_anchored(u128::from(height) * 1_000, root)])],
+            );
+        }
+        let mut expired = bridge.settle().await.unwrap().expired;
+        expired.sort_unstable();
+        let mut both = vec![honest.key(), old.key()];
+        both.sort_unstable();
+        assert_eq!(expired, both);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

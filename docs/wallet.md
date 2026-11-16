@@ -795,7 +795,11 @@ no retained inclusion was found and the anchor is now stale (on a pruned
 node the sigil may have landed earlier); or **rejected**, the bridge could not
 complete the proof from the landed sigil. An unpaid pending claim, including an
 acknowledged or rejected one, may be replaced by a verified pending handoff at a
-later exclusion ordinal, or a completed proof of the same coin. A held completed
+later exclusion ordinal, or a completed proof of the same coin. The ordinal is
+the bridge's own ledger's for the handoff's exclusion root: a pending claim
+whose root that ledger has not had, or whose stated ordinal differs from the
+ledger's, is refused, so a later handoff takes a sigil signed over a later root
+and its receipt, and an unlanded claim expires by the ledger's count. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
