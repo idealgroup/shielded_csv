@@ -206,6 +206,9 @@ pub struct BridgeSection {
     pub depth: Option<u32>,
     /// The least value of a withdrawal, in satoshis; default 1000.
     pub min_value: Option<u64>,
+    /// The greatest value of a withdrawal, in satoshis; no ceiling when
+    /// unset.
+    pub max_value: Option<u64>,
     /// The output script types paid: any of `p2wpkh`, `p2wsh`, `p2tr`,
     /// `p2pkh`, `p2sh`; default the three native segwit types.
     pub scripts: Option<Vec<String>>,
@@ -219,6 +222,32 @@ pub struct BridgeSection {
     /// Test keys only, and not the DA `secret`: both would spend the same
     /// outputs.
     pub payout_secret: Option<String>,
+    /// The post gate ([`crate::gate`]): with its `issuer` set, a coin the
+    /// bridge holds no claim for is admitted only with a withdrawal token,
+    /// and tokens are issued for a public post on X. Needs `data_dir`.
+    #[serde(default)]
+    pub gate: GateSection,
+}
+
+/// `[bridge.gate]`: the bridge's post gate.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateSection {
+    /// The bridge's public URL: the name its tokens are bound to. Setting
+    /// it turns the gate on.
+    pub issuer: Option<String>,
+    /// The campaign the tokens belong to; required with `issuer`. Changing
+    /// it starts a new epoch: a new token key, and every account may post
+    /// again.
+    pub epoch: Option<String>,
+    /// Tokens one post earns, each good for one withdrawal; default 8.
+    pub tokens: Option<usize>,
+    /// Text every post must contain besides the wallet's code, compared
+    /// without case: a mention, a name. Not a link: X rewrites those.
+    #[serde(default)]
+    pub require: Vec<String>,
+    /// The oEmbed endpoint posts are looked up at; default X's.
+    pub oembed: Option<String>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -277,7 +306,8 @@ pub struct WalletSection {
 }
 
 /// The faucet (`glass faucet`): a wallet of its own, run as a service, that
-/// pays each social login a fixed amount once a day, and each new web wallet
+/// pays each social login once a day during a campaign (the login signs in
+/// once, for a first claim token and one for each day left), and each new web wallet
 /// the app's server asks it to welcome. Its wallet talks to the
 /// services `[wallet]` and the service sections name, as `glass wallet` does.
 #[derive(Debug, Default, Deserialize)]
@@ -288,14 +318,14 @@ pub struct FaucetSection {
     /// The faucet's public base URL: each login provider sends the user back
     /// to `<url>/callback/<provider>`, which its OAuth app must allow.
     pub url: Option<String>,
-    /// The wallet app's URL, where a claim returns with its result.
+    /// The wallet app's URL, where a sign-in returns with its result.
     pub app: Option<String>,
-    /// Directory holding the faucet's keyfile and record of claims (in
-    /// `wallet/`), any older wallets it set aside, and its start-up lock.
+    /// Directory holding the faucet's keyfile, token secret and records of
+    /// issued and spent claim tokens (in `wallet/`), any older wallets it set aside, and its start-up lock.
     pub data_dir: Option<PathBuf>,
     /// What a new faucet wallet is minted, once (unbacked demo issuance).
     pub total: Option<u64>,
-    /// What each claim is paid.
+    /// What a day's claim token is paid.
     pub amount: Option<u64>,
     /// Loopback address the faucet takes welcomes on, apart from its public
     /// API: the wallet app's server asks it to pay each new wallet it lets
@@ -306,10 +336,30 @@ pub struct FaucetSection {
     /// The courier a claim's payment request must name, where the faucet
     /// delivers; defaults to the wallet's courier.
     pub courier: Option<String>,
+    /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
+    /// are taken on the `campaign_days` from it. Required with a login
+    /// provider.
+    pub campaign_start: Option<String>,
+    /// How many days the campaign runs (default 14).
+    pub campaign_days: Option<u32>,
+    /// What an enrolment's first token pays, on any day of the campaign
+    /// (default: `amount`).
+    pub first_amount: Option<u64>,
+    /// An account must have been made before this date (`YYYY-MM-DD`), by
+    /// its provider's creation date, to sign in. Unset: any account.
+    pub created_before: Option<String>,
+    /// How many accounts may enrol in all. Unset: no limit.
+    pub enrolment_cap: Option<u32>,
+    /// How many accounts may enrol on the campaign's first day, and how
+    /// many more each day after; places not taken carry over. Both unset:
+    /// only the cap limits enrolment.
+    pub enrolments_first_day: Option<u32>,
+    pub enrolments_per_day: Option<u32>,
+    /// What welcomes may pay in all, released evenly over the campaign's
+    /// days. Unset: whatever the faucet holds.
+    pub welcome_budget: Option<u64>,
     #[serde(default)]
     pub github: ProviderSection,
-    #[serde(default)]
-    pub google: ProviderSection,
     #[serde(default)]
     pub x: ProviderSection,
 }
@@ -619,6 +669,8 @@ mod tests {
         assert!(shipped.bridge.payout_secret.is_none());
         // The publisher identity defaults to the built-in demo key.
         assert!(shipped.publisher.secret.is_none());
+        // No post gate: any verified claim is admitted.
+        assert!(shipped.bridge.gate.issuer.is_none());
         // No login, so no secret, is configured.
         assert!(shipped.faucet.github.client_id.is_none());
         // L1 sequencing unless a deployment chooses otherwise.
@@ -639,6 +691,12 @@ mod tests {
             .join("\n");
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
+        assert!(full.bridge.max_value.is_some());
+        assert!(full.bridge.gate.issuer.is_some());
+        assert!(full.bridge.gate.epoch.is_some());
+        assert!(full.bridge.gate.tokens.is_some());
+        assert!(!full.bridge.gate.require.is_empty());
+        assert!(full.bridge.gate.oembed.is_some());
         assert!(full.uniqueness_window.is_some());
         assert!(full.max_anchor_age.is_some());
         assert_eq!(full.sequencing.as_deref(), Some("validator"));
@@ -688,7 +746,15 @@ mod tests {
         assert!(full.faucet.total.is_some());
         assert!(full.faucet.amount.is_some());
         assert!(full.faucet.courier.is_some());
-        for provider in [&full.faucet.github, &full.faucet.google, &full.faucet.x] {
+        assert!(full.faucet.campaign_start.is_some());
+        assert!(full.faucet.campaign_days.is_some());
+        assert!(full.faucet.first_amount.is_some());
+        assert!(full.faucet.created_before.is_some());
+        assert!(full.faucet.enrolment_cap.is_some());
+        assert!(full.faucet.enrolments_first_day.is_some());
+        assert!(full.faucet.enrolments_per_day.is_some());
+        assert!(full.faucet.welcome_budget.is_some());
+        for provider in [&full.faucet.github, &full.faucet.x] {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_some());
             assert!(provider.auth_url.is_some());

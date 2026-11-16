@@ -308,9 +308,11 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
-fields. Every request has one encoding — non-minimal BigSize, out-of-order or
-repeated types and trailing bytes are refused — and may run to bech32m's
-1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
+fields. Every request has one encoding, up to letter case — non-minimal
+BigSize, out-of-order or repeated types, trailing bytes, and bech32 padding
+that is not zero or runs to a whole character are refused; all-uppercase
+reads as the same request, as bech32 allows for QR codes — and may run to
+bech32m's 1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
 `scsv:<request>`, or `web+scsv:<request>`, the only form a browser lets a site
 register a handler for, and a payer reads either prefix. The web app's copied
 and shared links and QR codes are `https://<site>/#pay=<request>` instead,
@@ -365,6 +367,16 @@ The stored backup is a 24-byte nonce and the XChaCha20-Poly1305 ciphertext,
 with the key as associated data, of the bincode `{ format, account }`: the
 keyfile format and the keyfile's account record, without the seed or its
 entropy. No node or relation reads any of it.
+
+## Faucet claim tokens
+
+One more tag hashes the seed alone (`IDSeed::faucet_token_key`; pinned in a
+test): the secret a wallet's [faucet claim tokens](wallet.md#faucet) derive
+their nonces and blinds from. No node or relation reads it.
+
+```
+faucet token key = H(0x11 ‖ seed)
+```
 
 ## Withdrawals
 

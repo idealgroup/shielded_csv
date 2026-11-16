@@ -260,14 +260,43 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     assert!(!ok);
     assert!(err.contains("not yet ratcheted on"), "{err}");
 
-    // A publish against a publisher that is not there fails, but the sigil
-    // was signed and stored first: the wallet is pending on it, nothing
-    // rotated, and the nullifier the codes name is unchanged. The lifetime-
-    // uniqueness check ran over real history, under the nodes' window.
+    // A publish against a publisher that is not there fails before anything
+    // is signed for it.
     let nullifier = load(&alice_key).next_nullifier();
     let mut unreachable = flags.clone();
     unreachable[1] = "http://127.0.0.1:1".into();
     let (ok, _, _) = glass(&dir, &alice_key, &unreachable, &["publish"]).await;
+    assert!(!ok);
+    assert!(!load(&alice_key).ratchet_pending());
+
+    // A publisher on the wallet's consensus that then takes no sigil: the
+    // publish fails, but the sigil was signed and stored first. The wallet
+    // is pending on it, nothing rotated, and the nullifier the codes name
+    // is unchanged. The lifetime-uniqueness check ran over real history,
+    // under the nodes' window.
+    let status: serde_json::Value = reqwest::get(format!("{}/status", flags[1]))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut refusing = flags.clone();
+    refusing[1] = serve(
+        axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get(move || {
+                    let status = status.clone();
+                    async move { axum::Json(status) }
+                }),
+            )
+            .route(
+                "/tx",
+                axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            ),
+    )
+    .await;
+    let (ok, _, _) = glass(&dir, &alice_key, &refusing, &["publish"]).await;
     assert!(!ok);
     let after = load(&alice_key);
     assert!(after.ratchet_pending());

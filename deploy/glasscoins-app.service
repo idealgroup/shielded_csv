@@ -9,6 +9,8 @@ Group=glasscoins
 WorkingDirectory=/opt/glasscoins/app
 Environment=PORT=3000
 Environment=HOST=127.0.0.1
+# Caddy supplies the actual client address for lookup rate limiting.
+Environment=TRUST_PROXY=loopback
 # Kept outside the app directory, which every deploy replaces.
 Environment=METRICS_FILE=/var/lib/glasscoins/app/metrics.json
 # The faucet's welcome listener ([faucet] welcome_addr), when the faucet runs:

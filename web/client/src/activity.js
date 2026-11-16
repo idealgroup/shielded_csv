@@ -20,6 +20,7 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
     return true;
   }).map((i) => ({
     id: `incoming-${i.coin}`,
+    coin: i.coin,
     direction: "INCOMING",
     amount: Number(i.amount),
     counterparty: i.address,
@@ -32,6 +33,9 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
     const incoming = t.direction === "received";
     return {
       id: String(t.id),
+      // A payment keeps its coin when its preconfirmed row becomes a
+      // wallet transfer with a numeric row ID.
+      coin: t.coin,
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: transferProgress(t, receipt).status,
@@ -43,6 +47,8 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
       type: "TRANSFER",
       created: t.timestamp ? isoTime(t.timestamp) : null,
       memo: transferProgress(t, receipt).memo,
+      // A withdrawal: the script paid and where the bridge's claim stands.
+      withdrawal: t.withdrawal ?? null,
     };
   });
   // Requests sent to this wallet, found in its mailboxes this session.

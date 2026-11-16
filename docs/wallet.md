@@ -18,6 +18,30 @@ timeout with a caller-supplied `sleep`. Service endpoints are
 deployment configuration: each frontend builds the `Network` from its own
 flags or config, and the keyfile never stores them.
 
+A `pay` that fails says whether it may be repeated. Its coins are saved before
+`publish` runs. If `publish` fails before it signs anything (the vRPC or the
+validator out of reach, the publisher on another consensus, the next key
+already spent), nothing binds the account to those coins. A `pay` given time
+to wait (a non-zero timeout, as the CLI's) unmakes them: the wallet is saved
+as it was and the error is the cause's own, so paying again pays once. Left
+in the wallet, they would be paid by its next sigil together with the retry's
+coins. In every other case the coins stay and the failure names them
+(`Error::PaymentAfterSpend { ids, cause }`; `paymentIds` on the browser
+binding's error): once a sigil is signed, if storage is not known to hold
+the wallet without the coins (the save that unmakes them failed, and storage
+read back holds something else or cannot be read),
+and for a zero-timeout `pay` or `pay_deferred`, whose callers (the browser
+wallet's cycle, the faucet's background step) publish what a failed attempt
+left. Such a payment must not be made again; `publish` sends its sigil, the
+same one if it was signed.
+
+A later `pay` finds that sigil pending. With time to wait and no receipt
+held, it first sends the sigil again, once it is seen not to have landed,
+since only `publish` resends and waiting on the ratchet alone could wait for
+ever; if the sigil still does not land it fails with why the resend failed,
+else `PublicationPending`. With a zero timeout it sends nothing and fails
+with `PublicationPending`.
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
@@ -36,7 +60,8 @@ either, it refuses a proof served under another consensus than its own
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its
-timeout, and a courier pull defers the entry). An endpoint that is not a validator, or is one with
+timeout, both while it publishes and while it waits for the ratchet, and a
+courier pull defers the entry). An endpoint that is not a validator, or is one with
 another key, is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
@@ -107,6 +132,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
 | contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
 | request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
+| faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -167,6 +193,12 @@ archive proof, or a publisher status made under another
 Wallet construction from a keyfile also refuses a pending sigil prepared over
 other sent coins than the state's, or whose exclusion root is not the ledger
 state held.
+
+A mint, a coin or a payment's coins whose save fails are undone in memory as
+well (`WalletService::persist_or_restore`), so the wallet goes on from what a
+reload would find and a retry makes the change once. A failed save does not
+say what is in storage, so storage is read back first: the change is kept
+when storage holds it or cannot be read.
 
 `WalletService::publish` persists the signed sigil *before every submission attempt*,
 including a retry after a failed save
@@ -373,7 +405,9 @@ same bytes as hex in the page's `localStorage`, readable by any script on the
 origin. (The courier backup, below, is encrypted, but holds no seed.) A browser wallet holds a Web Lock for each call into it, and a tab first
 opens the wallet again from a keyfile another tab saved since (kept in IndexedDB
 as well, which every tab reads alike), so tabs share one wallet and none saves
-over another's state, as the lock file ensures for processes. The 12 words alone restore the wallet only through its backup
+over another's state, as the lock file ensures for processes. A payment or gift
+is also refused if the wallet found under the lock is not the one it was asked
+of ([the web app](../web/README.md)). The 12 words alone restore the wallet only through its backup
 ([Backup and restore](#backup-and-restore)): they cannot re-derive the ID
 accumulator the account binds. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
@@ -628,8 +662,9 @@ whom for what — the one key links every request a wallet sends — and can
 withhold or alter a request, though an altered one names no contact.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
-for now; a request is only ever paid by the user. Like the rest of a pull, new
-requests wait while a finalisation awaits its ratchet.
+for now; a request is only ever paid by the user. Listing a request changes
+no account state, so new requests are listed while a finalisation awaits its
+ratchet, while the same pull defers its credits.
 
 
 ## Backup and restore
@@ -686,11 +721,15 @@ the hash of the backup it replaces (all zero for the first), a BIP340
 signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
 the backup. The courier replaces only the backup the upload names, so an
 older signed upload (the backups are public) cannot be replayed over a newer
-one. Like `deliver_pending`, `back_up` is best effort and kept out of the payment
-flows, so a slow courier never holds a payment up: the CLI calls it after each
+one. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
 command, the web app after each background cycle (but not for the wallet its
 login screen makes ahead, until Create takes it), and a failed upload is tried
-again on the next call. The courier keeps a backup for a year after its last
+again on the next call. It runs inside a payment at one point only:
+`publish` uploads the backup once it has signed and saved a new sigil and
+before it submits it, so the backup holds the sigil before the publisher
+does and a device lost after the submission is restored with it. That
+upload is best effort too: a courier that fails does not stop the payment,
+and one that is slow holds it for at most the transport's timeout. The courier keeps a backup for a year after its last
 upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
@@ -732,7 +771,14 @@ account, its addresses or its balance. It can withhold or lose a backup, or
 serve an older one it kept. That restores an older state of the account: coins
 received since are missing until their proofs are received again, and once the
 newer state has published a sigil, the older one cannot spend, since its
-next key is already spent and its exclusion check fails. Backups are not
+next key is already spent and its exclusion check fails: `publish` then
+looks the key up, and where the ledger holds a sigil under it fails with
+`Error::StaleWallet`, which says the wallet is behind its account, instead
+of a failed range proof. No courier fault is needed for this: a device lost
+after its sigil reached the publisher leaves the same older backup, where
+the upload `publish` makes before submitting did not reach the courier. While that sigil has not landed, the restored
+wallet cannot tell: it signs another sigil under the same key, which the
+publisher refuses as a conflict while it holds the first. Backups are not
 priced, so anyone can fill the courier's backup cap, after which new backups
 are refused (`507`) until some expire; the cap is apart from the mailboxes',
 so this never stops deliveries. A wallet no session opens for a year loses its
@@ -856,7 +902,47 @@ hash domains and claim/acknowledgement encodings over version 10. Sigil ingestio
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19; older formats are refused.
+19, and format 21 the withdrawal token of an unacknowledged claim; older
+formats are refused.
+
+**Post gate.** A bridge may admit a coin it holds no claim for only with a
+withdrawal token ([API](../API.md#post-gate)), which its `/status` says
+(`gate`). `WalletService::withdraw_with` takes the token and refuses a gated
+bridge without one (`TokenRequired`) before any coin is made. It also asks
+the bridge whether it would take the token (`POST /tokens/check`) and stops
+with `TokenRefused` and the bridge's reason if not, again before any coin
+is made: a coin made with a spent token could not be claimed. The bridge's
+yes reserves nothing, so a token another coin takes between the asking and
+the claim is still refused at the claim, with the coin made; that case is
+the retryable one below. A failed save does not say what is in storage,
+since a keyfile can be replaced and the failure come after, from making it
+durable; so storage is read back before the coin is called unmade. If it
+holds the wallet without this withdrawal, the coin was never saved: the
+wallet goes back to what it was, the token with it, and the failure is an
+ordinary one, so nothing counts the token as used for a coin a reload would
+not have. If it holds the withdrawal, or cannot be read, a reload may find
+the coin: the wallet keeps it and the failure names the payment
+(`WithdrawalAfterSpend`), as every failure after the save does.
+`WalletService::withdrawal_post_code` gives the word this wallet's post on X
+must carry, and `WalletService::withdrawal_tokens` claims the post for its
+tokens (`glass_wallet::withdrawal_tokens`). The post secret and every token's
+nonce and blind derive from the seed, the issuer, the epoch and the gate's
+key, so a restored wallet writes the same code and gets the same tokens from
+the post it already made; the caller keeps count of the tokens it has used.
+Each response's proof is checked against the gate's published key, which
+like the policy is unsigned and rests on the endpoint's transport. The token
+is kept with the withdrawal in the keyfile until the bridge acknowledges the
+claim, so a retried claim carries the same one and spends no other. The hash
+of every token a withdrawal was given stays with it for good
+(`Wallet::used_withdrawal_token`), in the keyfile and the backup, so the
+wallet, a restored one included, can say which of its tokens are used. If the
+bridge refuses it as spent or not its own, the coin is already made and the
+claim stays retryable: `claim_withdrawal_with` makes it with another token.
+The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` and
+`wallet withdraw --token <hex>`; `wallet withdrawals --token <hex> [--payment
+<id>]` gives a replacement token to a withdrawal the bridge has not
+acknowledged (the one named, or the oldest), since repeating `withdraw` would
+make another coin.
 
 What a successful withdrawal demonstrates has the same limits as a payment:
 the coin proof's account validity rests on the PCD stub
@@ -874,67 +960,222 @@ the acknowledgement and the coin proof are its evidence of an unpaid claim.
 `glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
 wallet run as a service that gets new users their first coins. On its first
 start it creates its keyfile (`<data_dir>/wallet/wallet.bin`) and mints `total`
-into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
-are worth nothing and nothing limits how many a faucet operator creates. A
+into it once and never again, so `total` is all it can ever pay: unbacked
+demo issuance, exactly like `wallet mint`, so its coins are worth nothing
+unless something outside the protocol stands behind them, and nothing but
+that setting limits how many a faucet operator creates. A
 keyfile format bump leaves that keyfile unreadable like every other wallet's;
 since it held demo coins only, the faucet then moves `<data_dir>/wallet` (the
-claims with it) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
+token secret and its records with it, so tokens issued before no longer
+verify and every account may sign in again) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
 as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
 under a lock on `<data_dir>/faucet.lock` so two starts cannot both do so. All of
 this stays inside `data_dir`, so the faucet needs write access to that
 directory only, not to the one above it.
 Only the keyfile's leading format tells older from corrupt: corruption that
 leaves it intact stops the faucet, corruption of that one integer cannot be
-told from an older version, and either way nothing is deleted. It
-then pays `amount` (₿ 100 by default, in the wallet's unit) to each social
-login — GitHub, Google or X, whichever have their OAuth client id and secret
-configured — at most once every 24 hours. The limit is keyed on the login
-(the provider and the account's id there), not on the wallet paid.
+told from an older version, and either way nothing is deleted.
 
-A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
-(the `oauth2` crate), started from the app with a fresh payment request
-naming the network's courier. The faucet keeps each login under way in memory
-(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000,
-a new one beyond that dropping the oldest, so a flood of logins cuts others
-short rather than locking everyone out) and sets the `state` as an HTTP-only
-`SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
-the code, reads the account's stable id from the provider's user info (GitHub
-`id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
-request with `pay_deferred`: the payout is preconfirmed before the browser
-goes back to the app. This path performs no courier upload while preparing or
+It then pays social logins — GitHub or X, whichever have their OAuth client
+id and secret configured — at most once a day (UTC), during one **campaign**:
+`campaign_days` days (fourteen by default) from `campaign_start`. The limit
+is on the login (the provider and the account's id there), not on the wallet
+paid, and it is kept without the faucet learning which login a claim is.
+Outside the campaign no sign-in is taken and no claim paid, and a faucet
+with a login provider does not start without one.
+
+**Claim tokens.** An account signs in once. The sign-in pays nothing: it
+enrols the account for the rest of the campaign and entitles one wallet to
+its claim tokens, and a claim is a token redeemed with a payment request and
+no sign-in. There are two kinds. The **first token** is paid `first_amount`
+(by default the same as `amount`) on any day of the campaign, once. A **day's
+token** is paid `amount` (₿ 100 by default) on its own day, and a sign-in gets
+one for each day after it. So an account that signs in on the first of
+fourteen days can be paid `first_amount + 13 × amount`, and one that signs in
+on the eighth `first_amount + 6 × amount`: someone who joins late loses the
+days they missed and nothing else. The first token is what the app claims
+straight after the sign-in; it is not tied to that day so that a claim the
+faucet could not pay then (busy, or out of coins) is not lost.
+
+The tokens are Privacy Pass privately verifiable tokens
+([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
+P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
+pinned in the workspace. Issuance is blind: the faucet signs token requests
+it cannot later match to the tokens redeemed, so a claim shows that some
+account enrolled and not which. A standard token carries no metadata, so
+what a token is for is carried by its key: the first tokens have one signing
+key and each day its own, all derived from the faucet's token secret, and
+`/status` publishes them (`token_keys`: the first tokens' key under day `0`,
+then one for each day from the campaign's second). A day's token verifies
+only under its own day's key, so unused days expire by themselves.
+
+The code is in four parts with narrow interfaces
+(`crates/cli/src/faucet/tokens.rs`, and `crates/wallet/src/faucet_tokens.rs`
+for the wallet's side):
+
+- **Joining** turns evidence of an account into a *nullifier*:
+  `HMAC-SHA256(token secret, provider, account id)`. The OAuth logins
+  below end here, and any other proof of an account would. The account id is
+  used for this and kept nowhere.
+- The **issuer** knows nullifiers and token requests, not how a nullifier was
+  earned. It records, against the nullifier, the day of the sign-in and the
+  SHA-256 of the wallet's token requests
+  (`<data_dir>/wallet/issued.json`, written before the login is answered),
+  and signs requests on record whenever they are presented (`POST /tokens`).
+  The same wallet signing in again is let through to the same tokens and
+  another wallet's requests are refused, so an account's claims go to the
+  wallet it signed in from for the whole campaign. A new account needs a
+  place (see Enrolment below).
+- The **redeemer** knows tokens, not accounts. It checks a token under the
+  first tokens' key or today's, and this faucet's challenge, holds its nonce
+  in memory while the claim is paid, and writes it out as spent once a coin
+  is made (`<data_dir>/wallet/spent.json`: the first tokens' nonces for the
+  campaign, and today's; one write at a time). A second claim with a token
+  still being paid is told so (`pending`), apart from one already paid
+  (`spent`), so a wallet retrying after a lost answer keeps its token.
+  The day it keeps nonces for only moves forward: a claim that read the
+  clock before midnight and arrives after cannot bring back the day
+  before and forget the new day's spent tokens. A claim that pays nothing (the faucet holds too
+  little, the wait ran out, the request cannot be paid) releases the token
+  for another try.
+- The **wallet** derives each token's nonce and blind from its seed
+  (`faucet token key = H(0x11 ‖ seed)`, then
+  `H("glass faucet token" ‖ part ‖ key ‖ issuer ‖ slot ‖ day ‖ day key)`,
+  the blind hashed to a P-384 scalar), where the slot is the provider's name
+  and a first token's day is `0`. One wallet therefore always makes the same
+  request of a faucet for a provider and key, which is what lets a restored
+  wallet fetch its unspent tokens again with `POST /tokens` and no sign-in:
+  not knowing when it signed in, it sends a request for every published
+  key, and the faucet answers those of the sign-in it has on record, saying
+  which day that was. It checks each response's proof against the published
+  key before it keeps a token. The web app keeps the finished tokens in the
+  browser, not in the keyfile
+  ([the faucet in the web app](../web/README.md#the-faucet)).
+
+**Enrolment.** `enrolment_cap` is how many accounts may enrol in all, across
+providers. `enrolments_first_day` and `enrolments_per_day` pace it: that
+many places on the campaign's first day and that many more each day after,
+and a place nobody took is still there the next day. An account that finds
+today's places taken is told to come back tomorrow (`?faucet=later`); once
+the cap is reached, that the campaign is full (`?faucet=full`). Nothing is
+kept for this beyond the record of who enrolled, which already has each
+sign-in's day. With a cap, the most the campaign can pay in claims is
+`enrolment_cap × (first_amount + (campaign_days − 1) × amount)`, known before
+it starts. One person with an account at each provider enrols twice: the
+faucet cannot tell that two accounts are one person's.
+
+**What the faucet can pay.** `total` is minted once and is the whole pool.
+`welcome_budget` is the most welcomes may pay out of it, an even share
+released each day of the campaign (what a day leaves is there the next; all
+of it once the campaign is over), and the faucet keeps what they have paid
+in `<data_dir>/wallet/welcomed.json`. A batch is counted there, and the
+count written out, before it is paid, and taken off again if no coin was
+made: a count that cannot be written pays nothing, so a failed write or a
+restart can leave the count too high and never too low. A welcome that would pass the day's
+share is refused as if the faucet were empty, though an address already
+paid can still have its proof recovered. So with
+`total ≥ welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
+welcomes cannot eat into what claims are owed. Nothing checks that
+inequality: it is the operator's to set. A faucet meant to hold a fixed
+pool needs a wallet of its own made with that `total`; one made earlier
+keeps what it was minted then.
+
+**The end.** When the campaign is over the faucet deletes the token secret,
+`issued.json` and `spent.json`, from memory and from disk, and never makes
+them again for that campaign: on the first request or five-second tick
+after the last day, or at its next start. The records are closed before
+their files are deleted, so a sign-in or claim that began before midnight
+writes nothing afterwards. The deletion counts as done only once it has
+run to its end, so one cut short (the request that began it went away
+while it waited) is finished by the next tick or request. Without the secret the nullifiers
+cannot be tested against an account id, so nothing is left that says who
+enrolled, and no token verifies. The faucet keeps running: welcomes are
+still paid from what is left of their budget, and proofs of payouts already
+made are still delivered and recovered.
+
+What this does and does not hide. The faucet cannot link a redeemed token to
+the sign-in that issued it, beyond what timing and network addresses show:
+the first claim follows its sign-in at once, from the same browser, so that
+one is linkable by timing; later days' claims come with no sign-in. A first
+token says only that it is some enrolled account's first claim. A
+redemption does carry the wallet's payment request, so the faucet sees which
+address it pays, as before; what it no longer sees is which account that
+address belongs to. `POST /tokens` answers anyone who presents requests on
+record, but the responses complete into tokens only with the blinds, which
+derive from the wallet's seed. One wallet's requests are the same for every
+account of one provider, so a wallet claims once a day per provider, and
+two accounts of one provider signing in from one wallet show the faucet that
+they share a wallet. The token secret
+(`<data_dir>/wallet/tokens.key`, 32 random bytes made when the campaign is
+first configured, never logged) keys the nullifiers and derives the token
+keys: whoever reads it can mint tokens and test account ids against
+`issued.json`. The `privacypass`, `voprf-ng` and `p384` crates the tokens
+rest on are unaudited pre-releases or carry no audit this project knows of.
+
+**Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
+a `state` (the `oauth2` crate), started from the app with the wallet's token
+requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
+each login under way in memory
+(its `state`, the token requests and the PKCE verifier; ten minutes, at most
+10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
+others short rather than locking everyone out) and sets the `state` as an
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+exchanges the code, reads the account's stable id and creation date from
+the provider's user info (GitHub `id` and `created_at`, X `data.id` and
+`data.created_at`), puts the requests on record under the account's
+nullifier, and sends the browser back to the app, which fetches its tokens
+and redeems the first.
+
+**Account age.** With `[faucet] created_before`, an account must have been
+made before that date to sign in. The faucet reads the date the provider
+reports, as a UTC day, and turns an account made on or after the cutoff
+away before anything is put on record (`?faucet=young&before=`); a provider
+answer without a date fails the sign-in. A fixed date, unlike a minimum
+age, cannot be met by waiting: an account made once the campaign is known
+is never paid. It does not stop someone who already holds many older
+accounts, or buys them. The faucet has no other measure of an account, and
+it offers only providers whose user info carries the date. The date is used
+for this check and kept nowhere.
+
+**Claims.** `POST /redeem` takes a token and a payment request naming the
+network's courier, checks the token, and pays the request what its kind is
+worth with
+`pay_deferred`: the payout is preconfirmed before the answer. This path
+performs no courier upload while preparing or
 settling a payout, and does not hand over pending coins. A background step
 every five seconds publishes payouts a failed submit left behind and ratchets
 on the sigil once it lands. The separate delivery worker uploads the finalised
 proofs and retries failed deliveries without holding the wallet lock across
 courier calls.
 A wallet signs one sigil at a time, so a claim arriving while the last payout
-is still landing waits for it, up to two minutes. The claim is written to
-disk only once its coin is made, so a restart during that wait does not
-count it; a claim that pays nothing (the faucet holds less than `amount`, or
-the wait ran out) is taken back. A browser that leaves during the wait does
-not cancel the claim: it runs to the end, paid or taken back.
+is still landing waits for it, up to two minutes. The token is written out as
+spent only once its coin is made, so a restart during that wait does not
+count it. A client that leaves during the wait does not cancel the claim: it
+runs to the end, paid or released.
 
-A login pays the request it was started with, and a user already signed in
+A sign-in spends the account's enrolment on the token requests it was started
+with, and a user already signed in
 at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's claim on
-its own request. The `state` cookie refuses a callback in another browser
+to stop at, so two checks keep another site from spending a user's enrolment on
+its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
-their request and have a victim finish it. And `/login` refuses a browser
+their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
 link or redirect from another site, or a URL pasted into the address bar,
 cannot start one in the victim's browser. Neither helps with a browser that
 sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
-login for a request not its user's: the faucet never shows which wallet a
-login pays, and trusts the app to start one only with a request of the
+login for requests not its user's: the faucet never shows which wallet a
+login is for, and trusts the app to start one only with the requests of the
 wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
-What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
-the SHA-256 of the account id and the time of the last claim, for the last
-24 hours only, written atomically under a lock like the keyfile. A provider's
-account ids are not secret and the hash is unkeyed, so the file
-pseudonymises rather than anonymises. The faucet pays only requests naming
+What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
+enrolled, its nullifier, the day it signed in and the hash of
+the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's), both written atomically under a
+lock like the keyfile. Neither names a provider, an account or a wallet; a
+provider's account ids are not secret, so `issued.json` is only as private
+as the token secret beside it. The faucet pays only requests naming
 its own courier (`[faucet] courier`), since the delivery worker posts the
 coin's finalised proof to the courier its request names. The limit holds per login,
 so it is as strong as the providers' account creation: anyone with many
@@ -956,7 +1197,7 @@ start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
 queues it. A retry of an address already queued is accepted without another
 entry; a retry of an address in persisted sent history is accepted without
-another payment (a previous login payout also counts), and schedules re-delivery
+another payment (a previous claim's payout also counts), and schedules re-delivery
 of that address’s existing transfer proofs. Settlement includes previously
 Delivered transfers on this explicit request: a courier acknowledgement does
 not establish that the recipient received the coin, and its proof may have
@@ -1016,7 +1257,7 @@ sent history's payees and queued addresses as sets beside the queue, under
 the queue's own lock,
 so a welcome is checked and queued without waiting for the wallet, which a
 payout holds across its network calls. A batch moves its payees from the queue
-to the set under that lock, and a login payout adds its payee before it
+to the set under that lock, and a claim's payout adds its payee before it
 releases the wallet; a batch also skips any queued payee a login has paid
 since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
 the address, not the request text: changing its memo does not bypass it. The existing sent history
@@ -1050,11 +1291,27 @@ welcome. This is not a per-wallet issuance limit.
 The browser discovers support in the background: faucet `/status` supplies
 configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
-not carry a wallet request. An unsupported action stays hidden. On a welcomes-
-only faucet, Get coins submits the saved address directly through the app
-server's challenged `/welcome-retry` route, without checking balance or queue
-eligibility. Configured GitHub, Google and X claims remain available in a
-provider-choice popover, including when no captcha/welcome route is configured.
+not carry a wallet request. An unsupported action stays hidden. The web wallet
+lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
+Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
+address directly through the app server's challenged `/welcome-retry` route,
+without checking balance or queue eligibility. The faucet answers a wallet
+it has already paid by delivering the existing proof again, without issuing
+another coin, so the same button recovers a payment whose proof a restored
+wallet never got. Once a wallet has seen its welcome there is no button for
+this. Instead, a welcome ask the faucet took whose payment has not shown
+after three minutes is submitted again once by the wallet itself, through
+that route, and not a second time: a payment that never comes costs one more
+request. A sign-in's ask is not submitted again this way, because its
+receiver is its own and the welcome route would treat it as a new wallet.
+The one try is spent once it holds the cross-tab submission lock, even if it
+then fails before its ask is saved; a try that finds another tab submitting
+has asked nothing and is made when that tab is done. Under the lock the
+stored ask is checked again, so a second tab that has not yet seen the first
+tab's try makes none.
+Configured GitHub and X
+claims are a button each on the same page, including when no captcha/welcome
+route is configured.
 The faucet decides whether a welcome submission queues a first payment, reuses
 a pending payment, or recovers an already Delivered proof. Refusals distinguish
 empty, full, invalid request, disabled service and unavailable service; they do
@@ -1064,18 +1321,214 @@ hide the welcome action until capabilities are checked again.
 Welcome acceptance includes `payment_status`: `new` (newly queued),
 `pending` (already queued, or made with a proof not yet delivered) or
 `redelivering` (delivered, proof re-delivery scheduled). These describe
-admission under the welcome queue lock, not recipient receipt: a made payment
-may still need publication or proof delivery, and courier acceptance does not
-establish that the wallet credited it. The faucet tracks undelivered payees
-from its sent history, refreshed after each payout and delivery pass, so it
-never waits for the wallet. The app server forwards this optional field;
-older servers remain compatible with a neutral acceptance notice.
+admission under the welcome queue lock, not recipient receipt. An ask's
+purpose, admission status and payment identities are separate: a `new`
+response always means a new admission, even if the browser remembers an old
+claim or recovery at that address.
 
-Get coins status notices do not create Activity transactions. Wallet-recorded
-transfers and checked incoming handoffs populate Activity; a
-request acceptance or duplicate proof does not create another received entry.
+The optional `payment_coins` field lists every exact coin identifier the
+faucet has already paid to the requested address. The cache is rebuilt from
+saved sent history and read under the admission lock without waiting for the
+wallet. The list covers all payout kinds, not proof of welcome/claim
+provenance. An empty list means no payout existed at admission; an absent
+list means the identities are unknown. Lists above 10,000 coins are omitted
+in full rather than truncated. The app server and client validate the
+complete list before using it. This additive HTTP metadata changes no
+signing, keyfile, consensus, or protocol encoding.
 
-Wallet keyfile and backup format 20 add withdrawal openings and settlement
+An ask of the faucet does not create an Activity transaction: the web wallet
+keeps it in the browser as an Asked Faucet row (Queued, Recovery requested,
+or Not queued with the reason). A queued ask whose payment has not shown
+after those three minutes, or that the wallet has already asked again by
+itself, reads No payment yet and says the payment has not arrived, on the
+row and on the Faucet's pane, so a stalled ask does not look like one still
+on its way; Retry stays beside it. With exact targets, `redelivering` keeps the row as Recovery
+requested, with Retry available, and does not establish receipt: recovery can
+fail or expire. Ask Faucet, the wallet's own retry of a stalled ask and
+Retry recovery use the same challenged `/welcome-retry` route. Recovery settles only when every exact
+target coin is credited, including proofs the wallet already held when
+asking. A completed daily claim cannot replace a different missing welcome
+proof. A preconfirmation alone does not settle recovery. Successful recovery
+of a welcome ask records `welcomed`, preserving an existing welcome time.
+If targets are absent, malformed, or omitted because the set is oversized,
+the app cannot track completion. It clears the pending ask and shows a
+non-crediting notice that proof redelivery was requested but the faucet did
+not identify its coins. It neither records a welcome nor creates a received
+transfer from that acknowledgement. An older saved recovery row without
+targets is acknowledged the same way on load, without another request or
+captcha. Previously cached identities and arbitrary received payments cannot
+establish that the current recovery completed. Known-target recovery keeps
+the exact-proof requirement above.
+A failed settlement save (the welcome marker or the row's removal) reports
+its own error for that ask and keeps the row and its return record. It cannot
+replace an unrelated error such as an unsaved OAuth result, and that ask's
+later settlement or removal clears it.
+Acknowledgement notices preserve unrelated errors, including unsaved OAuth
+results. A failed acknowledgement save retains its row and reports its own
+error; a successful retry replaces only that error with the acknowledgement.
+Amount-backfill failures belong to the affected ask: saving its amount or
+removing its row clears the warning. Acknowledging that same recovery may
+replace its amount-save warning, while errors for other work remain visible.
+An accepted legacy reply with neither a status nor target identities, or
+with `pending` but no target list, is likewise acknowledged without leaving
+a permanently pending row. The notice confirms acceptance, not coin receipt.
+
+Welcome and recovery reuse the saved faucet request. Each provider instead
+keeps one unpaid claim receiver under `glass_faucet_claim_request:<provider>`,
+separate from the welcome and other providers. The wallet lock covers its
+read, network/ownership check, issuance and cache write. Retrying an unfinished
+claim preserves its request, creation time and original payment baseline while
+rotating the OAuth attempt ID. Existing isolated Activity requests can seed the
+cache after upgrade, and a failed Activity write or row removal does not lose
+the cached receiver. A successful SDK issuance whose cache write fails remains
+available for the next write attempt in that tab. SDK receipt or preconfirmation
+retires the receiver; a later logical claim gets a fresh one, so an additional
+late payment cannot settle its replacement. All requests name the network
+courier without changing the saved welcome request. These are ordinary SDK
+requests and change no signed or keyfile format.
+A pending welcome or another provider's sign-in keeps its own Activity row
+when a sign-in starts, and every retained ask is reconciled. A delayed welcome therefore
+cannot settle a cancelled sign-in, in either payment order or after reload.
+The canonical welcome address still controls welcome provenance and Send's
+single Faucet contact. Request receives every retained ask and shows each
+welcome or provider's status independently; a newer failed sign-in does not
+hide a queued welcome or change its Retry welcome action. Provider discovery,
+receiving-request validation and button labels share one supported-provider
+catalog.
+Generated Faucet contacts are kept only for the active welcome, outstanding
+asks and the current twenty-transfer Activity view. Cleanup waits for a
+successful history read for the current wallet and generation, preserving
+visible payment labels while history is loading or unavailable. It prunes once
+per successful snapshot, keeping asks present when that read began so settlement
+cannot discard a label before Activity's delayed receipt refresh. Paid claims
+that leave Activity and earlier wallets' generated labels are pruned; edited
+names and contacts with a saved payment request remain under user control.
+
+Each attempt snapshots the wallet’s full SDK history after opening, rather
+than the visible Activity cache. Settlement reads full SDK history for retained
+asks that can still settle, including failed isolated sign-ins whose delayed
+payment may arrive. Ambiguous legacy provider asks without exact recovery
+targets cannot settle and do not trigger snapshots. Reconciliation waits
+for a snapshot bound to the active wallet; persisted Activity rows are display
+cache only and never count as receipt evidence. Receipt, incoming-mail,
+balance and wallet-reload events refresh that snapshot even when the latest
+twenty Activity rows remain unchanged. Publication/backup events do not trigger
+that refresh. A failed snapshot read shows a payment-check error and retries
+on focus or reconnect even when Activity is unchanged; success clears only
+that read's error. Background history failures preserve an existing faucet
+error, including a failed OAuth-result save. Dismissing a history error keeps
+the unchanged failure dismissed across wallet events and return retries;
+a different failure can still appear. A successful snapshot, wallet replacement,
+or removal of the last settleable ask clears that dismissal.
+Recovery also reloads when its target identities arrive,
+even if the proofs arrived before the response.
+Payments retain their coin identity when
+their preconfirmed row becomes a received transfer, so an earlier payment
+already in the wallet’s history cannot settle a later ask as Activity loads
+or changes rows. Only removing the same welcome
+attempt after observing its payment records the welcome time, including a
+recovery answered by its exact proofs. A paid sign-in claim settles its own
+ask without stamping `welcomed`. Older saved asks may still share an address.
+When several such asks can own a payment, the app waits for exact recovery
+targets instead of guessing from its amount or arrival order. All recovered
+coin identities are excluded from the other same-address asks. Ambiguity
+remains recorded even after an overlapping ask is acknowledged or removed;
+restoring an older provider marker without its row cannot establish that
+its shared address was exclusive. New sign-in markers record their isolated
+receiving address. These optional fields affect browser UI metadata only.
+When an ambiguous accepted welcome observes a newly credited coin, the app
+reads `POST /welcome-status` for exact sender targets and settles only when
+every target is credited. Its endpoint shares the configured captcha API's
+origin and path prefix with welcome retry; without that configuration it uses
+the same-origin status route. Each public lookup first solves a single-use
+ALTCHA challenge with the existing worker. Its signed data binds the request,
+and a separate HMAC domain prevents welcome-admission proofs from authorizing
+lookups. Invalid, expired and replayed proofs disclose no targets; the proxy
+does not contact the private listener until verification succeeds. Bounded
+replay tracking refuses lookups when full instead of evicting live proofs.
+This adds work per lookup and does not verify wallet ownership: knowing an
+address still permits reading its targets after solving the challenge.
+Inspection admits no payment, requests no redelivery, and spends no free
+creation. It is deduplicated by observed coin
+identities; reconnect or focus can retry a failed read. Dismissing a lookup
+failure keeps the same ask's unchanged error dismissed across those retries;
+a different error remains visible, and success clears the dismissal.
+Inspection failures preserve an unrelated existing faucet error, including an unsaved
+OAuth-result warning; inspection recovery cannot clear that unrelated error.
+A newer inspection
+supersedes older replies and queued writes, so a delayed response cannot shrink
+known targets or replace a newer result with an old error. A successful
+inspection clears an earlier failure belonging to that ask even when newly
+received coins changed its evidence key, while unrelated notices remain.
+Unknown, malformed
+or oversized targets retain the row with a visible error. A failed target save
+reuses the read identities when storage recovers. An older faucet without the
+read-only endpoint remains safe: an explicit welcome retry can still obtain
+exact recovery targets. Targets establish receipt at this address, not payout
+purpose; a legacy claim can have suppressed the separate welcome payout.
+The faucet deduplicates every payout kind to an address, including historical claims,
+so recovery of an older shared address does not promise another welcome.
+Request acceptance or a duplicate proof creates no additional received entry.
+
+Welcome provenance is saved separately from contact labels as
+`{ address, created }` in the wallet-scoped `glass_faucet_welcome` metadata
+entry. The same bound wallet transaction saves it before removing the ask;
+a failed marker write retains the ask, and a failed row removal preserves
+the already saved time for retry. An existing time is retained only for the
+same faucet address. Cross-tab storage events and reloads hydrate this entry.
+The browser-wide contact map and any legacy `welcomed` annotation there are
+not authoritative, so a stale contact edit cannot erase the marker. Wallet
+replacement cleanup and pinned-network scoping apply to it like the other
+owned metadata. Keyfiles, proofs and payment encodings are unchanged.
+
+A sign-in's public ask and attempt ID are saved in that tab's `sessionStorage`
+before leaving, alongside the shared Activity row. The callback outcome
+updates only the matching attempt. The public callback query stays in the
+URL until the Activity update succeeds, allowing a failed write followed
+by reload to replay the outcome without another sign-in. Successful handling
+removes the callback parameters while keeping unrelated query values and
+the fragment. Before a replacement starts, the app first saves any pending
+callback through the same return processor. A failed callback write leaves
+the old query and marker intact and prevents replacement; if the callback
+saves but the replacement row fails, the original row retains its result.
+If its row disappeared, the saved public ask can restore it; without a
+matching saved ask, the outcome remains visible
+as a notice. A return owned by that tab can mark its unfinished attempt
+interrupted; an unrelated tab does not invent a failure.
+An error saving the callback stays visible if another tab denies a new ask
+the submission lock. Only an operation already saving that same outcome
+suppresses the earlier save's error and takes responsibility for reporting
+its own failure; an informational lock-contention notice cannot replace it.
+
+With a complete Web Locks API, a separate faucet lock serializes preflight and
+HTTP submission across tabs. Other tabs probe it and wait for release before
+offering retries; a live welcome is not labelled interrupted merely because
+another tab is idle. Closing the submitting page releases the lock. The lock
+does not cover time spent at an external sign-in provider, whose completion
+the app cannot infer. When no submission is active, an unanswered sign-in
+offers explicit Restart from a typed address, bookmark, new tab or mobile
+handoff too, with a warning that the original sign-in may still be open.
+An interrupted welcome offers Retry against the same saved request and
+idempotent route, even when its return marker is gone. If Web Locks are absent
+or incomplete, faucet submission is unavailable: the app shows guidance to
+use HTTPS and an up-to-date browser, hides Ask, Retry and Restart actions,
+and refuses the operation before preflight, saving an ask, or making an HTTP
+request. Existing wallet proof receipt and ask reconciliation continue.
+Errors before the row can be written are shown to the user. Permanent request
+or configuration refusals hide welcome actions until the next capability
+check, without hiding working sign-ins. Queued asks can still outlive their
+server’s queue: the read-only status route identifies existing payouts but
+cannot confirm that an unpaid queue entry still exists. Re-admission needs
+another explicit challenged ask. They keep Retry in Activity and the submission actions on
+Request after the submission lock is released, including after reload.
+Retry welcome uses the same saved address; a queued sign-in lets the user
+choose a provider again on its same unfinished receiver. Other providers'
+asks remain until their own payments arrive or the user removes them. The app does not invent a
+refusal, and the earlier payment may still arrive.
+
+Wallet keyfile and backup format 21 add the withdrawal token an
+unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
+openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent

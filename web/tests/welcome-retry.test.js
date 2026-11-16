@@ -124,3 +124,26 @@ test("only known payment statuses are forwarded from an accepted welcome", async
       { welcome: true }, `dropped for ${body}`);
   }
 });
+
+test("exact recovery targets survive the challenged proxy while malformed targets remain unknown", async t => {
+  let payment_coins;
+  const listener = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    res.writeHead(202, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ queued: 0, payment_status: "redelivering", payment_coins }));
+  });
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+  t.after(async () => { await new Promise(resolve => listener.close(resolve)); });
+  const call = await app(t, `http://127.0.0.1:${listener.address().port}/welcome`);
+  const welcomeCoin = "ab".repeat(32), claimCoin = "cd".repeat(32);
+  for (const [targets, expected] of [
+    [[welcomeCoin, claimCoin, welcomeCoin.toUpperCase()], { payment_coins: [welcomeCoin, claimCoin] }],
+    [[], { payment_coins: [] }],
+    [undefined, {}], [null, {}], ["not a list", {}], [[welcomeCoin, "invalid"], {}],
+    [Array(10_001).fill(welcomeCoin), {}],
+  ]) {
+    payment_coins = targets;
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: true, payment_status: "redelivering", ...expected });
+  }
+});

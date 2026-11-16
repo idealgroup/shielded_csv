@@ -69,7 +69,7 @@ function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenS
   const changes = [];
   const publicationRetries = createPublicationRetries({ storage: localStorage, network, changed: (...args) => changes.push(args) });
   const context = createWalletDriver({
-    locked, getWallet: () => w, publicationRetries, network,
+    locked, getWallet: () => w, walletIdentity: () => w.identity(), publicationRetries, network,
     emitWalletEvent: () => {}, couriersUsed: () => [network.courier],
     defaultCourier: network.courier, ensureReady: async () => {},
     parseRequest: async () => ({ courier: network.courier }),
@@ -312,6 +312,94 @@ test("a wallet replaced between locked cycle steps cannot receive the old cycle'
   }
 });
 
+
+// A driver whose lock runs `swap` before each turn's body, as a turn does
+// when another tab saved a keyfile since: the wallet it finds is the latest.
+function payingDriver({ getWallet, swap = () => {}, secrets = [], walletIdentity = () => getWallet()?.identity() ?? null }) {
+  return createWalletDriver({
+    getWallet, walletIdentity,
+    locked: async (body) => { swap(); return body(); },
+    publicationRetries: { record: () => assert.fail("a replaced wallet is not a publisher refusal") },
+    network: NETWORK, couriersUsed: () => [], emitWalletEvent: () => {},
+    parseRequest: async () => ({ courier: NETWORK.courier }), ensureReady: async () => {},
+    defaultCourier: NETWORK.courier, giftSecret: () => { secrets.push("gift-secret"); return "gift-secret"; },
+  });
+}
+const quiet = () => wasmWallet({ pending: false, reject: null });
+
+test("a payment or gift asked of one wallet is not made from a wallet that replaced it", async () => {
+  const original = quiet();
+  const replacement = wasmWallet({ pending: false, reject: null, identity: "wallet-b" });
+  let current = original;
+  // Another tab's restore lands between the press and this tab's turn.
+  const driver = payingDriver({ getWallet: () => current, swap: () => { current = replacement; } });
+  const replaced = (e) => e.walletReplaced === true && /This wallet was replaced/.test(e.message);
+  await assert.rejects(driver.pay("request", 5), replaced);
+  current = original;
+  await assert.rejects(driver.payMany([{ to: "request", amount: 5 }, { to: "other", amount: 1 }]), replaced);
+  current = original;
+  const saved = [];
+  await assert.rejects(driver.giveGift(5, (secret) => saved.push(secret)), replaced);
+  // The gift's entry was saved before the turn, as for any gift; it is
+  // left unfunded.
+  assert.deepEqual(saved, ["gift-secret"]);
+  for (const w of [original, replacement]) {
+    assert.equal(w.calls.pay, 0);
+    assert.equal(w.calls.give, 0);
+    assert.equal(w.calls.publish, 0);
+  }
+  // The refusal does not hold up what is asked next of the wallet now open.
+  await driver.pay("request", 5);
+  assert.equal(replacement.calls.pay, 1);
+});
+
+test("a wallet busy with another call when a payment is asked is still the one it was asked of", async () => {
+  const original = quiet();
+  const replacement = wasmWallet({ pending: false, reject: null, identity: "wallet-b" });
+  // The background cycle holds the wallet as Send is pressed: asked for its
+  // identity then, the wasm wallet refuses.
+  original.identity = () => { throw new Error("the wallet is busy with another call"); };
+  let current = original;
+  const driver = payingDriver({
+    getWallet: () => current, swap: () => { current = replacement; }, walletIdentity: () => "wallet-a",
+  });
+  const replaced = (e) => e.walletReplaced === true;
+  await assert.rejects(driver.pay("request", 5), replaced);
+  current = original;
+  await assert.rejects(driver.payMany([{ to: "request", amount: 5 }]), replaced);
+  current = original;
+  await assert.rejects(driver.giveGift(5, () => {}), replaced);
+  assert.equal(replacement.calls.pay + replacement.calls.give, 0);
+});
+
+test("the same wallet opened again from a newer keyfile still pays", async () => {
+  const original = quiet();
+  // Another tab of this wallet saved: the turn reopens it as a new object.
+  const reopened = quiet();
+  let current = original;
+  const driver = payingDriver({ getWallet: () => current, swap: () => { current = reopened; } });
+  assert.equal(await driver.pay("request", 5), "1");
+  assert.deepEqual(await driver.payMany([{ to: "request", amount: 5 }]), ["2"]);
+  assert.equal(await driver.giveGift(5, () => {}), "gift-secret");
+  assert.equal(original.calls.pay + original.calls.give, 0);
+  assert.deepEqual([reopened.calls.pay, reopened.calls.give], [2, 1]);
+});
+
+test("a payment asked while the stored wallet is still opening is made once it is open", async () => {
+  const stored = quiet();
+  let current = null;
+  // The app shows its cached view; the wallet is installed by an earlier
+  // turn of the same queue.
+  const driver = payingDriver({ getWallet: () => current });
+  const opening = driver.serialized(() => { current = stored; });
+  const paying = driver.pay("request", 5);
+  await opening;
+  assert.equal(await paying, "1");
+  assert.equal(stored.calls.pay, 1);
+  // With no wallet at all it is refused as before.
+  current = null;
+  await assert.rejects(driver.pay("request", 5), /Wallet is locked/);
+});
 
 test("failed pending handoffs do not block settled delivery during a publication pause", async () => {
   const b = browser();

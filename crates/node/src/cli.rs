@@ -153,6 +153,8 @@ struct BridgeSettings {
     policy: glass_core::claim::withdrawal::WithdrawalPolicy,
     /// The funded L1 key payouts are broadcast from; recorded only without.
     payout_key: Option<SecretKey>,
+    /// The post gate, when new coins need a withdrawal token.
+    gate: Option<crate::gate::GateConfig>,
 }
 
 struct PublisherSettings {
@@ -462,6 +464,36 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         if scripts.is_empty() {
             anyhow::bail!("[bridge] scripts names no script type the bridge would pay");
         }
+        if let (Some(min), Some(max)) = (file.bridge.min_value, file.bridge.max_value)
+            && max < min
+        {
+            anyhow::bail!("[bridge] max_value is below min_value");
+        }
+        let gate = match &file.bridge.gate.issuer {
+            Some(issuer) => {
+                let gate = &file.bridge.gate;
+                let epoch = gate
+                    .epoch
+                    .clone()
+                    .context("[bridge.gate] issuer needs an epoch")?;
+                if file.bridge.data_dir.is_none() {
+                    anyhow::bail!(
+                        "[bridge.gate] needs [bridge] data_dir: spent tokens are kept in the claim log"
+                    );
+                }
+                Some(crate::gate::GateConfig {
+                    issuer: issuer.clone(),
+                    epoch,
+                    tokens: gate.tokens.unwrap_or(crate::gate::DEFAULT_TOKENS),
+                    require: gate.require.clone(),
+                    oembed: gate
+                        .oembed
+                        .clone()
+                        .unwrap_or_else(|| crate::gate::OEMBED.into()),
+                })
+            }
+            None => None,
+        };
         Some(BridgeSettings {
             addr: file
                 .bridge
@@ -478,6 +510,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .min_value
                     .map(glass_core::resource::value::Value)
                     .unwrap_or(defaults.min_value),
+                max_value: file
+                    .bridge
+                    .max_value
+                    .map(glass_core::resource::value::Value),
             },
             payout_key: file
                 .bridge
@@ -488,6 +524,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     SecretKey::from_str(&hex).context("parsing [bridge] payout_secret as a hex key")
                 })
                 .transpose()?,
+            gate,
         })
     } else {
         None
@@ -1832,12 +1869,29 @@ where
                 None => "payouts recorded, not broadcast".into(),
             }
         );
+        let gate = match (&cfg.gate, cfg.data_dir.as_deref()) {
+            (Some(gate), Some(dir)) => {
+                let gate = crate::gate::Gate::open(gate.clone(), dir)?;
+                println!(
+                    "bridge: new withdrawals need a token; a post on X earns {} (epoch {})",
+                    gate.config().tokens,
+                    gate.config().epoch
+                );
+                Some(gate)
+            }
+            _ => None,
+        };
         fn paying<S: glass_core::ledger::SigilStore>(
             bridge: Bridge<S>,
             payer: Option<Payer>,
+            gate: Option<crate::gate::Gate>,
         ) -> std::io::Result<Arc<Bridge<S>>> {
-            Ok(Arc::new(match payer {
+            let bridge = match payer {
                 Some(payer) => bridge.with_payer(payer)?,
+                None => bridge,
+            };
+            Ok(Arc::new(match gate {
+                Some(gate) => bridge.with_gate(gate)?,
                 None => bridge,
             }))
         }
@@ -1846,6 +1900,7 @@ where
                 let bridge = paying(
                     Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
                     payer,
+                    gate,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
@@ -1854,6 +1909,7 @@ where
                 let bridge = paying(
                     Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
                     payer,
+                    gate,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
