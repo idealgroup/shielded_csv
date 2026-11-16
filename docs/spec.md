@@ -203,7 +203,7 @@ Anyone can construct the deposit coin proof from public data; the recipient need
 
 A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment** $w$ (see [Data structures](#data-structures)) to an L1 output script $s$ under a salt $r$. The bridge pays $s$ once the coin is finalised. Consensus and the account relations are unchanged.
 
-1. The sender constructs the outgoing coin $(\mathsf{coinTag},v,w)$ with $\mathsf{Send}$, which constrains nothing about the recipient field. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
+1. The sender constructs the outgoing coin $(\mathsf{coinTag},w,v)$ with $\mathsf{Send}$, which constrains nothing about the recipient field. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
 2. The sender hands the bridge the **claim**: the handoff of [Payment flow](#payment-flow) step 4, plus the opening $(s,r)$. It may then go offline.
 3. The bridge checks the claim as a recipient checks a handoff. It also checks that $w$ opens to $(s,r)$, that $(s,v)$ meets its conditions (see [Bridge](#bridge)), and that the coin’s withdrawal key is not in its paid set. It returns a signed acknowledgement, which promises payment only on finalisation.
 4. Once the sigil has $D$ L1 confirmations, the bridge completes the coin proof from $\pi_{\mathsf{prep}}$ and its own publication proof, as a recipient would ([Payment flow](#payment-flow), step 6). It verifies the proof.
@@ -301,15 +301,15 @@ To receive a coin, the recipient proves that its address opens to the receiving 
 A coin contains:
 
 * **$\mathsf{coinTag}$**: A 32-byte identifier chosen by the sender, unique among the coins it sends to one recipient. It need not be globally unique and may be negotiated by sender and recipient.
-* **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
 * **$\mathsf{recipient}$**: The recipient’s address, or a withdrawal commitment.
+* **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
 * **$\mathsf{coinID}$**: The identifier under which the recipient records the coin, derived from $\mathsf{coinTag}$ by the coin proof. This field is absent from the immutable outgoing leaf.
 * **$\mathsf{anchor}$**: A ledger root under which the coin is proved finalised. This field is absent from the immutable outgoing leaf and supplied by the coin proof.
 
 The immutable outgoing leaf consists of:
 
 $$
-(\mathsf{coinTag},\mathsf{value},\mathsf{recipient}).
+(\mathsf{coinTag},\mathsf{recipient},\mathsf{value}).
 $$
 
 The coin proof derives $\mathsf{coinID}$ under a domain separator that names the kind of coin it proves:
@@ -332,7 +332,7 @@ The receiver records the supplied anchor, but replay protection uses only $\math
 
 A **withdrawal commitment** $w=\mathsf{H}_{\mathsf{wd}}(\mathsf{len}(s)\,\|\,s\,\|\,r)$ is a hiding, binding commitment to a raw L1 output script $s$, using a uniformly random 32-byte salt $r$. It replaces an address in the coin’s $\mathsf{recipient}$ field. Domain separation from the address commitment prevents a value from opening as both.
 
-The **withdrawal key** $\mathsf{H}_{\mathsf{wk}}(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ is a domain-separated hash of the outgoing leaf. The bridge records paid coins under this key.
+The **withdrawal key** $\mathsf{H}_{\mathsf{wk}}(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ is a domain-separated hash of the outgoing leaf. The bridge records paid coins under this key.
 
 The bridge pays each leaf once, using its hash as the withdrawal key. Using $\mathsf{coinID}=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$ instead would allow someone who learned a pending coin’s tag to withdraw a separate coin with the same tag first, blocking the original claim. The salt does not affect this attack. The binding commitment $w$ fixes the script; another leaf paying the same script requires another $\mathsf{Send}$.
 
@@ -385,8 +385,8 @@ A **deposit output** is an output paying $\mathsf{BRIDGE\_SCRIPT}$ in an L1 tran
 Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{value}$ satoshis, becomes the **deposit coin** with leaf
 
 $$
-(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})
-=(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{value},\ \mathsf{address}),
+(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})
+=(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address},\ \mathsf{value}),
 $$
 
 using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
@@ -941,13 +941,13 @@ A recipient holding $\pi_{\mathsf{prep}}$ also learns $\xi$ and $\ell_t$. These 
 > | $\pi_{\mathsf{prep}}$ | Prepared-sigil proof. |
 > | $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ | Publication proof and publication ledger root. |
 > | $\pi_t$ | History proof from the exclusion endpoint to the publication root. |
-> | Outgoing leaf, membership path, $i$ | Leaf $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$, its opening under $R$, and zero-based index. |
+> | Outgoing leaf, membership path, $i$ | Leaf $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$, its opening under $R$, and zero-based index. |
 >
 > **Constraints**
 >
 > 1. Recursively verify $\pi_{\mathsf{prep}}$, whose statement gives $\xi$, $\ell_t$, $R$ and $N$.
 > 2. Execute $\mathsf{verifySigil}(\xi,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)$.
-> 3. Verify membership of the immutable outgoing leaf $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ at zero-based index $i$ under $R$.
+> 3. Verify membership of the immutable outgoing leaf $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ at zero-based index $i$ under $R$.
 > 4. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$.
 > 5. Constrain $0\le i<N$.
 > 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
@@ -973,7 +973,7 @@ A recipient holding $\pi_{\mathsf{prep}}$ also learns $\xi$ and $\ell_t$. These 
 >
 > 1. Compute $P_{\mathsf{dep}}(\ell)$ and $\Sigma_{\mathsf{dep}}$ from $\ell$ and the deposit outputs, as given under the [deposit account](#deposit-account).
 > 2. Verify that $\Pi_{\mathsf{pub}}$ places the sigil $(P_{\mathsf{dep}}(\ell),\mathsf{cm}(\Sigma_{\mathsf{dep}}),\ell,\bot)$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$.
-> 3. Check that $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ is the leaf of the $i$-th deposit coin, with $0\le i<N$. The statement’s $R$ and $N$ are $\Sigma_{\mathsf{dep}}.\mathsf{sentCoins}$ and its length.
+> 3. Check that $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ is the leaf of the $i$-th deposit coin, with $0\le i<N$. The statement’s $R$ and $N$ are $\Sigma_{\mathsf{dep}}.\mathsf{sentCoins}$ and its length.
 > 4. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$.
 > 5. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$.
 > 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
