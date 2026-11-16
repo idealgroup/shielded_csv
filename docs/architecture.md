@@ -81,8 +81,10 @@ style. The ledger takes the most capable shape any enabled role needs:
   sigils, not just their nullifiers, since a nullifier may be spent again in the
   block that pushes its last occurrence out of the window. A bundle the DA layer
   loses — in flight, or disconnected by a reorganisation until a copy lands
-  again — is published again, byte for byte. Rejects a
-  uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
+  again — is published again, byte for byte. A submission carries no
+  uniqueness proof: the publisher checks the sigil against its own ledger view,
+  refusing a nullifier still in the window (unless its block is the one about
+  to leave it) and an anchor that is not among the last `A` roots. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,

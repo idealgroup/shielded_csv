@@ -915,8 +915,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Some((hash_bytes(&bytes), bytes))
     }
 
-    /// Feed a scanned DA block to the internal validator and prune queued
-    /// sigils whose nullifier is now spent on-chain. Pure in-memory core; use
+    /// Feed a scanned DA block to the internal validator, first logging the
+    /// copies of this publisher's own payloads it carries. The queue is left
+    /// alone: a queued sigil the block made inadmissible is refused when it
+    /// is sequenced or ingested, not removed here. Pure in-memory core; use
     /// [`Publisher::commit_block`] to also persist a disk-backed validator.
     pub fn ingest_block(
         &mut self,
