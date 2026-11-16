@@ -120,7 +120,7 @@ pub struct PublisherSection {
     /// Maximum sigils the queue holds; beyond it submissions are answered
     /// `429 backlogged`. Defaults to 10 000.
     pub max_queue: Option<usize>,
-    /// Seconds between publish (flush) attempts.
+    /// Seconds between publish (flush) attempts; at least 1.
     pub interval: Option<u64>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,

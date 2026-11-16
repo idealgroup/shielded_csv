@@ -96,7 +96,7 @@ addr = "127.0.0.1:8080"
 # memory, so `bundle` times `uniqueness_window` is what an open publisher can
 # fill.
 #max_queue = 10000
-# Seconds between publish attempts
+# Seconds between publish attempts; at least 1
 interval = 2
 # State directory. Leave unset with da = "memory": the in-memory chain is gone
 # on restart, so a persisted ledger would no longer match it.

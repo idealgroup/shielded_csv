@@ -343,6 +343,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     if max_queue == 0 {
         anyhow::bail!("[publisher] max_queue must be at least 1");
     }
+    // The flush loop sleeps this long between rounds: zero would make it a
+    // busy loop against the DA backend.
+    let interval = file.publisher.interval.unwrap_or(2);
+    anyhow::ensure!(interval > 0, "[publisher] interval must be positive");
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -573,7 +577,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
                 bundle,
                 max_queue,
-                interval: file.publisher.interval.unwrap_or(2),
+                interval,
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
                 sequencing: (sequencing == Sequencing::Validator)
@@ -2266,6 +2270,16 @@ payout_secret = "{}"
         assert!(
             zero_time.contains("block_time_ms must be positive"),
             "{zero_time}"
+        );
+        // A zero flush interval would spin the publish loop.
+        let zero_interval = run_with(
+            "[publisher]\nenable = true\ninterval = 0\n",
+            "zero-interval",
+        )
+        .await;
+        assert!(
+            zero_interval.contains("[publisher] interval must be positive"),
+            "{zero_interval}"
         );
         let publisher_alone = run_with(
             "sequencing = \"validator\"\n[publisher]\nenable = true\n",
