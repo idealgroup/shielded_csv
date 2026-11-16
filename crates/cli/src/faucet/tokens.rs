@@ -461,17 +461,36 @@ pub enum Kind {
     Day,
 }
 
+/// A claim about to be paid, as written out before its coin is made: the
+/// payment that coin would be in the faucet wallet's history. A restart
+/// finds the token spent if that payment was saved and free if it was not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Paying {
+    /// The day of a day's token; `None` for a first token.
+    day: Option<u32>,
+    /// The payment's id in the wallet's history, and its payee in hex.
+    transfer: u64,
+    to: String,
+}
+
 /// The nonces of the tokens redeemed: one day's daily tokens, and the
-/// campaign's first tokens. A token being paid is held apart and not
-/// written out, so a restart before it paid does not count it.
+/// campaign's first tokens. A token held for a claim is in memory only
+/// until the claim is about to make its coin: then it is written out as
+/// being paid, with the payment it pays for ([`Paying`]), so a restart
+/// between the coin and the record of it counts the token once.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spent {
     day: u32,
     nonces: HashSet<String>,
     #[serde(default)]
     first: HashSet<String>,
+    /// The claims about to be paid when this was written.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    paying: HashMap<String, Paying>,
+    /// The tokens held by claims under way, each with the day it was
+    /// checked on.
     #[serde(skip)]
-    paying: HashSet<String>,
+    held: HashMap<String, u32>,
     /// The campaign is over: nothing more is spent or written.
     #[serde(skip)]
     closed: bool,
@@ -503,16 +522,39 @@ impl Spent {
             return Err(Rejected::Spent);
         }
         // Held by a claim still being paid: it may yet be released.
-        if !self.paying.insert(nonce) {
+        if self.held.contains_key(&nonce) {
             return Err(Rejected::Paying);
         }
+        self.held.insert(nonce, day);
         Ok(())
+    }
+
+    /// The claim holding `nonce` is about to make its coin: the payment
+    /// `transfer` to `to`.
+    fn paying(&mut self, nonce: &Nonce, kind: Kind, transfer: u64, to: &[u8; 32]) {
+        let nonce = hex::encode(nonce);
+        let Some(&day) = self.held.get(&nonce) else {
+            return;
+        };
+        let paying = Paying {
+            day: (kind == Kind::Day).then_some(day),
+            transfer,
+            to: hex::encode(to),
+        };
+        self.paying.insert(nonce, paying);
+    }
+
+    /// The claim holding `nonce` made no coin: it holds the token still,
+    /// with no payment to its name.
+    fn unpaid(&mut self, nonce: &Nonce) {
+        self.paying.remove(&hex::encode(nonce));
     }
 
     /// The token was paid: its nonce is spent.
     pub fn paid(&mut self, nonce: &Nonce, kind: Kind) {
         let nonce = hex::encode(nonce);
-        if self.paying.remove(&nonce) {
+        self.paying.remove(&nonce);
+        if self.held.remove(&nonce).is_some() {
             match kind {
                 Kind::First => self.first.insert(nonce),
                 Kind::Day => self.nonces.insert(nonce),
@@ -522,7 +564,42 @@ impl Spent {
 
     /// Take back a token that failed its check or was not paid.
     pub fn release(&mut self, nonce: &Nonce) {
-        self.paying.remove(&hex::encode(nonce));
+        let nonce = hex::encode(nonce);
+        self.paying.remove(&nonce);
+        self.held.remove(&nonce);
+    }
+
+    /// Settle the claims a restart cut short: one whose payment `made`
+    /// finds in the wallet's history spent its token, and any other left
+    /// it free. How many of each.
+    fn recover(&mut self, made: impl Fn(u64, &[u8; 32]) -> bool) -> (usize, usize) {
+        let (mut paid, mut freed) = (0, 0);
+        for (nonce, paying) in std::mem::take(&mut self.paying) {
+            let to = hex::decode(&paying.to)
+                .ok()
+                .and_then(|to| <[u8; 32]>::try_from(to).ok());
+            if !to.is_some_and(|to| made(paying.transfer, &to)) {
+                freed += 1;
+                continue;
+            }
+            paid += 1;
+            match paying.day {
+                None => {
+                    self.first.insert(nonce);
+                }
+                // A day's token spent on a day since past needs no record:
+                // it no longer verifies.
+                Some(day) if day < self.day => {}
+                Some(day) => {
+                    if day > self.day {
+                        self.day = day;
+                        self.nonces.clear();
+                    }
+                    self.nonces.insert(nonce);
+                }
+            }
+        }
+        (paid, freed)
     }
 }
 
@@ -601,8 +678,9 @@ impl Redeemer {
 
     /// Check `token` on `day` of the campaign and hold its nonce: a first
     /// token on any of its days, a daily token on its own. The caller then
-    /// pays what the kind is worth and calls [`Self::paid`], or
-    /// [`Self::release`] if nothing was paid.
+    /// pays what the kind is worth: [`Self::paying`] before it makes the
+    /// coin and [`Self::paid`] once it has, or [`Self::release`] if nothing
+    /// was paid.
     pub async fn reserve(
         &self,
         secret: &Secret,
@@ -651,15 +729,77 @@ impl Redeemer {
         Ok((nonce, kind))
     }
 
+    /// Settle the claims a restart cut short, written out as being paid
+    /// ([`Self::paying`]) and neither paid nor taken back since: `made`
+    /// says whether the faucet's wallet saved the payment with that id to
+    /// that payee. The token of one it saved is spent, as the coin is made
+    /// and will be published; the token of one it did not is free again.
+    /// How many of each. Before the faucet pays anything, so that no later
+    /// payment can take the id of one never made.
+    pub async fn recover(
+        &self,
+        made: impl Fn(u64, &[u8; 32]) -> bool,
+    ) -> anyhow::Result<(usize, usize)> {
+        let _saving = self.saving.lock().await;
+        let (settled, bytes) = {
+            let mut spent = self.spent.lock().unwrap();
+            let settled = spent.recover(made);
+            (settled, serde_json::to_vec(&*spent)?)
+        };
+        if settled != (0, 0) {
+            self.file
+                .save(&bytes)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        Ok(settled)
+    }
+
+    /// The claim holding `nonce` is about to make its coin, the payment
+    /// `transfer` to `to` in the faucet wallet's history: written out
+    /// before the coin is, so a restart between the two finds the token
+    /// with its payment ([`Self::recover`]). The caller holds the wallet
+    /// from here until [`Self::paid`] or [`Self::unpaid`], so the id is
+    /// this claim's alone. An error means nothing was written, and the
+    /// claim must not be paid.
+    pub async fn paying(
+        &self,
+        nonce: &Nonce,
+        kind: Kind,
+        transfer: u64,
+        to: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        let written = self
+            .write(|spent| spent.paying(nonce, kind, transfer, to))
+            .await;
+        if written.is_err() {
+            self.spent.lock().unwrap().unpaid(nonce);
+        }
+        written
+    }
+
+    /// The claim holding `nonce` made no coin: it is written out as paying
+    /// for nothing, and holds the token until it tries again or lets go
+    /// ([`Self::release`]).
+    pub async fn unpaid(&self, nonce: &Nonce) -> anyhow::Result<()> {
+        self.write(|spent| spent.unpaid(nonce)).await
+    }
+
     /// The token with `nonce` was paid: spent, and written out.
     pub async fn paid(&self, nonce: &Nonce, kind: Kind) -> anyhow::Result<()> {
+        self.write(|spent| spent.paid(nonce, kind)).await
+    }
+
+    /// Change the record and write it out, one write at a time. Nothing is
+    /// written once the campaign is over.
+    async fn write(&self, change: impl FnOnce(&mut Spent)) -> anyhow::Result<()> {
         let _saving = self.saving.lock().await;
         let bytes = {
             let mut spent = self.spent.lock().unwrap();
             if spent.closed {
                 return Ok(());
             }
-            spent.paid(nonce, kind);
+            change(&mut spent);
             serde_json::to_vec(&*spent)?
         };
         self.file.save(&bytes).await.map_err(|e| anyhow::anyhow!(e))
@@ -1042,6 +1182,147 @@ mod tests {
             .reserve(&secret, &firsts[1], &CAMPAIGN, TODAY + 3)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_cut_short_by_a_restart_spends_its_token_only_if_its_payment_was_made() {
+        let secret = Secret::test(7);
+        let days = signing_in(&secret, TODAY);
+        let issuer = Issuer::open(file("issuer")).await.unwrap();
+        let mut mine = Vec::new();
+        for wallet in [[1u8; 32], [2u8; 32], [3u8; 32]] {
+            let asked = requests(&wallet, ISSUER, "x", &days).unwrap();
+            issuer
+                .admit(&hex::encode(wallet), &asked, TODAY, ANYONE, ANYONE)
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, responses) = issuer.sign(&secret, &asked, &CAMPAIGN).await.unwrap();
+            mine.push(tokens(&wallet, ISSUER, "x", &days, &responses).unwrap());
+        }
+        let day = TODAY + 1;
+        let (made, unmade, daily, withdrawn) = (
+            token(&mine[0], FIRST),
+            token(&mine[1], FIRST),
+            token(&mine[2], day),
+            token(&mine[2], FIRST),
+        );
+        let path = file("spent").path().to_owned();
+        let open = || async {
+            Redeemer::open(FileStorage::open(&path).unwrap(), ISSUER)
+                .await
+                .unwrap()
+        };
+        let (payee, other) = ([8u8; 32], [9u8; 32]);
+
+        // Three claims are stopped between the record of their token and
+        // that of its coin; a fourth made no coin and said so.
+        let redeemer = open().await;
+        for (token, transfer) in [(&made, 4), (&unmade, 5), (&daily, 6)] {
+            let (nonce, kind) = redeemer
+                .reserve(&secret, token, &CAMPAIGN, day)
+                .await
+                .unwrap();
+            redeemer
+                .paying(&nonce, kind, transfer, &payee)
+                .await
+                .unwrap();
+        }
+        let (nonce, kind) = redeemer
+            .reserve(&secret, &withdrawn, &CAMPAIGN, day)
+            .await
+            .unwrap();
+        redeemer.paying(&nonce, kind, 7, &payee).await.unwrap();
+        redeemer.unpaid(&nonce).await.unwrap();
+        // It holds its token until it lets go.
+        assert_eq!(
+            redeemer.reserve(&secret, &withdrawn, &CAMPAIGN, day).await,
+            Err(Rejected::Paying)
+        );
+        drop(redeemer);
+        let written: Spent = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written.paying.len(), 3);
+        assert!(written.first.is_empty() && written.nonces.is_empty());
+
+        // The wallet saved payments 4 and 6 to the payee, and another's as
+        // 5: the id alone does not make a payment this claim's.
+        let redeemer = open().await;
+        let history = |transfer: u64, to: &[u8; 32]| match transfer {
+            4 | 6 => *to == payee,
+            5 | 7 => *to == other,
+            _ => false,
+        };
+        assert_eq!(redeemer.recover(history).await.unwrap(), (2, 1));
+        for (token, expected) in [
+            (&made, Err(Rejected::Spent)),
+            (&daily, Err(Rejected::Spent)),
+        ] {
+            assert_eq!(
+                redeemer
+                    .reserve(&secret, token, &CAMPAIGN, day)
+                    .await
+                    .map(|_| ()),
+                expected
+            );
+        }
+        for free in [&unmade, &withdrawn] {
+            let (nonce, _) = redeemer
+                .reserve(&secret, free, &CAMPAIGN, day)
+                .await
+                .unwrap();
+            redeemer.release(&nonce);
+        }
+        // Settled once, and written out: a second restart has nothing to
+        // settle, whatever the wallet's history holds by then.
+        drop(redeemer);
+        let written: Spent = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(written.paying.is_empty());
+        assert_eq!((written.first.len(), written.nonces.len()), (1, 1));
+        let redeemer = open().await;
+        assert_eq!(redeemer.recover(|_, _| true).await.unwrap(), (0, 0));
+        assert!(
+            redeemer
+                .reserve(&secret, &unmade, &CAMPAIGN, day)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_written_out_is_not_being_paid() {
+        let secret = Secret::test(7);
+        let wallet = [1u8; 32];
+        let days = signing_in(&secret, TODAY);
+        let asked = requests(&wallet, ISSUER, "x", &days).unwrap();
+        let issuer = Issuer::open(file("issuer")).await.unwrap();
+        issuer
+            .admit("account", &asked, TODAY, ANYONE, ANYONE)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, responses) = issuer.sign(&secret, &asked, &CAMPAIGN).await.unwrap();
+        let first = token(
+            &tokens(&wallet, ISSUER, "x", &days, &responses).unwrap(),
+            FIRST,
+        );
+        let path = file("spent").path().to_owned();
+        let redeemer = Redeemer::open(FileStorage::open(&path).unwrap(), ISSUER)
+            .await
+            .unwrap();
+        let (nonce, kind) = redeemer
+            .reserve(&secret, &first, &CAMPAIGN, TODAY)
+            .await
+            .unwrap();
+        // A directory where the record's temporary file goes fails the
+        // write.
+        let blocked = path.with_file_name("file.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(redeemer.paying(&nonce, kind, 0, &[8u8; 32]).await.is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        // The next write does not carry it: nothing names payment 0.
+        redeemer.unpaid(&nonce).await.unwrap();
+        let written: Spent = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(written.paying.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

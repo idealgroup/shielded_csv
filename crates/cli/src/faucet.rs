@@ -89,12 +89,13 @@ use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{DeliveryBatch, Error, Recipient};
+use glass_wallet::service::{DeliveryBatch, Error, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
+use privacypass::Nonce;
 use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Secret};
 
 #[derive(Args, Debug)]
@@ -310,7 +311,8 @@ pub enum Redeemed {
     Empty,
     /// The last payout did not land in time.
     Busy,
-    /// The network failed.
+    /// The network failed, or the token could not be put on record:
+    /// nothing was paid.
     Failed,
 }
 
@@ -959,6 +961,25 @@ impl Faucet {
         };
         let issuer = Issuer::open(FileStorage::open(&token_files[1])?).await?;
         let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, url).await?;
+        // A stop between a claim's coin and the record of its token: the
+        // wallet's history says which of the two it was. Before anything
+        // is paid, and a record that cannot be settled stops the faucet,
+        // since a later payment could take the id of one never made.
+        let (paid, freed) = redeemer
+            .recover(|transfer, to| {
+                wallet.history().iter().any(|t| {
+                    t.id == transfer && t.direction == Direction::Sent && t.counterparty.0 == *to
+                })
+            })
+            .await
+            .context("settling the claims a restart cut short")?;
+        if (paid, freed) != (0, 0) {
+            println!(
+                "faucet: a restart cut {} claims short: {paid} had made their coin and spent \
+                 their token, {freed} had not and keep it",
+                paid + freed
+            );
+        }
         let welcomed_file = FileStorage::open(dir.join("welcomed.json"))?;
         let welcome_spent = match welcomed_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
             Some(bytes) => serde_json::from_slice::<u64>(&bytes)
@@ -1269,8 +1290,10 @@ impl Faucet {
 
     /// Spend `token` on a claim paying `request`: a first token pays
     /// `first_amount` on any day of the campaign, a day's token `amount` on
-    /// its day. The token is held in memory first, so two at once pay once,
-    /// and recorded once a coin is made, or released if none was.
+    /// its day. The token is held in memory first, so two at once pay once;
+    /// written out as being paid before its coin is made, so a restart
+    /// between the two does not pay it again; and recorded as spent once
+    /// the coin is made, or released if none was.
     pub async fn redeem(&self, token: &str, request: &str) -> Redeemed {
         if self.payable(request, self.amount).is_none()
             && self.payable(request, self.first_amount).is_none()
@@ -1302,71 +1325,130 @@ impl Faucet {
             self.redeemer.release(&nonce);
             return Redeemed::Request;
         };
-        let (outcome, paid) = self.pay(request, amount).await;
-        if !paid {
+        let outcome = self.pay(request, amount, &nonce, kind).await;
+        if outcome != Redeemed::Paid {
             self.redeemer.release(&nonce);
-            return outcome;
-        }
-        if let Err(e) = self.redeemer.paid(&nonce, kind).await {
-            eprintln!("faucet: could not record a spent token: {e:#}");
         }
         outcome
     }
 
-    /// Pay one claim, waiting up to [`WAIT`] for the last payout to land;
-    /// with whether a coin was made, which the wallet then publishes, now
-    /// or later ([`Self::settle`]).
-    async fn pay(&self, request: PaymentRequest, amount: Value) -> (Redeemed, bool) {
+    /// Pay one claim with the token `nonce`, waiting up to [`WAIT`] for the
+    /// last payout to land. [`Redeemed::Paid`] once a coin is made, which
+    /// the wallet then publishes, now or later ([`Self::settle`]), and the
+    /// token is spent; any other outcome made no coin, and the caller
+    /// releases the token.
+    async fn pay(
+        &self,
+        request: PaymentRequest,
+        amount: Value,
+        nonce: &Nonce,
+        kind: Kind,
+    ) -> Redeemed {
         self.claiming.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.pay_claim(request, amount).await;
+        let outcome = self.pay_claim(request, amount, nonce, kind).await;
         self.claiming.fetch_sub(1, Ordering::Relaxed);
         outcome
     }
 
-    async fn pay_claim(&self, request: PaymentRequest, amount: Value) -> (Redeemed, bool) {
+    async fn pay_claim(
+        &self,
+        request: PaymentRequest,
+        amount: Value,
+        nonce: &Nonce,
+        kind: Kind,
+    ) -> Redeemed {
         let deadline = Instant::now() + WAIT;
         loop {
             let mut wallet = self.wallet.lock().await;
-            let made = wallet.history().len();
-            let recipient = Recipient {
-                to: request.clone(),
-                amount: Some(amount),
-                destination: None,
-            };
-            let result = wallet.pay_deferred(vec![recipient]).await;
-            let paid = wallet.history().len() > made;
-            if paid {
-                // Before the wallet is released, so a welcome batch after
-                // this claim skips its payee.
-                self.welcomes.lock().unwrap().record_paid(&wallet, made);
-            }
+            let outcome = self
+                .try_claim(&mut wallet, &request, amount, nonce, kind)
+                .await;
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
-            match result {
-                Ok(_) => {
-                    return (Redeemed::Paid, true);
-                }
-                Err(Error::Wallet(WalletError::PublicationPending))
-                    if Instant::now() < deadline => {}
-                Err(Error::Wallet(WalletError::PublicationPending)) => {
-                    return (Redeemed::Busy, false);
-                }
-                Err(Error::Balance(BalanceError::InsufficientBalance)) => {
-                    return (Redeemed::Empty, false);
-                }
-                Err(e) => {
-                    eprintln!("faucet: a payout failed: {e}");
-                    return (
-                        if paid {
-                            Redeemed::Paid
-                        } else {
-                            Redeemed::Failed
-                        },
-                        paid,
-                    );
-                }
+            match outcome {
+                Some(outcome) => return outcome,
+                None if Instant::now() >= deadline => return Redeemed::Busy,
+                None => {}
             }
             drop(wallet);
             tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// One try at paying a claim, holding the wallet throughout: `None`
+    /// while the last payout has not landed, to be tried again.
+    async fn try_claim(
+        &self,
+        wallet: &mut WalletService,
+        request: &PaymentRequest,
+        amount: Value,
+        nonce: &Nonce,
+        kind: Kind,
+    ) -> Option<Redeemed> {
+        // Ratchet on the last payout first, as the payment itself would: no
+        // coin can be made until it lands, and a claim that waits for it
+        // writes nothing meanwhile.
+        if wallet.ratchet_pending() {
+            match wallet.ratchet().await {
+                Ok(RatchetOutcome::Landed(_)) => {}
+                Ok(RatchetOutcome::NotLanded { .. }) | Err(Error::Unattested) => return None,
+                Err(e) => {
+                    eprintln!("faucet: a payout failed: {e}");
+                    return Some(Redeemed::Failed);
+                }
+            }
+        }
+        // The coin is saved before it is published, and the faucet may be
+        // stopped at any point after. So the token is written out first,
+        // with the payment the coin will be: the next in the wallet's
+        // history, which nothing else adds to while this claim holds the
+        // wallet. A restart then finds the token spent if that payment is
+        // there ([`Redeemer::recover`]). A token that cannot be written out
+        // is not paid.
+        let made = wallet.history().len();
+        if let Err(e) = self
+            .redeemer
+            .paying(nonce, kind, made as u64, &request.address.0)
+            .await
+        {
+            eprintln!("faucet: could not record a claim being paid; not paid: {e:#}");
+            return Some(Redeemed::Failed);
+        }
+        let recipient = Recipient {
+            to: request.clone(),
+            amount: Some(amount),
+            destination: None,
+        };
+        let result = wallet.pay_deferred(vec![recipient]).await;
+        let paid = wallet.history().len() > made;
+        // Settled before the wallet is released, so the record never names
+        // a payment for this claim that another could make.
+        if paid {
+            // Also before the wallet is released, so a welcome batch after
+            // this claim skips its payee.
+            self.welcomes.lock().unwrap().record_paid(wallet, made);
+            // The token is spent in memory either way, and a restart reads
+            // it as spent from what `paying` wrote.
+            if let Err(e) = self.redeemer.paid(nonce, kind).await {
+                eprintln!("faucet: could not record a spent token: {e:#}");
+            }
+        } else if let Err(e) = self.redeemer.unpaid(nonce).await {
+            // The record names the payment until its next write. Only
+            // another payment to this payee taking that id before then,
+            // and a restart, would read as this claim's.
+            eprintln!("faucet: could not record a claim not paid: {e:#}");
+        }
+        match result {
+            Ok(_) => Some(Redeemed::Paid),
+            Err(Error::Wallet(WalletError::PublicationPending)) => None,
+            Err(Error::Balance(BalanceError::InsufficientBalance)) => Some(Redeemed::Empty),
+            Err(e) => {
+                eprintln!("faucet: a payout failed: {e}");
+                Some(if paid {
+                    Redeemed::Paid
+                } else {
+                    Redeemed::Failed
+                })
+            }
         }
     }
 

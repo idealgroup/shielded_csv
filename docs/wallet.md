@@ -984,10 +984,13 @@ for the wallet's side):
   wallet it signed in from for the whole campaign. A new account needs a
   place (see Enrolment below).
 - The **redeemer** knows tokens, not accounts. It checks a token under the
-  first tokens' key or today's, and this faucet's challenge, holds its nonce
-  in memory while the claim is paid, and writes it out as spent once a coin
-  is made (`<data_dir>/wallet/spent.json`: the first tokens' nonces for the
-  campaign, and today's; one write at a time). A second claim with a token
+  first tokens' key or today's, and this faucet's challenge, and holds its
+  nonce in memory while the claim waits to be paid. Just before the coin is
+  made it writes the nonce out as being paid, with the payment the coin will
+  be (its id in the faucet wallet's history, and its payee), and once the
+  coin is made as spent (`<data_dir>/wallet/spent.json`: the first tokens'
+  nonces for the campaign, today's, and the claims being paid; one write at
+  a time). A second claim with a token
   still being paid is told so (`pending`), apart from one already paid
   (`spent`), so a wallet retrying after a lost answer keeps its token.
   The day it keeps nonces for only moves forward: a claim that read the
@@ -1105,9 +1108,23 @@ on the sigil once it lands. The separate delivery worker uploads the finalised
 proofs and retries failed deliveries without holding the wallet lock across
 courier calls.
 A wallet signs one sigil at a time, so a claim arriving while the last payout
-is still landing waits for it, up to two minutes. The token is written out as
-spent only once its coin is made, so a restart during that wait does not
-count it. A client that leaves during the wait does not cancel the claim: it
+is still landing waits for it, up to two minutes, with its token held in
+memory only: a restart during that wait does not count it.
+
+The wallet saves a coin before it publishes it, and the faucet can be stopped
+anywhere in between, so the token is on record before the coin is. Holding
+the wallet, a claim first writes its token out as being paid, naming the
+payment its coin will be: the next id in the wallet's history, and the payee.
+A token that cannot be written is not paid (`failed`), and keeps. Then the
+coin is made, and the token written out as spent; a claim that made no coin
+takes its entry back before it releases the wallet. When the faucet starts,
+before it pays anything, each claim still on record as being paid is settled
+against the wallet's history: if the payment it names is there, the coin was
+made, the background step publishes it, and the token is spent; if not, the
+token is free again. Either way a claim cut short by a restart is paid once:
+its retry finds the token `spent` and the coin on its way, or is paid as if
+for the first time. If that settlement cannot be written the faucet does not
+start. A client that leaves during the wait does not cancel the claim: it
 runs to the end, paid or released.
 
 A sign-in spends the account's enrolment on the token requests it was started
@@ -1129,8 +1146,10 @@ the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
 enrolled, its nullifier, the day it signed in and the hash of
-the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's), both written atomically under a
-lock like the keyfile. Neither names a provider, an account or a wallet; a
+the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's; and for a claim being paid, its nonce, its payment's id and its payee), both written atomically under a
+lock like the keyfile. Neither names a provider or an account, and the only
+wallet named is the payee of a claim being paid, in `spent.json` until its
+coin is made or given up (the keyfile's history holds every payee for good); a
 provider's account ids are not secret, so `issued.json` is only as private
 as the token secret beside it. The faucet pays only requests naming
 its own courier (`[faucet] courier`), since the delivery worker posts the
