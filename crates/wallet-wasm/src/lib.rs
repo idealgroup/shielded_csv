@@ -1334,7 +1334,8 @@ impl GlassWallet {
     }
 
     /// Create the coin paying `amount` to `to` without publishing, so
-    /// several payments can share one sigil (`publish`). Returns
+    /// several payments can share one sigil (`publish`). A request that
+    /// names its amount is refused any other. Returns
     /// `{ code, nullifier, balance }`.
     pub async fn create_outgoing_coin(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();

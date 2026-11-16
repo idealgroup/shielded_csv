@@ -1547,12 +1547,16 @@ impl WalletService {
     /// [`Self::exchange`] delivers its proof. The coin is not transferable until the state carrying it is
     /// finalised ([`Self::publish`]) and ratcheted on ([`Self::ratchet`]);
     /// any number of payments can be sent first and finalised together.
-    /// Refused while a finalisation awaits its ratchet.
+    /// Refused while a finalisation awaits its ratchet, and where the
+    /// request names another amount ([`PaymentRequest::amount_to_pay`]).
     pub async fn create_outgoing_coin(
         &mut self,
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
+        // A request that names its amount is paid that amount, here as in
+        // `pay`, whichever front end asks.
+        let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
         let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
         self.persist_or_restore(before).await?;

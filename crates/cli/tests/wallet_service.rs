@@ -6022,6 +6022,30 @@ impl Storage for FailNextSave {
     }
 }
 
+/// A request that names its amount is paid that amount by a coin made on its
+/// own, as by `pay`: the check is the service's, so the CLI and the browser
+/// binding share it.
+#[tokio::test]
+async fn a_coin_is_not_made_for_another_amount_than_the_request_names() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let asked = PaymentRequest {
+        amount: Some(Value(5)),
+        ..PaymentRequest::new(Chain::Local, alice.address())
+    };
+    assert!(matches!(
+        alice.create_outgoing_coin(&asked, Value(3)).await,
+        Err(Error::Request(
+            glass_wallet::request::RequestError::AmountMismatch { .. }
+        ))
+    ));
+    assert!(alice.history().is_empty());
+    assert_eq!(alice.balance(), Value(10));
+    alice.create_outgoing_coin(&asked, Value(5)).await.unwrap();
+    assert_eq!(alice.balance(), Value(5));
+}
+
 /// A mint, a coin or a payment whose save fails is undone in memory too:
 /// the wallet goes on from what a reload would find, and a retry makes the
 /// change once. A save that fails after the keyfile was replaced did save
