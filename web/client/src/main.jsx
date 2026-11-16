@@ -3308,8 +3308,15 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
   const contact = contacts[tx.counterparty] ?? {};
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  const [error, setError] = useState("");
   const label = historyLabel(tx, contacts);
   const save = () => {
+    const given = name.trim().toLowerCase();
+    // A name another address has would put that contact's name on this one;
+    // the name this address already has is kept as it is.
+    const taken = given && given !== contact.name?.trim().toLowerCase() &&
+      Object.entries(contacts).some(([address, c]) => address !== tx.counterparty && c.name?.trim().toLowerCase() === given);
+    if (taken) return setError(`Another contact is called ${name.trim()}`);
     onName(tx.counterparty, { name: name.trim() || undefined });
     setOpen(false);
   };
@@ -3318,7 +3325,10 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       label={tx.direction === "INCOMING" ? "Name who you gave this address" : "Name this payee"}
       open={open}
       onOpenChange={(next) => {
-        if (next) setName(contact.name ?? "");
+        if (next) {
+          setName(contact.name ?? "");
+          setError("");
+        }
         setOpen(next);
       }}
       side="bottom"
@@ -3342,12 +3352,17 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
         <FloatingLabelInput
           label={tx.direction === "INCOMING" ? "Who you gave this address" : "Name"}
           value={name}
-          onChange={setName}
+          onChange={(value) => {
+            setName(value);
+            setError("");
+          }}
           maxLength={40}
           autoComplete="off"
           // One line, whatever the font: a label that wraps runs into the field. The count sits by Save.
           className="[&_label]:whitespace-nowrap"
-          hintRow={false}
+          hint={error}
+          invalid={!!error}
+          hintRow={!!error}
         />
         <div className="flex flex-wrap items-center gap-2">
           <PressDepth type="submit">Save</PressDepth>

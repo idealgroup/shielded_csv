@@ -565,6 +565,25 @@ test("real App: a request is named only by the address it pays, never by its sig
   } finally { await app.close(); }
 });
 
+test("real App: naming a payee in Activity refuses a name another contact has", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.getHistory = async () => ({ transfers: [{
+    id: "to-mallory", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "mallory",
+    status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  }], requested: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    await app.click("Sent");
+    await app.fill("Name", " alice "); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory, undefined);
+    await app.fill("Name", "Mallory"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory.name, "Mallory");
+  } finally { await app.close(); }
+});
+
 test("real App: paying another request for a contact's address keeps the contact's saved request", async () => {
   const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
     stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
