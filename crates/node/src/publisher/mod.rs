@@ -456,16 +456,21 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         // The log notes a bundle ingested just before the ledger checkpoints
         // the block, so after a crash in between it is ahead of the ledger;
         // and a crash after the checkpoint but before the note leaves it
-        // behind. The ledger decides: the newest bundle is ingested iff all
-        // its nullifiers are in the window.
+        // behind. The ledger decides: the newest bundle is ingested iff a
+        // retained block accepted each of its sigils. The sigil itself, not
+        // its nullifier: the rules admit a nullifier again in the block that
+        // pushes its last occurrence out of the window, so the window can
+        // hold the nullifier of a sigil that has yet to land.
         if let Some(newest) = self.mode.publications().last() {
             let sigils = decode_bundle(&newest.payload.bytes())
                 .expect("the log holds this publisher's bundles")
                 .sigils;
+            let publisher = self.key.public();
             let ledger = self.validator.lock().unwrap();
-            let ingested = sigils
-                .iter()
-                .all(|sigil| ledger.window().is_spent(&sigil.nullifier()));
+            let ingested = sigils.iter().all(|sigil| {
+                let record = glass_core::ledger::sigil_log::SigilRecord::of(sigil, publisher);
+                ledger.accepted_root(&record).is_some()
+            });
             drop(ledger);
             self.mode
                 .publications_mut()
@@ -1324,6 +1329,71 @@ mod tests {
         );
         scan(&mut publisher, 0);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rules let a nullifier be spent again in the block that pushes its
+    /// last occurrence out of the window, so a bundle in flight can carry a
+    /// nullifier the window still holds. After a restart that old occurrence
+    /// must not pass for the bundle having landed: it is still in flight,
+    /// watched, and published again if the DA layer never got it.
+    #[tokio::test]
+    async fn a_restart_does_not_take_a_reused_nullifier_for_its_bundle_landing() {
+        let dir = std::env::temp_dir().join(format!("glass-reused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        // `B` = 2: after two blocks the first is the one about to leave.
+        let config = PublisherConfig {
+            max_anchor_age: 2,
+            uniqueness_window: 2,
+            ..config(8)
+        };
+        let commit = |publisher: &mut Publisher<MemoryDa>, height: u32| {
+            let payloads = publisher.da.payloads(height).unwrap();
+            publisher
+                .commit_block(height, [height as u8; 32], payloads)
+                .unwrap()
+        };
+        let reused = {
+            let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+            assert_eq!(commit(&mut publisher, 0).accepted, 1);
+            let second = glass_core::testing::sigil_anchored(2, root(&publisher));
+            publisher.submit(second).unwrap();
+            publisher.flush().await.unwrap();
+            assert_eq!(commit(&mut publisher, 1).accepted, 1);
+
+            // The same key as sigil(1), over a new state, at the new root.
+            let mut seed = [0u8; 32];
+            seed[..16].copy_from_slice(&1u128.to_le_bytes());
+            let reused = IDSeed(seed)
+                .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
+                .sign_account_state(
+                    &AccountStateCommitment::dummy(1_000_001),
+                    root(&publisher).digest(),
+                );
+            assert_eq!(reused.nullifier(), sigil(1).nullifier());
+            publisher.submit(reused).unwrap();
+            // Signed and logged, then the process dies before the broadcast.
+            publisher.next_bundle().unwrap();
+            assert!(publisher.in_flight_bundle().is_some());
+            reused
+        };
+
+        let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+        assert!(
+            publisher.in_flight_bundle().is_some(),
+            "the bundle never reached the DA layer and is still in flight"
+        );
+        assert_eq!(publisher.flush().await.unwrap().len(), 1, "published again");
+        assert_eq!(commit(&mut publisher, 2).accepted, 1);
+        let record = glass_core::ledger::sigil_log::SigilRecord::of(&reused, key().public());
+        let ledger = publisher.validator().lock().unwrap();
+        assert!(ledger.accepted_root(&record).is_some());
+        drop(ledger);
+        assert!(publisher.in_flight_bundle().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

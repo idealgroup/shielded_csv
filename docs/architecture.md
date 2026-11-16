@@ -77,7 +77,9 @@ style. The ledger takes the most capable shape any enabled role needs:
   seconds between publish attempts, must be at least 1. The log is append-only and never compacted:
   it grows with every bundle, and startup reads all of it and keeps every
   bundle's bytes in memory. After a restart the ledger, not the
-  log, decides whether the newest bundle was ingested. A bundle the DA layer
+  log, decides whether the newest bundle was ingested: by holding each of its
+  sigils, not just their nullifiers, since a nullifier may be spent again in the
+  block that pushes its last occurrence out of the window. A bundle the DA layer
   loses — in flight, or disconnected by a reorganisation until a copy lands
   again — is published again, byte for byte. Rejects a
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
