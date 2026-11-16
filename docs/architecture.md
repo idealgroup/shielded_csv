@@ -149,6 +149,13 @@ The `mutinynet` DA is whatever the hosted esplora reports: the scanner takes its
 list, headers and transactions on trust, and checks only that a transaction it fetches has
 the txid it asked for. The txid does not commit to the witness, where a publication's
 payload sits, so a hostile backend can still alter a payload; the pinned publisher
-signature is what then rejects it.
+signature is what then rejects it. Whether one of the node's own transactions is still
+pending is asked by txid when esplora's address-mempool page does not list it: the page
+holds 50 transactions and anyone can fill it by paying the publisher's address, which
+must not make a broadcast bundle look lost. Esplora also keeps returning, unconfirmed, a
+transaction whose block was reorganised out, in the mempool or not, so being returned is
+not enough: an unconfirmed transaction is pending only while esplora names it as the
+spender of its first input, which it reads from the chain and the mempool alone. One that
+fails this is lost, and its bundle is published again.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.
