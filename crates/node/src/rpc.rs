@@ -72,7 +72,7 @@ pub fn timeout() -> TimeoutLayer {
 /// node share its file descriptors, and [`timeout`] starts only once a request
 /// has arrived, so without this a thousand connections that send nothing
 /// would stop every service until they close.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serve `app` on `listener` until the process exits, like `axum::serve` but
 /// closing connections that are slow to send a request ([`HEADER_TIMEOUT`]).
@@ -80,7 +80,8 @@ pub async fn serve(listener: TcpListener, app: Router) -> io::Result<()> {
     serve_with(listener, app, HEADER_TIMEOUT).await
 }
 
-async fn serve_with(
+/// [`serve`] with the header timeout given, for a service's own tests.
+pub(crate) async fn serve_with(
     listener: TcpListener,
     app: Router,
     header_timeout: Duration,

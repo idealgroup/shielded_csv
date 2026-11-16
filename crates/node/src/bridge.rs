@@ -1387,13 +1387,28 @@ where
         .layer(crate::rpc::cors())
 }
 
-/// Serve the bridge on `addr`.
+/// Serve the bridge on `addr`, as every service of a node is served
+/// ([`crate::rpc::serve`]).
 pub async fn serve<S>(bridge: SharedBridge<S>, addr: &str) -> io::Result<()>
 where
     S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(bridge)).await
+    serve_on(listener, bridge, crate::rpc::HEADER_TIMEOUT).await
+}
+
+/// Serve the bridge on `listener`, closing a connection that takes longer
+/// than `header_timeout` to send the head of a request: the node's services
+/// share its file descriptors, so idle connections to one would stop all.
+async fn serve_on<S>(
+    listener: tokio::net::TcpListener,
+    bridge: SharedBridge<S>,
+    header_timeout: Duration,
+) -> io::Result<()>
+where
+    S: SigilStore + Send + 'static,
+{
+    crate::rpc::serve_with(listener, router(bridge), header_timeout).await
 }
 
 /// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it.
@@ -2994,6 +3009,45 @@ mod tests {
         assert_eq!(record["payout"]["height"], 2);
         assert_eq!(record["payout"]["confirmations"], 1);
         assert_eq!(bridge.payouts()[0].height, 2);
+    }
+
+    /// Regression: the bridge was the one service served by `axum::serve`,
+    /// which waits for a request for as long as the client likes, so idle
+    /// connections could hold the node's file descriptors, which every
+    /// service shares. Its listener closes one that sends no request, as
+    /// the others' do, and goes on serving.
+    #[tokio::test]
+    async fn a_connection_that_sends_no_request_is_closed() {
+        let bridge = Arc::new(
+            Bridge::open(
+                config(1),
+                Arc::new(Mutex::new(range_vrpc())),
+                PublicationIndex::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_on(listener, bridge, Duration::from_millis(300)));
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            use std::net::TcpStream;
+            let mut idle = TcpStream::connect(addr).unwrap();
+            idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(
+                matches!(idle.read(&mut [0u8; 64]), Ok(0)),
+                "the server closes it: a read of zero bytes, not a timeout"
+            );
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            let mut response = [0u8; 256];
+            let n = conn.read(&mut response).unwrap();
+            assert!(response[..n].starts_with(b"HTTP/1.1 200"));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
