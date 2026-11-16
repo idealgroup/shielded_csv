@@ -844,7 +844,11 @@ $\mathsf{PrepareSigil}$ proves, before publication, everything about a sigil tha
    Each snapshot is authenticated under $\ell_t$ or under a prefix of $\ell_t$, shown by a history proof.
 7. Expose $\Sigma.\mathsf{sentCoins}$ and its length $N$, obtained from the private accumulator descriptor and checked against the authenticated accumulator commitment.
 
-Everything else about $\Sigma$ stays private. That includes $\Sigma.\mathsf{anchor}$, the publication root of the account’s previous sigil. Exposing it would let the recipients of this sigil’s coins link them to the recipients of the previous one’s.
+$R$ and $N$ are public so that the sender proves its state once per sigil, however many coins the sigil finalises. Each coin is then proved by a membership opening under $R$ at an index below $N$, which any holder of the handoff completes without the sender (see [Coin proofs](#4-coin-proofs)). A payment to many recipients costs one $\pi_{\mathsf{prep}}$, not one proof over the sender’s state per coin.
+
+Everything else about $\Sigma$ stays private. That includes $\Sigma.\mathsf{anchor}$, the publication root of the account’s previous sigil. Exposing it would name the block of the sender’s previous finalisation to every recipient.
+
+Hiding the account anchor does not make an account’s finalisations unlinkable to its recipients. $N$ is the account’s lifetime count of sent coins. For an MMR, $R$ includes the peaks (see [Account](#account)), and a peak persists from one finalisation to the next until later appends merge it. Parties who hold the statements of two finalisations by one account can therefore link them through a peak the descriptors share, or through a peak of the earlier descriptor that appears in a membership path under the later one. They may be one recipient paid in both, or recipients comparing what they hold. $N$ also tells them how many coins the account has sent, in total and between the two.
 
 <a id="publication-proofs"></a>
 
@@ -920,7 +924,11 @@ Both cases below expose the same public statement. The [account-coin case](#fina
 
 $\mathsf{Receive}$ verifies a coin proof under a single verification key. The proof establishes one of the two cases below, each deriving $\mathsf{coinID}$ under its own domain separator (see [Coin](#coin)).
 
-$R$, $N$ and the anchor are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of that sigil’s coin proofs. Recipients can recognise coins paid in the same finalisation. A recipient holding $\pi_{\mathsf{prep}}$ also learns $\xi$ and $\ell_t$. These reveal no further links: $\ell_t$ is $\xi.\mathsf{anchor}$, and $\ell_{\mathsf{pub}}$ already identifies the publication block. The sender’s remaining state, including its account anchor, stays private.
+$R$, $N$ and the anchor are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of that sigil’s coin proofs. This is why $R$ and $N$ are public: a batch payment costs the sender one proof over its state, and each recipient completes its own coin proof from a membership opening. Recipients can recognise coins paid in the same finalisation.
+
+$R$ and $N$ also let recipients paid in different finalisations link those payments to one sender (see [Prepare sigil](#1-prepare-sigil)).
+
+A recipient holding $\pi_{\mathsf{prep}}$ also learns $\xi$ and $\ell_t$. These reveal no further links: $\ell_t$ is $\xi.\mathsf{anchor}$, and $\ell_{\mathsf{pub}}$ already identifies the publication block. The sender’s remaining state, including its account anchor, stays private.
 
 > <a id="finalised-account-coin-proof"></a>
 >
@@ -1135,7 +1143,7 @@ Clients verify every proof they accept; proof-serving services are not trusted f
 
 A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients verify self-contained coin proofs and need no further sender participation after the handoff.
 
-On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator and publication root. The recipients of one finalisation share these and can recognise each other, but learn nothing of the sender’s earlier anchors (see [Coin proofs](#coin-proofs)). Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
+On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator descriptor $R$, its length $N$ and the publication root. The recipients of one finalisation share these and can recognise each other. Recipients paid in different finalisations can also find out, by comparing their coin proofs, that the same sender paid them and how many coins it sent in between (see [Prepare sigil](#1-prepare-sigil)). The rest of the sender’s state, including its account anchor, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
 
 The bridge learns the coin proof’s public fields; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 

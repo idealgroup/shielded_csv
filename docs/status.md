@@ -161,8 +161,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   opening, and the prepared sigil a pending coin carries exposes the sigil,
   the exclusion root and its ordinal, so that the receiver can redo the
   hash-only checks the stubbed recursive proof would make. Recipients paid in
-  the same finalisation can link their coins under either, as the spec
-  states. A pending coin's receipt is a promise checked under a pinned key,
+  the same finalisation can link their coins under either, and recipients of
+  different finalisations by one sender can link them through the sent count
+  and the MMR nodes their openings share, as the spec states. A pending
+  coin's receipt is a promise checked under a pinned key,
   not evidence; with the demo publisher key, whose secret is public, anyone
   can sign one.
 
