@@ -237,6 +237,31 @@ fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// Settings the config file sets that this node, as configured, never
+/// reads: each is reported at startup, so an operator does not tune a value
+/// that changes nothing.
+fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
+    let mut ignored = Vec::new();
+    if let Some(ms) = file.validator.block_time_ms
+        && sequencing == Sequencing::L1
+    {
+        ignored.push(format!(
+            "[validator] block_time_ms = {ms} is not used under L1 sequencing: the validator \
+             sequences no blocks, and bundles go out every [publisher] interval seconds"
+        ));
+    }
+    if let Some(retention) = file.vrpc.retention
+        && file.vrpc.enable.unwrap_or(false)
+        && file.archive.enable.unwrap_or(false)
+    {
+        ignored.push(format!(
+            "[vrpc] retention = {retention} is not used beside an enabled [archive]: the two \
+             share one ledger that keeps every block, so the vRPC serves proofs over all history"
+        ));
+    }
+    ignored
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
@@ -247,6 +272,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .map(|name| name.parse().map_err(anyhow::Error::msg))
         .transpose()?
         .unwrap_or_default();
+    for ignored in ignored_settings(&file, sequencing) {
+        eprintln!("warning: {ignored}");
+    }
 
     let validator_secret = opts
         .validator_secret
@@ -2429,6 +2457,38 @@ payout_secret = "{}"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the genuine deferred block and its DA location were not recovered");
+    }
+
+    /// A setting the node's configuration never reads is named at startup:
+    /// the block time without validator sequencing, and the vRPC's retention
+    /// on a ledger the archive makes unbounded.
+    #[test]
+    fn settings_the_configuration_ignores_are_reported() {
+        let ignored = |config: &str, sequencing| {
+            ignored_settings(&toml::from_str(config).unwrap(), sequencing)
+        };
+        let both = "[vrpc]\nenable = true\nretention = 400\n[archive]\nenable = true\n\
+                    [validator]\nenable = true\nblock_time_ms = 500\n";
+        let reported = ignored(both, Sequencing::L1);
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported[0].contains("[validator] block_time_ms = 500"));
+        assert!(reported[1].contains("[vrpc] retention = 400"));
+
+        // Under validator sequencing the block time is the sequencing loop's.
+        let reported = ignored(both, Sequencing::Validator);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("[vrpc] retention"));
+
+        // Without the archive the vRPC's retention sizes the ledger; unset
+        // values and a disabled vRPC have nothing to report.
+        for used in [
+            "[vrpc]\nenable = true\nretention = 400\n",
+            "[vrpc]\nenable = true\n[archive]\nenable = true\n",
+            "[vrpc]\nretention = 400\n[archive]\nenable = true\n",
+            "",
+        ] {
+            assert!(ignored(used, Sequencing::L1).is_empty(), "{used}");
+        }
     }
 
     #[test]

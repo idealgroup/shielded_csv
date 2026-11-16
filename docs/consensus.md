@@ -150,7 +150,10 @@ refuses a data directory written under other values (exit 65, as above); see
   runs; each block beyond `B` lets a vRPC rebuild a window one block further
   back, and only the tip window is servable at `B' = B`. The node refuses a
   `[vrpc] retention` below `B` at startup. This minimum is local to a node's
-  storage, not a rule peers must agree on.
+  storage, not a rule peers must agree on. Beside an enabled `[archive]` the
+  shared ledger keeps every block and `[vrpc] retention` is not used; the node
+  warns at startup when it is set there, as it does for
+  `[validator] block_time_ms` under L1 sequencing.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
 `1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed), and so do the

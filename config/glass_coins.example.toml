@@ -110,7 +110,9 @@ enable = true
 addr = "127.0.0.1:8090"
 # Retention B': how many recent nullifier-bearing blocks the vRPC keeps in full,
 # which bounds how far back it can serve proofs; at least B (the node refuses
-# less), typically 2 * B
+# less), typically 2 * B. Not used while [archive] is enabled: the two then
+# share one ledger that keeps every block, and the node warns at startup that
+# this value changes nothing.
 retention = 400
 # State directory; leave unset with da = "memory" (see [publisher])
 #data_dir = ".data/vrpc"
@@ -151,6 +153,7 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 #url = "http://127.0.0.1:8120"
 # Under validator sequencing: the minimum time between ledger blocks, in
 # milliseconds (default 2000). Local to the validator; no other node checks it.
+# Under L1 sequencing it is not used, and the node warns at startup if it is set.
 #block_time_ms = 2000
 
 [courier]
