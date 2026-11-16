@@ -469,6 +469,32 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         {
             anyhow::bail!("[bridge] max_value is below min_value");
         }
+        let policy = WithdrawalPolicy {
+            scripts,
+            min_value: file
+                .bridge
+                .min_value
+                .map(glass_core::resource::value::Value)
+                .unwrap_or(defaults.min_value),
+            max_value: file
+                .bridge
+                .max_value
+                .map(glass_core::resource::value::Value),
+        };
+        // The spec's `MIN_WITHDRAWAL` is above dust plus the bridge's fee.
+        // A wallet checks an amount against `min_value` before it makes the
+        // coin, so a minimum the payer cannot pay would have it spend a coin
+        // the bridge then refuses.
+        if let Err((kind, needed)) = Payer::covers_minimum(&policy) {
+            anyhow::bail!(
+                "[bridge] min_value {} is below the {needed} sats a {} payout needs (its 1 sat/vB \
+                 fee plus the script's dust limit): raise min_value to at least {needed}, or drop \
+                 {} from scripts",
+                policy.min_value.0,
+                kind.name(),
+                kind.name()
+            );
+        }
         let gate = match &file.bridge.gate.issuer {
             Some(issuer) => {
                 let gate = &file.bridge.gate;
@@ -503,18 +529,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             data_dir: file.bridge.data_dir.clone(),
             key,
             depth: file.bridge.depth.unwrap_or(1).max(1),
-            policy: WithdrawalPolicy {
-                scripts,
-                min_value: file
-                    .bridge
-                    .min_value
-                    .map(glass_core::resource::value::Value)
-                    .unwrap_or(defaults.min_value),
-                max_value: file
-                    .bridge
-                    .max_value
-                    .map(glass_core::resource::value::Value),
-            },
+            policy,
             payout_key: file
                 .bridge
                 .payout_secret
@@ -2176,6 +2191,69 @@ mod tests {
         assert_eq!(
             secret_from_env("PATH", Some(true)),
             std::env::var("PATH").ok()
+        );
+    }
+
+    /// Regression: `min_value = 400` clears P2WPKH's dust limit but not the
+    /// payout's fee on top of it, so a 400-sat withdrawal would be recorded
+    /// as paid and never paid. The node refuses to start with it.
+    #[tokio::test]
+    async fn a_bridge_minimum_no_payout_could_carry_is_refused_at_startup() {
+        let start = |name: &str, bridge: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "glass-bridge-minimum-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                format!("[publisher]\nenable = true\n[bridge]\nenable = true\n{bridge}\n"),
+            )
+            .unwrap();
+            async move {
+                let result = run(NodeArgs {
+                    config: Some(path.clone()),
+                    da: None,
+                    da_publish: None,
+                    uniqueness_window: None,
+                    max_anchor_age: None,
+                    secret: None,
+                    marker: None,
+                    scan_start_height: None,
+                    validator_secret: None,
+                    sequencing: None,
+                })
+                .await;
+                std::fs::remove_file(path).unwrap();
+                result.unwrap_err().to_string()
+            }
+        };
+        let needed = Payer::minimum_value_of(glass_core::claim::withdrawal::ScriptType::P2wpkh);
+        assert_eq!(
+            start("low", "min_value = 400").await,
+            format!(
+                "[bridge] min_value 400 is below the {needed} sats a p2wpkh payout needs (its 1 \
+                 sat/vB fee plus the script's dust limit): raise min_value to at least {needed}, \
+                 or drop p2wpkh from scripts"
+            )
+        );
+        // The same minimum is enough once it covers every type paid: the
+        // node gets past the policy to the next thing a bridge needs.
+        assert!(
+            start(
+                "enough",
+                &format!("min_value = {needed}\nscripts = [\"p2wpkh\"]")
+            )
+            .await
+            .starts_with("[bridge] checks claims against this node's own ledger view")
+        );
+        // A type with a larger output needs more than the default pays for.
+        assert!(
+            start(
+                "legacy",
+                &format!("min_value = {needed}\nscripts = [\"p2wpkh\", \"p2pkh\"]")
+            )
+            .await
+            .contains("a p2pkh payout needs")
         );
     }
 

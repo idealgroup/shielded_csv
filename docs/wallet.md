@@ -759,7 +759,11 @@ Before the coin is made the wallet fetches the bridge's policy
 (`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
 checks the script's type and the amount against the policy and the script's
 dust limit: a coin to a script the bridge will not pay is spent and unpayable,
-like a deposit with a malformed `OP_RETURN`. Then one coin, one `publish`, and
+like a deposit with a malformed `OP_RETURN`. The policy's minimum already
+covers the payout's fee: a bridge refuses to start with a `min_value` below the
+1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
+claim for a smaller coin whatever its policy says, since it would otherwise
+record as paid a coin no transaction could pay. Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may

@@ -204,7 +204,9 @@ pub struct BridgeSection {
     /// `D`: the L1 confirmations the DA block carrying a sigil's block needs
     /// before its withdrawals are paid; default 1.
     pub depth: Option<u32>,
-    /// The least value of a withdrawal, in satoshis; default 1000.
+    /// The least value of a withdrawal, in satoshis; default 1000. Refused
+    /// at startup when below what a payout to any of `scripts` needs: its
+    /// fee plus the script's dust limit.
     pub min_value: Option<u64>,
     /// The greatest value of a withdrawal, in satoshis; no ceiling when
     /// unset.

@@ -420,6 +420,12 @@ pub enum SubmitError {
     BadToken,
     /// The withdrawal token was spent on another coin.
     TokenSpent,
+    /// The coin is worth less than `min` satoshis: a payout's own fee plus
+    /// the script's dust limit ([`Payer::minimum_value`]), so no transaction
+    /// could pay it.
+    Unpayable {
+        min: u64,
+    },
 }
 
 impl std::fmt::Display for SubmitError {
@@ -442,6 +448,10 @@ impl std::fmt::Display for SubmitError {
             Self::TokenRequired => f.write_str("a withdrawal token is required"),
             Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
             Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
+            Self::Unpayable { min } => write!(
+                f,
+                "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
+            ),
         }
     }
 }
@@ -617,7 +627,11 @@ impl<S: SigilStore> Bridge<S> {
     /// The script policy is an admission check: it applies to a coin the
     /// bridge holds no claim for. A held key was admitted under the policy
     /// in force when its coin was spent, so its retries and replacements
-    /// are not refused under a later, tighter one.
+    /// are not refused under a later, tighter one. The policy includes the
+    /// payer's own floor: a coin worth less than a payout's fee plus the
+    /// script's dust limit ([`Payer::minimum_value`]) is refused
+    /// ([`SubmitError::Unpayable`]), since it would be recorded as paid and
+    /// no transaction could ever pay it.
     pub async fn submit(&self, claim: WithdrawalClaim) -> Result<Acknowledged, SubmitError> {
         self.submit_with(claim, None).await
     }
@@ -642,8 +656,15 @@ impl<S: SigilStore> Bridge<S> {
         // know whether the bridge already holds a claim for this coin: one
         // it admitted earlier stays payable and recoverable.
         let policy_error = match claim.verify(&self.config.policy) {
-            Ok(()) => None,
-            Err(error @ ClaimError::Policy(_)) => Some(error),
+            Ok(()) => {
+                // Part of the admission policy, whatever `min_value` says
+                // and whether or not this bridge has a payer: a recorded
+                // payout is one a payer could make, and a bridge given a
+                // payer later pays what it recorded before.
+                let min = Payer::minimum_value(&claim.opening.script);
+                (claim.coin().amount.0 < min).then_some(SubmitError::Unpayable { min })
+            }
+            Err(error @ ClaimError::Policy(_)) => Some(SubmitError::Claim(error)),
             Err(error) => return Err(SubmitError::Claim(error)),
         };
         match &claim.handoff {
@@ -670,7 +691,7 @@ impl<S: SigilStore> Bridge<S> {
         if let Some(error) = policy_error
             && store.find(&key).is_none()
         {
-            return Err(SubmitError::Claim(error));
+            return Err(error);
         }
         let spend = if self.gate.is_some() && store.find(&key).is_none() {
             let nonce = nonce
@@ -1634,6 +1655,31 @@ mod tests {
             .unwrap();
     }
 
+    /// Record `claim` as acknowledged without admitting it: what the log of
+    /// a bridge that admitted it under earlier rules holds.
+    fn hold<S: SigilStore>(bridge: &Bridge<S>, claim: &WithdrawalClaim) {
+        let key = claim.key();
+        let acknowledgement = bridge.config.key.acknowledge(&key);
+        let mut store = bridge.store.lock().unwrap();
+        store
+            .append(&LogEntry::Claimed {
+                key: hex::encode(key),
+                claim: claim.to_string(),
+                acknowledgement: hex::encode(acknowledgement.0.serialize()),
+                received_at: 0,
+                token: None,
+            })
+            .unwrap();
+        store.put(Record {
+            key,
+            claim: claim.clone(),
+            acknowledgement,
+            received_at: 0,
+            state: ClaimState::Acknowledged,
+            transaction: None,
+        });
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("glass-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1865,8 +1911,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let payer = || Payer::new(SecretKey::from_slice(&[7; 32]).unwrap(), &backend);
         let dir = temp_dir("signing-order");
-        let mut policy = config(1);
-        policy.policy.min_value = Value(1);
+        let policy = config(1);
         let withdrawals: Vec<_> = (1..=6)
             .map(|i| withdrawal(p2wpkh(i), i, if i == 6 { 400 } else { 5_000 }, i))
             .collect();
@@ -1882,7 +1927,17 @@ mod tests {
                 handoff: CoinHandoff::Pending(Box::new(pending)),
                 opening,
             };
-            bridge.submit(claim.clone()).await.unwrap();
+            if i == 5 {
+                // Too small for any payout: admission refuses it now, so
+                // it is held as a log written before that check would be.
+                assert!(matches!(
+                    bridge.submit(claim.clone()).await,
+                    Err(SubmitError::Claim(ClaimError::Policy(_)))
+                ));
+                hold(&bridge, &claim);
+            } else {
+                bridge.submit(claim.clone()).await.unwrap();
+            }
             claims.push(claim);
         }
         let nullifier = match &claims[0].handoff {
@@ -2675,6 +2730,47 @@ mod tests {
             bridge.submit(claim).await,
             Err(SubmitError::Settled(ClaimState::Expired))
         ));
+    }
+
+    /// Regression: a coin worth less than its payout's own fee plus the
+    /// script's dust limit can never be paid, so it is refused at admission
+    /// whatever `min_value` says, before any key is recorded. It used to be
+    /// admitted, recorded as paid and then skipped by every payout pass.
+    #[tokio::test]
+    async fn a_coin_no_payout_could_carry_is_refused_at_admission() {
+        let minimum = Payer::minimum_value(&p2wpkh(4));
+        let claim_of = |amount: u64| {
+            let (opening, coin) = withdrawal(p2wpkh(4), 4, amount, 4);
+            let (vrpc, pending, _) = sender(&[coin], 0);
+            let claim = WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening,
+            };
+            (vrpc, claim)
+        };
+        let (vrpc, small) = claim_of(400);
+        assert!(
+            400 < minimum,
+            "above P2WPKH's dust limit, below the fee on top of it"
+        );
+        let mut low = config(1);
+        low.policy.min_value = Value(400);
+        assert_eq!(small.verify(&low.policy), Ok(()));
+        let bridge = Bridge::open(
+            low,
+            Arc::new(Mutex::new(vrpc)),
+            PublicationIndex::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bridge.submit(small).await,
+            Err(SubmitError::Unpayable { min: minimum })
+        );
+        assert!(bridge.records().is_empty());
+        // The least coin a payout can carry is admitted.
+        let (_, least) = claim_of(minimum);
+        assert!(bridge.submit(least).await.unwrap().new);
     }
 
     #[tokio::test]
