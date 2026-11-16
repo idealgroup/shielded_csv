@@ -3,7 +3,7 @@
 //!
 //! A window snapshot's content is a pure function of its ordinal, so serving
 //! runs through tiers of decreasing speed — the live SMT (the tip snapshot),
-//! a small protected-LRU RAM cache, a write-once disk store of grid-aligned
+//! a small protected-LRU RAM cache, a disk store of grid-aligned
 //! snapshots (archive-only), and last an O(B) rebuild from the retained
 //! blocks. Every served tile is authenticated against the recorded history
 //! leaf, so a stale or foreign source degrades to a miss, never a wrong proof.
@@ -22,19 +22,23 @@ use crate::ledger::smt::{SmtAccumulator, key_of};
 /// Subdirectory holding persisted grid snapshots.
 pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 
-/// Write-once disk store of materialized window snapshots, one file per *grid*
+/// Disk store of materialized window snapshots, one file per *grid*
 /// history ordinal (`ordinal ≡ B−1 (mod B)`, the tile grid of
-/// [`prove_range`]). Saved at commit time, when the live SMT *is* the newest
-/// snapshot — persisting costs serialization only, no hashing — and loaded on
-/// a RAM-cache miss, which beats an O(B) rebuild by orders of magnitude (each
-/// SMT insert is dozens of hashes; a reload hashes nothing).
+/// [`prove_range`]). Saved as the grid block is appended, when the live SMT
+/// *is* the newest snapshot — persisting costs serialization only, no
+/// hashing — and loaded on a RAM-cache miss, which beats an O(B) rebuild by
+/// orders of magnitude (each SMT insert is dozens of hashes; a reload hashes
+/// nothing).
 ///
-/// Files are immutable once written: a snapshot's content is a pure function
-/// of its ordinal on the deterministic consensus history, so a re-ingest after
-/// crash recovery would recreate equivalent content, and [`Self::save`] skips
-/// existing files. Loads are authenticated against the history MMR before
-/// use ([`tile_at_ordinal`]), so a stale or foreign file degrades to a miss,
-/// never a wrong proof.
+/// A snapshot's content is a function of the history up to its ordinal, and
+/// a file can outlive the history it was saved for: a block appended and
+/// lost in a crash before its checkpoint may be followed, after the restart,
+/// by a different block at the same ordinal (a DA reorganisation in between,
+/// or a validator sequencing its queue afresh). So [`Self::save`] replaces
+/// whatever file is there, and loads are authenticated against the history
+/// MMR before use ([`tile_at_ordinal`]): a stale or foreign file degrades to
+/// a miss, never a wrong proof, and the rebuild that then serves the tile
+/// saves the right one over it.
 ///
 /// The store is append-only and unbounded (like the archival MMR): grid
 /// windows are disjoint, so its total size is one copy of the full nullifier
@@ -58,8 +62,9 @@ impl SnapshotStore {
     }
 
     /// Persist the snapshot at `ordinal`, tagged with the block height and
-    /// sigil root its history leaf binds. A no-op if the file exists
-    /// (write-once).
+    /// sigil root its history leaf binds, replacing any file already there:
+    /// callers save only what the history at `ordinal` now is, which an
+    /// existing file may not be.
     pub(super) fn save(
         &self,
         ordinal: u64,
@@ -68,9 +73,6 @@ impl SnapshotStore {
         smt: &SmtAccumulator,
     ) -> io::Result<()> {
         let path = self.path(ordinal);
-        if path.exists() {
-            return Ok(());
-        }
         let bytes = crate::wire::encode(&(height, *sigil_root, smt.to_snapshot_bytes()));
         // Atomic write: a crash mid-write leaves only the tmp file, so a
         // present final file is always complete.
@@ -255,9 +257,10 @@ pub(super) fn tile_at_ordinal(
         let idx = usize::try_from(ordinal.checked_sub(deque_start)?).ok()?;
         let entry = ctx.blocks.get(idx)?;
         let snapshot = rebuild_snapshot(ctx.blocks, deque_start, ctx.uniqueness_window, idx)?;
-        // Backfill the write-once store (grid ordinals only) so this rebuild
-        // never happens again; best-effort — a failed write only means the
-        // next miss rebuilds too.
+        // Backfill the store (grid ordinals only), over a file that failed
+        // the check above if there was one, so this rebuild never happens
+        // again; best-effort — a failed write only means the next miss
+        // rebuilds too.
         if (ordinal + 1).is_multiple_of(ctx.uniqueness_window as u64)
             && let Some(store) = ctx.store
         {
@@ -304,7 +307,7 @@ pub(super) fn tile_at_ordinal(
 /// requires ≤ `B` spacing, which the grid satisfies for *any* anchor (every
 /// `B`-wide interval contains exactly one grid point), so anchoring tiles to
 /// the grid instead of the request's anchor makes every client's range address
-/// the *same* snapshots — served from the [`SnapshotCache`] / the write-once
+/// the *same* snapshots — served from the [`SnapshotCache`] / the
 /// [`SnapshotStore`] instead of per-request O(B) rebuilds.
 pub(super) fn prove_range(
     ctx: &ProofContext<'_>,

@@ -633,9 +633,13 @@ pub struct Ledger<I: SigilStore> {
     /// `&self`; the ledger itself is shared behind [`SharedLedger`]'s mutex,
     /// so this inner lock is uncontended.
     snapshots: std::sync::Mutex<SnapshotCache>,
-    /// Write-once grid snapshot files (see [`SnapshotStore`]); `None` for an
-    /// in-memory node.
+    /// Grid snapshot files (see [`SnapshotStore`]); `None` for an in-memory
+    /// node.
     snapshot_store: Option<SnapshotStore>,
+    /// The first failure to save a grid snapshot since the last commit or
+    /// checkpoint, which reports it: blocks are appended where no I/O error
+    /// can be returned.
+    snapshot_error: Option<io::Error>,
     /// Earliest DA source to revisit after predecessor progress. Bodies are
     /// never accepted from an ephemeral cache: restart cannot change selection.
     deferred_from: Option<ReplayPoint>,
@@ -692,6 +696,7 @@ impl<I: SigilStore> Ledger<I> {
             block_log: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
+            snapshot_error: None,
             deferred_from: None,
             replay_start: None,
             replay_until: None,
@@ -875,6 +880,7 @@ impl<I: SigilStore> Ledger<I> {
                 .persist_snapshots
                 .then(|| SnapshotStore::open(&dir))
                 .transpose()?,
+            snapshot_error: None,
             dir: Some(dir),
             block_log: Some(block_log),
             snapshots: std::sync::Mutex::default(),
@@ -1149,7 +1155,7 @@ impl<I: SigilStore> Ledger<I> {
         let replay_changed = self.replay_start.take().is_some();
         let deferred_before = self.deferred_from;
         let outcome = self.ingest_block(height, payloads);
-        self.persist_grid_snapshot()?;
+        self.snapshot_saved()?;
         self.trail.push_back(Cursor { height, block_hash });
         if self.trail.len() > SCAN_TRAIL_LEN {
             self.trail.pop_front();
@@ -1165,10 +1171,14 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Persist the newest window snapshot if it sits on the tile grid (see
-    /// [`SnapshotStore`]): at commit time the live SMT *is* the snapshot at
-    /// the just-recorded tip ordinal, so saving costs serialization only.
-    /// Write-once — re-commits after crash recovery skip existing files. A
-    /// no-op for in-memory nodes.
+    /// [`SnapshotStore`]): right after a block is appended the live SMT *is*
+    /// the snapshot at the just-recorded tip ordinal, so saving costs
+    /// serialization only. [`Self::append_block`] calls this for every
+    /// block, since one DA block may append several under validator
+    /// sequencing and the validator appends between DA blocks. The file may
+    /// reach disk before the block's checkpoint: a crash then leaves a file
+    /// that fails authentication if another block takes the ordinal, and the
+    /// save for that block replaces it. A no-op for in-memory nodes.
     fn persist_grid_snapshot(&self) -> io::Result<()> {
         let Some(store) = &self.snapshot_store else {
             return Ok(());
@@ -1191,12 +1201,21 @@ impl<I: SigilStore> Ledger<I> {
         )
     }
 
+    /// The failure, if any, to save a grid snapshot for a block appended
+    /// since this was last asked.
+    fn snapshot_saved(&mut self) -> io::Result<()> {
+        self.snapshot_error.take().map_or(Ok(()), Err)
+    }
+
     /// Checkpoint the state: append newly
     /// retained blocks to the block log (or rewrite it, see [`BlockLog`]),
     /// then save the sidecar with the cursor and every file's checkpoint. The
     /// history MMR and sigil log persist themselves as they append. For an
     /// in-memory node, record only that its scan boundary is initialized.
+    /// Fails if a grid snapshot of a block appended since the last
+    /// checkpoint could not be saved.
     pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.snapshot_saved()?;
         let (Some(dir), Some(log)) = (&self.dir, &mut self.block_log) else {
             self.checkpointed = true;
             return Ok(());
@@ -1501,6 +1520,11 @@ impl<I: SigilStore> Ledger<I> {
         self.openings.append(height, smt_root, sigil_root);
         self.window.record_history(height, &sigil_root);
         self.sigils.append_block(height, &smt_root, &records);
+        // The live SMT is this block's snapshot only until the next append,
+        // and several can follow before anything commits.
+        if let Err(error) = self.persist_grid_snapshot() {
+            self.snapshot_error.get_or_insert(error);
+        }
         // A formerly deferred body may now be the next block. Re-read its
         // public DA source; no ephemeral body cache chooses the alternative.
         self.replay_ready |= self.deferred_from.is_some();
@@ -3993,6 +4017,145 @@ mod tests {
             .range_non_inclusion(&spent, &StateRoot::genesis(), &node.root())
             .unwrap();
         assert!(!range.verify(&history_root, &spent, &StateRoot::genesis(), 2));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The grid snapshot files under `dir`, by ordinal.
+    fn grid_files(dir: &std::path::Path) -> Vec<u64> {
+        let mut ordinals: Vec<u64> = std::fs::read_dir(dir.join(snapshots::SNAPSHOTS_DIR))
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                u64::from_str_radix(name.strip_suffix(".smt")?, 16).ok()
+            })
+            .collect();
+        ordinals.sort_unstable();
+        ordinals
+    }
+
+    /// Every grid ordinal `node` has reached has a snapshot file whose
+    /// contents hash to the history leaf recorded there.
+    fn assert_grid_persisted(node: &Ledger<Archival>, dir: &std::path::Path) {
+        let b = u64::from(node.config().consensus.uniqueness_window);
+        let leaves = node.history_leaf_count();
+        let grid: Vec<u64> = (0..leaves).filter(|o| (o + 1) % b == 0).collect();
+        assert!(grid.len() >= 2, "the history spans several grid ordinals");
+        assert_eq!(grid_files(dir), grid);
+        for ordinal in grid {
+            let path = dir
+                .join(snapshots::SNAPSHOTS_DIR)
+                .join(format!("{ordinal:016x}.smt"));
+            let (height, sigil_root, smt): (u32, Digest, Vec<u8>) =
+                crate::wire::decode_exact(&std::fs::read(path).unwrap()).unwrap();
+            let smt = crate::ledger::smt::SmtAccumulator::from_snapshot_bytes(&smt).unwrap();
+            assert_eq!(
+                node.window.history().retrieve(&ordinal),
+                Some(history_leaf(height, &smt.get_root(), &sigil_root)),
+                "the file at ordinal {ordinal} is that block's snapshot"
+            );
+        }
+    }
+
+    /// Under validator sequencing blocks are not appended one per committed
+    /// DA block: the validator sequences them between scans, and a follower
+    /// applies a whole batch in one. Each grid snapshot is saved as its
+    /// block is appended, on both sides, not only when a DA block happens to
+    /// end on the grid.
+    #[test]
+    fn grid_snapshots_persist_for_sequenced_and_batched_blocks() {
+        let config = LedgerConfig {
+            retention: u32::MAX,
+            persist_snapshots: true,
+            ..sequenced_config(2)
+        };
+        let validator_dir =
+            std::env::temp_dir().join(format!("scsv_grid_sequenced_test_{}", std::process::id()));
+        let follower_dir =
+            std::env::temp_dir().join(format!("scsv_grid_batched_test_{}", std::process::id()));
+        for dir in [&validator_dir, &follower_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // The validator: sequence, then checkpoint, as the publisher does.
+        let mut validator =
+            Ledger::<Archival>::open_for_testing(config, validator_dir.clone()).unwrap();
+        let mut blocks = Vec::new();
+        for i in 1..=7u128 {
+            let sigil = crate::testing::sigil_anchored(i, validator.root());
+            blocks.push(sequence(&mut validator, &[sigil]));
+            validator.checkpoint().unwrap();
+        }
+        assert_grid_persisted(&validator, &validator_dir);
+        // Its own batch landing later appends nothing and changes no file.
+        let batch = Batch {
+            blocks: blocks.clone(),
+        }
+        .encode();
+        validator.commit_block(40, [40; 32], [&batch]).unwrap();
+        assert_grid_persisted(&validator, &validator_dir);
+
+        // A follower: all seven blocks in one batch, one DA block.
+        let mut follower =
+            Ledger::<Archival>::open_for_testing(config, follower_dir.clone()).unwrap();
+        assert_eq!(
+            follower
+                .commit_block(40, [40; 32], [&batch])
+                .unwrap()
+                .accepted,
+            7
+        );
+        assert_eq!(follower.root(), validator.root());
+        assert_grid_persisted(&follower, &follower_dir);
+
+        for dir in [validator_dir, follower_dir] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A file left at a grid ordinal by a run that crashed before its
+    /// checkpoint (and whose block was then different) is not this history's
+    /// snapshot. Committing the ordinal replaces it, and so does the rebuild
+    /// that serves a range once the file fails to authenticate.
+    #[test]
+    fn a_stale_grid_snapshot_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("scsv_grid_stale_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            persist_snapshots: true,
+            ..LedgerConfig::with_retention(2, 16)
+        };
+        let file = |ordinal: u64| {
+            dir.join(snapshots::SNAPSHOTS_DIR)
+                .join(format!("{ordinal:016x}.smt"))
+        };
+        // A decodable snapshot of some other history.
+        let stale = {
+            let mut other = crate::ledger::smt::SmtAccumulator::new();
+            other.batch_append([[7u8; 32]]);
+            crate::wire::encode(&(9u32, [9u8; 32], other.to_snapshot_bytes()))
+        };
+
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        std::fs::write(file(1), &stale).unwrap();
+        for i in 1..=6u128 {
+            node.commit_block(i as u32, [i as u8; 32], [block(&[i])])
+                .unwrap();
+        }
+        assert_ne!(std::fs::read(file(1)).unwrap(), stale, "replaced at commit");
+        assert_grid_persisted(&node, &dir);
+
+        // Staled again behind a closed node: the range is still served, by
+        // rebuilding the tile, which puts the right file back.
+        drop(node);
+        std::fs::write(file(3), &stale).unwrap();
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        let fresh = sigil(99).nullifier();
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert!(range.verify(&node.root().digest(), &fresh, &StateRoot::genesis(), 2));
+        assert_grid_persisted(&node, &dir);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

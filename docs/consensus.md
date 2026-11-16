@@ -490,9 +490,16 @@ mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
 tiles cover any anchor, and every client's range then addresses the *same*
 snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
 in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
-**write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
-when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
-loads authenticated against the history MMR), and last an O(B) deque rebuild.
+**disk store** (`<dir>/snapshots/<ordinal>.smt`, saved as each grid block is
+appended, when the live SMT *is* the grid snapshot — serialization only, no
+re-hashing; loads authenticated against the history MMR), and last an O(B)
+deque rebuild. The save happens per appended block, not per committed DA
+block: under validator sequencing the validator appends blocks between DA
+blocks and a follower applies a whole batch from one, and every grid ordinal
+among them is saved. A save replaces the file at its ordinal. A file can be
+left by a block that a crash took back before its checkpoint and that a
+different block then replaced; it fails authentication, the tile is rebuilt
+from the deque, and the rebuild writes the right file over it.
 The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
 `unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
 disk-constrained archives) — it grows without bound, so a vRPC persists nothing
