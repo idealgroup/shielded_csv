@@ -345,6 +345,17 @@ the trail is a different chain — a restarted DA behind a persisted data
 directory, which grows only when the node's own publisher publishes — and the
 node exits 65 at once.
 
+A block is scanned whole or not at all. If the backend lists a marker
+transaction in a block and then cannot return it (esplora answers 404 while its
+transaction index is behind its block listing), the scan of that block fails
+with `DaError::MissingBlockTransaction`, the cursor stays on it, and the loop
+retries like any other transient read. Completing the block without the
+transaction would lose its publication for good: the publisher would never see
+its own bundle or batch land, and a follower would miss a block. The genesis
+block's coinbase is the one transaction never fetched: Bitcoin Core refuses to
+return it for good, it cannot carry a publication, and with an empty marker a
+scan from height 0 would otherwise wait on it forever.
+
 A checkpoint is a synced file replace, so a block that accepted nothing
 checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
 nothing else, so after a crash the node rescans the blocks since the last
