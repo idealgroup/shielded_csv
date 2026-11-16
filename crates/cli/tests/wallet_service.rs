@@ -5984,6 +5984,109 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Fails the next save: before anything is written, or (`written`) after
+// the keyfile is replaced, as a file store does when the write lands and
+// making it durable then fails.
+#[derive(Clone, Default)]
+struct FailNextSave {
+    inner: Arc<MemoryStorage>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    written: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Storage for FailNextSave {
+    fn load(
+        &self,
+    ) -> glass_wallet::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+    > {
+        self.inner.load()
+    }
+    fn save<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    {
+        Box::pin(async move {
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if self.written.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.inner.save(bytes).await?;
+                }
+                return Err(std::io::Error::other("controlled save failure").into());
+            }
+            self.inner.save(bytes).await
+        })
+    }
+    fn describe(&self) -> String {
+        "controlled storage".into()
+    }
+}
+
+/// A mint, a coin or a payment whose save fails is undone in memory too:
+/// the wallet goes on from what a reload would find, and a retry makes the
+/// change once. A save that fails after the keyfile was replaced did save
+/// it, so it is kept.
+#[tokio::test]
+async fn a_change_that_cannot_be_saved_is_undone() {
+    use std::sync::atomic::Ordering;
+
+    let nodes = Nodes::start().await;
+    let storage = FailNextSave::default();
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    let stored = async || {
+        glass_wallet::Wallet::from_keyfile(&storage.inner.load().await.unwrap().unwrap()).unwrap()
+    };
+
+    storage.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        alice.mint(Value(10)).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(alice.balance(), Value(0));
+    assert_eq!(alice.mint(Value(10)).await.unwrap(), Value(10));
+
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    storage.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        alice.create_outgoing_coin(&to, Value(3)).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(alice.balance(), Value(10));
+    assert!(alice.history().is_empty());
+
+    storage.fail.store(true, Ordering::SeqCst);
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(3), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(paid, Err(Error::Storage(_))), "{:?}", paid.err());
+    assert_eq!(alice.balance(), Value(10));
+    assert!(alice.history().is_empty());
+    assert!(!alice.ratchet_pending());
+    assert_eq!(alice.wallet(), &stored().await);
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+
+    // Replaced, then failed: storage has the coin, and so does the wallet.
+    storage.fail.store(true, Ordering::SeqCst);
+    storage.written.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        alice.create_outgoing_coin(&to, Value(3)).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(alice.balance(), Value(7));
+    assert_eq!(alice.history().len(), 1);
+    assert_eq!(alice.wallet(), &stored().await);
+}
+
 /// A withdrawal whose coin was not saved makes nothing: the wallet is as it
 /// was, the token is not counted as used, and the same token then
 /// withdraws. One whose save failed after the keyfile was replaced is kept:
@@ -5992,38 +6095,7 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
 async fn a_withdrawal_that_cannot_be_saved_makes_no_coin_and_keeps_its_token() {
     use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
     use glass_node::bridge::{Bridge, BridgeConfig};
-    use glass_wallet::storage::StorageError;
-    use glass_wallet::transport::BoxFuture;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Fails the next save: before anything is written, or (`written`) after
-    // the keyfile is replaced, as a file store does when the write lands and
-    // making it durable then fails.
-    #[derive(Clone)]
-    struct FailNextSave {
-        inner: Arc<MemoryStorage>,
-        fail: Arc<AtomicBool>,
-        written: Arc<AtomicBool>,
-    }
-    impl Storage for FailNextSave {
-        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
-            self.inner.load()
-        }
-        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
-            Box::pin(async move {
-                if self.fail.swap(false, Ordering::SeqCst) {
-                    if self.written.load(Ordering::SeqCst) {
-                        self.inner.save(bytes).await?;
-                    }
-                    return Err(std::io::Error::other("controlled withdrawal save failure").into());
-                }
-                self.inner.save(bytes).await
-            })
-        }
-        fn describe(&self) -> String {
-            "controlled withdrawal storage".into()
-        }
-    }
 
     let mut nodes = Nodes::start().await;
     let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());

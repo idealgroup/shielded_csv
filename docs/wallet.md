@@ -169,6 +169,12 @@ Wallet construction from a keyfile also refuses a pending sigil prepared over
 other sent coins than the state's, or whose exclusion root is not the ledger
 state held.
 
+A mint, a coin or a payment's coins whose save fails are undone in memory as
+well (`WalletService::persist_or_restore`), so the wallet goes on from what a
+reload would find and a retry makes the change once. A failed save does not
+say what is in storage, so storage is read back first: the change is kept
+when storage holds it or cannot be read.
+
 `WalletService::publish` persists the signed sigil *before every submission attempt*,
 including a retry after a failed save
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that

@@ -1535,8 +1535,9 @@ impl WalletService {
     /// Credit the balance out of thin air (bootstrap — no bridge yet).
     /// Returns the new balance.
     pub async fn mint(&mut self, amount: Value) -> Result<Value, Error> {
+        let before = self.wallet.clone();
         self.wallet.mint(amount)?;
-        self.persist().await?;
+        self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(self.wallet.balance())
     }
@@ -1552,8 +1553,9 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
+        let before = self.wallet.clone();
         let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
-        self.persist().await?;
+        self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
             code,
@@ -1694,7 +1696,7 @@ impl WalletService {
             }
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
-        self.persist().await?;
+        self.persist_or_restore(snapshot).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
@@ -3764,6 +3766,34 @@ impl WalletService {
     async fn persist(&mut self) -> Result<(), Error> {
         self.wallet.count_revision();
         self.save_snapshot(&self.wallet.to_keyfile()).await
+    }
+
+    /// [`Self::persist`] a change just made to the wallet, which was
+    /// `before` without it. If the save fails, the change is undone here as
+    /// well, so this process does not go on from a balance or a coin that a
+    /// reload would not have, and the caller's retry starts from what is
+    /// stored.
+    ///
+    /// A failed save does not say what is in storage: a keyfile can be
+    /// replaced and the failure come after, from making it durable. So
+    /// storage is read back first, and the change is kept when storage holds
+    /// it or cannot be read: a reload may then find it, and undoing it here
+    /// would let a retry make it twice.
+    async fn persist_or_restore(&mut self, before: Wallet) -> Result<(), Error> {
+        self.wallet.count_revision();
+        let keyfile = self.wallet.to_keyfile();
+        let Err(e) = self.save_snapshot(&keyfile).await else {
+            return Ok(());
+        };
+        let unsaved = match self.storage.load().await {
+            Ok(Some(stored)) => stored != keyfile,
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if unsaved {
+            self.wallet = before;
+        }
+        Err(e)
     }
 
     async fn save_snapshot(&mut self, snapshot: &[u8]) -> Result<(), Error> {
