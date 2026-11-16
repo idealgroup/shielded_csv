@@ -87,7 +87,7 @@ use glass_core::account::BalanceError;
 use glass_core::hash::Digest as AddressDigest;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
-use glass_wallet::faucet_tokens::{DayKey, MAX_TOKENS};
+use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
@@ -114,6 +114,9 @@ const WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(5);
 /// How long a started login stays valid.
 const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// How long after midnight UTC a sign-in may still name the day before as
+/// its first: as long as one begun before midnight can be under way.
+const FIRST_GRACE: Duration = LOGIN_TTL;
 /// The most logins under way at once; a new one beyond it drops the oldest.
 const MAX_LOGINS: usize = 10_000;
 /// The most welcomes queued; beyond them the faucet refuses more.
@@ -1121,11 +1124,17 @@ impl Faucet {
         self.campaign.filter(|campaign| campaign.runs(today))
     }
 
-    /// The token requests `tokens` (hex) of a sign-in on `first`: the first
-    /// token's and one for each campaign day after it, and `first` today,
-    /// or yesterday for a sign-in begun just before midnight.
-    fn sign_in(tokens: &str, first: u32, today: u32, campaign: &Campaign) -> Option<Vec<u8>> {
-        if first > today || first + 1 < today {
+    /// The token requests `tokens` (hex) of a sign-in on `first`, begun at
+    /// `now` (Unix seconds): the first token's and one for each campaign
+    /// day after it, and `first` today, or yesterday within [`FIRST_GRACE`]
+    /// of midnight UTC, for a sign-in whose requests were made just before
+    /// it. Later in the day, naming yesterday would have today's token
+    /// signed along with the first: a day's amount more than a sign-in
+    /// today is owed.
+    fn sign_in(tokens: &str, first: u32, now: u64, campaign: &Campaign) -> Option<Vec<u8>> {
+        let today = tokens::day_of(now);
+        let just_past_midnight = now % DAY < FIRST_GRACE.as_secs();
+        if first != today && !(just_past_midnight && first.checked_add(1) == Some(today)) {
             return None;
         }
         hex::decode(tokens)
@@ -1962,11 +1971,11 @@ async fn login(
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
-    let today = tokens::day_of(now());
-    let Some(campaign) = faucet.running(today) else {
+    let now = now();
+    let Some(campaign) = faucet.running(tokens::day_of(now)) else {
         return faucet.back(Outcome::Closed).into_response();
     };
-    let Some(requests) = Faucet::sign_in(&query.tokens, query.first, today, &campaign) else {
+    let Some(requests) = Faucet::sign_in(&query.tokens, query.first, now, &campaign) else {
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -2488,6 +2497,40 @@ mod tests {
         );
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_names_today_or_yesterday_only_just_after_midnight() {
+        use glass_wallet::faucet_tokens::REQUEST_LEN;
+        // 2026-11-14, the campaign's second day.
+        let today = 20_771;
+        let campaign = Campaign {
+            start: today - 1,
+            days: 14,
+        };
+        let midnight = u64::from(today) * DAY;
+        // The first token's request and one for each day after `first`.
+        let asked = |first: u32| hex::encode(vec![0; (today + 13 - first) as usize * REQUEST_LEN]);
+        let taken = |first: u32, now: u64| Faucet::sign_in(&asked(first), first, now, &campaign);
+        let grace = FIRST_GRACE.as_secs();
+        // Today at any hour.
+        for now in [midnight, midnight + DAY / 2, midnight + DAY - 1] {
+            assert!(taken(today, now).is_some());
+            assert!(taken(today + 1, now).is_none());
+            assert!(taken(today - 2, now).is_none());
+        }
+        // Yesterday while a sign-in begun before midnight can still be
+        // under way, and not after: at noon it would be signed today's
+        // token along with the first, a day's amount more than a sign-in
+        // today gets.
+        assert!(taken(today - 1, midnight).is_some());
+        assert!(taken(today - 1, midnight + grace - 1).is_some());
+        assert!(taken(today - 1, midnight + grace).is_none());
+        assert!(taken(today - 1, midnight + DAY / 2).is_none());
+        assert!(taken(today - 1, midnight + DAY - 1).is_none());
+        // Yesterday is a campaign day or it is no sign-in at all.
+        let first_day = u64::from(campaign.start) * DAY;
+        assert!(taken(campaign.start - 1, first_day).is_none());
     }
 
     fn login(provider: &'static str, expires: Instant) -> Login {

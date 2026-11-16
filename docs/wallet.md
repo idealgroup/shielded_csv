@@ -1074,7 +1074,13 @@ rest on are unaudited pre-releases or carry no audit this project knows of.
 
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
-requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
+requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`).
+`first` is the day the requests were made on, which must be today (UTC). In
+the ten minutes after midnight it may also be the day before, for requests
+made just before it: that is as long as a login lasts. Any later, a sign-in
+naming yesterday would be signed today's token along with the first, a day's
+amount more than a sign-in today is owed, so it starts no login
+(`?faucet=request`). The faucet keeps
 each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
