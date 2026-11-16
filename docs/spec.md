@@ -292,9 +292,17 @@ The ledger root binds the account to a point in ledger history. The genesis key 
 
 #### Address
 
-An address is a hiding, binding commitment to an account ID. Multiple diversified addresses may commit to the same ID using different blinding randomness.
+An address is a hiding, binding commitment to an account ID and to an **address key** $Q$, a BIP340 public key whose secret the recipient holds:
 
-To receive a coin, the recipient proves that its address opens to the receiving account’s ID.
+$$
+\mathsf{addr}=\mathsf{H}_{\mathsf{addr}}(Q,b),\qquad b=\mathsf{H}_{\mathsf{bid}}(\mathsf{id},r),
+$$
+
+where $\mathsf{H}_{\mathsf{addr}}$ and $\mathsf{H}_{\mathsf{bid}}$ are domain-separated hashes and $r$ is secret blinding randomness. Multiple diversified addresses may commit to the same ID using different keys and blinding randomness. An address is 32 bytes.
+
+The pair $(Q,b)$ is the address’s **public opening**. Anyone who holds it recomputes the address and so knows that $Q$ is that address’s key, while the **blinded ID** $b$ hides the account. A BIP340 signature by $Q$ therefore authenticates the address’s owner without revealing which account owns it.
+
+To receive a coin, the recipient proves that its address opens to the receiving account’s ID. $Q$ is a free witness in that opening: the check is two hash evaluations, and no constraint involves the key as a curve point.
 
 #### Coin
 
@@ -425,7 +433,7 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 | Type | Field | Value |
 |---|---|---|
 | 0 | version | `u8`, required, `0` |
-| 2 | address | 32 bytes, required: the payee's diversified address |
+| 2 | address | 64 bytes, required: the public opening $Q\,\|\,b$ of the payee's diversified address, $Q$ x-only; the payer pays $\mathsf{H}_{\mathsf{addr}}(Q,b)$ |
 | 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
@@ -436,7 +444,7 @@ An unknown even type is refused and an unknown odd type skipped, so later versio
 
 Requests may contain up to 1023 characters. Exceeding 90 characters slightly reduces the checksum guarantees.
 
-A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo.
+A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo; such a request carries no address key, so nothing about it can be authenticated.
 
 Without a courier, the payer delivers the coin proof directly.
 
@@ -771,7 +779,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 | $\sigma$ | Input state and its commitment opening. |
 | Predecessor proof | Account-validity proof certifying the input state. |
 | $c$, $\pi_c$ | Incoming coin and its coin proof. |
-| Address opening | Opening of the recipient address to $\sigma.\mathsf{id}$. |
+| Address opening | Address key $Q$ and blinding randomness $r$ of the recipient address. |
 | $\pi_{\mathsf{hist}}$ | Ledger-history proof, when needed. |
 | $\pi_{\mathsf{abs}}$ | Non-inclusion proof for $c.\mathsf{coinID}$. |
 | $\sigma\prime$ | Complete output state and its commitment opening. |
@@ -779,7 +787,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 **Constraints**
 
 1. Recursively verify $\pi_c$, bound to the exact coin and supplied anchor.
-2. Verify that $\mathsf{c.recipient}$ opens to $\sigma.\mathsf{id}$.
+2. Verify that $\mathsf{c.recipient}=\mathsf{H}_{\mathsf{addr}}(Q,\mathsf{H}_{\mathsf{bid}}(\sigma.\mathsf{id},r))$.
 3. Verify that $\mathsf{c.coinID}$ is absent from $\sigma.\mathsf{receivedCoins}$.
 4. Merge the ledger views:
    * If the account ledger root is a proper prefix of the coin anchor, invoke $\mathsf{updateLedgerState}$ with the coin anchor as target.
@@ -1086,13 +1094,24 @@ The bridge has two deployment parameters:
 
 ### Wallet
 
-[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
+[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Address keys](#address-keys) covers how addresses and their keys are derived and used. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
 
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
 
 #### Genesis key generation
 
 The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should derive $P$ from its seed and $\ell$, so that no two of its accounts share a genesis key.
+
+#### Address keys
+
+The wallet derives each address’s key and blinding randomness from its seed and the address’s index, so recovery from seed restores every address together with its key. No two addresses share a key, so keys are as unlinkable as the addresses that commit to them. The wallet never uses an address key as a publication key.
+
+A signature by an address key is used where a party must show that it owns an address, and no circuit enforces these uses:
+
+* **Mailbox access.** A service that holds data for an address, such as a courier, releases or deletes it only on a signature by the address’s key over a domain-separated message naming the service and a fresh challenge, checked against the public opening. Anyone may still post to an address.
+* **Signed requests.** A request signed by the key its address commits to is provably from that address’s owner. A party forwarding someone else’s request cannot pair its address with a key of its own, because the address would no longer open.
+
+A party verifying a signature learns $Q$ and $b$, which identify one address and nothing more.
 
 #### Deposits
 
@@ -1152,3 +1171,4 @@ The bridge learns the coin proof’s public fields; the payout reveals $s$ and $
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
 * Reducing sigils’ on-chain footprint through half aggregation and compact anchors.
 * Multisig via FROST.
+* Encrypting coin handoffs to the recipient, under a key its address commits to.
