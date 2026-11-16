@@ -80,6 +80,7 @@ use oauth2::{
     EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant as RecoveryInstant;
 
@@ -110,6 +111,10 @@ pub struct FaucetArgs {
 
 /// How long a claim may wait for the faucet's last payout to land.
 const WAIT: Duration = Duration::from_secs(120);
+/// How long `POST /redeem` may take before it is answered `503`: the wait
+/// for the last payout, and a minute for the payment itself. The claim is
+/// not cancelled by it, and its retry finds the token being paid or spent.
+const REDEEM_TIMEOUT: Duration = Duration::from_secs(WAIT.as_secs() + 60);
 /// How often the faucet asks after its payouts.
 const POLL: Duration = Duration::from_secs(5);
 /// How long a started login stays valid.
@@ -723,9 +728,9 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("binding the faucet's welcomes to {addr}"))?;
         println!("faucet welcomes on http://{addr}");
-        let router = welcome_router(faucet.clone());
+        let welcoming = faucet.clone();
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router).await {
+            if let Err(e) = serve_welcomes(listener, welcoming).await {
                 eprintln!("faucet: the welcome listener stopped: {e}");
             }
         });
@@ -735,10 +740,26 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding the faucet to {addr}"))?;
     println!("faucet listening on http://{addr}");
-    axum::serve(listener, router(faucet)).await?;
+    serve(listener, faucet).await?;
     Ok(())
 }
 
+/// Serve the public API ([`router`]) on `listener` until the process exits,
+/// as the node's services are served: a connection slow to send a request
+/// is closed.
+pub async fn serve(listener: TcpListener, faucet: Arc<Faucet>) -> std::io::Result<()> {
+    glass_node::rpc::serve(listener, router(faucet)).await
+}
+
+/// Serve the welcomes ([`welcome_router`]) on `listener` until the process
+/// exits, as [`serve`] does.
+pub async fn serve_welcomes(listener: TcpListener, faucet: Arc<Faucet>) -> std::io::Result<()> {
+    glass_node::rpc::serve(listener, welcome_router(faucet)).await
+}
+
+/// The public API's routes. Each request is answered `503` once it has
+/// taken as long as the node's services allow, but a claim, which may wait
+/// for a payout to land: [`REDEEM_TIMEOUT`].
 pub fn router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/health", get(|| async { "OK" }))
@@ -746,7 +767,12 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
         .route("/login/{provider}", get(login))
         .route("/callback/{provider}", get(callback))
         .route("/tokens", post(issue))
-        .route("/redeem", post(redeem))
+        // The routes above; the claim's own limit is on its route.
+        .layer(glass_node::rpc::timeout())
+        .route(
+            "/redeem",
+            post(redeem).layer(glass_node::rpc::timeout_after(REDEEM_TIMEOUT)),
+        )
         .layer(glass_node::rpc::cors())
         .with_state(faucet)
 }
@@ -757,6 +783,7 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/welcome", post(welcome))
         .route("/welcome-status", post(welcome_status))
+        .layer(glass_node::rpc::timeout())
         .with_state(faucet)
 }
 
@@ -2172,6 +2199,115 @@ mod tests {
         assert!(faucet.secret(after).await.is_none());
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the server on `addr` does with `sent`, and how long it took by
+    /// the paused clock: the status of its answer, or `None` if it closed
+    /// the connection without one.
+    ///
+    /// The paused clock jumps to the next timer whenever no task is ready,
+    /// whatever the sockets are about to deliver. So this side sets no
+    /// timer of its own, which the clock would jump to before the server
+    /// had the request, and gives the bytes real time to arrive before it
+    /// waits: the server's timers are then the only ones, started with the
+    /// request in hand.
+    async fn answered(addr: SocketAddr, sent: &str) -> (Option<u16>, Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let began = RecoveryInstant::now();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(sent.as_bytes()).await.unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // A server with no timeout never answers: given up on by a clock
+        // of this side's own, in real time.
+        let (give_up, gave_up) = tokio::sync::oneshot::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = give_up.send(());
+        });
+        let mut answer = Vec::new();
+        tokio::select! {
+            read = stream.read_to_end(&mut answer) => { read.unwrap(); }
+            _ = gave_up => panic!("the server neither answers nor closes the connection"),
+        }
+        drop(watch);
+        let status = std::str::from_utf8(&answer)
+            .unwrap()
+            .strip_prefix("HTTP/1.1 ")
+            .map(|rest| rest[..3].parse().unwrap());
+        (status, began.elapsed())
+    }
+
+    /// The head of a JSON `POST` to `path` whose body never arrives.
+    fn stalled(path: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: faucet\r\nContent-Type: application/json\r\n\
+             Content-Length: 64\r\nConnection: close\r\n\r\n{{"
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_connections_and_requests_are_cut_off() {
+        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        let dir = std::env::temp_dir().join(format!("glass-faucet-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network = Network {
+            publisher: "http://127.0.0.1:1".into(),
+            courier: Some("http://127.0.0.1:1".into()),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            explorer: None,
+            bridge: None,
+            bridge_key: None,
+        };
+        let section = FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            total: Some(5),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        };
+        let faucet = Arc::new(Faucet::open(network, &section).await.unwrap());
+        let listen = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (listener.local_addr().unwrap(), listener)
+        };
+        let (public, listener) = listen().await;
+        let serving = tokio::spawn(serve(listener, faucet.clone()));
+        let (welcomes, listener) = listen().await;
+        let welcoming = tokio::spawn(serve_welcomes(listener, faucet.clone()));
+        let (header, request) = (Duration::from_secs(30), Duration::from_secs(60));
+
+        // A connection that sends nothing is closed, on either listener.
+        for addr in [public, welcomes] {
+            let (status, took) = answered(addr, "").await;
+            assert_eq!(status, None);
+            assert!(took >= header && took < request, "{took:?}");
+        }
+        // A request that never ends is answered 503 after a minute.
+        for (addr, path) in [(public, "/tokens"), (welcomes, "/welcome")] {
+            let (status, took) = answered(addr, &stalled(path)).await;
+            assert_eq!(status, Some(503), "{path}");
+            assert!(took >= request && took < REDEEM_TIMEOUT, "{path}: {took:?}");
+        }
+        // A claim may wait two minutes for the last payout to land, and
+        // then be paid: it has longer.
+        let (status, took) = answered(public, &stalled("/redeem")).await;
+        assert_eq!(status, Some(503));
+        assert!(took >= REDEEM_TIMEOUT, "{took:?}");
+        assert!(REDEEM_TIMEOUT > WAIT);
+
+        serving.abort();
+        welcoming.abort();
+        let _ = (serving.await, welcoming.await);
+        drop(faucet);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1133,6 +1133,13 @@ for the first time. If that settlement cannot be written the faucet does not
 start. A client that leaves during the wait does not cancel the claim: it
 runs to the end, paid or released.
 
+Both listeners are served as the node's services are
+([HTTP API](../API.md)): a connection that takes over 30 s to send the head
+of a request is closed, and a request that takes over 60 s is answered
+`503`. `POST /redeem` alone has three minutes, the two it may wait for a
+payout and one for the payment. That limit ends the answer and not the
+claim, which runs on as it does when a client leaves.
+
 A sign-in spends the account's enrolment on the token requests it was started
 with, and a user already signed in
 at a provider that remembers their consent passes its login without a page
