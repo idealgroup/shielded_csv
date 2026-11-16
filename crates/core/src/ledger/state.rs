@@ -188,10 +188,9 @@ pub trait SigilStore: Default + Sized {
     /// post-block SMT root its history leaf binds.
     fn append_block(&mut self, height: u32, smt_root: &Digest, sigils: &[SigilRecord]);
 
-    /// The `(height, smt_root, sigil_root)` preimage of the history leaf at
-    /// `ordinal`, for a block no longer in the retained deque; `None` on a
-    /// shape that keeps no records.
-    fn block_leaf(&self, ordinal: u64) -> Option<(u32, Digest, Digest)>;
+    /// Whether this shape still keeps the block at `ordinal` once it has
+    /// left the retained deque; never, on a shape that keeps no records.
+    fn keeps_block(&self, ordinal: u64) -> bool;
 
     /// Open the disk-backed parts under `dir`.
     fn open(dir: &Path) -> io::Result<Self>;
@@ -227,8 +226,8 @@ pub struct Pruned;
 impl SigilStore for Pruned {
     fn append_block(&mut self, _height: u32, _smt_root: &Digest, _sigils: &[SigilRecord]) {}
 
-    fn block_leaf(&self, _ordinal: u64) -> Option<(u32, Digest, Digest)> {
-        None
+    fn keeps_block(&self, _ordinal: u64) -> bool {
+        false
     }
 
     fn open(_dir: &Path) -> io::Result<Self> {
@@ -277,15 +276,8 @@ impl SigilStore for Archival {
         self.log.push_block(height, smt_root, sigils);
     }
 
-    fn block_leaf(&self, ordinal: u64) -> Option<(u32, Digest, Digest)> {
-        let (height, smt_root) = self.log.block_meta(ordinal)?;
-        let leaves: Vec<Digest> = self
-            .log
-            .block_records(ordinal)?
-            .iter()
-            .map(SigilRecord::inclusion_leaf)
-            .collect();
-        Some((height, smt_root, crate::ledger::block_tree::root(&leaves)))
+    fn keeps_block(&self, ordinal: u64) -> bool {
+        self.log.block_meta(ordinal).is_some()
     }
 
     fn open(dir: &Path) -> io::Result<Self> {

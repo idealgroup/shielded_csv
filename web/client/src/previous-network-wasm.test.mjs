@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import test from "node:test";
+import init, { GlassWallet } from "../pkg/glass_wallet.js";
+
+// A deployment reset under a different DA marker leaves the browser's keyfile
+// readable but made on another network. Drive the compiled wasm statics the
+// app's recovery uses (client-wallet.js: unlockStored,
+// savePreviousNetworkKeyfile, discardPreviousNetworkWallet) against stubbed
+// browser storage; every network request fails, so wallets are made offline.
+test("a wallet of the network before a reset is told apart, saved, and replaced only by clearing it", async () => {
+  class BrowserWindow {
+    static [Symbol.hasInstance](value) { return value === globalThis; }
+  }
+  globalThis.Window = BrowserWindow;
+  globalThis.window = globalThis;
+  const saved = new Map();
+  const useStorage = () => {
+    saved.clear();
+    globalThis.localStorage = {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, String(value)),
+      removeItem: (key) => saved.delete(key),
+    };
+  };
+  useStorage();
+  const nativeTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (...args) => {
+    const timer = nativeTimeout(...args);
+    timer.unref();
+    return timer;
+  };
+  globalThis.fetch = async () => {
+    throw new TypeError("offline");
+  };
+  const wallets = [];
+  try {
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    const before = {
+      publisher: "http://publisher.invalid", chain: "local",
+      publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      uniqueness_window: 200, max_anchor_age: 100, marker: "5c05",
+    };
+    const after = { ...before, marker: "5c06" };
+
+    assert.equal(GlassWallet.stored_on_other_network(after), false, "no wallet stored");
+    assert.equal(GlassWallet.previous_network_keyfile(after, "not hex"), undefined);
+
+    const made = await GlassWallet.create(before);
+    wallets.push(made.wallet);
+    const exported = made.wallet.export_keyfile();
+    assert.equal(GlassWallet.stored_on_other_network(before), false, "made on this network");
+
+    // The deployment restarts under a new identity: the keyfile still reads.
+    await assert.rejects(GlassWallet.open(after), "a wallet of another network must not open");
+    assert.equal(GlassWallet.stored_on_other_network(after), true);
+    assert.equal(GlassWallet.stored_on_other_network(before), false);
+    // Settings no network runs under do not open the wallet either, and do
+    // not make it another network's: corrected, it opens again, so it is
+    // not offered for removal.
+    const unbounded = { ...before, max_anchor_age: 0 };
+    await assert.rejects(GlassWallet.open(unbounded), "windows out of bounds must not open a wallet");
+    assert.equal(GlassWallet.stored_on_other_network(unbounded), false);
+    assert.equal(GlassWallet.previous_network_keyfile(unbounded, saved.get("glass_wallet_keyfile")), undefined);
+    assert.equal(GlassWallet.stored_mnemonic(), made.mnemonic);
+
+    // The guard for a stored readable wallet stands: nothing replaces it
+    // without the explicit clear.
+    await assert.rejects(GlassWallet.create(after), "create must not overwrite a stored wallet");
+    const elsewhere = new Map(saved);
+    useStorage();
+    const other = await GlassWallet.create(after);
+    wallets.push(other.wallet);
+    const otherBytes = other.wallet.export_keyfile();
+    saved.clear();
+    for (const [key, value] of elsewhere) saved.set(key, value);
+    assert.throws(() => GlassWallet.import_keyfile(after, otherBytes, false), /holds a wallet already/);
+    assert.equal(GlassWallet.stored_on_other_network(after), true, "the refused import changed nothing");
+
+    // Saved without opening: the same bytes the open wallet exported.
+    // They come from the text the caller read, not from storage: the entry
+    // can change between two reads, and the text is the revision saved.
+    const text = saved.get("glass_wallet_keyfile");
+    const stored = GlassWallet.previous_network_keyfile(after, text);
+    assert.deepEqual([...stored], [...exported]);
+    assert.equal(GlassWallet.previous_network_keyfile(before, text), undefined, "made on that network");
+    saved.set("glass_wallet_keyfile", "00");
+    assert.deepEqual([...GlassWallet.previous_network_keyfile(after, text)], [...exported], "storage is not read");
+    assert.equal(GlassWallet.previous_network_keyfile(after, "00"), undefined, "not a wallet");
+
+    // The saved file restores the wallet where its network runs.
+    useStorage();
+    GlassWallet.import_keyfile(before, stored, false);
+    const reopened = await GlassWallet.open(before);
+    wallets.push(reopened);
+    assert.equal(reopened.identity(), made.wallet.identity());
+    // And it is refused as a file for the network after the reset.
+    useStorage();
+    assert.throws(() => GlassWallet.import_keyfile(after, stored, false));
+    assert.equal(GlassWallet.exists(), false);
+
+    // The explicit choice: the old keyfile is cleared, then a new wallet is
+    // made and opens on this network.
+    for (const [key, value] of elsewhere) saved.set(key, value);
+    assert.equal(GlassWallet.stored_on_other_network(after), true);
+    GlassWallet.clear_keyfile();
+    assert.equal(GlassWallet.stored_on_other_network(after), false);
+    const fresh = await GlassWallet.create(after);
+    wallets.push(fresh.wallet);
+    const opened = await GlassWallet.open(after);
+    wallets.push(opened);
+    assert.equal(opened.identity(), fresh.wallet.identity());
+    assert.notEqual(opened.identity(), made.wallet.identity());
+    assert.equal(GlassWallet.stored_on_other_network(after), false);
+    assert.equal(GlassWallet.stored_on_other_network(before), true);
+  } finally {
+    for (const wallet of wallets) wallet.free();
+    globalThis.setTimeout = nativeTimeout;
+  }
+});

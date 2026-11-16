@@ -251,26 +251,21 @@ from being lifted onto another publisher. The sender hands the receipt to each
 payee inside its pending coin, so the payee holds the same promise, and checks
 it under the same key.
 
-The preimage binds no network. The protocol has no per-network identifier that
-both publisher and wallet hold: the genesis root is a constant shared by every
-ledger, the wallet's `Chain` is a coarse payment-request prefix the publisher
-does not know (Mutinynet and any other test network are both `tscsv`), and the
-validator key belongs to another role. Publisher keys therefore have to be
-per-network, and where two deployments share one (the default demo key, which the example
-config, `scripts/demo.sh` and the deployed demo node all use), a receipt for a sigil anchored at a root both
-ledgers share, the genesis root at the least, verifies on both. A later anchor
-names one ledger's history, since history leaves commit to its SMT and sigil
-roots, and a genesis-anchored sigil is itself valid on both networks, so the
-receipt adds no reach the sigil lacks. Pin a distinct publisher key per network;
-adding a network identifier to the preimage would need a new protocol concept.
+The preimage names no network, and does not need to. The sigil inside it is
+anchored at a ledger root, and every root commits to its network's genesis
+leaf, which commits the [network identity](consensus.md#network-identity):
+two networks share no root, so a sigil, and a receipt for it, belongs to
+one. Where two deployments share a publisher key (the default demo key, which
+the example config, `scripts/demo.sh` and the deployed demo node all use), a
+receipt signed on one still verifies as a signature on the other, but it is
+for a sigil the other ledger refuses as stale, so it promises nothing there.
 
 Under validator sequencing the validator signs the receipt instead
 (`ValidatorKey::receipt`, same message with the validator's key in place of the
 publisher's), and wallets check it against the validator key they pin for
-roots. A nonempty MMR root is the `hash_bytes` of the 41-byte counted preimage
-(tag, leaf count, bagged peaks), while a receipt is over the `hash_bytes` of
-193 bytes, so neither can pass for the other short of a hash
-collision.
+roots. The validator signs a root as `H(0x2d ‖ network ‖ root)` and a receipt
+as `H(0x07 ‖ …)`: the tags differ, so neither signature can pass for the
+other short of a hash collision.
 
 ## Batches
 
@@ -289,16 +284,14 @@ is the ledger root right after the block, and `validator_sig` is the
 validator's signature over the block as a whole:
 
 ```
-H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+H(0x13 ‖ network ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 32 + 8 + 32 + 32 bytes
 ```
 
 (`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
-where `version` is the network's consensus version and `bundle_message` is
-the digest the publisher signed the bundle over. The version is there
-because a network is its consensus version: one restarted under a new
-version keeps its keys, marker and scan start height, so the batches of the
-network before it are in its scan range. Signed for another version, none of
-their blocks verifies, and a fresh ledger cannot take up the old history.
+where `network` is the [network identity](consensus.md#network-identity) and
+`bundle_message` is the digest the publisher signed the bundle over. The
+signature verifies only under the network identity the validator signed, even
+when the same key signs for multiple networks.
 Everything signed is in the batch, so a node verifies the signature as it
 reads a block, before it has the blocks ahead of it, and a copy of a block
 under another ordinal fails there
@@ -506,6 +499,8 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |
   | `0x2a` | item | an MMR leaf (`ledger/mmr.rs`) |
   | `0x2b` | leaf_count_le32 ‖ tree_root | a block's sigil root (`ledger/block_tree.rs`) |
+  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
+  | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these

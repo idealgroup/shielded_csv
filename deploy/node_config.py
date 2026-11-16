@@ -1,0 +1,233 @@
+"""Read a node's glass_coins.toml for its web app, without a TOML package.
+
+The deploy scripts that build a web app's network.json from a node config
+(network-identity.py, staging/network-json.py) read it here, so that the app
+pins exactly what the node runs with: `app_settings` gives every network.json
+value the node's config decides.
+
+The reader takes a strict subset of TOML, and the whole file must be in it
+before any one setting is read or defaulted:
+
+- blank lines and `#` comments;
+- table headers of bare names, `[section]` or `[section.sub]`;
+- `key = value` lines with a bare key (letters, digits, `_` and `-`), whose
+  value ends on the same line and is no inline table, with an optional
+  trailing comment.
+
+Anything else stops the build with the number of the line: a quoted or
+escaped key (`"marker"`), a dotted key (`publisher.pubkey = ...`), an inline
+table, a multi-line string or array, an array-of-tables or quoted header, a
+key or header set twice. Each of those can name a setting of the network's
+identity in a form this reader would otherwise miss or misplace, and the
+app would then be built with a default its node does not have: on another
+network. The node itself is the full TOML parser; this reader only has to
+refuse what it does not take.
+
+The settings the app needs are read only in their plainest form: a string as
+`"..."` without escapes, an integer as a plain non-negative decimal. Error
+messages name keys and line numbers, never values, since a node config may
+hold secrets.
+"""
+import re
+
+_WS = "[ \t]*"
+_BARE = "[A-Za-z0-9_-]+"
+_HEADER = re.compile(rf"\[{_WS}({_BARE}(?:{_WS}\.{_WS}{_BARE})*){_WS}\]{_WS}(?:#.*)?")
+_ASSIGNMENT = re.compile(rf"({_BARE}){_WS}={_WS}(.*)")
+_STRING = re.compile(r'"([^"\\]*)"')
+_INTEGER = re.compile(r"0|[1-9][0-9]*")
+_KEY = re.compile(r"[0-9a-fA-F]{64}")
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+# The largest value of the node's u32 settings.
+U32_MAX = 2**32 - 1
+
+# The node's own values for the consensus windows a config leaves unset:
+# `MAX_ANCHOR_AGE` and `UNIQUENESS_WINDOW` in crates/core/src/parameters.rs.
+DEFAULT_MAX_ANCHOR_AGE = 100
+DEFAULT_UNIQUENESS_WINDOW = 10000
+
+
+def _refuse(number, why):
+    raise SystemExit(
+        f"cannot read line {number} of the node config: {why}; this reader takes only "
+        "comments, [section] headers of bare names and bare `key = value` lines that end "
+        "on their line (deploy/node_config.py)")
+
+
+def _value(text, number):
+    """`text`, an assignment's right-hand side, without its trailing comment.
+    Refuses a value that does not end on this line or is an inline table."""
+    quote = None
+    depth = 0
+    offset = 0
+    while offset < len(text):
+        char = text[offset]
+        if quote is None:
+            if char == "#":
+                break
+            if text.startswith('"""', offset) or text.startswith("'''", offset):
+                _refuse(number, "a multi-line string")
+            if char in "\"'":
+                quote = char
+            elif char == "{":
+                _refuse(number, "an inline table")
+            elif char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth < 0:
+                    _refuse(number, "an unbalanced array")
+        elif quote == '"' and char == "\\":
+            offset += 1
+        elif char == quote:
+            quote = None
+        offset += 1
+    if quote is not None:
+        _refuse(number, "an unterminated string")
+    if depth:
+        _refuse(number, "an array that does not end on its line")
+    value = text[:offset].rstrip(" \t")
+    if not value:
+        _refuse(number, "a key without a value")
+    return value
+
+
+def read(config):
+    """Every setting of `config`, as {(section, key): (line number, value
+    text without its comment)}, with "" for the top of the file and `a.b`
+    for `[a.b]`. Raises SystemExit, naming
+    the line, at anything outside the subset the module describes."""
+    section = ""
+    sections = {""}
+    values = {}
+    # TOML ends a line only at LF or CRLF. str.splitlines would also split
+    # at characters a TOML comment or string may hold, such as U+2028, and
+    # read what follows as a setting the node does not have. Read the file
+    # with newline="" (`read_file`) so that a lone CR reaches the check.
+    for number, line in enumerate(config.split("\n"), 1):
+        line = line.removesuffix("\r")
+        if _CONTROL.search(line):
+            _refuse(number, "a control character, which TOML takes in no comment or value")
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            header = _HEADER.fullmatch(stripped)
+            if not header:
+                _refuse(number, "a table header that is not plain names in single brackets")
+            section = re.sub(r"[ \t]", "", header.group(1))
+            if section in sections:
+                _refuse(number, f"[{section}] is opened twice")
+            sections.add(section)
+            continue
+        assignment = _ASSIGNMENT.fullmatch(stripped)
+        if not assignment:
+            _refuse(number, "a quoted, escaped or dotted key, or no `key = value`")
+        key = assignment.group(1)
+        if (section, key) in values:
+            _refuse(number, f"{key} is set twice")
+        values[(section, key)] = (number, _value(assignment.group(2), number))
+    return values
+
+
+def read_file(path):
+    """The text of the config at `path`, its line ends as they are."""
+    with open(path, encoding="utf-8", newline="") as file:
+        return file.read()
+
+
+def _where(section, key):
+    return f"{key} in [{section}]" if section else f"{key} at the top of the node config"
+
+
+def setting(config, section, key):
+    """The quoted value of `key` in `[section]` ("" for the top of the file),
+    None when it is not set there. Raises SystemExit when the config is not
+    in the subset `read` takes, or the key is set but not as one plainly
+    quoted string."""
+    found = read(config).get((section, key))
+    if found is None:
+        return None
+    string = _STRING.fullmatch(found[1])
+    if not string:
+        raise SystemExit(f"cannot read {_where(section, key)} (line {found[0]}); "
+                         "set it as a plainly quoted string, without escapes")
+    return string.group(1)
+
+
+def integer(config, section, key):
+    """The value of `key` in `[section]` as an integer, None when it is not
+    set there. Raises SystemExit when the config is not in the subset `read`
+    takes, or the key is set but not as a plain non-negative decimal integer
+    (no sign, underscores, leading zeros, other base or quotes) that fits
+    the node's u32."""
+    found = read(config).get((section, key))
+    if found is None:
+        return None
+    if not _INTEGER.fullmatch(found[1]) or int(found[1]) > U32_MAX:
+        raise SystemExit(f"cannot read {_where(section, key)} (line {found[0]}); "
+                         f"set it as a plain decimal integer from 0 to {U32_MAX}")
+    return int(found[1])
+
+
+def _public_key(config, section):
+    """The key `[section] pubkey` pins, lower-cased. Unset, or anything but
+    a key, stops the build: the node then pins a key the build cannot know."""
+    pubkey = setting(config, section, "pubkey")
+    if pubkey is None:
+        raise SystemExit(f"[{section}] pubkey is not set in the node config; "
+                         f"the app cannot pin a {section} key the build does not know")
+    if _KEY.fullmatch(pubkey):
+        return pubkey.lower()
+    raise SystemExit(f"[{section}] pubkey in the node config is not a public key")
+
+
+def app_settings(config):
+    """The network.json values `config` decides: {key: value}, where a value
+    of None means the key is removed.
+
+    - The node's DA marker, "" when unset.
+    - `uniqueness_window`, `max_anchor_age`: the node's, its own defaults
+      (DEFAULT_UNIQUENESS_WINDOW, DEFAULT_MAX_ANCHOR_AGE) when unset; the
+      build fails unless 1 <= max_anchor_age <= uniqueness_window, as the
+      node does.
+    - `sequencing`: "validator" under validator sequencing; under L1
+      sequencing (also the node's default) the key is absent, as in the
+      checked-in local network.json.
+    - `publisher_key`, `validator`: the `[publisher]` and `[validator]`
+      pubkeys (`_public_key`), each required: the wallet pins the
+      validator's to verify signed roots in either mode. The identity
+      includes the validator key only under validator sequencing.
+
+    With the consensus version these are the network identity the wallet
+    derives, creates accounts under and checks every signed root under: an
+    app built with another value of any of them takes none of its node's
+    roots.
+    """
+    values = {"marker": setting(config, "", "marker") or ""}
+    window = integer(config, "", "uniqueness_window")
+    age = integer(config, "", "max_anchor_age")
+    window = DEFAULT_UNIQUENESS_WINDOW if window is None else window
+    age = DEFAULT_MAX_ANCHOR_AGE if age is None else age
+    if not 1 <= age <= window:
+        raise SystemExit(f"max_anchor_age {age} and uniqueness_window {window} are not a network "
+                         "the node runs: it needs 1 <= max_anchor_age <= uniqueness_window")
+    values["uniqueness_window"] = window
+    values["max_anchor_age"] = age
+    sequencing = setting(config, "", "sequencing")
+    if sequencing not in (None, "l1", "validator"):
+        raise SystemExit('sequencing in the node config must be "l1" or "validator"')
+    values["sequencing"] = "validator" if sequencing == "validator" else None
+    values["publisher_key"] = _public_key(config, "publisher")
+    values["validator"] = _public_key(config, "validator")
+    return values
+
+
+def apply(network, values):
+    """Write `values` (from `app_settings`) into `network`."""
+    for key, value in values.items():
+        if value is None:
+            network.pop(key, None)
+        else:
+            network[key] = value

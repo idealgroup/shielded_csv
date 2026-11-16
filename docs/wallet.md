@@ -421,7 +421,7 @@ non-derivable fields keeps one field list instead of two as the state grows its
 finalisation half.
 
 **The `accumulator` in those preimages is `StateRoot::digest()`** — the history
-MMR root itself (the genesis root when no later root is supplied). The bound
+MMR root itself (the network's genesis root when no later root is supplied). The bound
 value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
 consistency proof against any later root (the spec's *Update Global
@@ -482,9 +482,11 @@ empty, and `request_courier` keeps the request's for a later `deliver` that
 names no destination.
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
-`generate` never needs connectivity. `Wallet::generate_at` binds the best root the
-device knows; `Wallet::generate` falls back to the genesis root
-(`StateRoot::genesis()`), a protocol constant. Either way the account's
+creating an account never needs connectivity. `Wallet::generate_at` binds the best root the
+device knows; with none, `WalletService::create` binds the network's genesis root
+(`Network::genesis`), a constant the wallet computes from its configured
+consensus settings, DA marker and pinned keys
+([network identity](consensus.md#network-identity)). Either way the account's
 `ledger_state` starts at the bound root — the spec's Genesis constraint (set
 `ledgerState` to the bound accumulator) — and every later root must prove
 itself an append-only successor by consistency proof; no wallet ever takes a
@@ -505,9 +507,12 @@ A gift hands a coin to someone who has no wallet yet, or has one but no
 address to give. It is an ordinary payment to a throwaway account, and a link
 that carries the account's secret.
 
-- `Gift::generate` makes a 16-byte secret (32 hex digits). The account is the
+- `Gift::new_secret` makes a 16-byte secret (32 hex digits). The account is the
   one its 12 BIP39 words derive (`Wallet::from_mnemonic`), bound to the
-  genesis root so that the secret alone derives it again. Its first
+  network's genesis root so that the secret and the network's configuration
+  derive it again (`Gift::from_secret`). The genesis root is particular to a
+  network, so one secret names a different account, at a different address,
+  on each. Its first
   address is the gift's address; the account's first spend therefore proves its
   key unspent over the whole history, a longer range than a wallet bound at a
   recent root needs.
@@ -760,7 +765,12 @@ wallet" restores this way and says when there is no backup. It replaces
 only the unused wallet its login screen made ahead, or a keyfile this version
 cannot read: `GlassWallet.restore` and `import_keyfile` refuse to save over
 any other stored wallet unless the caller says it is that one, and the app
-says so only while no tab has taken that wallet as the user's.
+says so only while no tab has taken that wallet as the user's. A stored
+wallet made on another network is also preserved: `GlassWallet.stored_on_other_network` tells it apart
+without opening it, `GlassWallet.previous_network_keyfile` hands its file out for
+saving, and only the user's explicit choice in the web app clears it
+(`clear_keyfile`) before a new wallet is made or restored
+([web app](../web/README.md)).
 
 **Trust.** The courier sees the backup's public key and ciphertext, its size,
 and when it changes, so it can tell how often an account changes, but not the

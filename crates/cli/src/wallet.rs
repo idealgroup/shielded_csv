@@ -46,7 +46,6 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::withdrawal::{L1Network, script_of_address};
-use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
@@ -112,6 +111,11 @@ pub struct NetworkArgs {
     /// `--validator`.
     #[arg(long)]
     sequencing: Option<String>,
+    /// The network's DA txid marker (hex), overriding `marker` in the
+    /// config file. It must match the node's marker for the wallet to
+    /// verify the validator's signatures.
+    #[arg(long)]
+    marker: Option<String>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -177,6 +181,8 @@ impl NetworkArgs {
                 Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None => glass_core::parameters::Sequencing::L1,
             }),
+            marker: self.marker.or(file.marker.clone()).unwrap_or_default(),
+            unbound_for_testing: false,
             explorer: self.explorer.or(file.wallet.explorer.clone()),
             bridge: self.bridge.or(file.wallet_bridge()),
             bridge_key: self
@@ -499,6 +505,7 @@ async fn init(
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
 ) -> anyhow::Result<WalletService> {
+    let genesis = network.genesis();
     let (wallet, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
         .await
         .map_err(|e| match e {
@@ -515,7 +522,7 @@ async fn init(
     }
     match created.binding {
         // A real root, but the ledger's first: bound with no history behind it.
-        Binding::Root { root } if root == StateRoot::genesis() => println!(
+        Binding::Root { root } if root == genesis => println!(
             "  ledger:   bound at the genesis root — a first spend proves uniqueness over all \
              history"
         ),

@@ -55,6 +55,8 @@ class NetworkIdentity(unittest.TestCase):
 
     def test_dotted_public_keys_are_compared_in_the_same_namespace(self):
         old = '''scan_start_height = 0
+uniqueness_window = 200
+sequencing = "validator"
 marker = "5c06"
 publisher."pubkey" = "L2_PUBLISHER_PUBKEY"
 'validator'.pubkey = "L2_VALIDATOR_PUBKEY"
@@ -148,3 +150,112 @@ publisher."pubkey" = "L2_PUBLISHER_PUBKEY"
             with self.subTest(incomplete=incomplete):
                 self.compare(incomplete, incomplete, 1, 'missing a complete explicit network identity',
                              require_complete=True)
+
+    def test_a_changed_da_marker_is_an_identity_change(self):
+        other = SOURCE.replace('marker = "5c06"', 'marker = "5c07"')
+        quoted = SOURCE.replace('marker = "5c06"', '"marker" = "5c06"')
+        for flags in [{}, {'require_complete': True}, {'require_origin': True}]:
+            with self.subTest(flags=flags):
+                self.compare(quoted, SOURCE, **flags)
+                self.compare(SOURCE, other, 1, 'refusing automatic network identity change', **flags)
+        self.compare(SOURCE, SOURCE.replace('marker = "5c06"', 'marker = 7'),
+                     1, 'invalid network identity string')
+
+    def test_only_toml_line_endings_end_a_line(self):
+        # TOML ends a line at LF or CRLF alone. A separator such as U+2028
+        # inside a comment does not start a new line for the node, so what
+        # follows it is no setting: the installed window stays the default
+        # (100), and a config that sets 90 changes the identity.
+        ninety = SOURCE.replace('max_anchor_age = 100', 'max_anchor_age = 90')
+        for separator in ['\u2028', '\u2029', '\x85', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e']:
+            with self.subTest(separator=repr(separator)):
+                hidden = SOURCE.replace('max_anchor_age = 100', f'# was{separator}max_anchor_age = 90')
+                self.compare(hidden, SOURCE)
+                self.compare(hidden, ninety, 1, 'refusing automatic network identity change')
+        self.compare(SOURCE.replace('\n', '\r\n'), SOURCE)
+        self.compare(SOURCE.replace('\n', '\r\n'), ninety, 1, 'refusing automatic network identity change')
+        lone = SOURCE.replace('max_anchor_age = 100', '# was\rmax_anchor_age = 90')
+        self.compare(lone, SOURCE, 1, 'unsupported network identity line ending')
+        self.compare(SOURCE, lone, 1, 'unsupported network identity line ending')
+
+    def test_changed_consensus_windows_or_sequencing_are_identity_changes(self):
+        # Each is part of the network identity: installing a config with
+        # another value makes the node refuse its checkpoint, and the
+        # retained signed-block log no longer replays under the new one.
+        for flags in [{}, {'require_complete': True}, {'require_origin': True}]:
+            for old, new in [('uniqueness_window = 200', 'uniqueness_window = 300'),
+                             ('max_anchor_age = 100', 'max_anchor_age = 50'),
+                             ('sequencing = "validator"', 'sequencing = "l1"'),
+                             ('uniqueness_window = 200', ''),
+                             ('sequencing = "validator"', '')]:
+                with self.subTest(flags=flags, old=old, new=new):
+                    self.compare(SOURCE, SOURCE.replace(old, new), 1,
+                                 'refusing automatic network identity change', **flags)
+                    if new:
+                        self.compare(SOURCE.replace(old, new), SOURCE, 1,
+                                     'refusing automatic network identity change', **flags)
+        # Omitted sequencing is L1, which a validator-sequenced config is not.
+        l1 = SOURCE.replace('sequencing = "validator"', '')
+        self.compare(l1, SOURCE, 1, "(None, 'sequencing')")
+        self.compare(SOURCE, l1, 1, "(None, 'sequencing')")
+
+    def test_a_default_stated_or_omitted_is_no_change(self):
+        # The node reads an omitted window or sequencing mode as its default:
+        # stating that default explicitly, or dropping it, keeps the identity.
+        omitted = SOURCE.replace('uniqueness_window = 200\n', '').replace(
+            'max_anchor_age = 100\n', '').replace('sequencing = "validator"\n', '')
+        stated = omitted.replace('marker = "5c06"', 'marker = "5c06"\nuniqueness_window = 10000\n'
+                                 'max_anchor_age = 100\nsequencing = "l1"')
+        self.assertNotIn('uniqueness_window', omitted)
+        for flags in [{}, {'require_complete': True}, {'require_origin': True}]:
+            with self.subTest(flags=flags):
+                self.compare(omitted, stated, **flags)
+                self.compare(stated, omitted, **flags)
+                self.compare(omitted, omitted, **flags)
+        # max_anchor_age = 100 is the default too, so it may come and go here.
+        self.compare(SOURCE, SOURCE.replace('max_anchor_age = 100\n', ''))
+        self.compare(SOURCE.replace('max_anchor_age = 100\n', ''), SOURCE)
+        self.compare(omitted, stated.replace('uniqueness_window = 10000', 'uniqueness_window = 200'),
+                     1, 'refusing automatic network identity change')
+        # Quoted keys name the same settings.
+        quoted = SOURCE.replace('uniqueness_window = 200', '"uniqueness_window" = 200')
+        self.compare(quoted, SOURCE)
+        self.compare(quoted, SOURCE.replace('uniqueness_window = 200', 'uniqueness_window = 201'),
+                     1, 'refusing automatic network identity change')
+
+    def test_windows_and_sequencing_of_another_type_fail_closed(self):
+        for key, value, message in [
+                ('uniqueness_window', '"200"', 'invalid network consensus window'),
+                ('uniqueness_window', '-1', 'invalid network consensus window'),
+                ('uniqueness_window', '4294967296', 'invalid network consensus window'),
+                ('uniqueness_window', '200.0', 'invalid network consensus window'),
+                ('uniqueness_window', 'true', 'invalid network consensus window'),
+                ('max_anchor_age', '"100"', 'invalid network consensus window'),
+                ('max_anchor_age', '1_00', 'unsupported network identity'),
+                ('sequencing', '1', 'invalid network sequencing mode'),
+                ('sequencing', '"Validator"', 'invalid network sequencing mode'),
+                ('sequencing', '""', 'invalid network sequencing mode')]:
+            with self.subTest(key=key, value=value):
+                current = next(line for line in SOURCE.splitlines() if line.startswith(key + ' ='))
+                broken = SOURCE.replace(current, f'{key} = {value}')
+                self.compare(broken, SOURCE, 1, message)
+                self.compare(SOURCE, broken, 1, message)
+        # The largest u32 is a window the guard reads.
+        largest = SOURCE.replace('uniqueness_window = 200', 'uniqueness_window = 4294967295')
+        self.compare(largest, largest)
+
+    def test_window_defaults_are_the_node_configs(self):
+        # verify-l2-network.py runs on the host alone, so it repeats the
+        # defaults node_config.py takes from the node.
+        sys.path.insert(0, str(ROOT / 'deploy'))
+        try:
+            import node_config
+        finally:
+            sys.path.pop(0)
+        source = VERIFY.read_text()
+        for name in ['DEFAULT_UNIQUENESS_WINDOW', 'DEFAULT_MAX_ANCHOR_AGE']:
+            with self.subTest(name=name):
+                self.assertIn(f'{name} = {getattr(node_config, name)}\n', source)
+
+if __name__ == '__main__':
+    unittest.main()

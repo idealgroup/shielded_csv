@@ -38,11 +38,11 @@ export function createGiftClaims({
   }
 
   function rememberGift(secret) {
-    storage.setItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(secret)}`, secret);
+    storage.setItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(network, secret)}`, secret);
   }
 
   function forgetGift(secret) {
-    storage.removeItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(secret)}`);
+    storage.removeItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(network, secret)}`);
     if (storage.getItem(PENDING_GIFT_KEY) === secret) storage.removeItem(PENDING_GIFT_KEY);
   }
 
@@ -69,14 +69,14 @@ export function createGiftClaims({
     const request = glassWallet.with_courier(network, issued, defaultCourier);
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.
-    const lockName = `glass-gift-${glassWallet.gift_address(secret)}`;
+    const lockName = `glass-gift-${glassWallet.gift_address(network, secret)}`;
     let delivered = false;
     let alreadyReceived = false;
     const sweep = () => {
       const body = async () => {
         // Read under the gift lock: another tab may have started its sweep
         // while this one waited. Its saved keyfile must survive until credit.
-        const resuming = storage.getItem(`glass_gift_${glassWallet.gift_address(secret)}`) !== null;
+        const resuming = storage.getItem(`glass_gift_${glassWallet.gift_address(network, secret)}`) !== null;
         if (!resuming && (await giftStatus(secret).catch(() => null))?.status === "claimed") {
           alreadyReceived = true;
           return true;
@@ -102,7 +102,7 @@ export function createGiftClaims({
         if (!credited) throw new Error("Gift delivered; waiting for your wallet to verify it");
         // Retain the gift keyfile until credit is verified, including across
         // reloads after delivery. The next retry must identify the same coin.
-        glassWallet.clear_gift(secret);
+        glassWallet.clear_gift(network, secret);
         return true;
       };
       return withGiftLock(lockName, body);

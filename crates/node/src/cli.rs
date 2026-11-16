@@ -62,6 +62,7 @@ use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
 use glass_core::parameters::Consensus;
+use glass_core::parameters::NetworkId;
 use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
@@ -127,6 +128,8 @@ struct Settings {
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
+    /// Use the unbound network identity in in-process test nodes.
+    unbound_for_testing: bool,
     /// Inclusive network replay boundary, persisted with the ledger.
     scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA.
@@ -144,6 +147,23 @@ struct Settings {
     bridge: Option<BridgeSettings>,
     /// How `da = "regtest"` reaches its bitcoind.
     bitcoind: crate::da::network::RpcConfig,
+}
+
+impl Settings {
+    /// The identity of the network this node is one of: what its ledger's
+    /// genesis leaf commits and its validator signs under.
+    fn network(&self) -> NetworkId {
+        if self.unbound_for_testing {
+            NetworkId::unbound()
+        } else {
+            NetworkId::derive(
+                &self.consensus,
+                self.marker,
+                Some(&self.publisher_key),
+                self.validator_pubkey.as_ref(),
+            )
+        }
+    }
 }
 
 struct BridgeSettings {
@@ -631,6 +651,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             .or(file.secret)
             .or_else(|| std::env::var(DA_SECRET_ENV).ok()),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
+        unbound_for_testing: false,
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,
         publisher: file
@@ -1058,6 +1079,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         None => LedgerConfig {
             consensus: settings.consensus,
             marker: settings.marker,
+            unbound_for_testing: settings.unbound_for_testing,
             scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
             validator: settings.validator_pubkey,
@@ -1075,6 +1097,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         uniqueness_window: settings.consensus.uniqueness_window,
         max_anchor_age: settings.consensus.max_anchor_age,
     };
+    println!("network identity {}", settings.network());
     println!(
         "services [{label}] share one {} ledger under consensus {} (retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
@@ -1191,6 +1214,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         persist_snapshots: archive.persist_snapshots,
         consensus: settings.consensus,
         marker: settings.marker,
+        unbound_for_testing: settings.unbound_for_testing,
         scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
         validator: settings.validator_pubkey,
@@ -1958,7 +1982,7 @@ where
         _ => match &s.validator_url {
             Some(url) => {
                 println!("proofs relay the signatures of the validator at {url}");
-                Attestations::remote(url, s.consensus, s.marker)
+                Attestations::remote(url, s.consensus, s.marker, s.network())
             }
             None => Attestations::None,
         },
@@ -2752,6 +2776,7 @@ payout_secret = "{}"
             publisher_key: test_publisher().public(),
             validator_pubkey: validator,
             secret: None,
+            unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
             carrier: Carrier::Annex,

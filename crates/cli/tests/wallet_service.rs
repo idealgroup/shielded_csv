@@ -98,7 +98,12 @@ impl Nodes {
                 spawn_router(glass_node::vrpc::router(
                     vrpc.clone(),
                     index.clone(),
-                    Attestations::remote(&validator_url, CONSENSUS, ""),
+                    Attestations::remote(
+                        &validator_url,
+                        CONSENSUS,
+                        "",
+                        glass_core::parameters::NetworkId::unbound(),
+                    ),
                 ))
                 .await,
             ),
@@ -121,6 +126,8 @@ impl Nodes {
             ),
             validator_url: Some(validator_url),
             consensus: CONSENSUS,
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
@@ -863,6 +870,7 @@ async fn l1_payment_stays_published_after_failed_consistency_fetch_and_reopen() 
             nodes.network.validator_url.as_deref().unwrap(),
             CONSENSUS,
             "",
+            nodes.network.id(),
         ),
     )
     .layer(axum::middleware::from_fn(
@@ -2591,7 +2599,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
             async move { nodes.lock().await.flush_and_scan().await }
         }
     };
-    let gift = Gift::generate();
+    let gift = Gift::generate(&network);
     // A courier accepts opaque posts from anyone. An older malformed entry
     // must not hide the actual gift proof that arrives behind it.
     let posted_at = std::time::SystemTime::now()
@@ -2631,7 +2639,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         status(&network, &gift).await.unwrap(),
         GiftStatus::Ready { amount: Value(4) }
     );
-    let junk_only = Gift::generate();
+    let junk_only = Gift::generate(&network);
     courier_store
         .post(&junk_only.address, b"also not a coin proof", posted_at)
         .unwrap();
@@ -2649,8 +2657,11 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     ));
 
     // The secret alone names the account: its address and a wallet for it.
-    assert_eq!(Gift::from_secret(&gift.secret).unwrap(), gift);
-    assert!(matches!(Gift::from_secret("not hex"), Err(Error::BadGift)));
+    assert_eq!(Gift::from_secret(&network, &gift.secret).unwrap(), gift);
+    assert!(matches!(
+        Gift::from_secret(&network, "not hex"),
+        Err(Error::BadGift)
+    ));
     let account = async |gift: &Gift| {
         WalletService::open_gift(
             network.clone(),
@@ -2729,7 +2740,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     ));
 
     // An account nobody paid has nothing to sweep.
-    let mut empty = account(&Gift::generate()).await;
+    let mut empty = account(&Gift::generate(&network)).await;
     assert!(matches!(
         empty.sweep(&to, Duration::ZERO, |_| async {}).await,
         Err(Error::NothingToSweep)
@@ -2737,7 +2748,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
 
     // A sweep that does not wait leaves its payment published; sweeping
     // again, from the saved account, finishes that payment.
-    let gift = Gift::generate();
+    let gift = Gift::generate(&network);
     alice
         .give(
             &gift,
@@ -2818,7 +2829,7 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     let mut to = recipient.new_request(None, None).await.unwrap();
     to.courier = Some(courier.clone());
     giver.mint(Value(10)).await.unwrap();
-    let gift = Gift::generate();
+    let gift = Gift::generate(&network);
     let paid = giver
         .give(
             &gift,
@@ -2944,7 +2955,7 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     let mut to = recipient.new_request(None, None).await.unwrap();
     to.courier = Some(courier.clone());
     giver.mint(Value(10)).await.unwrap();
-    let gift = Gift::generate();
+    let gift = Gift::generate(&network);
     let paid = giver
         .give(
             &gift,
@@ -3491,6 +3502,8 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
             .await,
         ),
         consensus,
+        marker: String::new(),
+        unbound_for_testing: true,
         explorer: None,
         bridge: None,
         bridge_key: None,
@@ -6924,4 +6937,227 @@ async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid(
     ));
     assert_eq!(alice.balance(), Value(5000));
     assert_eq!(alice.history().len(), 1);
+}
+
+/// A keyfile and a backup outlive the network they were written under. After
+/// a network's identity changes, the stored account still loads: the format is the same.
+/// It is refused before it is used, since its roots are the old network's
+/// and an address it issued would take payments it could never spend.
+#[tokio::test]
+async fn a_wallet_made_on_another_network_is_not_opened() {
+    let offline = |marker: &str, publisher: u8| Network {
+        publisher: "http://127.0.0.1:1".into(),
+        vrpc: None,
+        archive: None,
+        courier: None,
+        backup: None,
+        chain: Chain::Local,
+        validator: None,
+        publisher_key: Some(
+            PublisherKey::new(SecretKey::from_slice(&[publisher; 32]).unwrap())
+                .public()
+                .0,
+        ),
+        validator_url: None,
+        consensus: CONSENSUS,
+        marker: marker.into(),
+        unbound_for_testing: false,
+        explorer: None,
+        bridge: None,
+        bridge_key: None,
+    };
+    let first = offline("5c05", 9);
+    let (made, created) = WalletService::create(
+        first.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created.binding, Binding::Offline { .. }));
+    assert_eq!(made.wallet().network(), first.id());
+    assert_eq!(made.wallet().anchor(), first.genesis());
+    let keyfile = made.wallet().to_keyfile();
+
+    // The same network opens it, as before.
+    let reopened = open_saved_wallet(first.clone(), &keyfile).await;
+    assert_eq!(reopened.wallet().address(), made.wallet().address());
+
+    // A different marker, publisher or window changes the network identity.
+    // The unbound fixture identity is separate as well.
+    let others = [
+        offline("", 9),
+        Network {
+            marker: "5c06".into(),
+            ..first.clone()
+        },
+        offline("5c05", 8),
+        Network {
+            consensus: Consensus::new(CONSENSUS.max_anchor_age, CONSENSUS.uniqueness_window + 1),
+            ..first.clone()
+        },
+        Network {
+            unbound_for_testing: true,
+            ..first.clone()
+        },
+    ];
+    for other in others {
+        assert_ne!(other.id(), first.id());
+        let storage = MemoryStorage::new();
+        storage.save(&keyfile).await.unwrap();
+        let refused =
+            WalletService::open(other.clone(), ReqwestTransport::shared(), Box::new(storage)).await;
+        match refused {
+            Err(Error::OtherNetwork { wallet, configured }) => {
+                assert_eq!((wallet, configured), (first.id(), other.id()));
+            }
+            Err(e) => panic!("refused for another reason: {e}"),
+            Ok(_) => panic!("opened a wallet of another network"),
+        }
+        // A backup carries the same record, and is checked the same way.
+        let mnemonic = made.wallet().mnemonic().unwrap();
+        let backup = made.wallet().seal_backup(&mut rand::make_rng());
+        let restored = glass_wallet::Wallet::from_backup(&mnemonic, &backup).unwrap();
+        assert!(first.check(&restored).is_ok());
+        assert!(matches!(
+            other.check(&restored),
+            Err(Error::OtherNetwork { .. })
+        ));
+        // Windows out of bounds are the settings' error, not the wallet's:
+        // no network runs under them, and the wallet is not called another
+        // network's, which would offer it for removal.
+        let mut unbounded = first.clone();
+        unbounded.consensus.max_anchor_age = 0;
+        assert_ne!(unbounded.id(), first.id());
+        assert!(matches!(
+            unbounded.check(&restored),
+            Err(Error::WindowBounds(_))
+        ));
+    }
+}
+
+/// Every node pins a publisher, and under validator sequencing a validator,
+/// and the network identity covers both. A wallet configured for a network
+/// without one of them would be made on a network no node runs, saved, and
+/// then refused as another network's once the key is supplied. It is refused
+/// first, with nothing made or stored.
+#[tokio::test]
+async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
+    use glass_core::parameters::Sequencing;
+    let publisher = PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
+        .public()
+        .0;
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5; 32]).unwrap()).public();
+    let network = |sequencing, publisher_key, validator| Network {
+        publisher: "http://127.0.0.1:1".into(),
+        vrpc: None,
+        archive: None,
+        courier: None,
+        backup: None,
+        chain: Chain::Local,
+        validator,
+        publisher_key,
+        validator_url: None,
+        consensus: CONSENSUS.with_sequencing(sequencing),
+        marker: "5c05".into(),
+        unbound_for_testing: false,
+        explorer: None,
+        bridge: None,
+        bridge_key: None,
+    };
+    for incomplete in [
+        network(Sequencing::L1, None, None),
+        network(Sequencing::L1, None, Some(validator)),
+        network(Sequencing::Validator, None, Some(validator)),
+        network(Sequencing::Validator, Some(publisher), None),
+    ] {
+        let storage = Arc::new(MemoryStorage::new());
+        let made = WalletService::create(
+            incomplete.clone(),
+            ReqwestTransport::shared(),
+            Box::new(SharedStorage(storage.clone())),
+        )
+        .await;
+        assert!(
+            matches!(made, Err(Error::MissingConfig(_))),
+            "made a wallet"
+        );
+        assert!(storage.load().await.unwrap().is_none(), "stored a wallet");
+        assert!(matches!(
+            incomplete.require_identity(),
+            Err(Error::MissingConfig(_))
+        ));
+    }
+    // With its keys each network makes a wallet, and the validator a wallet
+    // names is part of the identity only under validator sequencing.
+    let l1 = network(Sequencing::L1, Some(publisher), None);
+    let l2 = network(Sequencing::Validator, Some(publisher), Some(validator));
+    WalletService::create(
+        l1.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    // Under validator sequencing the validator key is needed for the
+    // identity alone: with no proof service configured the wallet is made
+    // offline, at its network's genesis root. A proof endpoint without its
+    // partner is still a configuration error.
+    let (made, created) = WalletService::create(
+        l2.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created.binding, Binding::Offline { .. }));
+    assert_eq!(made.wallet().anchor(), l2.genesis());
+    let partial = Network {
+        vrpc: Some("http://127.0.0.1:1".into()),
+        ..l2.clone()
+    };
+    assert!(matches!(
+        WalletService::create(
+            partial,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new())
+        )
+        .await,
+        Err(Error::MissingConfig(_))
+    ));
+    let other = ValidatorKey::new(SecretKey::from_slice(&[6; 32]).unwrap()).public();
+    assert_eq!(
+        network(Sequencing::L1, Some(publisher), Some(other)).id(),
+        l1.id()
+    );
+    assert_ne!(
+        network(Sequencing::Validator, Some(publisher), Some(other)).id(),
+        l2.id()
+    );
+}
+
+/// A storage a test keeps a handle to after giving it to a wallet.
+struct SharedStorage(Arc<MemoryStorage>);
+
+impl Storage for SharedStorage {
+    fn load(
+        &self,
+    ) -> glass_wallet::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+    > {
+        self.0.load()
+    }
+
+    fn save<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    {
+        self.0.save(bytes)
+    }
+
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
 }

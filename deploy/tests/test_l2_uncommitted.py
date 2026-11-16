@@ -41,7 +41,7 @@ def initialize_startup(node_dir, checkpoint=True):
     # The node names the log's consensus version as it opens the directory.
     (archive / 'bundles.jsonl').write_bytes(VERSION_LINE)
     if checkpoint:
-        (archive / 'state.bin').write_bytes(bytes([21]) + b'public checkpoint')
+        (archive / 'state.bin').write_bytes(bytes([22]) + b'public checkpoint')
     db = startup_index(archive / 'publisher-index.sqlite')
     db.close()
 

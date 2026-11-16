@@ -33,6 +33,7 @@ import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
+import { removalGuard } from "./previous-network.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // Browser-only UI metadata belongs to the public wallet identity and pinned
@@ -170,7 +171,11 @@ function storedUnused() {
 // tab has saved since, the wallet is opened again from what it saved first.
 function locked(fn) {
   const body = async () => {
-    const latest = await sharedRecord("latest").catch(() => undefined);
+    // A shared copy that cannot be read is not known to be absent.
+    let unread = false;
+    const latest = await sharedRecord("latest").catch(() => {
+      unread = true;
+    });
     let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
     if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
       if (latest.seq > seq) {
@@ -203,8 +208,9 @@ function locked(fn) {
       const now = localStorage.getItem(KEYFILE_KEY);
       loaded = now;
       // A wallet cleared and not made again is not shared: it would leave
-      // the other tabs nothing to open.
-      if (now !== null && (now !== before || !latest)) {
+      // the other tabs nothing to open. Nor is an unchanged keyfile shared
+      // over a copy that could not be read, which may be a newer one.
+      if (now !== null && (now !== before || (!latest && !unread))) {
         // Counted in localStorage first: should the share fail, the next
         // call finds this keyfile the newer one and shares it then.
         if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
@@ -406,7 +412,8 @@ async function openStored() {
 async function createFresh(ahead, mint) {
   // Clearing the keyfile would lose its balance: a stored wallet is replaced
   // only by a saved file (`restoreKeyfile`), or by a new one when this app
-  // cannot read it.
+  // cannot read it. One of another network is not replaced here either: the
+  // user removes it first (`discardPreviousNetworkWallet`).
   if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
   return serialized(async () => {
@@ -481,7 +488,7 @@ async function restoreKeyfile(file) {
   await serialized(async () => {
     const replace = await storedUnused();
     try {
-      GlassWallet.import_keyfile(bytes, replace);
+      GlassWallet.import_keyfile(network, bytes, replace);
     } catch (e) {
       throw refusal(e);
     }
@@ -498,14 +505,38 @@ async function restoreKeyfile(file) {
 // with the file can spend the wallet.
 async function saveKeyfile() {
   const bytes = await serialized(() => requireWallet().export_keyfile());
-  const file = new File([bytes], `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`, {
-    type: "application/octet-stream",
-  });
+  return shareKeyfile(bytes, `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`);
+}
+
+// The stored wallet of another network (`storedIsOtherNetwork`) as a file,
+// without opening it: the same bytes `saveKeyfile` gives for an open wallet,
+// named as the previous network's. Read and checked synchronously, so the
+// share sheet opens within the tap (the wasm is in: the failed open loaded
+// it). Another tab may have replaced it since: a wallet of this network is
+// not saved under that name. Storage is read once: another tab can write
+// between two reads, so the text read here is what is checked, what the
+// file's bytes are decoded from, and the revision recorded as saved.
+async function savePreviousNetworkKeyfile() {
+  const revision = localStorage.getItem(KEYFILE_KEY);
+  const bytes = storedOtherNetwork && revision !== null ? GlassWallet.previous_network_keyfile(network, revision) : null;
+  if (!bytes) throw new Error("This browser's wallet has changed: reload to open it");
+  // It counts as saved only once the file is handed over: a share sheet the
+  // user closes saves nothing, and leaves whatever was saved before as the
+  // last file they have.
+  const handed = await shareKeyfile(bytes, `shielded-csv-wallet-previous-network-${new Date().toISOString().slice(0, 10)}.wallet`);
+  if (handed) previousRemoval.saved(revision);
+}
+
+// Whether the file was handed over: shared, or its download started. Not
+// when the user closed the share sheet.
+async function shareKeyfile(bytes, name) {
+  const file = new File([bytes], name, { type: "application/octet-stream" });
   if (navigator.canShare?.({ files: [file] })) {
     try {
-      return await navigator.share({ files: [file] });
+      await navigator.share({ files: [file] });
+      return true;
     } catch (e) {
-      if (e.name === "AbortError") return;
+      if (e.name === "AbortError") return false;
     }
   }
   const url = URL.createObjectURL(file);
@@ -514,6 +545,7 @@ async function saveKeyfile() {
   link.download = file.name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
 }
 
 // A new wallet, unused until Create or a gift link takes it (`takeWallet`): on
@@ -550,6 +582,20 @@ function storedIsUnreadable() {
   return storedUnreadable;
 }
 
+// A stored wallet made on another network: the one this app ran before a
+// restart. It reads, but does not open here, and its coins cannot be spent
+// on this network. Unlike an unreadable one it is a whole wallet the user
+// may want to keep, so nothing replaces it by itself: Create, a gift link
+// and a restore refuse as for any wallet stored here, and only the user's
+// explicit choice (`discardPreviousNetworkWallet`) removes it.
+let storedOtherNetwork = false;
+// The revision of it the user saved or agreed to remove (previous-network.js).
+const previousRemoval = removalGuard();
+
+function storedIsOtherNetwork() {
+  return storedOtherNetwork;
+}
+
 async function unlockStored() {
   backups = true;
   await ensureReady();
@@ -562,9 +608,62 @@ async function unlockStored() {
       storedUnreadable = true;
       throw new Error("This wallet was saved by an older version of the app and can't be opened");
     }
+    // Asked of the keyfile itself, not read from the message.
+    let otherNetwork = false;
+    try {
+      otherNetwork = GlassWallet.stored_on_other_network(network);
+    } catch {}
+    if (otherNetwork) {
+      storedOtherNetwork = true;
+      throw new Error("This wallet is from before the network was restarted. Its coins can't be used on this network.");
+    }
     throw err;
   }
   return { unlocked: true };
+}
+
+// Remove the stored wallet of another network from this browser, on the
+// user's explicit choice, so it starts as one that never held a wallet: the
+// login's Create, words and saved file then work as on a first visit. The
+// keyfile is gone from here unless the user saved it
+// (`savePreviousNetworkKeyfile`) or has its words. Checked again under the
+// lock, which may have brought in another tab's wallet: one of this network
+// is never removed, and neither is a newer revision of the previous one than
+// the user saved or was warned about (`askToDiscardPreviousNetworkWallet`),
+// which a tab still running that network's build can have saved since. The
+// newest revision may be the copy shared between tabs alone, when this
+// tab's storage has not heard of it and the lock could not read the shared
+// copy to bring it in. So that copy is read again here, and has to be read:
+// if it cannot be, or it is not the keyfile stored here, nothing is removed.
+// The user asks to remove the previous network's wallet: before the warning
+// is shown, the stored keyfile must be the one they saved, if they saved one.
+function askToDiscardPreviousNetworkWallet() {
+  previousRemoval.ask(localStorage.getItem(KEYFILE_KEY));
+}
+
+async function discardPreviousNetworkWallet() {
+  await ensureReady();
+  await serialized(async () => {
+    // Read once, as in `savePreviousNetworkKeyfile`: the text checked is
+    // the text compared with what the user saved.
+    const stored = localStorage.getItem(KEYFILE_KEY);
+    if (stored === null || !GlassWallet.previous_network_keyfile(network, stored)) {
+      storedOtherNetwork = false;
+      throw new Error("This browser holds a wallet already: reload to open it");
+    }
+    const latest = await sharedRecord("latest").catch(() => {
+      throw new Error("Could not check for a newer copy of this wallet. Nothing was removed.");
+    });
+    if (latest && latest.hex !== stored) previousRemoval.changed();
+    previousRemoval.check(stored);
+    // The copy shared between tabs goes first, so no tab's next call brings
+    // the old keyfile back; if it cannot be deleted, the keyfile stays too.
+    if (latest) await sharedRecord("latest", null);
+    await sharedRecord(UNUSED, null).catch(() => {});
+    GlassWallet.clear_keyfile();
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+  });
+  storedOtherNetwork = false;
 }
 
 async function getBalance() {
@@ -846,10 +945,14 @@ export {
   restoreKeyfile,
   retryPublication,
   saveKeyfile,
+  savePreviousNetworkKeyfile,
+  askToDiscardPreviousNetworkWallet,
+  discardPreviousNetworkWallet,
   getBalance,
   getHistory,
   hasStoredWallet,
   storedIsUnreadable,
+  storedIsOtherNetwork,
   importProof,
   initialize,
   parseRequest,

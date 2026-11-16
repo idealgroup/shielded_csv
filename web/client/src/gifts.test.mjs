@@ -35,7 +35,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
       removeItem: (key) => stored.delete(key),
     },
     GlassWallet: {
-      gift_address: (secret) => secret === SECRET_A ? "address-a" : "address-b",
+      gift_address: (_network, secret) => secret === SECRET_A ? "address-a" : "address-b",
       with_courier: (_network, request, url) => ({ ...request, courier: url }),
       sweep_gift: async (...args) => {
         const result = await sweep(...args);
@@ -44,7 +44,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
         stored.set(`glass_gift_${args[1] === SECRET_A ? "address-a" : "address-b"}`, "saved gift state");
         return { coin, ...result };
       },
-      clear_gift: (secret) => stored.delete(`glass_gift_${secret === SECRET_A ? "address-a" : "address-b"}`),
+      clear_gift: (_network, secret) => stored.delete(`glass_gift_${secret === SECRET_A ? "address-a" : "address-b"}`),
     },
     // Model a request issued while the user selected "no courier".
     takeIssuedRequest: () => ({ address: "recipient", courier: null }),

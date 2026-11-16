@@ -49,7 +49,7 @@
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
-//! uniqueness_window, max_anchor_age, sequencing? }`,
+//! uniqueness_window, max_anchor_age, sequencing?, marker? }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -375,6 +375,8 @@ struct NetworkConfig {
     max_anchor_age: u32,
     /// The sequencing mode, `"l1"` (the default) or `"validator"`.
     sequencing: Option<String>,
+    /// The DA txid marker configured on the network's nodes, empty when unset.
+    marker: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
     /// The bridge withdrawal claims go to, and its x-only key.
@@ -433,6 +435,8 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
             config.uniqueness_window,
         )
         .with_sequencing(sequencing),
+        marker: config.marker.unwrap_or_default(),
+        unbound_for_testing: false,
         explorer: config.explorer,
         bridge: config.bridge,
         bridge_key,
@@ -735,6 +739,17 @@ impl GlassWallet {
     }
 }
 
+/// Whether `keyfile` parses as a wallet that `network` refuses as made on
+/// another network.
+fn made_on_other_network(network: &glass_wallet::service::Network, keyfile: &[u8]) -> bool {
+    glass_wallet::Wallet::from_keyfile(keyfile).is_ok_and(|wallet| {
+        matches!(
+            network.check(&wallet),
+            Err(glass_wallet::service::Error::OtherNetwork { .. })
+        )
+    })
+}
+
 fn busy() -> JsValue {
     error("the wallet is busy with another call")
 }
@@ -848,6 +863,42 @@ impl GlassWallet {
         Ok(wallet.mnemonic().map(|m| m.to_string()))
     }
 
+    /// Whether the stored wallet was made on another network than `network`,
+    /// such as the one this deployment ran before a reset: it parses, but
+    /// `open` refuses it ([`Network::check`]), and its coins cannot be spent
+    /// here. `false` when no wallet is stored, when it was made on `network`,
+    /// when it cannot be read at all (a format this version does not know),
+    /// or when `network` itself is incomplete or has windows out of bounds
+    /// (settings to correct, under which the wallet may open again); an
+    /// unparseable `network` is an error. The app offers to save such a wallet's file
+    /// (`previous_network_keyfile`) and to start over only on `true`.
+    pub fn stored_on_other_network(network: JsValue) -> Result<bool, JsValue> {
+        let network = parse_network(network)?;
+        let Some(bytes) = BrowserStorage::load_sync().map_err(error)? else {
+            return Ok(false);
+        };
+        Ok(made_on_other_network(&network, &bytes))
+    }
+
+    /// The keyfile bytes held in `stored`, the text of the page's keyfile
+    /// entry as the caller read it, when they are a wallet made on another
+    /// network than `network` (as `stored_on_other_network` tells); `null`
+    /// for anything else. The file `export_keyfile` would give for that
+    /// wallet, without opening it. Storage is not read here: another tab can
+    /// write the entry between two reads, so the caller reads it once, and
+    /// what is checked, what is saved as a file and what it records as saved
+    /// are that one text. Anyone with these bytes can spend the wallet.
+    pub fn previous_network_keyfile(
+        network: JsValue,
+        stored: String,
+    ) -> Result<Option<Uint8Array>, JsValue> {
+        let network = parse_network(network)?;
+        Ok(hex::decode(stored)
+            .ok()
+            .filter(|bytes| made_on_other_network(&network, bytes))
+            .map(|bytes| Uint8Array::from(bytes.as_slice())))
+    }
+
     /// Drop the stored wallet, so `create` can make a new one. The seed is
     /// gone with it unless the keyfile or mnemonic was backed up.
     pub fn clear_keyfile() -> Result<(), JsValue> {
@@ -856,10 +907,19 @@ impl GlassWallet {
 
     /// Restore a wallet's keyfile bytes into the page's storage (a backup
     /// import), replacing a wallet there only as `restore` does. The bytes
-    /// are checked to parse as a wallet first.
-    pub fn import_keyfile(bytes: Uint8Array, replace: bool) -> Result<(), JsValue> {
+    /// are checked first, before anything is written or replaced: they have
+    /// to parse as a wallet, and as one made on `network`. A keyfile of
+    /// another network, stored, could not be opened and would stand in the
+    /// way of making a new wallet.
+    pub fn import_keyfile(
+        network: JsValue,
+        bytes: Uint8Array,
+        replace: bool,
+    ) -> Result<(), JsValue> {
+        let network = parse_network(network)?;
         let bytes = bytes.to_vec();
-        glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
+        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
+        network.check(&wallet).map_err(error)?;
         BrowserStorage::replace_sync(&bytes, replace).map_err(error)
     }
 
@@ -1225,7 +1285,7 @@ impl GlassWallet {
     /// whoever holds them can sweep. Static. Pay it with `give`; keep it
     /// first, since a payment made but not confirmed belongs to its account.
     pub fn gift_secret() -> String {
-        Gift::generate().secret
+        Gift::new_secret()
     }
 
     /// Pay `amount` to the gift account `secret` names, its proof going to
@@ -1239,10 +1299,13 @@ impl GlassWallet {
         amount: u64,
         timeout_ms: u32,
     ) -> Result<JsValue, JsValue> {
-        let gift = Gift::from_secret(&secret).map_err(error)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
+        // Under the turn: another call may hold the service mutably across
+        // an await, and borrowing before the lock would panic instead of
+        // queueing behind it.
+        let gift = Gift::from_secret(service.borrow().network(), &secret).map_err(error)?;
         let paid = service
             .borrow_mut()
             .give(
@@ -1267,9 +1330,11 @@ impl GlassWallet {
         })
     }
 
-    /// The address of the gift account `secret` names (hex). Static.
-    pub fn gift_address(secret: String) -> Result<String, JsValue> {
-        let gift = Gift::from_secret(&secret).map_err(error)?;
+    /// The address of the gift account `secret` names on `network` (hex):
+    /// the account binds the network's genesis root, so one secret has a
+    /// different address on each network. Static.
+    pub fn gift_address(network: JsValue, secret: String) -> Result<String, JsValue> {
+        let gift = Gift::from_secret(&parse_network(network)?, &secret).map_err(error)?;
         Ok(hex::encode(gift.address.to_bytes()))
     }
 
@@ -1278,7 +1343,7 @@ impl GlassWallet {
     /// states) or `"not_ready"`. Static: no account is made, nothing is stored.
     pub async fn gift_status(network: JsValue, secret: String) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
-        let gift = Gift::from_secret(&secret).map_err(error)?;
+        let gift = Gift::from_secret(&network, &secret).map_err(error)?;
         let status = WalletService::gift_status(&network, TimeoutTransport::shared(), &gift)
             .await
             .map_err(error)?;
@@ -1316,7 +1381,7 @@ impl GlassWallet {
     ) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
         let to = PaymentRequest::parse(&request, network.chain).map_err(error)?;
-        let gift = Gift::from_secret(&secret).map_err(error)?;
+        let gift = Gift::from_secret(&network, &secret).map_err(error)?;
         let storage = GiftStorage::new(&gift);
         let mut account = WalletService::open_gift(
             network,
@@ -1359,8 +1424,8 @@ impl GlassWallet {
     /// Remove the gift account's saved keyfile after verifying the sweep coin
     /// was credited in the destination wallet. Until then, retain it so a
     /// reload can resume delivery and receipt of that exact coin.
-    pub fn clear_gift(secret: String) -> Result<(), JsValue> {
-        let gift = Gift::from_secret(&secret).map_err(error)?;
+    pub fn clear_gift(network: JsValue, secret: String) -> Result<(), JsValue> {
+        let gift = Gift::from_secret(&parse_network(network)?, &secret).map_err(error)?;
         GiftStorage::new(&gift).clear();
         Ok(())
     }

@@ -223,7 +223,7 @@ function bundleBody(publisher, signature, groups, mine, prefix) {
 
 // A validator-sequenced block as a batch carries it: its bundle's length,
 // the bundle, the ledger root after the block, and the validator's
-// signature over the block (the consensus version, its ordinal, bundle and
+// signature over the block (its network, ordinal, bundle and
 // root).
 function carriedBlockParts(block, mine, formatDigits) {
   const o = block.ordinal;
@@ -232,7 +232,7 @@ function carriedBlockParts(block, mine, formatDigits) {
     { key: `len-${o}`, text: le(96 + 33 * block.groups.length + 128 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's bundle. Raw DA decoding alone does not establish acceptance." },
     ...bundleBody(block.publisher, block.bundle_signature, block.groups, mine, `${o}-`),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
-    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: the consensus version, its ordinal, its bundle and its root. This browser has not verified it." },
+    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: its network, its ordinal, its bundle and its root. This browser has not verified it." },
   ];
 }
 

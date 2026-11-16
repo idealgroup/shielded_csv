@@ -30,7 +30,7 @@ test("WASM marks only typed service verdicts as terminal gift errors", async () 
     return response;
   };
   await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", uniqueness_window: 200, max_anchor_age: 100 };
+  const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   const made = await GlassWallet.create(network);
   const request = await made.wallet.new_request();
   await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), request, 0), (e) => e.giftCode === "NothingToSweep");

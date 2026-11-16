@@ -115,7 +115,7 @@ pub(crate) mod tag {
     /// invoice and a fresh salt (`claim::withdrawal`).
     pub const LIGHTNING_WITHDRAWAL: u8 = 0x12;
     /// The message a validator's signature over a block it sequenced is
-    /// over: the consensus version, the block's ordinal, its bundle and
+    /// over: the network's identity, the block's ordinal, its bundle and
     /// its root (`crate::validator`).
     pub const BLOCK_MESSAGE: u8 = 0x13;
 
@@ -173,6 +173,14 @@ pub(crate) mod tag {
     /// A block's sigil root: its sigil tree's root bound to the leaf count
     /// (`crate::ledger::block_tree`).
     pub const SIGIL_ROOT: u8 = 0x2b;
+    /// [`NetworkId::derive`] — a network's identity, which its genesis leaf
+    /// and its validator's signatures bind.
+    ///
+    /// [`NetworkId::derive`]: crate::parameters::NetworkId::derive
+    pub const NETWORK: u8 = 0x2c;
+    /// The message a validator's root signature is over: the network's
+    /// identity and the root (`crate::validator`).
+    pub const ROOT_MESSAGE: u8 = 0x2d;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

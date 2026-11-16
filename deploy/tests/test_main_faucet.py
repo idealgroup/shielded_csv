@@ -10,7 +10,8 @@ import unittest
 from deploy_test_support import ROOT
 
 MAIN_INPUTS = ['web/client/network.json', 'deploy/Caddyfile', 'deploy/faucet.caddy',
-               'deploy/glass_coins.toml', 'deploy/configure-main-faucet.py']
+               'deploy/glass_coins.toml', 'deploy/configure-main-faucet.py',
+               'deploy/network-identity.py', 'deploy/node_config.py']
 
 
 def copy_main_fixture(root):

@@ -126,12 +126,15 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(value(main_lock, 'cancel-in-progress', 2), 'false')
         self.assertEqual(value(dev_lock, 'cancel-in-progress', 2), 'false')
 
-    def build_main(self, enabled):
+    def build_main(self, enabled, edit_config=None, fails=False):
         step = workflow_step('Build the web app')
         network_sed = re.search(r"(?ms)^sed -i .*?client/network.json$", step).group()
         configure = re.search(r'(?m)^python3 ../deploy/configure-main-faucet\.py .*$', step).group()
         host_sed = re.search(r"(?ms)^sed -i 's#https://DEPLOY_HOST.*?glass_coins\.toml$", step).group()
-        commands = [bsd(network_sed), configure.replace('python3 ', sys.executable + ' ', 1), bsd(host_sed)]
+        identity = re.search(r'(?m)^python3 ../deploy/network-identity\.py .*$', step).group()
+        self.assertEqual(identity, 'python3 ../deploy/network-identity.py ../deploy/glass_coins.toml client/network.json')
+        commands = [bsd(network_sed), configure.replace('python3 ', sys.executable + ' ', 1),
+                    identity.replace('python3 ', sys.executable + ' ', 1), bsd(host_sed)]
         script = '\n'.join(commands).replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
         script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
         self.assertNotIn('${{', script)
@@ -140,8 +143,14 @@ class DeployAutomation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             copy_main_fixture(root)
+            if edit_config:
+                config = root / 'deploy/glass_coins.toml'
+                config.write_text(edit_config(config.read_text()))
             result = subprocess.run(['bash', '-ec', script], cwd=root / 'web', env=env,
                                     capture_output=True, text=True)
+            if fails:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                return result.stderr
             self.assertEqual(result.returncode, 0, result.stderr)
             return (json.loads((root / 'web/client/network.json').read_text()),
                     (root / 'deploy/Caddyfile').read_text(), (root / 'deploy/glass_coins.toml').read_text())
@@ -157,6 +166,76 @@ class DeployAutomation(unittest.TestCase):
                 self.assertEqual(network['captcha'], 'https://wallet.ideal.group/create')
                 self.assertEqual(network['metrics'], 'https://wallet.ideal.group/metrics')
                 self.assertEqual(network['chain'], 'test')
+                # The wallet's network identity is the node's: same marker
+                # as the config deployed beside it.
+                top = (ROOT / 'deploy/glass_coins.toml').read_text().split('\n[', 1)[0]
+                self.assertEqual(network['marker'],
+                                 re.search(r'(?m)^marker = "([0-9a-f]*)"$', top).group(1))
+                # So is the publisher it pins, which the identity covers too.
+                publisher = (ROOT / 'deploy/glass_coins.toml').read_text().split('\n[publisher]\n', 1)[1].split('\n[', 1)[0]
+                self.assertEqual(network['publisher_key'],
+                                 re.search(r'(?m)^pubkey = "([0-9a-f]{64})"$', publisher).group(1))
+
+    def test_main_build_pins_the_publisher_key_the_node_config_sets(self):
+        # A custom publisher key (GLASS_PUBLISHER_SECRET) needs `pubkey` in
+        # deploy/glass_coins.toml changed to match, or the node refuses to
+        # start; the app must then pin that key, not the checked-in one.
+        demo = json.loads((ROOT / 'web/client/network.json').read_text())['publisher_key']
+        custom = 'c0ffee' + '1' * 58
+        replace = lambda value: lambda config: re.sub(
+            r'(?m)^(pubkey = )"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"$',
+            lambda match: match.group(1) + value, config, count=1)
+        for written in [f'"{custom}"', f'"{custom.upper()}"  # the custom publisher']:
+            with self.subTest(pubkey=written):
+                network, _, _ = self.build_main('false', replace(written))
+                self.assertNotEqual(demo, custom)
+                self.assertEqual(network['publisher_key'], custom)
+        # The validator section's key is not the publisher's.
+        network, _, _ = self.build_main('false', lambda config: config.replace(
+            '4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', 'dd' * 32))
+        self.assertEqual(network['publisher_key'], demo)
+        # A key the build cannot determine fails it instead of keeping the
+        # checked-in one: unset (the node derives it from a secret the build
+        # does not have), a placeholder, not a key, or set twice.
+        for broken in ['', '"L2_PUBLISHER_PUBKEY"', '"466d"', f"'{custom}'",
+                       f'"{custom}"\npubkey = "{custom}"']:
+            with self.subTest(pubkey=broken):
+                edit = replace(broken) if broken else (lambda config: re.sub(
+                    r'(?m)^pubkey = "466d[0-9a-f]*"\n', '', config, count=1))
+                stderr = self.build_main('false', edit, fails=True)
+                self.assertIn('pubkey', stderr)
+
+    def test_main_build_takes_the_validator_key_windows_and_sequencing_from_the_node_config(self):
+        # A custom validator key (GLASS_VALIDATOR_SECRET) and other consensus
+        # windows in deploy/glass_coins.toml are the node's network: the app
+        # must pin that key and derive its identity under those windows, not
+        # keep the checked-in local ones.
+        local = json.loads((ROOT / 'web/client/network.json').read_text())
+        custom = 'dd' * 32
+        def edit(config):
+            config = config.replace('4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', custom)
+            config = re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 90', config)
+            return re.sub(r'(?m)^uniqueness_window = 200$', 'uniqueness_window = 300  # B', config)
+        network, _, _ = self.build_main('false', edit)
+        self.assertNotEqual(local['validator'], custom)
+        self.assertEqual(network['validator'], custom)
+        self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (300, 90))
+        self.assertNotIn('sequencing', network)
+        self.assertEqual(network['publisher_key'], local['publisher_key'])
+        # Unset windows are the node's defaults; validator sequencing is written.
+        network, _, _ = self.build_main('false', lambda config: re.sub(
+            r'(?m)^(uniqueness_window|max_anchor_age) = .*\n', '', config).replace(
+            'marker = "5c05"', 'marker = "5c05"\nsequencing = "validator"'))
+        self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (10000, 100))
+        self.assertEqual(network['sequencing'], 'validator')
+        # So is a validator key or a window the build cannot read: it fails.
+        for broken in [lambda c: c.replace('4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', '4f35'),
+                       lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 1_00', c),
+                       lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 201', c),
+                       lambda c: re.sub(r'(?m)^max_anchor_age = 100$', '"max_anchor_age" = 90', c),
+                       lambda c: re.sub(r'(?m)^marker = "5c05"$', r'"\\u006darker" = "5c05"', c)]:
+            with self.subTest(broken=broken):
+                self.build_main('false', broken, fails=True)
 
     def test_each_workflow_names_its_faucet_host_once(self):
         main_host = re.compile(r'(?<![\w-])faucet\.ideal\.group')
@@ -251,6 +330,7 @@ class DeployAutomation(unittest.TestCase):
             (root / 'web/client').mkdir(parents=True)
             for name in ['glass_coins.toml', 'site.caddy', 'network-json.py']:
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
+            (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
             result = subprocess.run(['bash', '-c', build.replace('python3 ', f'{sys.executable} ', 1)],
                                     cwd=root, env=env, capture_output=True, text=True)

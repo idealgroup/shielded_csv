@@ -61,7 +61,9 @@ use glass_core::ledger::{
     StateRoot,
     mmr::{MmrAccumulator, MmrConsistencyProof},
 };
-use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
+use glass_core::parameters::{
+    Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing,
+};
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -131,6 +133,12 @@ pub struct Network {
     /// the network's maximum anchor age `A` and uniqueness window `B`
     /// ([`Consensus::new`]). The publisher and validator must run the same.
     pub consensus: Consensus,
+    /// The network's DA txid marker (hex, as its nodes configure it). The
+    /// wallet scans nothing; the marker is here because it is part of the
+    /// network's identity ([`Self::id`]).
+    pub marker: String,
+    /// Use the unbound identity of in-process ledger fixtures.
+    pub unbound_for_testing: bool,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
@@ -143,6 +151,80 @@ pub struct Network {
 }
 
 impl Network {
+    /// Derive the network identity from the consensus, DA marker and pinned
+    /// publishing and sequencing keys. The identity fixes the genesis root
+    /// an offline account binds and scopes the validator's signatures.
+    pub fn id(&self) -> NetworkId {
+        if self.unbound_for_testing {
+            NetworkId::unbound()
+        } else {
+            NetworkId::derive(
+                &self.consensus,
+                &self.marker,
+                self.publisher_key.map(PublicKey).as_ref(),
+                self.validator.as_ref(),
+            )
+        }
+    }
+
+    /// Require the keys the network's identity covers. Every node pins a
+    /// publisher, and under validator sequencing a validator, and its
+    /// identity commits to both ([`NetworkId::derive`]). A wallet configured
+    /// without one would derive the identity of a network no node runs:
+    /// it could make and save an account there, and then be refused as
+    /// another network's once the key is supplied. So a configured network
+    /// is refused without them, before anything is made, opened or stored.
+    /// The unbound identity of tests needs neither.
+    pub fn require_identity(&self) -> Result<(), Error> {
+        if self.unbound_for_testing {
+            return Ok(());
+        }
+        if self.publisher_key.is_none() {
+            return Err(Error::MissingConfig(
+                "publisher_key is required: the network's identity covers the publisher its \
+                 nodes pin ([publisher] pubkey)",
+            ));
+        }
+        if self.consensus.sequencing == Sequencing::Validator && self.validator.is_none() {
+            return Err(Error::MissingConfig(
+                "validator is required under validator sequencing: the network's identity \
+                 covers the validator that orders its blocks ([validator] pubkey)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Require `wallet` to have been made on this network. A keyfile or a
+    /// backup can be from a different network. Opened here it would
+    /// issue addresses and take payments it can never spend, since no root
+    /// of this network extends its own.
+    ///
+    /// Settings no network runs under say nothing of the wallet: missing
+    /// keys or windows out of bounds are the settings' own error, never
+    /// [`Error::OtherNetwork`]. Their identity is no network's, so every
+    /// wallet would differ from it, and a wallet that opens once the
+    /// settings are corrected would be offered for removal as another
+    /// network's.
+    pub fn check(&self, wallet: &Wallet) -> Result<(), Error> {
+        self.require_identity()?;
+        self.consensus.check_bounds()?;
+        let (made_on, configured) = (wallet.network(), self.id());
+        if made_on == configured {
+            Ok(())
+        } else {
+            Err(Error::OtherNetwork {
+                wallet: made_on,
+                configured,
+            })
+        }
+    }
+
+    /// The root the network's ledger starts from, which no other network
+    /// has: what an account made offline binds.
+    pub fn genesis(&self) -> StateRoot {
+        StateRoot::genesis_of(&self.id())
+    }
+
     /// The key receipts are signed under: whoever orders sigils signs them,
     /// the publisher under L1 sequencing and the validator under validator
     /// sequencing. `publish` checks its own receipt against it, and a payee
@@ -591,6 +673,13 @@ pub enum Error {
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
+    /// The stored wallet was made on another network than the one
+    /// configured: another consensus, marker or pinned key.
+    /// Its account is bound to that network's history and is not opened.
+    OtherNetwork {
+        wallet: NetworkId,
+        configured: NetworkId,
+    },
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -725,6 +814,13 @@ impl std::fmt::Display for Error {
                  from the newer keyfile or backup"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
+            Error::OtherNetwork { wallet, configured } => write!(
+                f,
+                "this wallet was made on network {wallet}, but the configured network is \
+                 {configured}: its account belongs to that network's ledger and cannot be used \
+                 on this one. If the network was started over, create a new wallet; otherwise \
+                 check the DA marker, consensus settings and pinned keys"
+            ),
             Error::PublisherBacklogged => write!(
                 f,
                 "the publisher is backlogged; the finalisation stays pending — publish again later"
@@ -944,32 +1040,37 @@ pub struct Gift {
 }
 
 impl Gift {
-    /// A fresh gift account.
-    pub fn generate() -> Self {
+    /// A fresh gift secret: 32 hex digits, naming one gift account on each
+    /// network ([`Self::from_secret`]).
+    pub fn new_secret() -> String {
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let entropy: [u8; 16] = rand::RngExt::random(&mut rng);
-        Self::from_secret(&hex::encode(entropy)).expect("32 hex digits")
+        hex::encode(entropy)
     }
 
-    /// The gift account `secret` names.
-    pub fn from_secret(secret: &str) -> Result<Self, Error> {
+    /// A fresh gift account on `network`.
+    pub fn generate(network: &Network) -> Self {
+        Self::from_secret(network, &Self::new_secret()).expect("32 hex digits")
+    }
+
+    /// The gift account `secret` names on `network`: its keys derive from
+    /// the secret and the network's genesis root, which its identity binds,
+    /// so one secret names a different account, at a different address, on
+    /// each network.
+    pub fn from_secret(network: &Network, secret: &str) -> Result<Self, Error> {
         let secret = secret.to_ascii_lowercase();
-        let address = Self::wallet(&secret)?.address();
+        let address = Self::wallet(network, &secret)?.address();
         Ok(Self { secret, address })
     }
 
-    fn wallet(secret: &str) -> Result<Wallet, Error> {
+    fn wallet(network: &Network, secret: &str) -> Result<Wallet, Error> {
         let entropy = hex::decode(secret)
             .ok()
             .filter(|e| e.len() == 16)
             .ok_or(Error::BadGift)?;
         let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
         let mut rng: rand::rngs::StdRng = rand::make_rng();
-        Ok(Wallet::from_mnemonic(
-            &mut rng,
-            &mnemonic,
-            StateRoot::genesis(),
-        ))
+        Ok(Wallet::from_mnemonic(&mut rng, &mnemonic, network.genesis()).on_network(network.id()))
     }
 
     /// The request that pays the gift account, naming `courier` for its proof.
@@ -1014,7 +1115,8 @@ impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
     ///
     /// The ID binds the best root the device can get: a vRPC root the
-    /// validator attests, else the ledger's genesis root. A vRPC that is
+    /// validator attests, else the network's genesis root
+    /// ([`Network::genesis`]). A vRPC that is
     /// unreachable or whose root the pinned validator does not attest is
     /// not an error — binding a later
     /// root only shortens the lifetime-uniqueness range a first spend has
@@ -1026,6 +1128,7 @@ impl WalletService {
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -1064,8 +1167,14 @@ impl WalletService {
         };
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let (wallet, binding) = match bound {
-            Ok(root) => (Wallet::generate_at(&mut rng, root), Binding::Root { root }),
-            Err(reason) => (Wallet::generate(&mut rng), Binding::Offline { reason }),
+            Ok(root) => (
+                Wallet::generate_at(&mut rng, root).on_network(network.id()),
+                Binding::Root { root },
+            ),
+            Err(reason) => (
+                Wallet::generate_at(&mut rng, network.genesis()).on_network(network.id()),
+                Binding::Offline { reason },
+            ),
         };
         let mut service = Self::new(wallet, network, transport, storage);
         // A fresh seed has no backup yet.
@@ -1092,6 +1201,7 @@ impl WalletService {
             .await?
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
+        network.check(&wallet)?;
         Ok(Self::new(wallet, network, transport, storage))
     }
 
@@ -1122,6 +1232,7 @@ impl WalletService {
         words: &str,
     ) -> Result<Self, Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
         let mnemonic = &bip39::Mnemonic::parse_in(bip39::Language::English, words.trim())
             .map_err(|_| WalletError::BadMnemonic)?;
         if storage.load().await?.is_some() {
@@ -1135,6 +1246,7 @@ impl WalletService {
             .await?
             .ok_or(Error::NoBackup)?;
         let wallet = Wallet::from_backup(mnemonic, &backup)?;
+        network.check(&wallet)?;
         let mut service = Self::new(wallet, network, transport, storage);
         service.storage.save(&service.wallet.to_keyfile()).await?;
         service.backed_up = Some(hash_bytes(&backup));
@@ -1378,14 +1490,17 @@ impl WalletService {
         gift: &Gift,
     ) -> Result<Self, Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
         if let Some(bytes) = storage.load().await? {
             let wallet = Wallet::from_keyfile(&bytes)?;
             if wallet.address() == gift.address {
+                network.check(&wallet)?;
                 return Ok(Self::new(wallet, network, transport, storage));
             }
             return Err(Error::WalletExists(storage.describe()));
         }
-        let mut service = Self::new(Gift::wallet(&gift.secret)?, network, transport, storage);
+        let wallet = Gift::wallet(&network, &gift.secret)?;
+        let mut service = Self::new(wallet, network, transport, storage);
         service.persist().await?;
         Ok(service)
     }
@@ -1537,7 +1652,7 @@ impl WalletService {
     ) -> Result<GiftStatus, Error> {
         let proofs = Self::proofs_for(network, &transport)?;
         if let Some(proofs) = &proofs {
-            let first = Gift::wallet(&gift.secret)?.next_nullifier();
+            let first = Gift::wallet(network, &gift.secret)?.next_nullifier();
             if Self::attested_inclusion(proofs, &first).await? {
                 return Ok(GiftStatus::Claimed);
             }
@@ -4059,8 +4174,9 @@ impl WalletService {
     }
 
     /// The proof services, if a vRPC and a validator (its key and its
-    /// endpoint) are all configured. Only some of the three is a
-    /// configuration error.
+    /// endpoint) are all configured; `None` with neither endpoint, whether
+    /// or not the validator key is set. One endpoint without the other, or
+    /// both without the key, is a configuration error.
     fn proofs(&self) -> Result<Option<Proofs>, Error> {
         Self::proofs_for(&self.network, &self.transport)
     }
@@ -4076,12 +4192,16 @@ impl WalletService {
                     validator_url,
                     validator,
                     network.consensus,
+                    network.id(),
                     transport.clone(),
                 ),
             })),
-            (None, None, None) => Ok(None),
+            // No proof service at all. The validator key may still be set:
+            // it is part of the network identity under validator sequencing,
+            // so a wallet working offline names it without any endpoint.
+            (None, _, None) => Ok(None),
             _ => Err(Error::MissingConfig(
-                "vrpc, validator and validator_url must be configured together",
+                "vrpc and validator_url must be configured together, with the validator key",
             )),
         }
     }

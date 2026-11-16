@@ -127,6 +127,7 @@ use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
 use glass_core::ledger::mmr::MmrInclusionProof;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+use glass_core::parameters::NetworkId;
 use glass_core::relations::RelationError;
 use glass_core::relations::coin::{CoinHandoff, CoinWitness, PendingCoin};
 use glass_core::relations::prepare_sigil::{PreparedSigil, prepare_sigil};
@@ -162,6 +163,11 @@ pub struct Wallet {
     /// generation, never changed: both the identity and the genesis key
     /// derive from it.
     id_accumulator: Digest,
+    /// The identity of the network the account was made on
+    /// ([`Self::on_network`]). The bound accumulator is a root of that
+    /// network alone, so the account is of no use on any other; this says
+    /// which, for whoever opens the keyfile under some configuration.
+    network: NetworkId,
     /// The keys this account has ratcheted on, oldest first: the nullifier
     /// each published sigil exposed. Each sigil ratchets the account once
     /// ([`Self::ratchet`] refuses a key already here), and the count is the
@@ -396,6 +402,9 @@ struct AccountRecord {
     /// The ledger accumulator the account's ID is bound to. *Is* the account's
     /// identity, with the seed: losing it would derive a different account.
     id_accumulator: Digest,
+    /// The identity of the network the account was made on, whose root
+    /// `id_accumulator` is ([`Wallet::network`]).
+    network: NetworkId,
     /// How many diversified addresses have been issued. The only address state
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
@@ -417,16 +426,23 @@ struct AccountRecord {
 }
 
 impl Wallet {
-    /// A **cold** wallet: fresh seed, zero balance, ID bound to the ledger's
-    /// genesis root ([`StateRoot::genesis`]), a protocol constant. Fully
-    /// offline and always available.
+    /// A **cold** wallet on no network: fresh seed, zero balance, ID bound
+    /// to the genesis root of the unbound identity
+    /// ([`NetworkId::unbound`](glass_core::parameters::NetworkId::unbound)),
+    /// where unbound test ledgers start. For tests
+    /// and fixtures. A wallet for a network binds that network's genesis
+    /// root, or a later root of it, through [`Self::generate_at`]: a
+    /// genesis root is a constant of its network, so that is as offline
+    /// and always available as this.
     ///
-    /// Binding the genesis root costs only a longer lifetime-uniqueness range
+    /// Binding a genesis root costs only a longer lifetime-uniqueness range
     /// for the genesis key — one spanning all history — and never blocks
-    /// address issuance. Prefer [`Self::generate_at`] when a later root is
-    /// already known.
+    /// address issuance.
     pub fn generate(rng: &mut StdRng) -> Self {
-        Self::generate_at(rng, StateRoot::genesis())
+        Self::generate_at(
+            rng,
+            StateRoot::genesis_of(&glass_core::parameters::NetworkId::unbound()),
+        )
     }
 
     /// The BIP39 mnemonic (12 words) the seed derives from — the backup
@@ -503,6 +519,7 @@ impl Wallet {
                 state,
                 ratcheted: Vec::new(),
                 id_accumulator,
+                network: NetworkId::unbound(),
                 addresses_issued: 1,
                 pending: None,
                 finalisation: None,
@@ -560,6 +577,7 @@ impl Wallet {
             index: p.index,
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
+            network: p.network,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
             pending: p.pending,
@@ -743,6 +761,23 @@ impl Wallet {
     /// `H(0x01 ‖ accumulator ‖ P ‖ salt)`, fixed at [`Self::generate`].
     pub fn id_accumulator(&self) -> Digest {
         self.id_accumulator
+    }
+
+    /// The identity of the network this account was made on. Kept in the
+    /// keyfile and the backup, so that a wallet opened or restored under
+    /// another network's configuration is refused before it is used: its
+    /// roots are not that network's, it could prove nothing there, and an
+    /// address it issued would take payments it can never spend.
+    pub fn network(&self) -> NetworkId {
+        self.network
+    }
+
+    /// This freshly made account as one of `network`, whose root the caller
+    /// bound it to ([`Self::generate_at`]). The constructors leave the
+    /// unbound identity of test ledgers.
+    pub fn on_network(mut self, network: NetworkId) -> Self {
+        self.network = network;
+        self
     }
 
     /// The nullifier the *next* [`Self::send`] will spend: the current
@@ -1922,6 +1957,7 @@ impl Wallet {
             state: self.state.clone(),
             ratcheted: self.ratcheted.clone(),
             id_accumulator: self.id_accumulator,
+            network: self.network,
             addresses_issued: self.addresses_issued,
             pending: self.pending.clone(),
             finalisation: self.finalisation.clone(),
@@ -2594,6 +2630,7 @@ mod tests {
                 state_blind,
                 state,
                 id_accumulator: accumulator,
+                network: NetworkId::unbound(),
                 ratcheted: Vec::new(),
                 addresses_issued: 1,
                 pending: None,

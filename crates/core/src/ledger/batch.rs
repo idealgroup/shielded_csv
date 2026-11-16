@@ -23,7 +23,7 @@ use crate::claim::sigil::{
 };
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
-use crate::parameters::Sequencing;
+use crate::parameters::{NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
 use crate::validator::verify_block;
 
@@ -60,8 +60,8 @@ pub struct L2Block {
     pub bundle_sig: Signature,
     /// The ledger root right after the block.
     pub root: StateRoot,
-    /// The validator's signature over the block: the consensus version, its
-    /// ordinal, bundle and root ([`verify_block`]).
+    /// The validator's signature over the block: its network, ordinal,
+    /// bundle and root ([`verify_block`]).
     pub signature: schnorr::Signature,
 }
 
@@ -172,12 +172,12 @@ pub struct CarriedBlock {
 }
 
 impl CarriedBlock {
-    /// Whether `validator` signed this block for a network of consensus
-    /// version `version`: this bundle, reaching this root, at this ordinal.
-    pub fn signed_by(&self, validator: &XOnlyPublicKey, version: u32) -> bool {
+    /// Whether `validator` signed this block for `network`: this bundle,
+    /// reaching this root, at this ordinal.
+    pub fn signed_by(&self, validator: &XOnlyPublicKey, network: &NetworkId) -> bool {
         verify_block(
             validator,
-            version,
+            network,
             self.ordinal,
             &self.bundle,
             &self.root,
@@ -221,7 +221,7 @@ impl<I: SigilStore> Ledger<I> {
             || self
                 .config
                 .validator
-                .is_none_or(|key| !block.signed_by(&key, self.config.consensus.version))
+                .is_none_or(|key| !block.signed_by(&key, &self.network))
             || self
                 .config
                 .publisher
@@ -325,14 +325,14 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::ledger::{Archival, LedgerConfig};
-    use crate::parameters::{CONSENSUS_VERSION, Consensus};
+    use crate::parameters::Consensus;
     use crate::testing::{sigil, sigil_anchored, test_publisher, test_validator, validator_key};
 
     fn block(ordinal: u64, sigils: Vec<Sigil>) -> L2Block {
         let key = validator_key(5);
         let root = StateRoot([ordinal as u8; 32]);
         let bundle = test_publisher().sign(sigils);
-        let signature = key.sign_block(CONSENSUS_VERSION, ordinal, &bundle, &root);
+        let signature = key.sign_block(&NetworkId::unbound(), ordinal, &bundle, &root);
         L2Block {
             ordinal,
             publisher: bundle.publisher,
@@ -390,25 +390,28 @@ mod tests {
         let b = block(1, vec![sigil(1)]);
         let validator = validator_key(5).public();
         let carried = CarriedBlock::from(&b);
-        assert!(carried.signed_by(&validator, CONSENSUS_VERSION));
-        assert!(!carried.signed_by(&validator_key(6).public(), CONSENSUS_VERSION));
+        let network = NetworkId::unbound();
+        assert!(carried.signed_by(&validator, &network));
+        assert!(!carried.signed_by(&validator_key(6).public(), &network));
+        // The signature is for one network: it counts on no other.
+        assert!(!carried.signed_by(&validator, &NetworkId([3; 32])));
         // Its root, its ordinal and its bundle are each part of what was
         // signed.
         let forged = CarriedBlock {
             root: StateRoot([9; 32]),
             ..carried.clone()
         };
-        assert!(!forged.signed_by(&validator, CONSENSUS_VERSION));
+        assert!(!forged.signed_by(&validator, &network));
         let relabelled = CarriedBlock {
             ordinal: 2,
             ..carried.clone()
         };
-        assert!(!relabelled.signed_by(&validator, CONSENSUS_VERSION));
+        assert!(!relabelled.signed_by(&validator, &network));
         let rebundled = CarriedBlock {
             bundle: test_publisher().sign(vec![sigil(2)]),
             ..carried.clone()
         };
-        assert!(!rebundled.signed_by(&validator, CONSENSUS_VERSION));
+        assert!(!rebundled.signed_by(&validator, &network));
     }
 
     #[test]

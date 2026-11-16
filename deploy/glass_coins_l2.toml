@@ -11,8 +11,10 @@
 # serves them over HTTPS on port 8443 of the same
 # address, under /publisher, /vrpc, /archive, /validator, /courier and
 # /explorer-api (deploy/Caddyfile), the paths the second app's network.json
-# names. .github/workflows/deploy-l2.yml puts the keys in place of the
-# public-key placeholders from L2_VALIDATOR_PUBKEY and L2_PUBLISHER_PUBKEY.
+# names. .github/workflows/deploy-l2.yml renders this file once
+# (deploy/render-l2-node-config.sh), putting the keys in place of the
+# public-key placeholders from L2_VALIDATOR_PUBKEY and L2_PUBLISHER_PUBKEY,
+# and builds the app's network.json from the file it installs.
 # All three secrets are installed in node-l2.env; the node reads signing
 # keys from GLASS_VALIDATOR_SECRET and GLASS_PUBLISHER_SECRET. Never put a
 # real secret in this file.

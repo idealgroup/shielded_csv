@@ -14,7 +14,7 @@ a log that is exactly that line records nothing signed and is admissible.
 The publisher SQLite cache is rebuildable and is created before origin
 validation: only the known empty schema is admissible, its log offset zero
 or the length of that one line.
-Ledger files may already hold genesis and a format-21 scan checkpoint before
+Ledger files may already hold genesis and a format-22 scan checkpoint before
 catch-up starts. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
 history beyond genesis pins identity. Bounds mirror the fixed records in
@@ -142,7 +142,7 @@ def replaceable(config_dir, node_dir):
             if not 1 <= path.stat().st_size <= 65536:
                 return False
             with path.open('rb') as checkpoint:
-                if checkpoint.read(1) != bytes([21]):
+                if checkpoint.read(1) != bytes([22]):
                     return False
         elif relative == LOG:
             # Bounded read: the one admissible log is a single short line.

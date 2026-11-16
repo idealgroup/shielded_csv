@@ -3756,6 +3756,61 @@ function GiftLanding({ secret, onCreate }) {
   );
 }
 
+// The two ways on from a stored wallet of the network this app ran before a
+// restart: save its file, which restores it wherever that network still
+// runs, or remove it from this browser so a new wallet can be made. Removing
+// takes a second tap, after the warning that it is gone from here.
+function PreviousNetworkWallet({ onRemoved }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Not awaited before the share: the share sheet opens only within the tap.
+  const save = () => {
+    setError("");
+    wallet.savePreviousNetworkKeyfile().catch((e) => setError(uiError(e, "Could not save the wallet file")));
+  };
+  const start = async () => {
+    setError("");
+    // Both taps are for one revision of the keyfile: if a newer one is
+    // stored by either, the warning is withdrawn, and where a file was
+    // saved, until the newer one is saved.
+    if (!confirming) {
+      try {
+        wallet.askToDiscardPreviousNetworkWallet();
+      } catch (e) {
+        return setError(uiError(e, "Could not remove the previous wallet"));
+      }
+      return setConfirming(true);
+    }
+    setBusy(true);
+    try {
+      await wallet.discardPreviousNetworkWallet();
+      onRemoved();
+    } catch (e) {
+      setError(uiError(e, "Could not remove the previous wallet"));
+      setConfirming(false);
+      setBusy(false);
+    }
+  };
+  // The warning takes the explanation's place, so the banner stays short.
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-[12.5px] leading-relaxed text-black dark:text-white">
+        {confirming
+          ? "This removes the previous wallet from this browser. Without its saved file or its 12 words, it can't be recovered."
+          : "The network was restarted, so this wallet's coins can't be used here. Save its file to keep it, then start a new wallet."}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <PressDepth onClick={save} className="h-8!">Save previous wallet</PressDepth>
+        <PressDepth onClick={start} disabled={busy} className="h-8!">
+          {confirming ? "Remove it and start new" : "Start new wallet"}
+        </PressDepth>
+      </div>
+      {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
+
 // The wallet's 12 words, read from its keyfile, in the same grid: with the
 // encrypted backup at the courier they restore the wallet. The wallet file
 // restores it without the courier.
@@ -4581,6 +4636,21 @@ export function App() {
       },
       (e) => {
         if (cancelled) return;
+        // One made on the network this app ran before a restart never opens
+        // here: Retry would only fail again. The user saves its file or
+        // removes it (`PreviousNetworkWallet`). Removed, the page loads again
+        // as on a first visit, with nothing kept of the failed open: the
+        // login (or a gift link's landing), where Create, the words and a
+        // saved file work as in a browser that never held a wallet.
+        if (wallet.hasStoredWallet() && wallet.storedIsOtherNetwork()) {
+          setFailure({
+            key: Date.now(),
+            title: "This wallet is from before a restart",
+            persistent: true,
+            body: <PreviousNetworkWallet onRemoved={() => location.reload()} />,
+          });
+          return;
+        }
         // A wallet stored here stays on screen with the reason and Retry:
         // the login's Create would replace it. One this app cannot read
         // goes to the login, where a new wallet or a saved file replaces it.
@@ -5114,9 +5184,12 @@ export function App() {
             </PressDepth>
           )
         }
+        dismissible={!failure.persistent}
         onDismiss={() => setFailure(null)}
         dismissLabel="Dismiss"
-      />
+      >
+        {failure.body}
+      </CollapsibleBanner>
     ),
     ...Object.values(metadataFailures).filter((error) => !error.dismissed).map((error) => (
       <CollapsibleBanner

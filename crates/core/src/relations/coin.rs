@@ -717,8 +717,11 @@ mod tests {
             proof.anchor_is_attested(&attested(&key, at_anchor), &MmrConsistencyProof::identity())
         );
         assert!(
-            key.sign(at_anchor)
-                .attested(&validator_key(6).public())
+            key.sign(&crate::parameters::NetworkId::unbound(), at_anchor)
+                .attested(
+                    &validator_key(6).public(),
+                    &crate::parameters::NetworkId::unbound()
+                )
                 .is_none()
         );
 

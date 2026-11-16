@@ -34,7 +34,7 @@ use crate::archive::SharedArchive;
 use crate::rpc::{OCTET_STREAM, parse_root};
 use glass_core::hash::Digest;
 use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
-use glass_core::parameters::Consensus;
+use glass_core::parameters::{Consensus, NetworkId};
 use glass_core::validator::{AttestedResponse, RootAttestation, SignedRoot, ValidatorKey};
 
 /// The ledger a validator attests from: whichever one the node runs.
@@ -92,12 +92,19 @@ impl Attestations {
 
     /// Relay the signatures of the validator at `url`, e.g.
     /// `http://127.0.0.1:8120`, when it runs this node's `consensus` and DA
-    /// `marker`.
-    pub fn remote(url: &str, consensus: Consensus, marker: &'static str) -> Self {
+    /// `marker` and its signatures verify under this node's `network`
+    /// identity.
+    pub fn remote(
+        url: &str,
+        consensus: Consensus,
+        marker: &'static str,
+        network: NetworkId,
+    ) -> Self {
         Self::Remote(Arc::new(RemoteValidator {
             url: url.trim_end_matches('/').to_string(),
             consensus,
             marker,
+            network,
             http: reqwest::Client::builder()
                 .timeout(REMOTE_TIMEOUT)
                 .build()
@@ -153,6 +160,9 @@ pub struct RemoteValidator {
     /// validator's must match.
     consensus: Consensus,
     marker: &'static str,
+    /// This node's network identity, which the validator's signatures must
+    /// be made under: a signature for another history is not relayed.
+    network: NetworkId,
     http: reqwest::Client,
     cache: Mutex<HashMap<Digest, SignedRoot>>,
     /// Whether a failed fetch has been logged: the first one is, so a dead
@@ -218,8 +228,12 @@ impl RemoteValidator {
             ));
         }
         let signed = attestation.signed;
-        if signed.root != *root || !signed.verify() {
-            return Err("the response is not a valid signature over the root asked for".into());
+        if signed.root != *root || !signed.verify(&self.network) {
+            return Err(
+                "the response is not a valid signature over the root asked for, made for this \
+                 node's network (check the consensus settings, DA marker and pinned keys)"
+                    .into(),
+            );
         }
         Ok(Some(signed))
     }
@@ -350,7 +364,9 @@ mod tests {
         assert_eq!(served.consensus, Vrpc::ledger_config(CONFIG).consensus);
         let signed = served.attestation.expect("signed in-process");
         assert_eq!(
-            signed.attested(&key.public()).map(|a| a.root()),
+            signed
+                .attested(&key.public(), &NetworkId::unbound())
+                .map(|a| a.root()),
             Some(served.response.root)
         );
     }
@@ -377,7 +393,7 @@ mod tests {
         let base = spawn_router(crate::vrpc::router(
             Arc::new(tokio::sync::Mutex::new(vrpc)),
             Default::default(),
-            Attestations::remote(&validator_url, ours.consensus, ours.marker),
+            Attestations::remote(&validator_url, ours.consensus, ours.marker, ours.network()),
         ))
         .await;
 
@@ -394,7 +410,9 @@ mod tests {
         let served = probe(&base, 3).await;
         let signed = served.attestation.expect("relayed from the validator");
         assert_eq!(
-            signed.attested(&key.public()).map(|a| a.root()),
+            signed
+                .attested(&key.public(), &NetworkId::unbound())
+                .map(|a| a.root()),
             Some(served.response.root)
         );
         assert_eq!(hits.load(Ordering::Relaxed), 2);
@@ -437,7 +455,8 @@ mod tests {
             .await;
             let mut vrpc = Vrpc::new(CONFIG);
             vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
-            let attestations = Attestations::remote(&validator_url, ours.consensus, ours.marker);
+            let attestations =
+                Attestations::remote(&validator_url, ours.consensus, ours.marker, ours.network());
             let Attestations::Remote(remote) = attestations.clone() else {
                 unreachable!("a remote validator")
             };
