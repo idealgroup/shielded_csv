@@ -1138,7 +1138,7 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
     // named in Activity, or a payee whose request was cleared.
     if (!text && contact.address) {
       if (taken(contact.address)) return clash();
-      return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+      return onSave(contact.address, { name: name.trim(), request: undefined });
     }
     setBusy(true);
     let parsed;
@@ -1152,8 +1152,7 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
     if (taken(parsed.address)) return clash();
-    // The key on a contact card: requests signed by it show under this name.
-    onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
+    onSave(parsed.address, { name: name.trim(), request: text });
   };
   return (
     <form
@@ -3460,13 +3459,12 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
   );
 }
 
-// A request sent to this wallet, among the history: whom it is from (the
-// contact whose saved card carries the key that signed it, else the address
-// it pays) and what it asks, with its message. A tap, or Pay, opens Send
-// with it; Paid once this wallet has paid it; the bin dismisses it.
+// A request sent to this wallet, among the history: the address it pays,
+// by the name saved for that address if any, and what it asks, with its
+// message. A tap, or Pay, opens Send with it; Paid once this wallet has paid
+// it; the bin dismisses it.
 function RequestedRow({ entry, contacts, onPay, onDismiss }) {
-  const signer = entry.signer && namedContacts(contacts).find((c) => c.key === entry.signer);
-  const who = signer?.name ?? shortAddress(entry.address);
+  const who = contacts[entry.address]?.name ?? shortAddress(entry.address);
   const lines = (
     <>
       <span className="w-full truncate text-[14px] font-medium">
@@ -4088,9 +4086,13 @@ export function App() {
     }
   }, [screen, faucetContext, faucetContactAddress, requests, contacts, contactHistory, metadataIdentity, renderedGeneration, updateContact, retainFaucetContacts]);
 
-  // Remembered so the payee, once named, can be paid again.
+  // Remembered so the payee, once named, can be paid again. A request saved
+  // for the address stays: anyone can post a request that pays it, with a
+  // courier and amount of their own.
   const remember = (request) =>
-    wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
+    wallet.parseRequest(request).then((parsed) => {
+      if (!readJson(CONTACTS_KEY, {})[parsed.address]?.request) updateContact(parsed.address, { request });
+    }, () => {});
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
   const send = async ({ address: to, amount, queued: resent, batch, withdraw }) => {

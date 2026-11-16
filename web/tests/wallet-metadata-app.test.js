@@ -548,6 +548,38 @@ test("real App: Show QR tapped before initial activation saves once through the 
   } finally { await app.close(); }
 });
 
+test("real App: a request is named only by the address it pays, never by its signer", async () => {
+  const bea = "b".repeat(64), other = "c".repeat(64);
+  const own = { ...request("from-bea", "OWN ADDRESS"), address: bea, paid: false };
+  const forged = { ...request("forged", "FORGED"), address: other, signer: "bea-key", paid: false };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored, metadata }) {
+    stored.set("glass_contacts", JSON.stringify({ [bea]: { name: "Bea", request: "bea-request", key: "bea-key" } }));
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requested", JSON.stringify([own, forged]));
+  } });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Bea requests ₿[^]*OWN ADDRESS/);
+    assert.match(app.host.textContent, new RegExp(`${other.slice(0, 10)}…${other.slice(-10)} requests`));
+    assert.equal(app.host.textContent.match(/Bea requests/g).length, 1);
+  } finally { await app.close(); }
+});
+
+test("real App: paying another request for a contact's address keeps the contact's saved request", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.parseRequest = async request => ({ address: request === "forged" ? "alice" : request, courier: "https://courier.test" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.fill("Payment request", "forged"); await app.click("5"); await app.click("Slide to send");
+    await app.click("Send"); await app.fill("Payment request", "carol"); await app.click("5"); await app.click("Slide to send");
+    const contacts = JSON.parse(app.stored.get("glass_contacts"));
+    assert.equal(contacts.alice.request, "alice-card");
+    assert.equal(contacts.carol.request, "carol");
+  } finally { await app.close(); }
+});
+
 test("real App: Ask tapped before initial activation records and sends the request once", async () => {
   const app = await harness({ seed({ stored }) {
     stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-request" } }));

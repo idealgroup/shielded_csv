@@ -646,20 +646,17 @@ request for this wallet's network it finds there
 once however often or wherever it was posted); `WalletService::has_paid` says
 whether this wallet has paid a request's address, which is the request's own.
 
-A request names a contact only by its signature: `PaymentRequest::signer`
-is the key whose signature over it verifies, and the web app shows a
-contact's name only when that is the key on the card saved for that contact.
-This proves the request was made by whoever holds the seed behind that card,
-for the address, amount, courier and memo it shows, so having a contact's card
-(or link) does not let anyone ask in their name. It proves no more than the
-card: whoever handed over a card with their own key under someone else's name
-is that name to this wallet, and a card saved before cards carried a key (or
-a bare request) never names anyone. Nothing else is checked: unsigned
-requests, and requests signed by a key on no saved card, are still listed, by
-the address they pay; anyone who has one of the wallet's addresses can post
-one; and the courier holds every request in plaintext, so it sees who asks
-whom for what — the one key links every request a wallet sends — and can
-withhold or alter a request, though an altered one names no contact.
+A request is named only by the address it pays: the web app shows a
+contact's name only when that address is the one saved for the contact, so
+paying a request named after a contact pays that contact's saved address, and
+a request can never borrow a contact's name for another address. A name is the
+user's own note on an address and decides nothing else; the signature
+(`PaymentRequest::signer`) is not used to name a request. A request a
+contact sends on a fresh address is therefore listed by that address, like
+any other. Nothing else is checked: anyone who has one of the wallet's
+addresses can post a request, and the courier holds every request in
+plaintext, so it sees who asks whom for what (the one contact key links every
+request a wallet sends) and can withhold or alter a request.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
 for now; a request is only ever paid by the user. Listing a request changes
