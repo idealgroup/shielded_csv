@@ -226,6 +226,13 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if let glass_wallet::service::Error::WithdrawalAfterSpend { id, .. } = &e {
         let _ = js_sys::Reflect::set(&value, &"withdrawalId".into(), &(*id as f64).into());
     }
+    // A payment that failed with its coins in the wallet names them
+    // (`paymentIds`): it must not be made again, and the wallet's own
+    // publishing finishes it. One that made nothing carries no ids.
+    if let glass_wallet::service::Error::PaymentAfterSpend { ids, .. } = &e {
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }

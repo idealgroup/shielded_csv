@@ -18,6 +18,30 @@ timeout with a caller-supplied `sleep`. Service endpoints are
 deployment configuration: each frontend builds the `Network` from its own
 flags or config, and the keyfile never stores them.
 
+A `pay` that fails says whether it may be repeated. Its coins are saved before
+`publish` runs. If `publish` fails before it signs anything (the vRPC or the
+validator out of reach, the publisher on another consensus, the next key
+already spent), nothing binds the account to those coins. A `pay` given time
+to wait (a non-zero timeout, as the CLI's) unmakes them: the wallet is saved
+as it was and the error is the cause's own, so paying again pays once. Left
+in the wallet, they would be paid by its next sigil together with the retry's
+coins. In every other case the coins stay and the failure names them
+(`Error::PaymentAfterSpend { ids, cause }`; `paymentIds` on the browser
+binding's error): once a sigil is signed, if storage is not known to hold
+the wallet without the coins (the save that unmakes them failed, and storage
+read back holds something else or cannot be read),
+and for a zero-timeout `pay` or `pay_deferred`, whose callers (the browser
+wallet's cycle, the faucet's background step) publish what a failed attempt
+left. Such a payment must not be made again; `publish` sends its sigil, the
+same one if it was signed.
+
+A later `pay` finds that sigil pending. With time to wait and no receipt
+held, it first sends the sigil again, once it is seen not to have landed,
+since only `publish` resends and waiting on the ratchet alone could wait for
+ever; if the sigil still does not land it fails with why the resend failed,
+else `PublicationPending`. With a zero timeout it sends nothing and fails
+with `PublicationPending`.
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
@@ -36,7 +60,8 @@ either, it refuses a proof served under another consensus than its own
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its
-timeout, and a courier pull defers the entry). An endpoint that is not a validator, or is one with
+timeout, both while it publishes and while it waits for the ratchet, and a
+courier pull defers the entry). An endpoint that is not a validator, or is one with
 another key, is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
