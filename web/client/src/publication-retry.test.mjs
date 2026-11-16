@@ -69,7 +69,7 @@ function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenS
   const changes = [];
   const publicationRetries = createPublicationRetries({ storage: localStorage, network, changed: (...args) => changes.push(args) });
   const context = createWalletDriver({
-    locked, getWallet: () => w, publicationRetries, network,
+    locked, getWallet: () => w, walletIdentity: () => w.identity(), publicationRetries, network,
     emitWalletEvent: () => {}, couriersUsed: () => [network.courier],
     defaultCourier: network.courier, ensureReady: async () => {},
     parseRequest: async () => ({ courier: network.courier }),
@@ -315,9 +315,9 @@ test("a wallet replaced between locked cycle steps cannot receive the old cycle'
 
 // A driver whose lock runs `swap` before each turn's body, as a turn does
 // when another tab saved a keyfile since: the wallet it finds is the latest.
-function payingDriver({ getWallet, swap = () => {}, secrets = [] }) {
+function payingDriver({ getWallet, swap = () => {}, secrets = [], walletIdentity = () => getWallet()?.identity() ?? null }) {
   return createWalletDriver({
-    getWallet,
+    getWallet, walletIdentity,
     locked: async (body) => { swap(); return body(); },
     publicationRetries: { record: () => assert.fail("a replaced wallet is not a publisher refusal") },
     network: NETWORK, couriersUsed: () => [], emitWalletEvent: () => {},
@@ -351,6 +351,25 @@ test("a payment or gift asked of one wallet is not made from a wallet that repla
   // The refusal does not hold up what is asked next of the wallet now open.
   await driver.pay("request", 5);
   assert.equal(replacement.calls.pay, 1);
+});
+
+test("a wallet busy with another call when a payment is asked is still the one it was asked of", async () => {
+  const original = quiet();
+  const replacement = wasmWallet({ pending: false, reject: null, identity: "wallet-b" });
+  // The background cycle holds the wallet as Send is pressed: asked for its
+  // identity then, the wasm wallet refuses.
+  original.identity = () => { throw new Error("the wallet is busy with another call"); };
+  let current = original;
+  const driver = payingDriver({
+    getWallet: () => current, swap: () => { current = replacement; }, walletIdentity: () => "wallet-a",
+  });
+  const replaced = (e) => e.walletReplaced === true;
+  await assert.rejects(driver.pay("request", 5), replaced);
+  current = original;
+  await assert.rejects(driver.payMany([{ to: "request", amount: 5 }]), replaced);
+  current = original;
+  await assert.rejects(driver.giveGift(5, () => {}), replaced);
+  assert.equal(replacement.calls.pay + replacement.calls.give, 0);
 });
 
 test("the same wallet opened again from a newer keyfile still pays", async () => {

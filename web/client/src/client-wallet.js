@@ -96,6 +96,7 @@ const { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGi
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(),
+  walletIdentity: () => metadata.identity,
 });
 const { pendingGifts, giftStatus, claimGift } = createGiftClaims({
   storage: localStorage, network, defaultCourier: DEFAULT_COURIER,

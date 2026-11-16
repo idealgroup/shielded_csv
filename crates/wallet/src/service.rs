@@ -507,6 +507,13 @@ pub enum Error {
     WrongClaim,
     /// The reported payout does not match the withdrawal's key, script or value.
     WrongPayout,
+    /// An error after a payment's coins were saved and could no longer be
+    /// unmade: the payments `ids` are in this wallet, signed or to be signed
+    /// by its next sigil, and paying again would pay twice.
+    PaymentAfterSpend {
+        ids: Vec<u64>,
+        cause: Box<Error>,
+    },
     /// An error after a withdrawal was persisted; retains its recovery handle.
     WithdrawalAfterSpend {
         id: u64,
@@ -568,6 +575,11 @@ pub enum Error {
     /// The ledger holds a different sigil under this account's key: another
     /// copy of the wallet published first. The pending sigil can never land.
     SpentByAnotherCopy,
+    /// The ledger already holds a sigil under the key this wallet would
+    /// sign with next: the wallet is an older state of its account than one
+    /// that published, as a wallet restored from a backup made before its
+    /// last sigil is. It can sign nothing.
+    StaleWallet,
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
@@ -631,6 +643,12 @@ impl std::fmt::Display for Error {
                 f,
                 "the bridge payout does not match this withdrawal's key, script and value"
             ),
+            Error::PaymentAfterSpend { ids, cause } => write!(
+                f,
+                "payments {ids:?} are recorded in this wallet, and its next sigil pays them; \
+                 publication is incomplete: {cause}; do not pay again; `publish` sends the \
+                 sigil, the same one if it was signed, then `ratchet`"
+            ),
             Error::WithdrawalAfterSpend { id, key, cause } => write!(
                 f,
                 "withdrawal {id} (key {}) is already recorded in this wallet; publication may be incomplete: {cause}; do not repeat withdraw; recover this withdrawal with `wallet publish`, `wallet ratchet`, then `wallet withdrawals`",
@@ -686,6 +704,13 @@ impl std::fmt::Display for Error {
                 "the ledger holds a different sigil under this account's key — another copy of \
                  this wallet published first, so this copy's pending sigil can never land; \
                  continue from that copy (its keyfile, or its backup)"
+            ),
+            Error::StaleWallet => write!(
+                f,
+                "the ledger already holds a sigil under this account's next key: this wallet is \
+                 an older state of the account than the one that published it (a backup made \
+                 before its last payment, or a copy left behind), and cannot sign; continue \
+                 from the newer keyfile or backup"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
@@ -1410,9 +1435,15 @@ impl WalletService {
                 amount: Some(amount),
                 destination: None,
             };
+            // A sweep is resumed from the gift account's saved state, not
+            // by its payment's id: its failure is the cause itself.
             let paid = self
                 .pay(vec![recipient], timeout, sleep)
                 .await
+                .map_err(|e| match e {
+                    Error::PaymentAfterSpend { cause, .. } => *cause,
+                    e => e,
+                })
                 .map_err(sweep_error)?;
             // The coin is handed over pending as soon as the publisher holds
             // the sigil; the sweep is finished only once that sigil landed.
@@ -1535,8 +1566,9 @@ impl WalletService {
     /// Credit the balance out of thin air (bootstrap — no bridge yet).
     /// Returns the new balance.
     pub async fn mint(&mut self, amount: Value) -> Result<Value, Error> {
+        let before = self.wallet.clone();
         self.wallet.mint(amount)?;
-        self.persist().await?;
+        self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(self.wallet.balance())
     }
@@ -1546,14 +1578,19 @@ impl WalletService {
     /// [`Self::exchange`] delivers its proof. The coin is not transferable until the state carrying it is
     /// finalised ([`Self::publish`]) and ratcheted on ([`Self::ratchet`]);
     /// any number of payments can be sent first and finalised together.
-    /// Refused while a finalisation awaits its ratchet.
+    /// Refused while a finalisation awaits its ratchet, and where the
+    /// request names another amount ([`PaymentRequest::amount_to_pay`]).
     pub async fn create_outgoing_coin(
         &mut self,
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
+        // A request that names its amount is paid that amount, here as in
+        // `pay`, whichever front end asks.
+        let amount = to.amount_to_pay(Some(amount))?;
+        let before = self.wallet.clone();
         let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
-        self.persist().await?;
+        self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
             code,
@@ -1590,6 +1627,15 @@ impl WalletService {
     /// offline here. Then, given time, the account's own [`Self::ratchet`]
     /// once the sigil lands.
     ///
+    /// A payment that fails before anything is signed is unmade: the wallet
+    /// is as it was, and the payment can be made again. With a zero timeout
+    /// it is kept instead, for the caller's background publishing. One that
+    /// fails with its coins in the wallet, signed or not, fails with
+    /// [`Error::PaymentAfterSpend`] naming them, and must not be repeated:
+    /// [`Self::publish`] sends its sigil, again if need be. With time to wait
+    /// (`timeout`), an earlier sigil the publisher never confirmed taking is
+    /// sent again before the wait for it to land.
+    ///
     /// The ledger is asked at most until `timeout`, `sleep`ing between asks;
     /// the caller supplies `sleep`, since the SDK has no timer of its own on
     /// every platform. A ratchet already under way finishes even past the
@@ -1609,11 +1655,28 @@ impl WalletService {
         self.pay_inner(recipients, timeout, sleep, true).await
     }
 
+    /// The failure `cause` of a payment whose coins are `ids`: named with
+    /// them while the wallet holds them, and as it is once they are unmade.
+    fn payment_error(&self, ids: &[u64], cause: Error) -> Error {
+        if ids.iter().any(|id| self.transfer(*id).is_some()) {
+            Error::PaymentAfterSpend {
+                ids: ids.to_vec(),
+                cause: Box::new(cause),
+            }
+        } else {
+            cause
+        }
+    }
+
     /// Publish new payments with no wait and no proof uploads, including for
     /// earlier payments ratcheted on by this call. The caller must arrange
     /// background delivery with [`Self::deliver_shared`] after releasing its
     /// wallet lock. Pending handoffs are deferred too: this path performs no
-    /// courier uploads while the caller holds its wallet lock.
+    /// courier uploads while the caller holds its wallet lock. As for any
+    /// zero-timeout payment, coins whose publishing fails stay in the
+    /// wallet, whether or not a sigil was signed: the failure names them
+    /// ([`Error::PaymentAfterSpend`]), and the caller's background work
+    /// calls [`Self::publish`].
     pub async fn pay_deferred(&mut self, recipients: Vec<Recipient>) -> Result<Paid, Error> {
         self.pay_inner(recipients, Duration::ZERO, |_| async {}, false)
             .await
@@ -1633,8 +1696,35 @@ impl WalletService {
         let mut waited = Duration::ZERO;
         let mut deliveries = Vec::new();
         if self.wallet.ratchet_pending() {
-            let Some(earlier) = self.ratchet_until(timeout, &mut waited, &mut sleep).await? else {
-                return Err(WalletError::PublicationPending.into());
+            // A sigil the publisher never confirmed taking may not be with
+            // it: waiting on the ratchet alone could then wait for ever,
+            // since only `publish` sends it again. So a caller with time to
+            // wait has it sent again first, once it is seen not to have
+            // landed (a landed sigil is ratcheted on, not resent: its anchor
+            // may have gone stale since). A caller with no time to wait runs
+            // its own background publishing.
+            let mut resend_failed = None;
+            let landed = if !timeout.is_zero() && !self.holds_receipt() {
+                match self.ratchet().await {
+                    Ok(RatchetOutcome::Landed(ratcheted)) => Some(ratcheted),
+                    Ok(RatchetOutcome::NotLanded { .. }) => {
+                        resend_failed = self.publish().await.err();
+                        None
+                    }
+                    Err(Error::Unattested) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let earlier = match landed {
+                Some(ratcheted) => Some(ratcheted),
+                None => self.ratchet_until(timeout, &mut waited, &mut sleep).await?,
+            };
+            let Some(earlier) = earlier else {
+                // Why it could not be sent again says more than that it has
+                // not landed.
+                return Err(resend_failed.unwrap_or(WalletError::PublicationPending.into()));
             };
             // Send a completed proof even if its pending handoff was delivered.
             // Deferred callers leave every upload to shared delivery.
@@ -1694,19 +1784,67 @@ impl WalletService {
             }
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
-        self.persist().await?;
+        // From the save on the payments are in this wallet, unless they are
+        // unmade below: every failure that leaves them there names them
+        // (`PaymentAfterSpend`), so a caller can tell an attempt to repeat
+        // from one that must not be.
+        if let Err(e) = self.persist_or_restore(snapshot.clone()).await {
+            return Err(self.payment_error(&ids, e));
+        }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
-                // Backlogged, or the key landed and the vRPC does not serve
-                // its publication yet: the sigil stays pending, and is sent
-                // again after a pause.
-                Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
+                Ok(published) => break published,
+                // Backlogged, the key landed and the vRPC does not serve its
+                // publication yet, or the validator is behind the root a
+                // proof names: nothing is wrong with the payment, and it is
+                // tried again after a pause.
+                Err(Error::PublisherBacklogged | Error::NotOnLedger | Error::Unattested)
+                    if waited < timeout =>
+                {
                     let step = self.poll().min(timeout - waited);
                     sleep(step).await;
                     waited += step;
                 }
-                result => break result?,
+                Err(cause) => {
+                    // Nothing was signed, so nothing binds the account to
+                    // these coins: they are unmade, and the caller may pay
+                    // again. Left in the wallet they would be paid by its
+                    // next sigil together with the retry's. A caller with
+                    // no time to wait keeps them: its background work
+                    // publishes what a failed attempt left, and it is told
+                    // which they are.
+                    if !timeout.is_zero() && !self.wallet.ratchet_pending() {
+                        let made = std::mem::replace(&mut self.wallet, snapshot);
+                        // Saved as a later revision than the one that holds
+                        // the coins.
+                        while self.wallet.revision() < made.revision() {
+                            self.wallet.count_revision();
+                        }
+                        self.wallet.count_revision();
+                        let keyfile = self.wallet.to_keyfile();
+                        // The coins count as unmade only when storage is
+                        // known to hold the wallet without them: the save
+                        // went through, or it failed and storage read back
+                        // holds exactly that. A failed save with anything
+                        // else there, or with storage unreadable, may have
+                        // left the coins for a reload to find, so they stay
+                        // here too and the failure names them.
+                        let unmade = match self.save_snapshot(&keyfile).await {
+                            Ok(()) => true,
+                            Err(_) => matches!(
+                                self.storage.load().await,
+                                Ok(Some(stored)) if stored == keyfile
+                            ),
+                        };
+                        if unmade {
+                            self.emit(Event::BalanceUpdate(self.wallet.balance()));
+                            return Err(cause);
+                        }
+                        self.wallet = made;
+                    }
+                    return Err(self.payment_error(&ids, cause));
+                }
             }
         };
 
@@ -1727,7 +1865,10 @@ impl WalletService {
         let ratcheted = if timeout.is_zero() {
             None
         } else {
-            self.ratchet_until(timeout, &mut waited, &mut sleep).await?
+            match self.ratchet_until(timeout, &mut waited, &mut sleep).await {
+                Ok(ratcheted) => ratcheted,
+                Err(e) => return Err(self.payment_error(&ids, e)),
+            }
         };
         if allow_uploads && ratcheted.is_some() {
             for (id, (_, destination)) in ids.iter().zip(planned) {
@@ -2201,9 +2342,14 @@ impl WalletService {
     /// has gone stale — no block will ever accept it — does the wallet prove
     /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
     /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending. Before its
-    /// first submission the wallet checks the publisher runs its consensus:
-    /// the same version, `A` and `B`.
+    /// same sigil; any other submit failure leaves it pending. Before it
+    /// signs anything the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`; a publisher on another, or one that
+    /// cannot be asked, leaves the state unsigned.
+    ///
+    /// A sigil just signed is uploaded in the wallet's backup, where a
+    /// backup courier is configured, before it is submitted
+    /// ([`Self::back_up`], best effort).
     ///
     /// A fresh signing first proves the next nullifier unspent over the
     /// key's lifetime and moves the wallet onto the root that range reaches,
@@ -2227,10 +2373,27 @@ impl WalletService {
                 }
             },
         ))?;
+        // Asked before anything is signed: a sigil signed for a publisher
+        // that will not be sent it would hold every later transition until
+        // its anchor aged out.
+        if !self.consensus_checked {
+            let status = publisher.status().await?;
+            self.network
+                .consensus
+                .same_as(&Consensus {
+                    version: status.consensus_version,
+                    max_anchor_age: status.max_anchor_age,
+                    uniqueness_window: status.uniqueness_window,
+                    sequencing: status.sequencing,
+                })
+                .map_err(Error::OtherConsensus)?;
+            self.consensus_checked = true;
+        }
         let mut resigned = false;
         let mut resubmitted = false;
         let mut checks = None;
         let (tx, already_published) = loop {
+            let mut signed_now = false;
             let tx = match self.wallet.pending_transaction() {
                 // An earlier attempt signed this sigil and could not confirm
                 // the publisher took it: send exactly that sigil again.
@@ -2243,8 +2406,25 @@ impl WalletService {
                         "vrpc, validator and validator_url are required to publish: the next \
                          nullifier has to be proven unspent before it is signed",
                     ))?;
-                    let (fresh, range) = self.check_lifetime_uniqueness(&proofs).await?;
+                    let (fresh, range) = match self.check_lifetime_uniqueness(&proofs).await {
+                        Ok(checked) => checked,
+                        // The key cannot be shown unspent. Where that is
+                        // because the ledger holds a sigil under it, say so:
+                        // this wallet is behind its own account, and no
+                        // retry will sign.
+                        Err(e) => {
+                            let spent =
+                                Self::attested_inclusion(&proofs, &self.wallet.next_nullifier())
+                                    .await;
+                            return Err(if matches!(spent, Ok(true)) {
+                                Error::StaleWallet
+                            } else {
+                                e
+                            });
+                        }
+                    };
                     checks = Some(fresh);
+                    signed_now = true;
                     self.wallet
                         .finalise(range, self.network.consensus.uniqueness_window)?
                 }
@@ -2253,18 +2433,14 @@ impl WalletService {
             // not in storage. Every attempt must establish its durability
             // before the publisher can receive it, including retries.
             self.persist().await?;
-            if !self.consensus_checked {
-                let status = publisher.status().await?;
-                self.network
-                    .consensus
-                    .same_as(&Consensus {
-                        version: status.consensus_version,
-                        max_anchor_age: status.max_anchor_age,
-                        uniqueness_window: status.uniqueness_window,
-                        sequencing: status.sequencing,
-                    })
-                    .map_err(Error::OtherConsensus)?;
-                self.consensus_checked = true;
+            // A sigil just signed goes to the backup before the publisher:
+            // a wallet restored from a backup without it, once the publisher
+            // has it, would sign another under the same key or find the key
+            // spent ([`Error::StaleWallet`]). Best effort: an upload that
+            // fails does not hold the payment up, and leaves that window
+            // open until the next backup.
+            if signed_now {
+                let _ = self.back_up().await;
             }
             match publisher.submit(&tx).await {
                 // The receipt: the promise that consensus will accept this
@@ -3760,6 +3936,34 @@ impl WalletService {
     async fn persist(&mut self) -> Result<(), Error> {
         self.wallet.count_revision();
         self.save_snapshot(&self.wallet.to_keyfile()).await
+    }
+
+    /// [`Self::persist`] a change just made to the wallet, which was
+    /// `before` without it. If the save fails, the change is undone here as
+    /// well, so this process does not go on from a balance or a coin that a
+    /// reload would not have, and the caller's retry starts from what is
+    /// stored.
+    ///
+    /// A failed save does not say what is in storage: a keyfile can be
+    /// replaced and the failure come after, from making it durable. So
+    /// storage is read back first, and the change is kept when storage holds
+    /// it or cannot be read: a reload may then find it, and undoing it here
+    /// would let a retry make it twice.
+    async fn persist_or_restore(&mut self, before: Wallet) -> Result<(), Error> {
+        self.wallet.count_revision();
+        let keyfile = self.wallet.to_keyfile();
+        let Err(e) = self.save_snapshot(&keyfile).await else {
+            return Ok(());
+        };
+        let unsaved = match self.storage.load().await {
+            Ok(Some(stored)) => stored != keyfile,
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if unsaved {
+            self.wallet = before;
+        }
+        Err(e)
     }
 
     async fn save_snapshot(&mut self, snapshot: &[u8]) -> Result<(), Error> {

@@ -5,7 +5,7 @@ import { activityHistory } from "./activity.js";
 // Signed account transitions and persistence remain in WalletService.
 export function createWalletDriver({
   locked, getWallet, publicationRetries, network, couriersUsed, emitWalletEvent,
-  parseRequest, ensureReady, defaultCourier, giftSecret,
+  parseRequest, ensureReady, defaultCourier, giftSecret, walletIdentity,
 }) {
   let queue = Promise.resolve();
 
@@ -40,13 +40,13 @@ export function createWalletDriver({
 
   // The wallet a payment was asked of, read as the call begins and before
   // anything is awaited: its identity, or null where no wallet is open yet
-  // (the app showing its cached view while the stored wallet opens).
+  // (the app showing its cached view while the stored wallet opens). It is
+  // the identity noted when the wallet was installed (`walletIdentity`), not
+  // asked of the wallet here: outside its turn the wallet refuses to answer
+  // while another call holds it, as the background cycle does for as long as
+  // it waits on the network, and the check must not lapse then.
   function acting() {
-    try {
-      return getWallet()?.identity() ?? null;
-    } catch {
-      return null;
-    }
+    return walletIdentity() ?? null;
   }
 
   // The wallet under the lock, if it is still the one a payment was asked

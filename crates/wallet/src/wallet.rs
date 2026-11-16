@@ -666,7 +666,7 @@ impl Wallet {
     /// finalisation.
     ///
     /// Called from exactly two places: [`Self::build`], which re-derives what
-    /// the index already implies, and [`Self::send`], which bumps it first.
+    /// the index already implies, and [`Self::ratchet`], which bumps it first.
     fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
         self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
@@ -2313,7 +2313,8 @@ impl std::fmt::Display for WalletError {
             WalletError::PublicationPending => write!(
                 f,
                 "the previous payment is not in the ledger yet (preconfirmed once the publisher \
-                 has accepted it); you can spend again once it lands — run `ratchet` first"
+                 has accepted it); you can spend again once it lands — run `ratchet` first, and \
+                 `publish` to send it again if the publisher never confirmed taking it"
             ),
             WalletError::Unfinalised => write!(f, "coin has not been finalised by its sender"),
             WalletError::Balance(e) => write!(f, "{e}"),

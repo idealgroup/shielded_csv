@@ -226,6 +226,13 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if let glass_wallet::service::Error::WithdrawalAfterSpend { id, .. } = &e {
         let _ = js_sys::Reflect::set(&value, &"withdrawalId".into(), &(*id as f64).into());
     }
+    // A payment that failed with its coins in the wallet names them
+    // (`paymentIds`): it must not be made again, and the wallet's own
+    // publishing finishes it. One that made nothing carries no ids.
+    if let glass_wallet::service::Error::PaymentAfterSpend { ids, .. } = &e {
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
@@ -1334,7 +1341,8 @@ impl GlassWallet {
     }
 
     /// Create the coin paying `amount` to `to` without publishing, so
-    /// several payments can share one sigil (`publish`). Returns
+    /// several payments can share one sigil (`publish`). A request that
+    /// names its amount is refused any other. Returns
     /// `{ code, nullifier, balance }`.
     pub async fn create_outgoing_coin(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();

@@ -18,6 +18,30 @@ timeout with a caller-supplied `sleep`. Service endpoints are
 deployment configuration: each frontend builds the `Network` from its own
 flags or config, and the keyfile never stores them.
 
+A `pay` that fails says whether it may be repeated. Its coins are saved before
+`publish` runs. If `publish` fails before it signs anything (the vRPC or the
+validator out of reach, the publisher on another consensus, the next key
+already spent), nothing binds the account to those coins. A `pay` given time
+to wait (a non-zero timeout, as the CLI's) unmakes them: the wallet is saved
+as it was and the error is the cause's own, so paying again pays once. Left
+in the wallet, they would be paid by its next sigil together with the retry's
+coins. In every other case the coins stay and the failure names them
+(`Error::PaymentAfterSpend { ids, cause }`; `paymentIds` on the browser
+binding's error): once a sigil is signed, if storage is not known to hold
+the wallet without the coins (the save that unmakes them failed, and storage
+read back holds something else or cannot be read),
+and for a zero-timeout `pay` or `pay_deferred`, whose callers (the browser
+wallet's cycle, the faucet's background step) publish what a failed attempt
+left. Such a payment must not be made again; `publish` sends its sigil, the
+same one if it was signed.
+
+A later `pay` finds that sigil pending. With time to wait and no receipt
+held, it first sends the sigil again, once it is seen not to have landed,
+since only `publish` resends and waiting on the ratchet alone could wait for
+ever; if the sigil still does not land it fails with why the resend failed,
+else `PublicationPending`. With a zero timeout it sends nothing and fails
+with `PublicationPending`.
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
@@ -36,7 +60,8 @@ either, it refuses a proof served under another consensus than its own
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its
-timeout, and a courier pull defers the entry). An endpoint that is not a validator, or is one with
+timeout, both while it publishes and while it waits for the ratchet, and a
+courier pull defers the entry). An endpoint that is not a validator, or is one with
 another key, is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
@@ -168,6 +193,12 @@ archive proof, or a publisher status made under another
 Wallet construction from a keyfile also refuses a pending sigil prepared over
 other sent coins than the state's, or whose exclusion root is not the ledger
 state held.
+
+A mint, a coin or a payment's coins whose save fails are undone in memory as
+well (`WalletService::persist_or_restore`), so the wallet goes on from what a
+reload would find and a retry makes the change once. A failed save does not
+say what is in storage, so storage is read back first: the change is kept
+when storage holds it or cannot be read.
 
 `WalletService::publish` persists the signed sigil *before every submission attempt*,
 including a retry after a failed save
@@ -631,8 +662,9 @@ whom for what — the one key links every request a wallet sends — and can
 withhold or alter a request, though an altered one names no contact.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
-for now; a request is only ever paid by the user. Like the rest of a pull, new
-requests wait while a finalisation awaits its ratchet.
+for now; a request is only ever paid by the user. Listing a request changes
+no account state, so new requests are listed while a finalisation awaits its
+ratchet, while the same pull defers its credits.
 
 
 ## Backup and restore
@@ -689,11 +721,15 @@ the hash of the backup it replaces (all zero for the first), a BIP340
 signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
 the backup. The courier replaces only the backup the upload names, so an
 older signed upload (the backups are public) cannot be replayed over a newer
-one. Like `deliver_pending`, `back_up` is best effort and kept out of the payment
-flows, so a slow courier never holds a payment up: the CLI calls it after each
+one. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
 command, the web app after each background cycle (but not for the wallet its
 login screen makes ahead, until Create takes it), and a failed upload is tried
-again on the next call. The courier keeps a backup for a year after its last
+again on the next call. It runs inside a payment at one point only:
+`publish` uploads the backup once it has signed and saved a new sigil and
+before it submits it, so the backup holds the sigil before the publisher
+does and a device lost after the submission is restored with it. That
+upload is best effort too: a courier that fails does not stop the payment,
+and one that is slow holds it for at most the transport's timeout. The courier keeps a backup for a year after its last
 upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
@@ -735,7 +771,14 @@ account, its addresses or its balance. It can withhold or lose a backup, or
 serve an older one it kept. That restores an older state of the account: coins
 received since are missing until their proofs are received again, and once the
 newer state has published a sigil, the older one cannot spend, since its
-next key is already spent and its exclusion check fails. Backups are not
+next key is already spent and its exclusion check fails: `publish` then
+looks the key up, and where the ledger holds a sigil under it fails with
+`Error::StaleWallet`, which says the wallet is behind its account, instead
+of a failed range proof. No courier fault is needed for this: a device lost
+after its sigil reached the publisher leaves the same older backup, where
+the upload `publish` makes before submitting did not reach the courier. While that sigil has not landed, the restored
+wallet cannot tell: it signs another sigil under the same key, which the
+publisher refuses as a conflict while it holds the first. Backups are not
 priced, so anyone can fill the courier's backup cap, after which new backups
 are refused (`507`) until some expire; the cap is apart from the mailboxes',
 so this never stops deliveries. A wallet no session opens for a year loses its
