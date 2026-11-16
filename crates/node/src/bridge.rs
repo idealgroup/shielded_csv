@@ -61,8 +61,9 @@
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown.
-//! - `GET /payouts` — every payout recorded, oldest first, each with its
-//!   transaction once signed (JSON).
+//! - `GET /payouts` — every payout recorded, oldest first: its key, script,
+//!   value and time, and its transaction once signed (JSON). Where on the
+//!   ledger its coin was finalised is in the claim's record only.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -1335,10 +1336,21 @@ impl TransactionResponse {
     }
 }
 
+/// A payout as `GET /payouts` lists it to anyone: what its L1 transaction
+/// carries, and when it was recorded. Not the ledger anchor it was proved
+/// under, the DA height of the sigil's block or the confirmations counted
+/// from it (which give the height back): those place an L1 payout at one
+/// ledger block, often one sigil, and the spec has the payout link to
+/// nothing on the ledger. A claim's own record keeps them
+/// ([`RecordResponse`]); that record is served to whoever names the key,
+/// and a paid claim's key is public (it is listed here and in the payout's
+/// `OP_RETURN`), so this list only stops volunteering them.
 #[derive(Serialize)]
 struct PayoutResponse {
-    #[serde(flatten)]
-    payout: Payout,
+    key: String,
+    script: String,
+    value: u64,
+    recorded_at: u64,
     #[serde(flatten)]
     transaction: Option<TransactionResponse>,
 }
@@ -1598,7 +1610,10 @@ where
         .iter()
         .filter_map(|record| match &record.state {
             ClaimState::Paid { payout } => Some(PayoutResponse {
-                payout: payout.clone(),
+                key: payout.key.clone(),
+                script: payout.script.clone(),
+                value: payout.value,
+                recorded_at: payout.recorded_at,
                 transaction: TransactionResponse::of(record),
             }),
             _ => None,
@@ -2926,6 +2941,59 @@ mod tests {
         assert_eq!(expired, both);
         drop(bridge);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: `GET /payouts` is read by anyone, and used to list each
+    /// payout's ledger anchor and DA height beside its script, value and
+    /// transaction, which placed an L1 payout at one ledger block. The
+    /// public list carries what the L1 transaction carries; where the coin
+    /// was finalised is told only by the claim's own record.
+    #[tokio::test]
+    async fn the_public_payout_list_does_not_place_a_payout_on_the_ledger() {
+        let (opening, coin) = withdrawal(p2wpkh(25), 25, 5_000, 25);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Arc::new(Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap());
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+
+        let url = crate::testing::spawn_router(router(bridge.clone())).await;
+        let get = |path: String| {
+            let address = format!("{url}/{path}");
+            async move {
+                reqwest::get(address)
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let payouts = get("payouts".into()).await;
+        let listed = payouts[0].as_object().unwrap();
+        let mut fields: Vec<_> = listed.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["key", "recorded_at", "script", "value"]);
+        assert_eq!(listed["key"], hex::encode(claim.key()));
+        assert_eq!(listed["script"], hex::encode(p2wpkh(25)));
+        assert_eq!(listed["value"], 5_000);
+        assert!(!payouts.to_string().contains(&hex::encode(root.digest())));
+
+        // The claim's record still says where it was finalised.
+        let record = get(format!("claims/{}", hex::encode(claim.key()))).await;
+        assert_eq!(record["payout"]["anchor"], hex::encode(root.digest()));
+        assert_eq!(record["payout"]["height"], 2);
+        assert_eq!(record["payout"]["confirmations"], 1);
+        assert_eq!(bridge.payouts()[0].height, 2);
     }
 
     #[tokio::test]
