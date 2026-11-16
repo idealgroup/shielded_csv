@@ -637,8 +637,9 @@ whom for what — the one key links every request a wallet sends — and can
 withhold or alter a request, though an altered one names no contact.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
-for now; a request is only ever paid by the user. Like the rest of a pull, new
-requests wait while a finalisation awaits its ratchet.
+for now; a request is only ever paid by the user. Listing a request changes
+no account state, so new requests are listed while a finalisation awaits its
+ratchet, while the same pull defers its credits.
 
 
 ## Backup and restore

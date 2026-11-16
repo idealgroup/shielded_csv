@@ -666,7 +666,7 @@ impl Wallet {
     /// finalisation.
     ///
     /// Called from exactly two places: [`Self::build`], which re-derives what
-    /// the index already implies, and [`Self::send`], which bumps it first.
+    /// the index already implies, and [`Self::ratchet`], which bumps it first.
     fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
         self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
