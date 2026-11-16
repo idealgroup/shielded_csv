@@ -45,14 +45,16 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 13: origin-bound replay from version 9,
+This layer reports consensus version 14: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
-from version 12, and validator batches that carry each block as a signed bundle
-from version 13. Versions 7 and 8 already identified
+from version 12, validator batches that carry each block as a signed bundle
+from version 13, and from version 14 a tag on every hashed byte string,
+counted sigil roots, and the network identity in the genesis leaf and in the
+validator's root and block signatures. Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
-The sidecar remains format 21; older data directories must be re-synced.
+The sidecar is format 22; older data directories must be re-synced.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher

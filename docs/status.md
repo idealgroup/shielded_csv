@@ -184,6 +184,13 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   ([consensus](consensus.md#sequencer-recovery-indexing-and-service-limits)),
   and the old network's roots and receipts still verify under the pinned key. Consistency proofs establish extension; they do
   not establish honest consensus execution or prevent validator equivocation.
+  A signature is made for one [network identity](consensus.md#network-identity),
+  so a root signed on another network, or on a history abandoned under
+  another genesis nonce, verifies for no wallet. The nonce is the operator's
+  to change: a network that starts over from an empty ledger with its
+  parameters, keys and nonce all unchanged has no such separation from the
+  history it left, and nothing detects that. Receipts name no network; they
+  rest on the sigil's anchor being a root of one.
 - **Coin proofs expose more than the spec's statement.** The spec's account
   coin proof exposes the coin, the sent-coin root and length, and the
   publication root. The implementation also exposes the coin's index and
@@ -203,6 +210,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | --- | --- | --- |
 | Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
 | Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount, and the receiver keys `receivedCoins` by it directly | Spec leaves the leaf's `coinTag` to the sender but keys the receiver by `coinID = H_send(coinTag)`, derived inside the coin proof; deposit coins use `H_dep`, so no sent coin can collide with one. The implementation has neither the derivation nor the domain split |
+| Genesis leaf and network identity | The genesis leaf is `history_leaf(0, empty SMT root, network)`: the [network identity](consensus.md#network-identity), a hash of the consensus, DA marker and a genesis nonce, stands where a block has its sigil root, and the validator signs `H(0x2d ‖ network ‖ root)` | Spec's genesis leaf is `hash(0 ‖ emptySmtRoot ‖ emptySigilRoot)`, one constant for every ledger, and it names no network identifier; decide whether the spec adopts one |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the prepared sigil's exclusion endpoint and returns the first publication after it; the endpoint has no root parameter |
 | Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
 

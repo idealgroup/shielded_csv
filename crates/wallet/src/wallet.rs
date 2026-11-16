@@ -234,6 +234,10 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 24 adds the identity of the network the account was made on, under
+// consensus version 14's hashes: the account commitment, coin identifiers and
+// leaves, and the roots an account binds all changed, so a format 23 keyfile
+// holds state no relation accepts.
 // Format 23 adds typed Lightning withdrawal openings and pending payout state.
 // Format 22 drops the DA height and confirmations from a paid withdrawal's
 // outcome: the bridge no longer tells them. Format 21 adds the withdrawal
@@ -242,7 +246,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 23;
+const KEYFILE_FORMAT: u32 = 24;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;

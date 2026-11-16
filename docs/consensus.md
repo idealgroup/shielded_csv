@@ -123,7 +123,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 21; a directory written in an
+rewrites the log. This layout is sidecar format 22; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -278,7 +278,7 @@ config:
   cached candidate ahead of a later eligible candidate. This rule makes honest
   followers of the same DA history agree even when the validator signs two
   alternatives at an ordinal. Deferred source and replay bounds are checkpointed
-  with the scan cursor in sidecar format 21.
+  with the scan cursor in the sidecar.
 
   On the validator's node the explorer reads the blocks from the publisher's
   record rather than the DA layer, and labels each `sequenced`, `posted` or
@@ -365,9 +365,9 @@ when the DA marker is empty.
 
 **Compatibility.** The identity changes the genesis leaf, so every ledger
 root, account identity, address, commitment and signed root differs from
-consensus version 12, with the other format changes of version 13. Data
+consensus version 13, with the other format changes of version 14. Data
 directories and keyfiles written before are refused (the sidecar is format
-22, the keyfile format 22) and are not migrated: the ledger is re-synced and
+22, the keyfile format 24) and are not migrated: the ledger is re-synced and
 wallets are created anew. In both sequencing modes a wallet needs the
 network's `marker`, windows, sequencing mode and publisher key. Under
 validator sequencing it also needs the validator key to derive the identity.
@@ -855,8 +855,10 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 13 refuse
-older data. Version 13 changed the batch format to carry each block as a signed
+truncates uncheckpointed tails. Sidecar format 22 and consensus version 14 refuse
+older data. Version 14 changed every hash, root and signature (see
+[Consensus version](#consensus-version)) and added the network identity to
+the sidecar, which is why the sidecar format moved with it. Version 13 changed the batch format to carry each block as a signed
 bundle with its root, under a validator signature over the whole block, and
 publisher logs written before it cannot be replayed. Such a log is recognised by its first line
 before anything is replayed, as above, and the node exits 66. A log of the
@@ -894,7 +896,9 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 24 add the identity of the network the account
+was made on, under version 14's hashes. Format 23 added typed Lightning withdrawal openings and pending payout
+state; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and outcomes to
 format 19's prepared handoffs, independent confirmation and delivery tracking,
