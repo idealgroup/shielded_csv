@@ -659,6 +659,14 @@ old landing. The original signed blocks and batches remain available and lost
 carriers are reposted byte-for-byte. This covers a crash after landing events
 were synced but before the ledger scan checkpoint, as well as exit-65 resets.
 An incompatible signed log refuses startup instead of being discarded.
+The publisher replays its log into the rebuilt ledger and checkpoints it
+before the scan starts, so the scan resumes rather than seeding at the tip:
+from `scan_start_height` when one is set, as the L2 deployment's is, and
+otherwise from DA height 0. That finds every earlier batch again but reads the
+whole chain before services start, so the node warns at startup when it is
+about to scan from height 0 without having been asked
+(`unrequested_genesis_scan`); a validator that may be rebuilt should set
+`scan_start_height` at or before its first batch.
 
 Validator sequencing requires an explicit validator signing secret. An enabled
 validator checks any configured public key against that secret; zero block

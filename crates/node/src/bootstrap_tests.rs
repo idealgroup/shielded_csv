@@ -727,6 +727,98 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The L2 deploy's reset keeps `queue.bin` and `bundles.jsonl` and rebuilds
+/// the ledger around them. The publisher replays its signed blocks into the
+/// fresh ledger and checkpoints it before the scan starts, so the scan finds
+/// a checkpoint without a cursor and resumes, not seeds. Without
+/// `scan_start_height` that resume is from DA height 0: every earlier batch
+/// is found again, at the cost of the whole chain. The node says so.
+#[tokio::test]
+async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() {
+    let dir = std::env::temp_dir().join(format!("glass-l2-no-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = validator_key(5);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(key.public());
+    cfg.scan_start_height = None;
+    cfg.publisher = Some(PublisherSettings {
+        addr: String::new(),
+        bundle: 8,
+        max_queue: 100,
+        interval: 1,
+        data_dir: None,
+        key: test_publisher(),
+        sequencing: Some((key, Duration::from_millis(1))),
+    });
+    let publisher = |services: &Services<MemoryDa>| match services.publisher.clone() {
+        Some(PubHandle::Pruned(publisher)) => publisher,
+        _ => panic!("a pruned validator-publisher"),
+    };
+    let da = MemoryDa::default();
+    for _ in 0..40 {
+        da.mine(vec![]);
+    }
+
+    // A fresh node seeds its scan at the tip and warns of nothing.
+    let node = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(unrequested_genesis_scan(&node, &da).await.unwrap(), None);
+    start_scan(&node, &da).await.unwrap();
+    assert_eq!(node.committer.cursor().await.unwrap().height, 39);
+    assert_eq!(unrequested_genesis_scan(&node, &da).await.unwrap(), None);
+    let block = {
+        let publisher = publisher(&node);
+        publisher.lock().await.submit(sigil(650)).unwrap();
+        let block = publisher.lock().await.sequence().unwrap();
+        flush_round(&publisher, &da).await.unwrap();
+        block
+    };
+    caught_up(&node, &da).await;
+    assert_eq!(node.index.publications_at(&block.root).unwrap().height, 40);
+    drop(node);
+
+    // deploy/rebuild-l2-ledger.sh: everything but the queue and the log.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("queue.bin" | "bundles.jsonl")
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    da.mine(vec![]);
+
+    let rebuilt = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(root(&rebuilt), block.root, "replayed from the log");
+    assert_eq!(
+        unrequested_genesis_scan(&rebuilt, &da).await.unwrap(),
+        Some(41),
+        "the scan is about to cover heights 0 through the tip"
+    );
+    start_scan(&rebuilt, &da).await.unwrap();
+    assert_eq!(
+        rebuilt.committer.cursor().await,
+        None,
+        "resumed, not seeded"
+    );
+    assert!(rebuilt.index.publications_at(&block.root).is_none());
+    caught_up(&rebuilt, &da).await;
+    assert_eq!(
+        rebuilt.index.publications_at(&block.root).unwrap().height,
+        40,
+        "found again below the tip: the scan began at genesis"
+    );
+    assert_eq!(unrequested_genesis_scan(&rebuilt, &da).await.unwrap(), None);
+    drop(rebuilt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_fresh_validator_follower_requires_a_replay_origin() {
     let da = MemoryDa::default();

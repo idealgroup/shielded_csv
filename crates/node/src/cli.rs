@@ -1158,6 +1158,38 @@ const SCAN_POLL: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
+/// The DA tip, if the scan is about to read the chain from height 0 through
+/// it without having been asked to: the ledger is checkpointed, so the scan
+/// resumes instead of seeding at the tip, but it never recorded a block and
+/// no `scan_start_height` says where to begin. A node first started on an
+/// empty chain is in this state, with nothing to read. So is a validator
+/// whose ledger was rebuilt around its kept signed-block log: the publisher
+/// replays the log into the fresh ledger and checkpoints it before the scan
+/// starts. `None` when the scan has a cursor, an origin or a replay, when the
+/// ledger is fresh, and while the chain is shorter than a scan trail.
+async fn unrequested_genesis_scan<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> anyhow::Result<Option<u32>> {
+    if services.committer.cursor().await.is_some()
+        || services
+            .committer
+            .with_trail(|ledger| {
+                !ledger.has_checkpoint()
+                    || ledger.has_replay()
+                    || ledger.scan_start_height().is_some()
+            })
+            .await
+    {
+        return Ok(None);
+    }
+    let tip = da
+        .tip_height()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+    Ok(tip.filter(|tip| *tip >= SCAN_TRAIL_LEN as u32))
+}
+
 /// Checkpoint the replay policy and starting cursor before any service answers.
 /// Explicit origins keep only their immediate predecessor as a reorg anchor;
 /// an unset origin preserves tip-seeding with the usual bounded scan trail.
@@ -1165,6 +1197,14 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
     recover_publications(services)
         .await
         .context("recovering the interrupted publication index write")?;
+    if let Some(tip) = unrequested_genesis_scan(services, da).await? {
+        eprintln!(
+            "warning: the ledger has no scan cursor and scan_start_height is not set, so the \
+             scan starts at DA height 0 and services wait until it reaches the tip ({tip}). A \
+             validator ledger rebuilt around its signed-block log starts this way: rebuild it \
+             with scan_start_height at or before its first batch to bound the scan."
+        );
+    }
     if services.committer.cursor().await.is_some()
         || services
             .committer
