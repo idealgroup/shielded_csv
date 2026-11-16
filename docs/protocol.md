@@ -23,7 +23,8 @@ sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest veri
 the signature under the key the bundle *names* and rejects the whole payload if it
 fails, exactly like an undecodable one. In the permissioned iteration ingest also
 **pins the publisher**: every node is configured with the one publisher key whose
-bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`), and a validly
+bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`; the spec's
+publisher key, a [consensus parameter](spec.md#parameters)), and a validly
 signed bundle under any other key is rejected whole. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise

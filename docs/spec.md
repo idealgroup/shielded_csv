@@ -506,7 +506,7 @@ $$
 
 * $\mathsf{daBlockHeight}$ is the block’s height. Under L1 sequencing, it is the height of the DA block carrying the accepted sigils. It therefore increases from one L2 block to the next, not necessarily by one. Under validator sequencing, it is the block’s ordinal (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)).
 * $\mathsf{smtRoot}$ commits to the set of nullifiers in the most recent $B$ Shielded CSV blocks.
-* $\mathsf{sigilRoot}$ commits to the ordered list of accepted sigils in the current block, the deposit sigil first.
+* $\mathsf{sigilRoot}$ commits to the ordered list of accepted sigils in the current block, the deposit sigil first. Each published sigil is recorded there together with the key of the publisher that submitted it, so the ledger says who published every published sigil it accepted.
 
 The Shielded CSV height is the leaf’s zero-based MMR index, also called the block’s ordinal.
 
@@ -528,11 +528,21 @@ Accumulator encodings must bind their structure, lengths, and indices. Empty lea
 
 Let $h(\ell)$ denote the height of the newest MMR leaf in ledger root $\ell$. The SMT at height $n$ contains nullifiers from blocks $(n-B,n].$ When validating a sigil in block $n$, consensus rejects its nullifier if it appears in a prior block in that interval or in an earlier accepted sigil in block $n$. Candidate sigils are processed in a deterministic order, the deposit sigil, if any, first. Under L1 sequencing the order is the one fixed for the DA block. Under validator sequencing it is the order the validator’s L2 block lists them. Only accepted sigils enter $\mathsf{sigilRoot}$ and the nullifier set. Consensus accepts a published sigil only with a valid signature. The deposit sigil, which it constructs itself, is the only unsigned one (see [Deposit sigil](#deposit-sigil)).
 
+Consensus accepts published sigils only from the deployment’s publisher (see [Parameters](#parameters)). Under L1 sequencing, it reads only bundles signed by the publisher key and ignores every other bundle. The DA layer is open, so without this rule anyone could publish sigils directly. The [publisher](#publisher)’s receipts depend on it in two ways:
+
+* A receipt promises that consensus will accept the sigil. The publisher can keep that promise only if no published sigil can reach the ledger without passing through it.
+* A different sigil published under a receipted sigil’s nullifier while the receipt is live, in the blocks $(a,a+A]$ after its anchor height $a$, shows that the publisher broke its promise (see [Security considerations](#security-considerations)). A later one shows nothing by itself: the receipted sigil may have been accepted first, or the promise broken already by its absence. If senders could publish directly, the sender could have posted that sigil itself.
+
+Under validator sequencing, consensus reads only L2 blocks the validator signed. The validator’s signature covers the block’s height, its sigils and the ledger root after it, so a block counts only at the height and with the contents the validator gave it. A block carries its sigils as a bundle signed by the publisher key, as under L1 sequencing, and consensus ignores a block whose bundle that key did not sign.
+
+In both modes the rule concerns published sigils. A deposit sigil enters its block without a publisher, since consensus builds it from L1.
+
 A ledger-history proof establishes that one root is a prefix of another. Prefix proofs may be reflexive: a root is a prefix of itself.
 
 #### Parameters
 
 * **Sequencing mode**: L1 sequencing or validator sequencing (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)), fixed per deployment as a consensus parameter.
+* **Publisher key**: The key of the deployment’s one [publisher](#publisher), fixed per deployment as a consensus parameter. It signs every bundle, and consensus accepts published sigils only in bundles it signed (see [Consensus rules](#consensus-rules)): the bundles on the DA layer under L1 sequencing, and the bundle inside each L2 block under validator sequencing. Under L1 sequencing it also signs receipts; under validator sequencing the validator does.
 * **$T_{\mathsf{L1}}$**: The L1 block time, about 600 seconds on Bitcoin. It is a property of the L1, not a protocol choice.
 * **$T_{\mathsf{L2}}$**: The L2 block time. Under L1 sequencing it is not a parameter, and $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$. Under validator sequencing it is a deployment parameter that may be shorter than $T_{\mathsf{L1}}$. $A$ and $B$ are counted in L2 blocks, so their shortest duration in time is $A\cdot T_{\mathsf{L2}}$ and $B\cdot T_{\mathsf{L2}}$. Shortening $T_{\mathsf{L2}}$ shortens both windows unless $A$ and $B$ grow with it.
 * $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits (see [Deposit coin](#deposit-coin)).
