@@ -18,8 +18,11 @@
 //! Types appear in strictly increasing order, at most once each. As in
 //! Lightning and Taproot Assets, an unknown even type is refused and an
 //! unknown odd type skipped, so later versions can add optional fields. Every
-//! request has exactly one encoding: non-minimal BigSize, out-of-order or
-//! duplicate types and trailing bytes are refused. The bech32 90-character
+//! request has exactly one encoding, up to letter case: non-minimal BigSize,
+//! out-of-order or duplicate types, trailing bytes, and bech32 padding that
+//! is not zero or runs to a whole character are refused. All-uppercase reads
+//! as the same request, as bech32 allows (for QR codes); mixed case is
+//! refused, and [`encode`] writes lowercase. The bech32 90-character
 //! limit does not apply (as in BOLT 11 and Taproot Assets); a request may be
 //! up to bech32m's 1023 characters.
 //!
@@ -309,6 +312,14 @@ impl PaymentRequest {
         let checked = CheckedHrpstring::new::<Bech32m>(s).map_err(|_| RequestError::Bech32)?;
         let chain =
             Chain::from_hrp(&checked.hrp().to_lowercase()).ok_or(RequestError::UnknownNetwork)?;
+        // The characters carry five bits each and the request is whole
+        // bytes, so the last character may hold up to four bits of padding.
+        // Reading the bytes drops them, whatever they are: unless non-zero
+        // padding, and a whole character of it, are refused, several strings
+        // would read as one request.
+        checked
+            .validate_segwit_padding()
+            .map_err(|_| RequestError::Malformed("padding is not minimal and zero"))?;
         let data: Vec<u8> = checked.byte_iter().collect();
         let mut rest = data.as_slice();
         let mut last = None;
@@ -492,6 +503,53 @@ mod tests {
             assert_eq!(PaymentRequest::decode(&s), Ok(request.clone()));
             assert_eq!(PaymentRequest::decode(&s.to_uppercase()), Ok(request));
         }
+    }
+
+    /// The same bytes under other bech32 padding are not the same request:
+    /// non-zero padding bits, or a further character of padding, are refused
+    /// though their checksums are good.
+    #[test]
+    fn padding_has_one_form() {
+        use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
+        use bech32::{Fe32, Hrp};
+
+        let mut padded = 0;
+        for request in [full(), PaymentRequest::new(Chain::Main, Address([7; 32]))] {
+            let hrp = Hrp::parse(request.chain.hrp()).unwrap();
+            let text = |fes: Vec<Fe32>| -> String {
+                fes.into_iter()
+                    .with_checksum::<Bech32m>(&hrp)
+                    .chars()
+                    .collect()
+            };
+            let canonical = request.encode().unwrap();
+            let data: Vec<u8> = CheckedHrpstring::new::<Bech32m>(&canonical)
+                .unwrap()
+                .byte_iter()
+                .collect();
+            let fes: Vec<Fe32> = data.iter().copied().bytes_to_fes().collect();
+            assert_eq!(text(fes.clone()), canonical);
+
+            // A further character of zeros: more padding than a character
+            // can be, or with the bits before it a trailing zero byte.
+            let mut longer = fes.clone();
+            longer.push(Fe32::Q);
+            assert!(PaymentRequest::decode(&text(longer)).is_err());
+
+            // The padding bits of the last character set.
+            let bits = (5 - data.len() * 8 % 5) % 5;
+            if bits > 0 {
+                padded += 1;
+                let mut dirty = fes.clone();
+                let last = dirty.pop().unwrap();
+                dirty.push(Fe32::try_from(last.to_u8() | 1).unwrap());
+                assert_eq!(
+                    PaymentRequest::decode(&text(dirty)),
+                    Err(RequestError::Malformed("padding is not minimal and zero"))
+                );
+            }
+        }
+        assert!(padded > 0, "no vector had padding bits");
     }
 
     #[test]
