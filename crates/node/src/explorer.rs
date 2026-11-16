@@ -46,7 +46,8 @@
 //!   publication, `502` if the backend cannot be read, and `429` once the
 //!   node's budget of backend lookups is spent (answers are remembered for a
 //!   while, so only txids without a recent one cost a lookup); on the memory
-//!   DA from the publisher's log, shown as an annex.
+//!   DA `{txid}` is the block height the index gives a publication, read from
+//!   the in-memory chain and shown as an annex.
 //! - `GET /block/{ordinal}` — under validator sequencing, one ledger block
 //!   as the validator signed it, whether or not a batch carries it yet:
 //!   `{ kind: "block", state, ordinal, publisher, count, sigils, root,
@@ -75,6 +76,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
 use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart};
+use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
@@ -322,25 +324,25 @@ where
     Ok(answer)
 }
 
-/// The bundles in the publisher's log, by the id of a transaction that
-/// carried one: the id is read as a DA handle, which on Mutinynet is its
-/// transaction id. The log does not record the carrier, so each is shown as
-/// an annex: for the memory DA, which has no transactions.
-pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
-where
-    D: NullifierDa + Send + 'static,
-    D::Handle: Send,
-    S: SigilStore + Send + 'static,
-{
-    Arc::new(move |txid| {
-        let publisher = publisher.clone();
+/// The publication in a memory-DA block, by the id the scan gives it: the
+/// memory DA has no transactions, so the publication index names a
+/// publication by the height of the block that carried it, and that is what
+/// a client holds as its `txid`. Read from the in-memory chain and shown as
+/// an annex, the carrier the framing constants below describe. `None` for
+/// anything but a height in canonical decimal, a height above the tip, and a
+/// block that does not carry exactly one payload: the node's own publisher
+/// mines one per block, and with several the id does not say which.
+pub fn bundles_from_memory(da: MemoryDa) -> BundleSource {
+    Arc::new(move |id| {
+        let da = da.clone();
         Box::pin(async move {
-            let Ok(handle) = serde_json::from_value::<D::Handle>(serde_json::Value::String(txid))
-            else {
+            let Some(height) = id.parse::<u32>().ok().filter(|h| h.to_string() == id) else {
                 return Ok(None);
             };
-            let bytes = publisher.lock().await.bundle_carried_by(&handle);
-            Ok(bytes.map(|payload| Carried {
+            let Some(Ok([payload])) = da.payloads(height).map(<[Vec<u8>; 1]>::try_from) else {
+                return Ok(None);
+            };
+            Ok(Some(Carried {
                 carrier: Carrier::Annex,
                 framing: vec![
                     FramingPart::AnnexPrefix {
@@ -685,7 +687,7 @@ fn l2_block_view(index: &PublicationIndex, scanned: Option<u32>, entry: L2Entry)
 }
 
 /// The annex framing a payload is published in (see `da::annex`), for a
-/// payload read from the publisher's log.
+/// payload read from the memory DA.
 const ANNEX_PREFIX: &str = "50";
 const ANNEX_DATA_TAG: &str = "00";
 
@@ -1088,6 +1090,68 @@ mod tests {
             StatusCode::BAD_GATEWAY
         );
         assert_eq!(status(Ok(None)).await, StatusCode::NOT_FOUND);
+    }
+
+    /// On the memory DA the index names a publication by its block's
+    /// height, and `/bundle/{that}` serves it: the route used to read the id
+    /// as a memory handle, which no string is, and never answered.
+    #[tokio::test]
+    async fn the_memory_da_serves_a_bundle_by_the_id_the_index_gives_it() {
+        use crate::da::ScannedBlock;
+        use crate::da::{NullifierDa, NullifierScanner};
+        let da = MemoryDa::default();
+        let mut publisher = Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                max_queue: 100,
+                uniqueness_window: 200,
+                max_anchor_age: MAX_ANCHOR_AGE,
+            },
+            test_publisher(),
+        );
+        da.mine(vec![]);
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        da.mine(vec![vec![1], vec![2]]);
+
+        // The id a scan, and so the index and `/blocks`, gives the bundle.
+        let mut scanner = da.scanner(1);
+        let scanned = scanner.next_block().await.unwrap().publications();
+        let [(id, payload)] = scanned.as_slice() else {
+            panic!("one publication, got {scanned:?}");
+        };
+        assert_eq!(id, "1");
+
+        let state = ExplorerState {
+            index: PublicationIndex::default(),
+            marker: String::new(),
+            sequencing: Sequencing::L1,
+            scanned: Arc::new(|| Box::pin(async { None })),
+            pending: None,
+            bundles: Some(bundles_from_memory(da.clone())),
+            l2: None,
+        };
+        let response = bundle(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["kind"], "bundle");
+        assert_eq!(view["carrier"], "annex");
+        assert_eq!(view["bytes"], payload.len() + 2);
+        assert_eq!(
+            view["groups"][0]["sigils"][0]["nullifier"],
+            sigil(1).nullifier().to_string()
+        );
+
+        // No publication, two payloads under one id, no such block, and ids
+        // that are not a height as the index writes it.
+        for absent in ["0", "2", "3", "01", "+1", "1 ", "", &"11".repeat(32)] {
+            let response = bundle(State(state.clone()), Path(absent.to_string())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{absent:?}");
+        }
     }
 
     /// `/pending` lists the first `MAX_PENDING` queued nullifiers and counts

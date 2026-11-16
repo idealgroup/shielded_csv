@@ -1972,17 +1972,7 @@ where
                 PubHandle::Pruned(p) => explorer::pending_from(p),
                 PubHandle::Full(p) => explorer::pending_from(p),
             });
-        // The DA chain's transactions when the backend has them, else the
-        // publisher's log.
-        let bundles = chain_bundles.or_else(|| {
-            services
-                .publisher
-                .as_ref()
-                .map(|handle| match handle.clone() {
-                    PubHandle::Pruned(p) => explorer::bundles_from(p),
-                    PubHandle::Full(p) => explorer::bundles_from(p),
-                })
-        });
+        let bundles = chain_bundles;
         // The validator's own blocks, on the node that sequences them.
         let l2 = services
             .publisher
@@ -2130,10 +2120,16 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
             }
         }
     }
-    spawn_scan(services.clone(), da);
+    spawn_scan(services.clone(), da.clone());
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings, None, None)?;
+    spawn_servers(
+        &mut set,
+        &services,
+        &settings,
+        Some(explorer::bundles_from_memory(da)),
+        None,
+    )?;
     join_servers(set).await
 }
 
