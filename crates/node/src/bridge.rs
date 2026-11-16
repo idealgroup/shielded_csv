@@ -610,7 +610,8 @@ impl<S: SigilStore> Bridge<S> {
         &self.config
     }
 
-    /// The claims held, oldest first.
+    /// The claims held, oldest first: a copy of every record with its
+    /// claim, so not for a path that runs per request or per pass.
     pub fn records(&self) -> Vec<Record> {
         self.store.lock().unwrap().records.clone()
     }
@@ -826,10 +827,16 @@ impl<S: SigilStore> Bridge<S> {
     /// depth. Each outcome is logged before it is applied.
     pub async fn settle(&self) -> io::Result<Settled> {
         let mut settled = Settled::default();
+        // Only these are copied: a pass costs what is unsettled, not what
+        // the log has ever held.
         let pending: Vec<Record> = self
-            .records()
-            .into_iter()
+            .store
+            .lock()
+            .unwrap()
+            .records
+            .iter()
             .filter(|r| r.state == ClaimState::Acknowledged)
+            .cloned()
             .collect();
         if pending.is_empty() {
             return Ok(settled);
@@ -989,10 +996,21 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(Vec::new());
         };
         let _one_pass = self.paying.lock().await;
-        let paid: Vec<Record> = self
-            .records()
-            .into_iter()
+        // What a payout needs of each paid claim, without its handoff: the
+        // paid set only grows, and a claim is up to `MAX_CLAIM_BYTES`.
+        let paid: Vec<PaidClaim> = self
+            .store
+            .lock()
+            .unwrap()
+            .records
+            .iter()
             .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
+            .map(|r| PaidClaim {
+                key: r.key,
+                script: r.claim.opening.script.clone(),
+                value: r.claim.coin().amount.0,
+                transaction: r.transaction.clone(),
+            })
             .collect();
         // Dust entries describe only unresolved claims, never historical payouts.
         let active: HashSet<_> = paid
@@ -1044,7 +1062,7 @@ impl<S: SigilStore> Bridge<S> {
                 {
                     return false;
                 }
-                if r.claim.coin().amount.0 < Payer::minimum_value(&r.claim.opening.script) {
+                if r.value < Payer::minimum_value(&r.script) {
                     self.dust_impossible.lock().unwrap().insert(r.key);
                     if self.build_reported.lock().unwrap().insert(r.key) {
                         eprintln!(
@@ -1128,12 +1146,7 @@ impl<S: SigilStore> Bridge<S> {
             if self.deferred_inputs.lock().unwrap().get(&record.key) == Some(&utxos) {
                 continue;
             }
-            let signed = match payer.build(
-                &utxos,
-                &record.claim.opening.script,
-                record.claim.coin().amount.0,
-                &record.key,
-            ) {
+            let signed = match payer.build(&utxos, &record.script, record.value, &record.key) {
                 Ok(signed) => signed,
                 Err(e @ (PayoutError::BelowDust { .. } | PayoutError::TooHeavy { .. })) => {
                     self.deferred_inputs
@@ -1226,6 +1239,15 @@ fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Optio
         .unwrap()
         .history_leaf_count_of(&root.digest())?
         .checked_sub(1)
+}
+
+/// A paid claim as a payout pass reads it.
+struct PaidClaim {
+    key: Digest,
+    script: Vec<u8>,
+    /// The coin's value in satoshis.
+    value: u64,
+    transaction: Option<SignedPayout>,
 }
 
 enum Outcome {
@@ -1620,8 +1642,13 @@ async fn payouts<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
+    // Read in place: this route is open to anyone, and a copy of every
+    // record with its claim per request would be theirs to ask for.
     let payouts: Vec<PayoutResponse> = bridge
-        .records()
+        .store
+        .lock()
+        .unwrap()
+        .records
         .iter()
         .filter_map(|record| match &record.state {
             ClaimState::Paid { payout } => Some(PayoutResponse {
