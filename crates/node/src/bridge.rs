@@ -62,8 +62,10 @@
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown.
 //! - `GET /payouts` — every payout recorded, oldest first: its key, script,
-//!   value and time, and its transaction once signed (JSON). Where on the
-//!   ledger its coin was finalised is in the claim's record only.
+//!   value and time, and its transaction once signed (JSON).
+//!
+//! No route says where on the ledger a paid coin was finalised: the anchor
+//! and DA height stay in the bridge's own record and log ([`Payout`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -126,7 +128,9 @@ pub struct BridgeConfig {
 }
 
 /// A payout the bridge recorded: what its L1 transaction carries, whether
-/// or not this bridge makes one.
+/// or not this bridge makes one, and where its coin was finalised. The
+/// bridge's own record and log line; the API tells less of it
+/// (`PublicPayout`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payout {
     /// The withdrawal key, hex: what the payout's `OP_RETURN` would carry.
@@ -1319,7 +1323,7 @@ struct AcknowledgedResponse {
     acknowledgement: String,
     new: bool,
     #[serde(flatten)]
-    state: ClaimState,
+    state: StateResponse,
 }
 
 #[derive(Serialize)]
@@ -1330,7 +1334,7 @@ struct RecordResponse {
     acknowledgement: String,
     received_at: u64,
     #[serde(flatten)]
-    state: ClaimState,
+    state: StateResponse,
     #[serde(flatten)]
     transaction: Option<TransactionResponse>,
 }
@@ -1358,21 +1362,65 @@ impl TransactionResponse {
     }
 }
 
-/// A payout as `GET /payouts` lists it to anyone: what its L1 transaction
-/// carries, and when it was recorded. Not the ledger anchor it was proved
-/// under, the DA height of the sigil's block or the confirmations counted
-/// from it (which give the height back): those place an L1 payout at one
-/// ledger block, often one sigil, and the spec has the payout link to
-/// nothing on the ledger. A claim's own record keeps them
-/// ([`RecordResponse`]); that record is served to whoever names the key,
-/// and a paid claim's key is public (it is listed here and in the payout's
-/// `OP_RETURN`), so this list only stops volunteering them.
+/// A payout as the API tells it, in the public list and in a claim's
+/// record alike: what its L1 transaction carries, and when it was recorded.
+/// Not the ledger anchor it was proved under, the DA height of the sigil's
+/// block or the confirmations counted from it (which give the height
+/// back): those place an L1 payout at one ledger block, often one sigil,
+/// and the spec has the payout link to nothing on the ledger. Every route
+/// that tells a payout is open to whoever names its key, and a paid
+/// claim's key is public (the list and the payout's `OP_RETURN` carry it),
+/// so the bridge keeps them in its own record ([`Payout`]) and its log.
 #[derive(Serialize)]
-struct PayoutResponse {
+struct PublicPayout {
     key: String,
     script: String,
     value: u64,
     recorded_at: u64,
+}
+
+impl From<&Payout> for PublicPayout {
+    fn from(payout: &Payout) -> Self {
+        Self {
+            key: payout.key.clone(),
+            script: payout.script.clone(),
+            value: payout.value,
+            recorded_at: payout.recorded_at,
+        }
+    }
+}
+
+/// [`ClaimState`] as the API tells it: a paid claim's payout without its
+/// place on the ledger.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum StateResponse {
+    Acknowledged,
+    Paid { payout: PublicPayout },
+    Expired,
+    Rejected { reason: String },
+}
+
+impl From<&ClaimState> for StateResponse {
+    fn from(state: &ClaimState) -> Self {
+        match state {
+            ClaimState::Acknowledged => Self::Acknowledged,
+            ClaimState::Paid { payout } => Self::Paid {
+                payout: payout.into(),
+            },
+            ClaimState::Expired => Self::Expired,
+            ClaimState::Rejected { reason } => Self::Rejected {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// A row of `GET /payouts`.
+#[derive(Serialize)]
+struct PayoutResponse {
+    #[serde(flatten)]
+    payout: PublicPayout,
     #[serde(flatten)]
     transaction: Option<TransactionResponse>,
 }
@@ -1384,7 +1432,7 @@ fn record_response(record: &Record) -> RecordResponse {
         value: record.claim.coin().amount.0,
         acknowledgement: hex::encode(record.acknowledgement.0.serialize()),
         received_at: record.received_at,
-        state: record.state.clone(),
+        state: (&record.state).into(),
         transaction: TransactionResponse::of(record),
     }
 }
@@ -1602,7 +1650,7 @@ where
                 key: hex::encode(acknowledged.key),
                 acknowledgement: hex::encode(acknowledged.acknowledgement.0.serialize()),
                 new: acknowledged.new,
-                state: acknowledged.state,
+                state: (&acknowledged.state).into(),
             }),
         )
             .into_response(),
@@ -1652,10 +1700,7 @@ where
         .iter()
         .filter_map(|record| match &record.state {
             ClaimState::Paid { payout } => Some(PayoutResponse {
-                key: payout.key.clone(),
-                script: payout.script.clone(),
-                value: payout.value,
-                recorded_at: payout.recorded_at,
+                payout: payout.into(),
                 transaction: TransactionResponse::of(record),
             }),
             _ => None,
@@ -2987,11 +3032,13 @@ mod tests {
 
     /// Regression: `GET /payouts` is read by anyone, and used to list each
     /// payout's ledger anchor and DA height beside its script, value and
-    /// transaction, which placed an L1 payout at one ledger block. The
-    /// public list carries what the L1 transaction carries; where the coin
-    /// was finalised is told only by the claim's own record.
+    /// transaction, which placed an L1 payout at one ledger block. So did
+    /// the claim's record, which is served to whoever names the key, and a
+    /// paid claim's key is public: the list and the payout's `OP_RETURN`
+    /// carry it. No reply says where a paid coin was finalised; the bridge
+    /// keeps that to itself.
     #[tokio::test]
-    async fn the_public_payout_list_does_not_place_a_payout_on_the_ledger() {
+    async fn no_reply_places_a_payout_on_the_ledger() {
         let (opening, coin) = withdrawal(p2wpkh(25), 25, 5_000, 25);
         let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
         let nullifier = pending.nullifier();
@@ -3030,12 +3077,31 @@ mod tests {
         assert_eq!(listed["value"], 5_000);
         assert!(!payouts.to_string().contains(&hex::encode(root.digest())));
 
-        // The claim's record still says where it was finalised.
+        // Nor does the claim's record, read by the key the list gives, or
+        // the reply to the claim submitted again.
         let record = get(format!("claims/{}", hex::encode(claim.key()))).await;
-        assert_eq!(record["payout"]["anchor"], hex::encode(root.digest()));
-        assert_eq!(record["payout"]["height"], 2);
-        assert_eq!(record["payout"]["confirmations"], 1);
-        assert_eq!(bridge.payouts()[0].height, 2);
+        let again: serde_json::Value = reqwest::Client::new()
+            .post(format!("{url}/claims"))
+            .body(glass_core::wire::encode(&claim))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for reply in [&record, &again] {
+            assert_eq!(reply["state"], "paid");
+            let payout = reply["payout"].as_object().unwrap();
+            let mut fields: Vec<_> = payout.keys().map(String::as_str).collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["key", "recorded_at", "script", "value"]);
+            assert_eq!(payout["key"], hex::encode(claim.key()));
+            assert!(!reply.to_string().contains(&hex::encode(root.digest())));
+        }
+        // The bridge's own record, and its log, keep them.
+        let kept = &bridge.payouts()[0];
+        assert_eq!(kept.anchor, hex::encode(root.digest()));
+        assert_eq!((kept.height, kept.confirmations), (2, 1));
     }
 
     /// Regression: the bridge was the one service served by `axum::serve`,
@@ -3208,7 +3274,7 @@ mod tests {
         assert_eq!(record["state"], "paid");
         assert_eq!(record["value"], 5_000);
         assert_eq!(record["script"], hex::encode(p2wpkh(5)));
-        assert_eq!(record["payout"]["height"], 2);
+        assert_eq!(record["payout"]["value"], 5_000);
         let payouts: serde_json::Value = http
             .get(format!("{url}/payouts"))
             .send()

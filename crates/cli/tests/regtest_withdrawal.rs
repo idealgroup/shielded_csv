@@ -348,7 +348,7 @@ payout_secret = "{payout_secret}"
     // The wallet learns it was paid, and its account ratchets.
     let (ok, out, err) = wallet(&dir, &["withdrawals"]);
     assert!(ok, "withdrawals: {err}");
-    assert!(out.contains("paid (recorded at DA height"), "{out}");
+    assert!(out.contains("paid (payout recorded at Unix time"), "{out}");
     let (ok, out, err) = wallet(&dir, &["ratchet"]);
     assert!(ok, "ratchet: {err}\n{out}");
 

@@ -3676,11 +3676,7 @@ async fn a_withdrawal_is_claimed_and_paid_through_the_bridge() {
     let withdrawals = alice.refresh_withdrawals().await.unwrap();
     assert!(matches!(
         withdrawals[0].outcome,
-        Some(WithdrawalOutcome::Paid {
-            height: 0,
-            confirmations: 1,
-            ..
-        })
+        Some(WithdrawalOutcome::Paid { .. })
     ));
     let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
         panic!("the sigil landed");
@@ -5575,10 +5571,8 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
             *responses.lock().unwrap() = valid.clone();
             let rows = reopened.refresh_withdrawals().await.unwrap();
             assert!(
-                rows.iter().all(|row| matches!(
-                    row.outcome,
-                    Some(WithdrawalOutcome::Paid { height: 1, .. })
-                ))
+                rows.iter()
+                    .all(|row| matches!(row.outcome, Some(WithdrawalOutcome::Paid { .. })))
             );
             assert_eq!(reopened.balance(), Value(14_997));
         }

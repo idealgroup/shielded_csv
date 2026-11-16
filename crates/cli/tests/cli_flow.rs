@@ -618,7 +618,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     assert_eq!(settled.paid.len(), 1);
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
     assert!(ok, "{err}");
-    assert!(out.contains("paid (recorded at DA height"), "{out}");
+    assert!(out.contains("paid (payout recorded at Unix time"), "{out}");
     assert!(out.contains(&hex::encode(settled.paid[0])), "{out}");
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");

@@ -3804,8 +3804,6 @@ fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
     match state {
         bridge::ClaimState::Acknowledged => None,
         bridge::ClaimState::Paid { payout } => Some(WithdrawalOutcome::Paid {
-            height: payout.height,
-            confirmations: payout.confirmations,
             recorded_at: payout.recorded_at,
         }),
         bridge::ClaimState::Expired => Some(WithdrawalOutcome::Expired),

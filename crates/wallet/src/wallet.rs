@@ -228,12 +228,14 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 21 adds the withdrawal token an unacknowledged claim goes to a
+// Format 22 drops the DA height and confirmations from a paid withdrawal's
+// outcome: the bridge no longer tells them. Format 21 adds the withdrawal
+// token an unacknowledged claim goes to a
 // gated bridge with, and the hashes of the tokens each withdrawal used. Format 20 adds withdrawal openings and outcomes to format 19's
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 21;
+const KEYFILE_FORMAT: u32 = 22;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -328,13 +330,9 @@ impl Withdrawal {
 /// How the bridge settled a withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithdrawalOutcome {
-    /// Paid: the bridge recorded the payout to the script, in the DA block
-    /// `height` with `confirmations`, at `recorded_at` (Unix seconds).
-    Paid {
-        height: u32,
-        confirmations: u32,
-        recorded_at: u64,
-    },
+    /// Paid: the bridge recorded the payout to the script at `recorded_at`
+    /// (Unix seconds).
+    Paid { recorded_at: u64 },
     /// No retained inclusion was found before the anchor became stale.
     /// On a pruned node this does not establish that it never landed.
     Expired,

@@ -790,7 +790,10 @@ failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
 The recorded outcome is **paid**, with
-the DA height and confirmations the bridge recorded the payout at; **expired**,
+the time the bridge recorded the payout (the bridge does not tell where on the
+ledger the coin was finalised: a paid claim's key is public, in the payout's
+`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone);
+**expired**,
 no retained inclusion was found and the anchor is now stale (on a pruned
 node the sigil may have landed earlier); or **rejected**, the bridge could not
 complete the proof from the landed sigil. An unpaid pending claim, including an
@@ -867,7 +870,8 @@ hash domains and claim/acknowledgement encodings over version 10. Sigil ingestio
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19, and format 21 the withdrawal token of an unacknowledged claim; older
+19, format 21 the withdrawal token of an unacknowledged claim, and format 22
+drops the DA height and confirmations from a paid outcome; older
 formats are refused.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1491,7 +1495,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 22 keep only the recording time of a paid
+withdrawal, without the DA height and confirmations the bridge no longer
+tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
