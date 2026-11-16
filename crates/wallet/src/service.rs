@@ -2201,9 +2201,10 @@ impl WalletService {
     /// has gone stale — no block will ever accept it — does the wallet prove
     /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
     /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending. Before its
-    /// first submission the wallet checks the publisher runs its consensus:
-    /// the same version, `A` and `B`.
+    /// same sigil; any other submit failure leaves it pending. Before it
+    /// signs anything the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`; a publisher on another, or one that
+    /// cannot be asked, leaves the state unsigned.
     ///
     /// A fresh signing first proves the next nullifier unspent over the
     /// key's lifetime and moves the wallet onto the root that range reaches,
@@ -2227,6 +2228,22 @@ impl WalletService {
                 }
             },
         ))?;
+        // Asked before anything is signed: a sigil signed for a publisher
+        // that will not be sent it would hold every later transition until
+        // its anchor aged out.
+        if !self.consensus_checked {
+            let status = publisher.status().await?;
+            self.network
+                .consensus
+                .same_as(&Consensus {
+                    version: status.consensus_version,
+                    max_anchor_age: status.max_anchor_age,
+                    uniqueness_window: status.uniqueness_window,
+                    sequencing: status.sequencing,
+                })
+                .map_err(Error::OtherConsensus)?;
+            self.consensus_checked = true;
+        }
         let mut resigned = false;
         let mut resubmitted = false;
         let mut checks = None;
@@ -2253,19 +2270,6 @@ impl WalletService {
             // not in storage. Every attempt must establish its durability
             // before the publisher can receive it, including retries.
             self.persist().await?;
-            if !self.consensus_checked {
-                let status = publisher.status().await?;
-                self.network
-                    .consensus
-                    .same_as(&Consensus {
-                        version: status.consensus_version,
-                        max_anchor_age: status.max_anchor_age,
-                        uniqueness_window: status.uniqueness_window,
-                        sequencing: status.sequencing,
-                    })
-                    .map_err(Error::OtherConsensus)?;
-                self.consensus_checked = true;
-            }
             match publisher.submit(&tx).await {
                 // The receipt: the promise that consensus will accept this
                 // sigil, which preconfirms it.

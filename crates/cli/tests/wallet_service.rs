@@ -615,7 +615,7 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     };
     let mut alice = reopen(
         Network {
-            publisher: "http://127.0.0.1:1".into(),
+            publisher: deaf_publisher().await,
             ..nodes.network.clone()
         },
         before.to_keyfile(),
@@ -775,7 +775,7 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     // the publisher.
     let mut other = reopen(
         Network {
-            publisher: "http://127.0.0.1:1".into(),
+            publisher: deaf_publisher().await,
             ..nodes.network.clone()
         },
         unsigned.to_keyfile(),
@@ -956,7 +956,7 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
     // Signed and persisted, but the publisher is not there to take it.
     let mut alice = reopen(
         Network {
-            publisher: "http://127.0.0.1:1".into(),
+            publisher: deaf_publisher().await,
             ..nodes.network.clone()
         },
         alice.wallet().to_keyfile(),
@@ -1939,6 +1939,19 @@ async fn stub_publisher(
     (spawn_router(router).await, hits)
 }
 
+/// A publisher on this consensus that takes no sigil: every submission is
+/// answered with a server error, so a sigil signed for it stays pending,
+/// unsubmitted.
+async fn deaf_publisher() -> String {
+    stub_publisher(
+        CONSENSUS,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "the publisher is not taking sigils",
+    )
+    .await
+    .0
+}
+
 /// A `409 conflict` — the publisher holds another sigil under the key — is
 /// an error, not a completed submission; the sigil stays pending.
 #[tokio::test]
@@ -1974,8 +1987,9 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
     assert!(alice.wallet().pending_receipt().is_none());
 }
 
-/// A publisher on another consensus is refused before anything is
-/// submitted to it; the sigil stays signed and pending.
+/// A publisher on another consensus is refused before anything is signed
+/// for it, so the state is left free to change and to be published
+/// elsewhere.
 #[tokio::test]
 async fn a_publisher_on_another_consensus_is_refused() {
     let nodes = Nodes::start().await;
@@ -2009,8 +2023,29 @@ async fn a_publisher_on_another_consensus_is_refused() {
                 if ours == CONSENSUS && served == theirs
         ));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(alice.ratchet_pending());
+        assert!(!alice.ratchet_pending());
+        assert!(alice.wallet().pending_sigil().is_none());
+        alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     }
+
+    // Nor is anything signed for a publisher that cannot be asked.
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(alice.publish().await, Err(Error::Publisher(_))));
+    assert!(!alice.ratchet_pending());
 }
 
 /// A wallet configured for another consensus than the nodes' is refused
@@ -2585,7 +2620,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     storage.save(&gifted.wallet().to_keyfile()).await.unwrap();
     let mut offline = WalletService::open_gift(
         Network {
-            publisher: "http://127.0.0.1:1".into(),
+            publisher: deaf_publisher().await,
             ..network.clone()
         },
         ReqwestTransport::shared(),
@@ -4427,7 +4462,7 @@ async fn replacement_handoffs_complete_in_session_and_after_reopen() {
     // sigil. The normal publisher deliberately never receives this candidate.
     let mut alice = open_saved_wallet(
         Network {
-            publisher: "http://127.0.0.1:1".into(),
+            publisher: deaf_publisher().await,
             ..network.clone()
         },
         &alice.wallet().to_keyfile(),
