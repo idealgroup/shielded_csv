@@ -158,6 +158,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./rendezvous.js") return {

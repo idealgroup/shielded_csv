@@ -18,6 +18,7 @@ import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
+import { useKeypadKeyboard } from "./use-keypad-keyboard.js";
 import { FAUCET_WELCOME_KEY, removeSavedRequest } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
@@ -2300,8 +2301,10 @@ const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 // Digits and delete; `onAdd` puts a + key in the corner beside 0, styled
 // like delete: Send's next payment.
 function Keypad({ onPress, onAdd }) {
+  const pad = useRef(null);
+  useKeypadKeyboard(pad, onPress);
   return (
-    <div className="grid grid-cols-3 gap-2">
+    <div ref={pad} className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
         key ? (
           <PressDepth
