@@ -87,7 +87,7 @@ use tokio::sync::Mutex;
 use crate::gate::{Gate, IssueError, TOKEN_LEN};
 use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
-use crate::rpc::parse_hex32;
+use crate::rpc::{Caller, parse_hex32};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::sigil::{Nullifier, Signature, verify_receipt};
@@ -1600,9 +1600,11 @@ where
     }
 }
 
-/// `POST /tokens`: the withdrawal tokens a post earns.
+/// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
+/// is counted against the request's [`Caller`].
 async fn tokens<S>(
     State(bridge): State<SharedBridge<S>>,
+    caller: Caller,
     Json(request): Json<TokensRequest>,
 ) -> Response
 where
@@ -1617,13 +1619,16 @@ where
     ) else {
         return (StatusCode::BAD_REQUEST, "malformed secret or requests").into_response();
     };
-    match gate.issue(&request.post, &secret, &requests).await {
+    match gate.issue(caller, &request.post, &secret, &requests).await {
         Ok(responses) => Json(TokensResponse {
             responses: hex::encode(responses),
         })
         .into_response(),
         Err(e @ (IssueError::Unavailable | IssueError::Storage)) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+        Err(e @ IssueError::TooMany) => {
+            (StatusCode::TOO_MANY_REQUESTS, e.to_string()).into_response()
         }
         Err(e @ (IssueError::NotAPost | IssueError::Requests)) => {
             (StatusCode::BAD_REQUEST, e.to_string()).into_response()

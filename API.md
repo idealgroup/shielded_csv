@@ -192,7 +192,7 @@ an unterminated final record; corrupt complete records still fail startup.
 | `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
 | `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
-| `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `404` on a bridge with no gate. |
+| `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
 | `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, recorded_at }`: what the L1 transaction carries and when the bridge recorded it. No route says where on the ledger the coin was finalised: the record is read by its key alone, and a paid claim's key is public (it is in `GET /payouts` and the payout transaction's `OP_RETURN`), so the anchor and DA height would tie an L1 payout to one ledger block for anyone. The bridge keeps them in its claim log. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
 | `GET /payouts` | Every payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
@@ -209,7 +209,10 @@ the policy's `min_value` and `max_value`.
 The wallet derives a post secret from its seed and writes its **post code**
 in the post: `shielded-` and the first twelve hex digits of
 `H("glass withdrawal post" ‖ secret)`. `POST /tokens` reveals the secret, so
-only the wallet that wrote the code can claim the post. The bridge looks the
+only the wallet that wrote the code can claim the post. The token requests
+are checked first: a body that is not exactly the gate's `tokens` requests of
+its token type, for its key, each carrying a point of the group, is answered
+`400` without a lookup. The bridge then looks the
 post up at X's public oEmbed endpoint, building the address it asks for from
 the checked handle and number alone, and takes the author from X's answer,
 not from the address it was sent. X is asked about a post at most once:
@@ -218,7 +221,18 @@ recent), "no such post" for 20 seconds, claims that arrive together for one
 post share a single lookup, and lookups of posts not asked about
 before are capped at 60 a minute across all callers, beyond which
 `POST /tokens` answers `503`; so claims cannot get the bridge throttled at
-X. It checks the code and every `require`
+X. Naming a post nobody has seen costs a caller nothing, so one caller gets
+6 of those 60, beyond which it is answered `429` while the rest stay for
+everyone else. This raises what a flood costs and does not rule one out: ten
+addresses can still spend the whole 60. A caller is the address the request
+came from, an IPv6 address by its `/64`. Behind the node's own reverse proxy
+every connection comes from loopback, so for a loopback peer, and only then,
+the caller is the last address in `X-Forwarded-For`: the one Caddy writes,
+replacing what the client sent under that name
+(`crates/node/src/rpc.rs`, `Caller`). The proxy must therefore run on the
+bridge's host, as the one in [`deploy/Caddyfile`](deploy/Caddyfile) does for
+the other services; a proxy on another host makes all its clients one caller
+with one share. It checks the code and every `require`
 text against the post's first paragraph, without case, and files the
 requests under `HMAC-SHA256(gate key, handle)`: one account has one batch per
 epoch, and the same requests are signed again whenever they are presented,
