@@ -1,0 +1,28 @@
+[Unit]
+Description=Glass Coins staging wallet app
+After=network-online.target glass-faucet-test-faucet.service
+Wants=network-online.target
+
+[Service]
+User=glass-faucet-test
+WorkingDirectory=/opt/glass-faucet-test/app
+Environment=PORT=9550
+Environment=HOST=127.0.0.1
+# Caddy supplies the actual client address for lookup rate limiting.
+Environment=TRUST_PROXY=loopback
+# Kept outside the app directory, which every deploy replaces.
+Environment=METRICS_FILE=/var/lib/glass-faucet-test-app/metrics.json
+# The faucet's welcome listener ([faucet] welcome_addr): each new wallet the
+# captcha lets through is paid a welcome.
+Environment=FAUCET_WELCOME_URL=http://127.0.0.1:9541/welcome
+ExecStart=/usr/bin/node server.js
+StateDirectory=glass-faucet-test-app
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

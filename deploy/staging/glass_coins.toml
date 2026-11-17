@@ -1,0 +1,138 @@
+# glass_coins.toml for the staging site, deployed from main by
+# .github/workflows/deploy-staging.yml: main's wallet on a network of its own
+# that differs from the demo network (deploy/glass_coins.toml) in three ways.
+# The validator sequences it (`sequencing`, [validator] block_time_ms); the
+# faucet runs a campaign with GitHub and X sign-ins ([faucet]); and a bridge
+# pays withdrawals behind a post gate ([bridge]). The services bind on
+# loopback, ports 9480-9570, beside whatever else the host runs; Caddy serves
+# them over HTTPS under the paths the app's network.json names
+# (deploy/staging/site.caddy). The workflow puts the site's host name in
+# place of DEPLOY_HOST.
+#
+# No key is in this file. The node reads GLASS_DA_SECRET (a funded Mutinynet
+# key), GLASS_VALIDATOR_SECRET and GLASS_BRIDGE_PAYOUT_SECRET from
+# /etc/glass-faucet-test/node.env, and the faucet its OAuth client secrets
+# from /etc/glass-faucet-test/faucet.env. Both files are made on the host by
+# hand and no deploy reads or writes them.
+
+da = "mutinynet"
+# The height this network began at: a fresh ledger replays from here, and
+# nothing published before it is scanned. Never raise it for this network:
+# its blocks need their predecessors.
+scan_start_height = 3592438
+uniqueness_window = 200
+max_anchor_age = 100
+# This network's own marker, so its publications never meet the demo
+# networks' (5c05, 5c06).
+marker = "d3a7"
+# The validator orders sigils into ledger blocks every [validator]
+# block_time_ms, signs each root and receipts, and posts the blocks to
+# Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
+sequencing = "validator"
+
+[publisher]
+enable = true
+# The public demo key: no GLASS_PUBLISHER_SECRET is set on the host, so the
+# publisher signs with it and is not actually permissioned.
+pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+addr = "127.0.0.1:9480"
+interval = 5
+data_dir = "/var/lib/glass-faucet-test/node/publisher"
+
+[vrpc]
+enable = true
+addr = "127.0.0.1:9490"
+retention = 400
+data_dir = "/var/lib/glass-faucet-test/node/vrpc"
+
+[archive]
+enable = true
+addr = "127.0.0.1:9500"
+data_dir = "/var/lib/glass-faucet-test/node/archive"
+persist_snapshots = true
+
+[validator]
+enable = true
+addr = "127.0.0.1:9520"
+# This network's own root-signing key, which signs its blocks and receipts
+# and which the app's network.json pins; its secret is GLASS_VALIDATOR_SECRET
+# in node.env.
+pubkey = "aaaff9bc1f2f24d8b71ff2a10a3c1b0843b1f55debdadb65a72ab66423aed30d"
+# The minimum time between ledger blocks, T_L2.
+block_time_ms = 2000
+
+[courier]
+enable = true
+addr = "127.0.0.1:9510"
+data_dir = "/var/lib/glass-faucet-test/node/courier"
+mailbox_cap = 64
+store_cap_mb = 1024
+ttl_hours = 168
+backup_cap_mb = 256
+backup_ttl_days = 365
+
+[explorer]
+enable = true
+addr = "127.0.0.1:9530"
+
+# Withdrawals: the bridge pays each claim on Mutinynet from the key in
+# GLASS_BRIDGE_PAYOUT_SECRET. No deposit backs the address; test coins only.
+[bridge]
+enable = true
+addr = "127.0.0.1:9560"
+# The public demo acknowledgement key, which the app's network.json pins as
+# bridge_key.
+pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
+depth = 1
+min_value = 800
+max_value = 20000
+scripts = ["p2wpkh", "p2wsh", "p2tr"]
+data_dir = "/var/lib/glass-faucet-test/bridge"
+
+# A withdrawal takes a token, and a public post earns a batch of them. Posts
+# are looked up at the stand-in for X the host runs
+# (deploy/staging/x-standin.mjs), which answers for posts made on its own
+# page and asks X for any other. A new `epoch` lets every account earn again.
+[bridge.gate]
+issuer = "https://DEPLOY_HOST/bridge"
+epoch = "staging-2"
+tokens = 8
+require = ["@ShieldedCSV"]
+oembed = "http://127.0.0.1:9570/oembed"
+
+# The faucet's own wallet. It lives under /run with the faucet's records, so
+# every restart of the faucet starts it with a new wallet and no sign-ins:
+# each deploy frees the accounts that enrolled before it.
+[wallet]
+keyfile = "/run/glass-faucet-test-faucet/cli-wallet.bin"
+courier = "https://DEPLOY_HOST/courier"
+
+# The faucet campaign (docs/wallet.md, Faucet). The OAuth apps behind the
+# client ids below allow the callback
+# https://DEPLOY_HOST/faucet/callback/<provider>.
+[faucet]
+addr = "127.0.0.1:9540"
+url = "https://DEPLOY_HOST/faucet"
+app = "https://DEPLOY_HOST/"
+data_dir = "/run/glass-faucet-test-faucet"
+courier = "https://DEPLOY_HOST/courier"
+# Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
+# in glass-faucet-test-app.service); loopback only, not proxied.
+welcome_addr = "127.0.0.1:9541"
+welcome_amount = 5
+total = 4000000
+amount = 230
+first_amount = 800
+campaign_start = "2026-11-15"
+campaign_days = 14
+created_before = "2026-02-01"
+enrolment_cap = 1000
+enrolments_first_day = 300
+enrolments_per_day = 100
+welcome_budget = 210000
+
+[faucet.github]
+client_id = "Ov23liS3PUk5wdSQwoOT"
+
+[faucet.x]
+client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
