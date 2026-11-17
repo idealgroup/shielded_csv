@@ -166,18 +166,7 @@ impl Archive {
     /// A complete inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
-        let (record, block_proof, block) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
-        let root = self.ledger.root_after(block.ordinal)?;
-        Some(InclusionResponse {
-            nullifier,
-            commitment: record.commitment,
-            signature: record.signature,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: self.ledger.last_height(),
-        })
+        crate::vrpc::full_inclusion(&self.ledger, nullifier)
     }
 }
 

@@ -9,6 +9,16 @@ takes over 60 s: the services share the node's file descriptors, so connections
 that send nothing must not be able to hold them all. Both of the faucet's
 listeners do the same, but for its `POST /redeem`, which may wait two minutes
 for a payout to land and is answered `503` after three.
+
+The vRPC's and the archive's inclusion, range and consistency proofs are made
+off the request-serving threads. Range and consistency proofs are made at
+most four at a time across the node: one from an old root is as long as the
+history it spans, and the others wait their turn, so under a flood of them a
+request that waits past the 60 s is one of the `503`s. Inclusion proofs take
+no turn. Consistency hashing and range-snapshot work run with the ledger lock
+released, allowing the publisher, scan and sequencing to progress between
+reads ([consensus](docs/consensus.md)).
+
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a

@@ -267,37 +267,13 @@ impl<S: SigilStore> VrpcService<S> {
     /// the caller falls back to an archive). What a payment recipient checks
     /// (the sender's transition landed), and what an account finalises with.
     pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        let (record, block_proof, block) = ledger.recent_nullifier_inclusion(&nullifier)?;
-        let root = ledger.root_after(block.ordinal)?;
-        Some(InclusionResponse {
-            nullifier,
-            commitment: record.commitment,
-            signature: record.signature,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: ledger.last_height(),
-        })
+        recent_inclusion(&self.ledger, nullifier)
     }
 }
 
 impl ArchiveApi for FullVrpc {
     fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        let (record, block_proof, block) = ledger.prove_nullifier_inclusion(&nullifier)?;
-        let root = ledger.root_after(block.ordinal)?;
-        Some(InclusionResponse {
-            nullifier,
-            commitment: record.commitment,
-            signature: record.signature,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: ledger.last_height(),
-        })
+        full_inclusion(&self.ledger, nullifier)
     }
 
     fn range_non_inclusion(
@@ -341,6 +317,52 @@ impl ArchiveApi for FullVrpc {
     fn ledger_config(&self) -> LedgerConfig {
         *self.ledger.lock().unwrap().config()
     }
+}
+
+/// The inclusion response for a located sigil: its record, its path in its
+/// block's sigil tree and the block's commitment, under the root the ledger
+/// had right after that block.
+fn inclusion_response<I: SigilStore>(
+    ledger: &Ledger<I>,
+    nullifier: Nullifier,
+    (record, block_proof, block): (SigilRecord, BlockTreeProof, BlockCommitment),
+) -> Option<InclusionResponse> {
+    Some(InclusionResponse {
+        nullifier,
+        commitment: record.commitment,
+        signature: record.signature,
+        publisher: record.publisher,
+        block_proof,
+        root: ledger.root_after(block.ordinal)?,
+        block,
+        tip_height: ledger.last_height(),
+    })
+}
+
+/// An inclusion response for `nullifier` within the blocks `ledger` retains
+/// ([`VrpcService::inclusion`]), under one hold of whatever guards it.
+pub fn recent_inclusion<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located = ledger.recent_nullifier_inclusion(&nullifier)?;
+        inclusion_response(ledger, nullifier, located)
+    })
+}
+
+/// An inclusion response for `nullifier` anywhere in the history of an
+/// archival `ledger` ([`Archive::inclusion`](crate::archive::Archive::inclusion)),
+/// under one hold of whatever guards it: the sigil log's index finds the
+/// record, so the hold does not grow with the history.
+pub fn full_inclusion(
+    ledger: &impl WithLedger<Archival>,
+    nullifier: Nullifier,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located = ledger.prove_nullifier_inclusion(&nullifier)?;
+        inclusion_response(ledger, nullifier, located)
+    })
 }
 
 /// A range non-inclusion response for `nullifier` from the anchor root

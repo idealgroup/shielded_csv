@@ -4,6 +4,12 @@
 //! `node` binary), so the API layer only needs shared read access to the
 //! [`VrpcService`].
 //!
+//! The proofs that search the retained blocks or are as long as the history
+//! they span (inclusion, range non-inclusion, consistency) are made off the
+//! async runtime ([`crate::rpc::reading`], [`crate::rpc::proving`]), from
+//! the service's ledger and not under the service's own lock, which the scan
+//! loop also takes.
+//!
 //! Each proof that names a root is served inside an
 //! [`AttestedResponse`](glass_core::validator::AttestedResponse) carrying the validator's
 //! signature over that root when the node has it ([`Attestations`]); a
@@ -44,11 +50,11 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::parse_nullifier;
+use crate::rpc::{parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::{SigilStore, StateRoot};
-use glass_core::vrpc::{MAX_CONSISTENCY_LEAVES, VrpcService};
+use glass_core::ledger::{SharedLedger, SigilStore, StateRoot};
+use glass_core::vrpc::{self, MAX_CONSISTENCY_LEAVES, VrpcService};
 
 #[derive(Serialize)]
 struct StatusResponse {
@@ -84,6 +90,12 @@ impl<S: SigilStore> Clone for VrpcState<S> {
 }
 
 impl<S: SigilStore> VrpcState<S> {
+    /// The ledger the service serves from, to make a proof from without
+    /// holding the service.
+    async fn ledger(&self) -> SharedLedger<S> {
+        self.vrpc.lock().await.ledger().clone()
+    }
+
     /// `response`, which verifies under `root`, as a proof route's body,
     /// carrying the consensus the ledger runs ([`Attestations::serve`]).
     async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
@@ -195,11 +207,9 @@ where
         (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    let response = state
-        .vrpc
-        .lock()
-        .await
-        .range_non_inclusion(nullifier, &anchor);
+    let ledger = state.ledger().await;
+    let response =
+        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, None)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -228,11 +238,9 @@ where
         }
         (Err(response), _, _) | (_, Err(response), _) | (_, _, Err(response)) => return response,
     };
-    let response = state
-        .vrpc
-        .lock()
-        .await
-        .range_non_inclusion_as_of(nullifier, &anchor, &end);
+    let ledger = state.ledger().await;
+    let response =
+        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, Some(&end))).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -255,7 +263,8 @@ where
         Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
-    let response = state.vrpc.lock().await.inclusion(nullifier);
+    let ledger = state.ledger().await;
+    let response = reading(move || vrpc::recent_inclusion(&ledger, nullifier)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -277,10 +286,114 @@ where
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    let proof = state
-        .vrpc
-        .lock()
-        .await
-        .root_consistency_within(&from, &to, MAX_CONSISTENCY_LEAVES);
+    let ledger = state.ledger().await;
+    let proof =
+        proving(move || vrpc::root_consistency(&ledger, &from, &to, MAX_CONSISTENCY_LEAVES)).await;
     crate::rpc::consistency(proof, " (try an archive)")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use glass_core::testing::{bundle, sigil, test_vrpc};
+
+    /// `GET /health` over a plain socket, or `None` if no answer comes in
+    /// five seconds.
+    fn health(base: &str) -> Option<String> {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(base.strip_prefix("http://")?).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    }
+
+    /// A proof route waits for the ledger, and hashes, off the runtime's
+    /// threads. With the ledger held, as it is while a block is committed,
+    /// and a single runtime thread, every proof route of the vRPC and the
+    /// archive is asked; `/health` is still answered, where a handler that
+    /// locked the ledger itself would have the only thread stopped until the
+    /// ledger came free. Once it does, every proof is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn proof_routes_do_not_stop_the_runtime_while_the_ledger_is_held() {
+        // Twelve blocks: more than one window of 8, and all within the 16
+        // the fixture retains, so each route has a proof to serve.
+        let mut service = test_vrpc();
+        for i in 1..=12u128 {
+            service.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+        let ledger = service.ledger().clone();
+        let tip = hex::encode(ledger.lock().unwrap().root().digest());
+        let genesis = hex::encode(StateRoot::genesis().digest());
+        let landed = hex::encode(sigil(1).nullifier().0);
+        let fresh = hex::encode(sigil(999).nullifier().0);
+        let service = Arc::new(Mutex::new(service));
+        let serve = |router: Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(crate::rpc::serve(listener, router));
+            url
+        };
+        let vrpc = serve(router(
+            service.clone(),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let archive = serve(crate::archive::router(
+            service.clone(),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+
+        // Another service holds the ledger until told to let go.
+        let (let_go, held_until) = std::sync::mpsc::channel::<()>();
+        let (holding, held) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let _ledger = ledger.lock().unwrap();
+            holding.send(()).unwrap();
+            let _ = held_until.recv();
+        });
+        held.await.unwrap();
+
+        let client = reqwest::Client::new();
+        let get = |url: String| {
+            let client = client.clone();
+            tokio::spawn(async move { client.get(url).send().await.unwrap().status().as_u16() })
+        };
+        let proofs: Vec<_> = [&vrpc, &archive]
+            .into_iter()
+            .flat_map(|base| {
+                [
+                    format!("{base}/inclusion/{landed}"),
+                    format!("{base}/non-inclusion-range/{fresh}/{genesis}"),
+                    format!("{base}/non-inclusion-range/{fresh}/{genesis}/{tip}"),
+                    format!("{base}/consistency-roots/{genesis}/{tip}"),
+                ]
+            })
+            .map(get)
+            .collect();
+        // Long enough for every request to have reached its handler. This
+        // thread is not one of the runtime's, and neither it nor the plain
+        // socket below needs the runtime to be free to give up waiting: a
+        // stopped runtime stops its timers too.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(proofs.iter().all(|proof| !proof.is_finished()));
+        for base in [&vrpc, &archive] {
+            let answer = health(base).expect("answered while the ledger is held");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+
+        let_go.send(()).unwrap();
+        holder.join().unwrap();
+        for proof in proofs {
+            assert_eq!(proof.await.unwrap(), 200);
+        }
+    }
 }

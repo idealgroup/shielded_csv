@@ -531,7 +531,15 @@ go, so a block can land between any two tiles. This is sound because an open
 ledger's history only grows: every tile's path is generated under the range's
 end root, and a snapshot is a function of its ordinal. A range that ends at
 the tip takes the tip's tile when it begins, before another block can turn
-that window into one to rebuild.
+that window into one to rebuild. The node makes these proofs on its
+blocking pool, at most four at once (`rpc::proving`), and inclusion proofs
+there too without taking a turn (`rpc::reading`), so neither the wait for the
+ledger nor the hashing stops a thread its services' connections share. A standalone archive owns its ledger, and its proofs take
+it the same way through the archive's own lock. Two paths remain as long as
+what they read: an inclusion lookup on the vRPC scans the retained blocks in
+memory, measured at about 5 ns a record, which on a node sharing a full
+ledger is all of them; and the root index and the sigil log's index each
+hold an entry per leaf or nullifier in memory.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
 BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in

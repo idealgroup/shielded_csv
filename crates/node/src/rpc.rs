@@ -20,6 +20,7 @@ use hyper::service::{Service as _, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 
@@ -80,6 +81,48 @@ pub fn consistency(
             (StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string()).into_response()
         }
     }
+}
+
+/// How many range and consistency proofs a node makes at once, across its
+/// services. A proof from an old root reads and hashes as much as the
+/// history is long, so making them without limit would let a handful of
+/// requests take every core; the rest wait their turn, in order, and a
+/// request that waits past the request timeout is answered `503` without
+/// having cost anything.
+const PROOFS_AT_ONCE: usize = 4;
+
+static PROOFS: Semaphore = Semaphore::const_new(PROOFS_AT_ONCE);
+
+/// Read from the node's ledger off the async runtime, on the blocking pool.
+/// The ledger's lock is one the publisher and the scan hold while they write
+/// to disk; waiting for it in a handler stops a runtime thread that every
+/// service's connections share, and the request timeout cannot interrupt
+/// code that never yields. For work whose length does not grow with the
+/// history, such as finding one sigil: it takes no turn among the proofs
+/// that do, so a wallet asking whether its sigil has landed does not wait
+/// behind them.
+pub async fn reading<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(read).await {
+        Ok(read) => read,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// Make a range or consistency proof off the async runtime ([`reading`]),
+/// at most [`PROOFS_AT_ONCE`] at a time: besides waiting for the ledger,
+/// such a proof may hash for as long as the history it spans. A request
+/// dropped while it waits its turn makes nothing; one dropped while its
+/// proof is being made leaves the proof to finish, still counted.
+pub async fn proving<T: Send + 'static>(proof: impl FnOnce() -> T + Send + 'static) -> T {
+    let turn = PROOFS
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+    reading(move || {
+        let _turn = turn;
+        proof()
+    })
+    .await
 }
 
 /// Browser wallets call the services directly from another origin, so every
