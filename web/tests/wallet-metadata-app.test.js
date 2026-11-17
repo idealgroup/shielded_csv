@@ -802,15 +802,16 @@ for (const lostReply of [false, true]) {
 }
 
 for (const batch of [false, true]) {
-  test(`real App: a queued item removed while its ${batch ? "batch" : "single payment"} draft is closed cannot be paid on return`, async () => {
+  test(`real App: a queued item removed while its ${batch ? "batch" : "single payment"} draft is closed leaves only surviving payees on return`, async () => {
     const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
     const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
       metadata.activate("wallet-a");
       metadata.setItem("glass_queued", JSON.stringify([payment]));
     } });
-    let paid = 0;
+    const paid = [];
     app.wallet.getBalance = async () => ({ available: 20 });
-    app.wallet.pay = app.wallet.payMany = async () => { paid++; };
+    app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+    app.wallet.payMany = async () => { assert.fail("the retired payee must not remain in a batch"); };
     try {
       await app.activate("wallet-a");
       await app.click("Queued payment"); await app.click("Send");
@@ -821,11 +822,77 @@ for (const batch of [false, true]) {
       await app.click("Activity");
       await app.click("Queued payment"); await app.click("Remove");
       await app.click("Send");
-      const confirm = app.button(batch ? "Slide to send 2 payments" : "Slide to send");
-      if (confirm) await app.click(confirm);
-      assert.equal(paid, 0, "a removed queued intent cannot be revived by an old draft");
+      assert.equal(app.button("Change the payment to payee…payee"), undefined, "the retired payee is removed from the draft");
+      if (batch) {
+        assert.ok(app.button("Change the payment to other-paye…ther-payee"), "unrelated scheduled payments survive queue removal");
+        await app.click("Slide to send");
+      } else {
+        assert.equal(app.button("Slide to send"), undefined);
+      }
+      assert.deepEqual(paid, batch ? [{ to: "other-payee", amount: 3 }] : []);
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
     } finally { await app.close(); }
+  });
+}
+
+for (const selected of ["payee", "first", "second"]) {
+  test(`real App: removing a queued draft entry preserves survivors with ${selected} selected`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Add another payment"); await app.payTo("first"); await app.click("3");
+      await app.click("Add another payment"); await app.payTo("second"); await app.click("4");
+      if (selected !== "second") await app.click(`Change the payment to ${selected}…${selected}`);
+      await app.click("Activity"); await app.click("Queued payment"); await app.click("Remove");
+      await app.click("Send");
+      const expected = selected === "payee" ? "first" : selected;
+      for (const payee of ["first", "second"]) {
+        const row = app.button(`Change the payment to ${payee}…${payee}`);
+        assert.ok(row, "every independent payee remains scheduled");
+        assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected,
+          "the selected surviving payment remains on the pad, or the next one replaces a removed selection");
+      }
+      await app.click("Slide to send 2 payments");
+      assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const batch of [false, true]) {
+  test(`real App: a queued ${batch ? "batch item" : "payment"} removed while the pre-signing read waits reports no send`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    let release, paid = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = app.wallet.payMany = async () => { paid++; };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      if (batch) {
+        await app.click("Add another payment"); await app.payTo("other-payee"); await app.click("3");
+      }
+      app.wallet.transferCount = () => new Promise(resolve => { release = () => resolve(0); });
+      await app.click(batch ? "Slide to send 2 payments" : "Slide to send");
+      assert.ok(release, "the payment is waiting before it can be signed");
+      await app.click("Activity"); await app.click("Queued payment"); await app.click("Remove");
+      await app.settle(() => release());
+      assert.equal(paid, 0, "retired queue items cannot be signed after an awaited read");
+      assert.match(app.host.textContent, /Scheduled payment changed/);
+      assert.match(app.host.textContent, /Nothing was sent/);
+      await app.click("Review payments");
+      assert.equal(app.button("Change the payment to payee…payee"), undefined);
+      if (batch) assert.ok(app.button("Change the payment to other-paye…ther-payee"), "the rejected send keeps its other payees for review");
+      else assert.equal(app.button("Slide to send"), undefined);
+    } finally { release?.(); await app.close(); }
   });
 }
 
