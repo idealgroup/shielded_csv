@@ -1548,9 +1548,16 @@ impl<I: SigilStore> Ledger<I> {
         StateRoot(self.window.history().peaks().append(&leaf).root())
     }
 
-    /// Checks available without the predecessor state. The root, and so the
-    /// validator's signature, can only be checked by applying the block; a
-    /// future block is deferred on its publisher's bundle signature alone.
+    /// Checks available without the predecessor state, which are all a
+    /// block ahead of the ledger gets before it is deferred. They include
+    /// the validator's signature over the block ([`CarriedBlock::signed_by`]):
+    /// this bundle, reaching this root, at this ordinal. The ordinal a batch
+    /// states is then the validator's word, not the poster's. Without that,
+    /// anyone could copy a block off the DA layer into a batch under an
+    /// ordinal the ledger never reaches, and it would be deferred for ever,
+    /// forcing a replay from its height after every later block. Whether
+    /// the root is the one the block produces can only be checked by
+    /// applying it ([`Self::apply_block`]).
     fn check_block_header(&self, block: &CarriedBlock) -> Result<(), BlockViolation> {
         let refuse = |why: &str| BlockViolation::Refused(format!("block {}: {why}", block.ordinal));
         if self.config.consensus.sequencing != Sequencing::Validator
@@ -1559,8 +1566,11 @@ impl<I: SigilStore> Ledger<I> {
         {
             return Err(refuse("not an admissible validator-sequenced block number"));
         }
-        if self.config.validator.is_none() {
+        let Some(validator) = self.config.validator else {
             return Err(refuse("no validator is pinned to check it against"));
+        };
+        if !block.signed_by(&validator, self.config.consensus.version) {
+            return Err(refuse("the pinned validator did not sign it as this block"));
         }
         let bundle = &block.bundle;
         if self
@@ -1588,8 +1598,10 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Under validator sequencing, order `sigils` from `publisher` into the
-    /// next ledger block, which `publisher` signs as a bundle, and sign its
-    /// root with `key`: the validator's side of [`Self::apply_block`]. The
+    /// next ledger block, which `publisher` signs as a bundle, and sign the
+    /// block with `key` (the consensus version, its ordinal, bundle and
+    /// root): the validator's side
+    /// of [`Self::apply_block`]. The
     /// sigils the rules accept, in publication order (by anchor, then
     /// nullifier), form the block; `None` if none does. The block's height, the height
     /// component of its history leaf, is its ordinal: under this mode the
@@ -1630,24 +1642,25 @@ impl<I: SigilStore> Ledger<I> {
         self.append_block(block_height(ordinal), accepted.records);
         let root = self.root();
         let bundle = publisher.sign(accepted.sigils);
+        let signature = key.sign_block(self.config.consensus.version, ordinal, &bundle, &root);
         Some(L2Block {
             ordinal,
             publisher: bundle.publisher,
             sigils: bundle.sigils,
             bundle_sig: bundle.sig,
             root,
-            signature: key.sign(root).signature,
+            signature,
         })
     }
 
     /// Under validator sequencing, append the validator-sequenced `block`,
-    /// which must be the next one. It counts only if its publisher is the
-    /// pinned one and signed it, the rules accept every sigil in it, and the
-    /// pinned validator signed the root appending it produces.
+    /// which must be the next one. It counts only if the pinned validator
+    /// signed it as this block, its publisher is the pinned one and signed
+    /// its bundle, the rules accept every sigil in it, and appending it
+    /// produces the root the validator signed.
     ///
     /// All checks run against staged state before any live accumulator or
-    /// append-only file changes. A mismatching body is untrusted input,
-    /// even when its copied root signature is genuine.
+    /// append-only file changes.
     pub fn apply_block(&mut self, block: &CarriedBlock) -> Result<(), BlockViolation> {
         let refuse = |why: &str| BlockViolation::Refused(format!("block {}: {why}", block.ordinal));
         if block.ordinal != self.history_leaf_count() {
@@ -1664,11 +1677,9 @@ impl<I: SigilStore> Ledger<I> {
         if accepted.rejected > 0 || accepted.records.is_empty() {
             return Err(refuse("the rules reject a sigil in it"));
         }
-        let root = self.prospective_root(block_height(block.ordinal), &accepted.records);
-        let validator = self.config.validator.expect("checked with the header");
-        if !block.signs(root, &validator) {
+        if self.prospective_root(block_height(block.ordinal), &accepted.records) != block.root {
             return Err(BlockViolation::WrongRoot(format!(
-                "block {}: the pinned validator did not sign the root its body produces",
+                "block {}: its body does not produce the root the validator signed",
                 block.ordinal
             )));
         }
@@ -2133,6 +2144,7 @@ mod tests {
     use super::*;
     use crate::hash::ZERO_DIGEST;
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
+    use crate::parameters::CONSENSUS_VERSION;
     use crate::testing::{bundle, sigil};
 
     /// A distinct, validly-signed filler sigil anchored at `anchor`, for
@@ -3403,16 +3415,49 @@ mod tests {
         assert_eq!(follower.root(), validator.root());
     }
 
-    /// A carried block counts only if the pinned validator signed the root it
-    /// produces, its pinned publisher signed its bundle, and the rules accept
-    /// all of it. A copied signature does not authenticate a mismatching body;
-    /// reject it unchanged.
+    /// A network restarted under a new consensus version keeps its keys and
+    /// scans the same DA range, where the batches of the network before it
+    /// still are. The validator's block signature covers the version, so a
+    /// fresh ledger of the new version takes none of those blocks, next in
+    /// number or ahead, and defers none: the old history cannot become the
+    /// new network's.
+    #[test]
+    fn a_ledger_of_another_version_takes_no_block_of_the_old_network() {
+        let old = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(old);
+        let blocks = [
+            sequence(&mut source, &[sigil(1)]),
+            sequence(&mut source, &[sigil(2)]),
+        ];
+        let mut new = old;
+        new.consensus.version += 1;
+        let mut fresh = Ledger::<Archival>::new(new);
+        let outcome = fresh.ingest_block(10, [Batch::encode_blocks(&blocks)]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 2));
+        assert_eq!(fresh.history_leaf_count(), 1);
+        assert!(fresh.deferred_from.is_none());
+        assert_eq!(fresh.root(), StateRoot::genesis());
+        // The same ledger sequences its own first block as usual, and a
+        // ledger of the old version refuses that one in turn.
+        let own = sequence(&mut fresh, &[sigil(1)]);
+        assert_eq!(own.ordinal, 1);
+        let mut stale = Ledger::<Archival>::new(old);
+        assert!(matches!(
+            stale.apply_block(&CarriedBlock::from(&own)),
+            Err(BlockViolation::Refused(_))
+        ));
+    }
+
+    /// A carried block counts only if the pinned validator signed it (the
+    /// consensus version, its ordinal, bundle and root), its pinned publisher
+    /// signed its bundle, the rules accept all of it, and it produces the
+    /// root signed. A signature copied onto another body, ordinal or root
+    /// authenticates nothing.
     #[test]
     fn a_carried_block_must_follow_the_rules_and_its_signature() {
         use crate::testing::{publisher_key, test_publisher, test_validator, validator_key};
         let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
         let good = CarriedBlock::from(&sequence(&mut validator, &[sigil(1)]));
-        let root = validator.root();
         let follower = || Ledger::<Archival>::new_for_testing(sequenced_config(8));
         let rejected = |block: &CarriedBlock| {
             let mut node = follower();
@@ -3421,38 +3466,65 @@ mod tests {
             result.unwrap_err()
         };
         let refused = |block: &CarriedBlock| matches!(rejected(block), BlockViolation::Refused(_));
-        // Another publisher's bundle, a bundle its publisher did not sign,
-        // one the rules reject, and a block that is not the next one.
+        // The validator's signature copied onto another body, another
+        // ordinal or another root.
         assert!(refused(&CarriedBlock {
-            bundle: publisher_key(9).sign(vec![sigil(1)]),
-            ..good.clone()
-        }));
-        let mut unsigned = good.clone();
-        unsigned.bundle.sigils = vec![sigil(2)];
-        assert!(refused(&unsigned));
-        assert!(refused(&CarriedBlock {
-            bundle: test_publisher().sign(vec![sigil(1), sigil(1)]),
+            bundle: test_publisher().sign(vec![sigil(2)]),
             ..good.clone()
         }));
         assert!(refused(&CarriedBlock {
             ordinal: 2,
             ..good.clone()
         }));
-        // The right root, signed by another validator.
-        assert!(matches!(
-            rejected(&CarriedBlock {
-                signature: validator_key(6).sign(root).signature,
-                ..good.clone()
-            }),
-            BlockViolation::WrongRoot(_)
-        ));
+        assert!(refused(&CarriedBlock {
+            root: StateRoot([7; 32]),
+            ..good.clone()
+        }));
+        // The same block signed by another validator.
+        let signed = |key: &ValidatorKey, block: &CarriedBlock| CarriedBlock {
+            signature: key.sign_block(CONSENSUS_VERSION, block.ordinal, &block.bundle, &block.root),
+            ..block.clone()
+        };
+        assert!(refused(&signed(&validator_key(6), &good)));
+        // The same block signed by the pinned validator for another
+        // consensus version: a block of another network under the same key.
+        assert!(refused(&CarriedBlock {
+            signature: test_validator().sign_block(
+                CONSENSUS_VERSION + 1,
+                good.ordinal,
+                &good.bundle,
+                &good.root
+            ),
+            ..good.clone()
+        }));
+        // Blocks the pinned validator did sign, which still do not count:
+        // another publisher's bundle, a bundle its publisher did not sign,
+        // one the rules reject, and one that is not the next block.
+        let resigned = |block: CarriedBlock| signed(&test_validator(), &block);
+        assert!(refused(&resigned(CarriedBlock {
+            bundle: publisher_key(9).sign(vec![sigil(1)]),
+            ..good.clone()
+        })));
+        let mut unsigned = good.clone();
+        unsigned.bundle.sigils = vec![sigil(2)];
+        assert!(refused(&resigned(unsigned)));
+        assert!(refused(&resigned(CarriedBlock {
+            bundle: test_publisher().sign(vec![sigil(1), sigil(1)]),
+            ..good.clone()
+        })));
+        assert!(refused(&resigned(CarriedBlock {
+            ordinal: 2,
+            ..good.clone()
+        })));
+        // A block the validator signed whose body does not produce its
+        // root: the one rejection that needs the block applied.
+        let wrong = resigned(CarriedBlock {
+            root: StateRoot([7; 32]),
+            ..good.clone()
+        });
+        assert!(matches!(rejected(&wrong), BlockViolation::WrongRoot(_)));
         let mut node = follower();
         node.apply_block(&good).unwrap();
-        // A validly signed root the rules do not produce.
-        let wrong = CarriedBlock {
-            signature: test_validator().sign(StateRoot([7; 32])).signature,
-            ..good.clone()
-        };
         let outcome = follower().ingest_block(
             1,
             [Batch {
@@ -3724,11 +3796,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A batch carries no roots, so a copy of a known block relabelled as a
-    /// future one cannot be refused before its predecessors arrive. It waits,
-    /// and is rejected when its turn comes.
+    /// A copy of a block the ledger already holds, relabelled as a future
+    /// one, is refused when it is read: the validator signed it for the
+    /// ordinal it has, not the one written beside the copy.
     #[test]
-    fn a_known_block_relabelled_as_a_future_block_never_applies() {
+    fn a_known_block_relabelled_as_a_future_block_is_refused() {
         let config = sequenced_config(8);
         let mut source = Ledger::<Archival>::new(config);
         let first = sequence(&mut source, &[sigil(1)]);
@@ -3741,12 +3813,72 @@ mod tests {
         };
         let future = Batch::encode_blocks(&[relabelled]);
         let outcome = follower.ingest_block(10, [&future]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert!(follower.deferred_from.is_none());
+        follower.ingest_block(11, [Batch::encode_blocks(&[second])]);
+        assert_eq!(follower.replay_from().unwrap(), None);
+        assert_eq!(follower.root(), source.root());
+    }
+
+    /// A block ahead of the ledger cannot be applied yet, so it is deferred
+    /// on what can be checked as it is read. That is the validator's
+    /// signature over the block: the consensus version, its ordinal, bundle
+    /// and root. A
+    /// copy of a genuine block under any other ordinal is rejected at once:
+    /// it is never deferred, so it never forces a replay, however many
+    /// blocks follow. While the validator signed only the root, which a
+    /// batch did not carry, such a copy at an ordinal the ledger never
+    /// reaches was deferred for ever and cost one replay from its height
+    /// per later block.
+    #[test]
+    fn a_copied_block_under_another_ordinal_is_never_deferred() {
+        use crate::testing::sigil_anchored;
+        let config = sequenced_config(8);
+        let mut source = Ledger::<Archival>::new(config);
+        let first = sequence(&mut source, &[sigil(1)]);
+        let relabelled = |ordinal: u64| {
+            Batch::encode_blocks(&[L2Block {
+                ordinal,
+                ..first.clone()
+            }])
+        };
+        let mut follower = Ledger::<Archival>::new(config);
+        let junk = [
+            relabelled(2),
+            relabelled(3),
+            relabelled(u64::from(u32::MAX) - 1),
+        ];
+        let outcome = follower.commit_block(10, [10; 32], &junk).unwrap();
+        assert_eq!((outcome.accepted, outcome.rejected), (0, junk.len()));
+        assert!(follower.deferred_from.is_none());
+        assert!(!follower.has_replay());
+
+        let mut block = first.clone();
+        for height in 11..=16u32 {
+            let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+            let outcome = follower
+                .commit_block(height, [height as u8; 32], [&payload])
+                .unwrap();
+            assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+            assert_eq!(follower.root(), source.root());
+            assert_eq!(follower.replay_from().unwrap(), None, "at {height}");
+            assert!(follower.deferred_from.is_none());
+            let next = sigil_anchored(u128::from(height), source.root());
+            block = sequence(&mut source, &[next]);
+        }
+
+        // A block the validator did sign for a later ordinal still waits
+        // for the blocks before it, and applies once they arrive.
+        let anchored = sigil_anchored(99, source.root());
+        let later = sequence(&mut source, &[anchored]);
+        let early = Batch::encode_blocks(std::slice::from_ref(&later));
+        let outcome = follower.commit_block(17, [17; 32], [&early]).unwrap();
         assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
         assert!(follower.deferred_from.is_some());
-        follower.ingest_block(11, [Batch::encode_blocks(&[second])]);
-        assert_eq!(follower.replay_from().unwrap(), Some(10));
-        let outcome = follower.ingest_block(10, [&future]);
-        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+        follower.commit_block(18, [18; 32], [&payload]).unwrap();
+        assert_eq!(follower.replay_from().unwrap(), Some(17));
+        follower.commit_block(17, [17; 32], [&early]).unwrap();
         assert_eq!(follower.root(), source.root());
     }
 

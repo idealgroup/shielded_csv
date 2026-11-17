@@ -27,7 +27,7 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // Version 10 adds prepared sigils and binds their anchors to exclusion endpoints.
 // Version 11 adds withdrawal commitments, claims and bridge acknowledgements.
 // Version 12 carries each validator-sequenced block in a batch as a signed
-// bundle, without its root.
+// bundle with its root, under a validator signature over the whole block.
 pub const CONSENSUS_VERSION: u32 = 12;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.

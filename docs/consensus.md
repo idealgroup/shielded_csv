@@ -239,20 +239,34 @@ config:
   a reveal transaction, whose witness contains the batch bytes. Under this mode
   `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
   replays blocks in ordinal order (`Ledger::apply_block`), skipping one it
-  already has. A batch carries each block as its publisher's signed bundle and
-  the validator's signature, but not the root (see
-  [batches](protocol.md#batches)). The node refuses a block whose bundle the
-  pinned publisher did not sign or that holds a sigil the rules reject. It
-  then computes the resulting root before appending anything, and rejects the
-  block unless the pinned validator (`LedgerConfig::validator`,
-  `[validator] pubkey`) signed that root. A rejected body leaves the ledger
-  unchanged and does not stop the scan. A root signature alone does not
-  authenticate a separately supplied block body.
+  already has. A batch carries each block as its publisher's signed bundle,
+  the root after the block, and the validator's signature over the block (see
+  [batches](protocol.md#batches)). That signature is over the consensus
+  version, the block's ordinal, its bundle and its root. The node knows the
+  version and the rest travels with the block, so
+  the node checks it as it reads the block, against the pinned validator
+  (`LedgerConfig::validator`, `[validator] pubkey`). It also refuses a block
+  whose bundle the pinned publisher did not sign or that holds a sigil the
+  rules reject. It then computes the resulting root before appending
+  anything, and rejects the block unless that is the root the validator
+  signed. A rejected body leaves the ledger unchanged and does not stop the
+  scan. The signature authenticates one body at one ordinal: copied onto
+  another, it verifies for nothing.
 
   Blocks that arrive before their predecessors record their earliest DA source,
   without retaining candidate bodies in an acceptance cache. Their root cannot
-  be computed yet, so only the publisher's bundle signature is checked before
-  deferral; the validator's signature is checked when the block is replayed. Eligible blocks
+  be computed yet, but the validator's signature can be checked, and a block
+  is deferred only if it verifies. The ordinal a batch states is therefore
+  the validator's word, not the poster's. The DA layer is open: were the
+  ordinal not signed, anyone could copy a block off the chain into a batch of
+  their own under an ordinal the ledger never reaches. That copy would pass
+  every check available before its turn, be deferred, be deferred again on
+  each replay, and force a replay from its DA height after every later block,
+  with no end. Signed for its ordinal, the copy is rejected when it is read
+  and nothing is recorded. What can still be deferred is a block the
+  validator itself signed for a later ordinal, which waits for its
+  predecessors as intended; a validator that signs an ordinal it never
+  reaches stalls its own followers, as one that stops posting does. Eligible blocks
   are checked in payload order for the entire DA block before a deferred-source
   replay begins. A restart can trigger an extra scan pass but cannot put a
   cached candidate ahead of a later eligible candidate. This rule makes honest
@@ -290,7 +304,8 @@ sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
 and bridge acknowledgements. Version 12 carries each validator-sequenced block in
-a batch as a signed bundle without its root; both modes now report version 12.
+a batch as a signed bundle with its root, the validator signing the block as
+a whole; both modes now report version 12.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -678,7 +693,7 @@ retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
 truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
 older data. Version 12 changed the batch format to carry each block as a signed
-bundle without its root, and publisher logs written before it cannot be
+bundle with its root, under a validator signature over the whole block, and publisher logs written before it cannot be
 replayed. The publisher index is format 5, which indexes L1 bundles as well
 and no longer keeps a table of sequenced sigils; the log format is unchanged,
 so the node empties an older index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added

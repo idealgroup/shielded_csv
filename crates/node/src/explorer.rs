@@ -38,7 +38,7 @@
 //!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
 //!   anchor, signature }] }], bytes }`; a batch: `{ kind: "batch", carrier,
 //!   framing, count, blocks: [<block>], bytes }`, each block
-//!   `{ ordinal, publisher, bundle_signature, groups, signature }`. Hex
+//!   `{ ordinal, publisher, bundle_signature, groups, root, signature }`. Hex
 //!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
 //!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
@@ -755,14 +755,15 @@ impl From<&L2Block> for BlockView {
     }
 }
 
-/// One block inside a batch, laid out as it is encoded there: a bundle and
-/// the validator's signature. The root is not carried.
+/// One block inside a batch, laid out as it is encoded there: a bundle,
+/// the root after the block, and the validator's signature over the block.
 #[derive(Serialize)]
 struct CarriedBlockView {
     ordinal: u64,
     publisher: String,
     bundle_signature: String,
     groups: Vec<GroupView>,
+    root: String,
     signature: String,
 }
 
@@ -773,6 +774,7 @@ impl From<&CarriedBlock> for CarriedBlockView {
             publisher: hex::encode(block.bundle.publisher.to_bytes()),
             bundle_signature: hex::encode(block.bundle.sig.0.serialize()),
             groups: group_views(&block.bundle.sigils),
+            root: hex::encode(block.root.0),
             signature: hex::encode(block.signature.serialize()),
         }
     }

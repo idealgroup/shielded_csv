@@ -111,6 +111,10 @@ pub(crate) mod tag {
     /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
     /// tokens derive from.
     pub const FAUCET_TOKEN_KEY: u8 = 0x11;
+    /// The message a validator's signature over a block it sequenced is
+    /// over: the consensus version, the block's ordinal, its bundle and
+    /// its root (`crate::validator`).
+    pub const BLOCK_MESSAGE: u8 = 0x12;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

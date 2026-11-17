@@ -7,8 +7,8 @@
 //! does it post the blocks to the DA layer, several at a time, in a
 //! [`Batch`]. Every other node, and the validator re-syncing, rebuilds the
 //! ledger from batches ([`Ledger::ingest_block`] under that mode): a batched
-//! block counts only if the root it reproduces is one the pinned validator
-//! signed.
+//! block counts only if the pinned validator signed it, as that block with
+//! that root, and applying it reproduces the root.
 //!
 //! [`Ledger::sequence_block`]: crate::ledger::Ledger::sequence_block
 //! [`Ledger::ingest_block`]: crate::ledger::Ledger::ingest_block
@@ -25,7 +25,7 @@ use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::Sequencing;
 use crate::resource::id::PublicKey;
-use crate::validator::SignedRoot;
+use crate::validator::verify_block;
 
 /// Bytes a block's [`L2Block::encode`] takes besides its sigils: ordinal,
 /// publisher, sigil count, the publisher's bundle signature, root and the
@@ -33,9 +33,9 @@ use crate::validator::SignedRoot;
 pub const BLOCK_OVERHEAD: usize = 8 + 32 + 2 + 64 + 32 + 64;
 
 /// Bytes a block takes in a [`Batch`] besides its anchor groups and sigil
-/// entries: its bundle's length, publisher and signature, and the
+/// entries: its bundle's length, publisher and signature, its root, and the
 /// validator's signature.
-pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64 + 64;
+pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64 + 32 + 64;
 
 /// The most bytes one sigil adds to a [`Batch`]: its entry, in an anchor
 /// group of its own.
@@ -58,24 +58,14 @@ pub struct L2Block {
     pub sigils: Vec<Sigil>,
     /// The publisher's signature over the sigils as a [`Bundle`].
     pub bundle_sig: Signature,
-    /// The ledger root right after the block, signed by the validator.
+    /// The ledger root right after the block.
     pub root: StateRoot,
-    /// The validator's root signature over `root`.
+    /// The validator's signature over the block: the consensus version, its
+    /// ordinal, bundle and root ([`verify_block`]).
     pub signature: schnorr::Signature,
 }
 
 impl L2Block {
-    /// The block's root as `validator` signed it, or `None` if the signature
-    /// is not `validator`'s.
-    pub fn signed_root(&self, validator: &XOnlyPublicKey) -> Option<StateRoot> {
-        SignedRoot {
-            root: self.root,
-            validator: *validator,
-            signature: self.signature,
-        }
-        .checked_root(validator)
-    }
-
     /// The block's record in the publisher's log:
     ///
     /// ```text
@@ -115,7 +105,7 @@ impl L2Block {
 
     /// The bytes the block takes inside a [`Batch`].
     pub fn carried_len(&self) -> usize {
-        4 + encoded_bundle_len(&self.sigils) + 64
+        4 + encoded_bundle_len(&self.sigils) + 32 + 64
     }
 
     /// Read one block off the front of `bytes`, returning it and the rest.
@@ -166,27 +156,33 @@ impl L2Block {
 }
 
 /// A block as a [`Batch`] carries it: its sigils as the publisher's signed
-/// bundle, and the validator's signature, but not the root it signs. A
-/// follower computes that root by applying the block, and the ordinal from
-/// the block's place in the batch.
+/// bundle, the root right after it, and the validator's signature over all
+/// of it. A follower takes the ordinal from the block's place in the batch.
+/// Everything the validator signed is here, so the signature is checked as
+/// the block is read ([`Self::signed_by`]); that the root is the one the
+/// block produces is checked by applying it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedBlock {
     pub ordinal: u64,
     pub bundle: Bundle,
-    /// The validator's signature over the root right after the block.
+    /// The ledger root right after the block, as the validator signed it.
+    pub root: StateRoot,
+    /// The validator's signature over the block ([`verify_block`]).
     pub signature: schnorr::Signature,
 }
 
 impl CarriedBlock {
-    /// Whether `validator` signed `root` as this block's root.
-    pub fn signs(&self, root: StateRoot, validator: &XOnlyPublicKey) -> bool {
-        SignedRoot {
-            root,
-            validator: *validator,
-            signature: self.signature,
-        }
-        .checked_root(validator)
-        .is_some()
+    /// Whether `validator` signed this block for a network of consensus
+    /// version `version`: this bundle, reaching this root, at this ordinal.
+    pub fn signed_by(&self, validator: &XOnlyPublicKey, version: u32) -> bool {
+        verify_block(
+            validator,
+            version,
+            self.ordinal,
+            &self.bundle,
+            &self.root,
+            &self.signature,
+        )
     }
 }
 
@@ -199,6 +195,7 @@ impl From<&L2Block> for CarriedBlock {
                 sigils: block.sigils.clone(),
                 sig: block.bundle_sig,
             },
+            root: block.root,
             signature: block.signature,
         }
     }
@@ -206,8 +203,8 @@ impl From<&L2Block> for CarriedBlock {
 
 impl<I: SigilStore> Ledger<I> {
     /// The root a carried block reached, if the block matches this node's
-    /// canonical accepted history: the root at its ordinal, signed by the
-    /// pinned validator, over exactly its records. This also checks old
+    /// canonical accepted history: the root at its ordinal, in a block the
+    /// pinned validator signed, over exactly its records. This also checks old
     /// blocks, so an exact replay can update its L1 location after a
     /// reorganisation without applying it again.
     pub fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot> {
@@ -220,10 +217,11 @@ impl<I: SigilStore> Ledger<I> {
                 .root_at_leaf_count(block.ordinal.checked_add(1)?)?,
         );
         let bundle = &block.bundle;
-        if self
-            .config
-            .validator
-            .is_none_or(|key| !block.signs(root, &key))
+        if block.root != root
+            || self
+                .config
+                .validator
+                .is_none_or(|key| !block.signed_by(&key, self.config.consensus.version))
             || self
                 .config
                 .publisher
@@ -253,11 +251,12 @@ impl Batch {
     /// The batch's DA payload:
     ///
     /// ```text
-    /// batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ validator_sig 64)+
+    /// batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ root 32 ‖ validator_sig 64)+
     /// ```
     ///
     /// with integers little-endian, each `bundle` in its [`encode_bundle`]
-    /// form and `len` its length. Block `i` has ordinal `first_ordinal + i`.
+    /// form, `len` its length, and `root` the ledger root right after the
+    /// block. Block `i` has ordinal `first_ordinal + i`.
     /// **Protocol format.** The encoding is unique, which [`Self::decode`]
     /// enforces: at least one block, ordinals consecutive, each bundle in its
     /// unique form, nothing after the last block.
@@ -273,6 +272,7 @@ impl Batch {
             let bundle = encode_bundle(&block.bundle);
             bytes.extend_from_slice(&(bundle.len() as u32).to_le_bytes());
             bytes.extend_from_slice(&bundle);
+            bytes.extend_from_slice(&block.root.0);
             bytes.extend_from_slice(&block.signature.serialize());
         }
         bytes
@@ -307,10 +307,12 @@ impl Batch {
         while !rest.is_empty() {
             let (len, tail) = rest.split_first_chunk::<4>()?;
             let (bundle, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+            let (root, tail) = tail.split_first_chunk::<32>()?;
             let (signature, tail) = tail.split_first_chunk::<64>()?;
             blocks.push(CarriedBlock {
                 ordinal: first.checked_add(blocks.len() as u64)?,
                 bundle: decode_bundle(bundle)?,
+                root: StateRoot(*root),
                 signature: schnorr::Signature::from_slice(signature).ok()?,
             });
             rest = tail;
@@ -323,20 +325,21 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::ledger::{Archival, LedgerConfig};
-    use crate::parameters::Consensus;
+    use crate::parameters::{CONSENSUS_VERSION, Consensus};
     use crate::testing::{sigil, sigil_anchored, test_publisher, test_validator, validator_key};
 
     fn block(ordinal: u64, sigils: Vec<Sigil>) -> L2Block {
         let key = validator_key(5);
         let root = StateRoot([ordinal as u8; 32]);
         let bundle = test_publisher().sign(sigils);
+        let signature = key.sign_block(CONSENSUS_VERSION, ordinal, &bundle, &root);
         L2Block {
             ordinal,
             publisher: bundle.publisher,
             sigils: bundle.sigils,
             bundle_sig: bundle.sig,
             root,
-            signature: key.sign(root).signature,
+            signature,
         }
     }
 
@@ -383,17 +386,29 @@ mod tests {
     }
 
     #[test]
-    fn a_block_s_root_counts_only_under_its_validator() {
+    fn a_carried_block_counts_only_as_its_validator_signed_it() {
         let b = block(1, vec![sigil(1)]);
         let validator = validator_key(5).public();
-        assert_eq!(b.signed_root(&validator), Some(b.root));
-        assert_eq!(b.signed_root(&validator_key(6).public()), None);
-        let mut forged = b.clone();
-        forged.root = StateRoot([9; 32]);
-        assert_eq!(forged.signed_root(&validator), None);
         let carried = CarriedBlock::from(&b);
-        assert!(carried.signs(b.root, &validator));
-        assert!(!carried.signs(StateRoot([9; 32]), &validator));
+        assert!(carried.signed_by(&validator, CONSENSUS_VERSION));
+        assert!(!carried.signed_by(&validator_key(6).public(), CONSENSUS_VERSION));
+        // Its root, its ordinal and its bundle are each part of what was
+        // signed.
+        let forged = CarriedBlock {
+            root: StateRoot([9; 32]),
+            ..carried.clone()
+        };
+        assert!(!forged.signed_by(&validator, CONSENSUS_VERSION));
+        let relabelled = CarriedBlock {
+            ordinal: 2,
+            ..carried.clone()
+        };
+        assert!(!relabelled.signed_by(&validator, CONSENSUS_VERSION));
+        let rebundled = CarriedBlock {
+            bundle: test_publisher().sign(vec![sigil(2)]),
+            ..carried.clone()
+        };
+        assert!(!rebundled.signed_by(&validator, CONSENSUS_VERSION));
     }
 
     #[test]

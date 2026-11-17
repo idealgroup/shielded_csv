@@ -278,17 +278,36 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ validator_sig 64)+
+batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ root 32 ‖ validator_sig 64)+
 ```
 
 Integers are little-endian. Each block is carried as a bundle in its
-[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher,
-with `len` its byte length. Block `i` has ordinal `first_ordinal + i`, which
-is also its height under this mode. `validator_sig` is the validator's
-signature over the root after the block. The root is not carried: a follower
-computes it by applying the block, then checks the signature. A block's sigils
-are therefore in publication order (anchor, then nullifier), since a bundle
-requires it. The encoding is unique: at least one block, each bundle in its
+[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher
+exactly as under L1 sequencing, with `len` its byte length. Block `i` has
+ordinal `first_ordinal + i`, which is also its height under this mode. `root`
+is the ledger root right after the block, and `validator_sig` is the
+validator's signature over the block as a whole:
+
+```
+H(0x12 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+```
+
+(`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
+where `version` is the network's consensus version and `bundle_message` is
+the digest the publisher signed the bundle over. The version is there
+because a network is its consensus version: one restarted under a new
+version keeps its keys, marker and scan start height, so the batches of the
+network before it are in its scan range. Signed for another version, none of
+their blocks verifies, and a fresh ledger cannot take up the old history.
+Everything signed is in the batch, so a node verifies the signature as it
+reads a block, before it has the blocks ahead of it, and a copy of a block
+under another ordinal fails there
+([consensus](consensus.md#sequencing-modes)). That the root is the one the
+block produces is checked when the block is applied. The root costs 32 bytes
+a block. Without it the signature could not be checked until then, and the
+ordinal would be unauthenticated for exactly the blocks that have to wait.
+A block's sigils are in publication order (anchor, then nullifier), since a
+bundle requires it. The encoding is unique: at least one block, each bundle in its
 unique form, nothing trailing.
 
 ## Payment requests

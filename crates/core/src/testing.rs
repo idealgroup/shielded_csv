@@ -161,14 +161,23 @@ pub fn test_publisher() -> PublisherKey {
 }
 
 /// `block` with its sigils replaced by `sigils`, signed as a bundle by
-/// [`test_publisher`]: a different body under the same ordinal, root and
-/// validator signature.
+/// [`test_publisher`] and signed again by [`test_validator`]: a different
+/// body at the same ordinal under the same root, as a validator signing a
+/// second block at an ordinal would make. Its signatures verify; its body
+/// does not produce its root.
 pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
     let bundle = test_publisher().sign(sigils);
+    let signature = test_validator().sign_block(
+        crate::parameters::CONSENSUS_VERSION,
+        block.ordinal,
+        &bundle,
+        &block.root,
+    );
     L2Block {
         publisher: bundle.publisher,
         sigils: bundle.sigils,
         bundle_sig: bundle.sig,
+        signature,
         ..block.clone()
     }
 }
