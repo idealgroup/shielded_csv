@@ -115,12 +115,14 @@ pub struct PublisherSection {
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
     /// Maximum sigils per published bundle; defaults to the most that always
-    /// fit one DA payload.
+    /// fit one DA payload. Receipts for queued sigils count on it: lowering
+    /// it over a non-empty persisted queue can expire some, which the node
+    /// reports at startup.
     pub bundle: Option<usize>,
     /// Maximum sigils the queue holds; beyond it submissions are answered
     /// `429 backlogged`. Defaults to 10 000.
     pub max_queue: Option<usize>,
-    /// Seconds between publish (flush) attempts.
+    /// Seconds between publish (flush) attempts; at least 1.
     pub interval: Option<u64>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
@@ -135,6 +137,8 @@ pub struct VrpcSection {
     pub addr: Option<String>,
     /// Retention `B'`: how many recent nullifier-bearing blocks the vRPC keeps
     /// in full (at least `B`), which bounds how far back it can serve proofs.
+    /// Not used beside an enabled `[archive]`, whose shared ledger keeps
+    /// every block; the node says so at startup.
     pub retention: Option<u32>,
     /// Directory to persist the window + scan cursor in.
     pub data_dir: Option<PathBuf>,
@@ -180,7 +184,8 @@ pub struct ValidatorSection {
     pub url: Option<String>,
     /// Under validator sequencing, the minimum time between ledger blocks
     /// `T_L2`, in milliseconds; default 2000. Local to the validator: no
-    /// other node can check it.
+    /// other node can check it. Not used under L1 sequencing, which the node
+    /// says at startup.
     pub block_time_ms: Option<u64>,
 }
 

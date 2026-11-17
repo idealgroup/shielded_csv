@@ -150,7 +150,10 @@ refuses a data directory written under other values (exit 65, as above); see
   runs; each block beyond `B` lets a vRPC rebuild a window one block further
   back, and only the tip window is servable at `B' = B`. The node refuses a
   `[vrpc] retention` below `B` at startup. This minimum is local to a node's
-  storage, not a rule peers must agree on.
+  storage, not a rule peers must agree on. Beside an enabled `[archive]` the
+  shared ledger keeps every block and `[vrpc] retention` is not used; the node
+  warns at startup when it is set there, as it does for
+  `[validator] block_time_ms` under L1 sequencing.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
 `1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed), and so do the
@@ -345,6 +348,17 @@ the trail is a different chain — a restarted DA behind a persisted data
 directory, which grows only when the node's own publisher publishes — and the
 node exits 65 at once.
 
+A block is scanned whole or not at all. If the backend lists a marker
+transaction in a block and then cannot return it (esplora answers 404 while its
+transaction index is behind its block listing), the scan of that block fails
+with `DaError::MissingBlockTransaction`, the cursor stays on it, and the loop
+retries like any other transient read. Completing the block without the
+transaction would lose its publication for good: the publisher would never see
+its own bundle or batch land, and a follower would miss a block. The genesis
+block's coinbase is the one transaction never fetched: Bitcoin Core refuses to
+return it for good, it cannot carry a publication, and with an empty marker a
+scan from height 0 would otherwise wait on it forever.
+
 A checkpoint is a synced file replace, so a block that accepted nothing
 checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
 nothing else, so after a crash the node rescans the blocks since the last
@@ -476,9 +490,16 @@ mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
 tiles cover any anchor, and every client's range then addresses the *same*
 snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
 in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
-**write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
-when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
-loads authenticated against the history MMR), and last an O(B) deque rebuild.
+**disk store** (`<dir>/snapshots/<ordinal>.smt`, saved as each grid block is
+appended, when the live SMT *is* the grid snapshot — serialization only, no
+re-hashing; loads authenticated against the history MMR), and last an O(B)
+deque rebuild. The save happens per appended block, not per committed DA
+block: under validator sequencing the validator appends blocks between DA
+blocks and a follower applies a whole batch from one, and every grid ordinal
+among them is saved. A save replaces the file at its ordinal. A file can be
+left by a block that a crash took back before its checkpoint and that a
+different block then replaced; it fails authentication, the tile is rebuilt
+from the deque, and the rebuild writes the right file over it.
 The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
 `unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
 disk-constrained archives) — it grows without bound, so a vRPC persists nothing
@@ -638,6 +659,14 @@ old landing. The original signed blocks and batches remain available and lost
 carriers are reposted byte-for-byte. This covers a crash after landing events
 were synced but before the ledger scan checkpoint, as well as exit-65 resets.
 An incompatible signed log refuses startup instead of being discarded.
+The publisher replays its log into the rebuilt ledger and checkpoints it
+before the scan starts, so the scan resumes rather than seeding at the tip:
+from `scan_start_height` when one is set, as the L2 deployment's is, and
+otherwise from DA height 0. That finds every earlier batch again but reads the
+whole chain before services start, so the node warns at startup when it is
+about to scan from height 0 without having been asked
+(`unrequested_genesis_scan`); a validator that may be rebuilt should set
+`scan_start_height` at or before its first batch.
 
 Validator sequencing requires an explicit validator signing secret. An enabled
 validator checks any configured public key against that secret; zero block

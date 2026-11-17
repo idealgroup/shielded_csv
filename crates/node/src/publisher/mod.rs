@@ -456,16 +456,21 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         // The log notes a bundle ingested just before the ledger checkpoints
         // the block, so after a crash in between it is ahead of the ledger;
         // and a crash after the checkpoint but before the note leaves it
-        // behind. The ledger decides: the newest bundle is ingested iff all
-        // its nullifiers are in the window.
+        // behind. The ledger decides: the newest bundle is ingested iff a
+        // retained block accepted each of its sigils. The sigil itself, not
+        // its nullifier: the rules admit a nullifier again in the block that
+        // pushes its last occurrence out of the window, so the window can
+        // hold the nullifier of a sigil that has yet to land.
         if let Some(newest) = self.mode.publications().last() {
             let sigils = decode_bundle(&newest.payload.bytes())
                 .expect("the log holds this publisher's bundles")
                 .sigils;
+            let publisher = self.key.public();
             let ledger = self.validator.lock().unwrap();
-            let ingested = sigils
-                .iter()
-                .all(|sigil| ledger.window().is_spent(&sigil.nullifier()));
+            let ingested = sigils.iter().all(|sigil| {
+                let record = glass_core::ledger::sigil_log::SigilRecord::of(sigil, publisher);
+                ledger.accepted_root(&record).is_some()
+            });
             drop(ledger);
             self.mode
                 .publications_mut()
@@ -737,16 +742,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         {
             return Err(SubmitError::PersistenceRequired);
         }
-        // The bundles ingested before this sigil's: the one in flight, then
-        // one per full `max_bundle_size` of the queue ahead of it. Each adds
-        // at most one ledger block, and nothing else adds any, so the anchor
-        // must stay among the last `A` roots that many blocks on. Under
-        // validator sequencing nothing in flight is still to land: only the
-        // blocks sequenced from the queue ahead of it count.
-        let in_flight = self.sequencing() == Sequencing::L1 && self.in_flight().is_some();
-        let ahead = u64::from(in_flight) + (self.queue.len() / self.config.max_bundle_size) as u64;
-        let age = validator.history_leaf_count() - anchor;
-        if ahead + age > u64::from(self.config.max_anchor_age) - 1
+        if !self.lands_in_time(&validator, self.queue.len(), anchor)
             || self.queue.len() >= self.config.max_queue
         {
             return Err(SubmitError::Backlogged);
@@ -755,6 +751,44 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.queue.push(sigil);
         self.save_queue();
         Ok(self.receipt(&sigil))
+    }
+
+    /// The admission bound: whether a sigil anchored at history leaf count
+    /// `anchor`, with `position` queued sigils ahead of it, is taken into a
+    /// block while its anchor is still fresh.
+    ///
+    /// The bundles ingested before this sigil's are the one in flight, then
+    /// one per full `max_bundle_size` of the queue ahead of it. Each adds
+    /// at most one ledger block, and nothing else adds any, so the anchor
+    /// must stay among the last `A` roots that many blocks on. Under
+    /// validator sequencing nothing in flight is still to land: only the
+    /// blocks sequenced from the queue ahead of it count.
+    fn lands_in_time(&self, validator: &Ledger<S>, position: usize, anchor: u64) -> bool {
+        let in_flight = self.sequencing() == Sequencing::L1 && self.in_flight().is_some();
+        let ahead = u64::from(in_flight) + (position / self.config.max_bundle_size) as u64;
+        let age = validator.history_leaf_count() - anchor;
+        ahead + age < u64::from(self.config.max_anchor_age)
+    }
+
+    /// How many queued sigils the admission bound no longer covers. Zero
+    /// while `max_bundle_size` is what they were admitted under, or larger:
+    /// the bound a sigil met at [`submit`](Self::submit) keeps holding as the
+    /// queue drains. The queue file does not record that size, so a restart
+    /// with a smaller one puts more blocks ahead of each queued sigil than
+    /// its receipt allowed for, and those counted here would be refused at
+    /// sequencing or ingest once their anchors go stale. A sigil whose anchor
+    /// this ledger does not know cannot be judged and is not counted.
+    pub fn queued_past_admission_bound(&self) -> usize {
+        let validator = self.validator.lock().unwrap();
+        self.queue
+            .iter()
+            .enumerate()
+            .filter(|(position, sigil)| {
+                validator
+                    .history_leaf_count_of(&sigil.anchor)
+                    .is_some_and(|anchor| !self.lands_in_time(&validator, *position, anchor))
+            })
+            .count()
     }
 
     /// The receipt for an admitted `sigil`: signed by the publisher under L1
@@ -881,8 +915,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Some((hash_bytes(&bytes), bytes))
     }
 
-    /// Feed a scanned DA block to the internal validator and prune queued
-    /// sigils whose nullifier is now spent on-chain. Pure in-memory core; use
+    /// Feed a scanned DA block to the internal validator, first logging the
+    /// copies of this publisher's own payloads it carries. The queue is left
+    /// alone: a queued sigil the block made inadmissible is refused when it
+    /// is sequenced or ingested, not removed here. Pure in-memory core; use
     /// [`Publisher::commit_block`] to also persist a disk-backed validator.
     pub fn ingest_block(
         &mut self,
@@ -1112,6 +1148,56 @@ mod tests {
         );
     }
 
+    /// The queue file does not record the bundle size its sigils were
+    /// admitted under. Reopened with the same size every receipt still
+    /// holds; reopened with a smaller one, the sigils now too far back are
+    /// counted, so the node can say so, and they are indeed never accepted.
+    #[tokio::test]
+    async fn a_smaller_bundle_size_on_restart_is_counted_against_the_queue() {
+        let dir = std::env::temp_dir().join(format!("glass-bundle-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        // `A` = 4: a genesis-anchored sigil may have three blocks ahead of it.
+        let config = |max_bundle_size| PublisherConfig {
+            max_anchor_age: 4,
+            uniqueness_window: 8,
+            ..config(max_bundle_size)
+        };
+        {
+            let mut publisher = Publisher::open(da.clone(), config(4), key(), dir.clone()).unwrap();
+            for i in 0..16 {
+                publisher.submit(sigil(i)).unwrap();
+            }
+            assert_eq!(publisher.submit(sigil(16)), Err(SubmitError::Backlogged));
+            assert_eq!(publisher.queued_past_admission_bound(), 0);
+        }
+        {
+            let same = Publisher::open(da.clone(), config(4), key(), dir.clone()).unwrap();
+            assert_eq!(same.queued_past_admission_bound(), 0);
+            let larger = Publisher::open(da.clone(), config(8), key(), dir.clone()).unwrap();
+            assert_eq!(larger.queued_past_admission_bound(), 0);
+        }
+
+        // Two per bundle: positions 8 and up now have four blocks ahead.
+        let mut smaller = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+        assert_eq!(smaller.pending(), 16);
+        assert_eq!(smaller.queued_past_admission_bound(), 8);
+        let mut accepted = 0;
+        for height in 0.. {
+            if smaller.flush().await.unwrap().is_empty() {
+                break;
+            }
+            accepted += scan(&mut smaller, height).accepted;
+        }
+        assert_eq!(smaller.pending(), 0);
+        assert_eq!(
+            accepted, 8,
+            "the eight counted sigils held receipts and expired"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A sigil is refused before it is accepted when so many bundles would
     /// land ahead of its own that its anchor would no longer be admissible.
     #[tokio::test]
@@ -1245,6 +1331,71 @@ mod tests {
         );
         scan(&mut publisher, 0);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rules let a nullifier be spent again in the block that pushes its
+    /// last occurrence out of the window, so a bundle in flight can carry a
+    /// nullifier the window still holds. After a restart that old occurrence
+    /// must not pass for the bundle having landed: it is still in flight,
+    /// watched, and published again if the DA layer never got it.
+    #[tokio::test]
+    async fn a_restart_does_not_take_a_reused_nullifier_for_its_bundle_landing() {
+        let dir = std::env::temp_dir().join(format!("glass-reused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        // `B` = 2: after two blocks the first is the one about to leave.
+        let config = PublisherConfig {
+            max_anchor_age: 2,
+            uniqueness_window: 2,
+            ..config(8)
+        };
+        let commit = |publisher: &mut Publisher<MemoryDa>, height: u32| {
+            let payloads = publisher.da.payloads(height).unwrap();
+            publisher
+                .commit_block(height, [height as u8; 32], payloads)
+                .unwrap()
+        };
+        let reused = {
+            let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+            assert_eq!(commit(&mut publisher, 0).accepted, 1);
+            let second = glass_core::testing::sigil_anchored(2, root(&publisher));
+            publisher.submit(second).unwrap();
+            publisher.flush().await.unwrap();
+            assert_eq!(commit(&mut publisher, 1).accepted, 1);
+
+            // The same key as sigil(1), over a new state, at the new root.
+            let mut seed = [0u8; 32];
+            seed[..16].copy_from_slice(&1u128.to_le_bytes());
+            let reused = IDSeed(seed)
+                .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
+                .sign_account_state(
+                    &AccountStateCommitment::dummy(1_000_001),
+                    root(&publisher).digest(),
+                );
+            assert_eq!(reused.nullifier(), sigil(1).nullifier());
+            publisher.submit(reused).unwrap();
+            // Signed and logged, then the process dies before the broadcast.
+            publisher.next_bundle().unwrap();
+            assert!(publisher.in_flight_bundle().is_some());
+            reused
+        };
+
+        let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+        assert!(
+            publisher.in_flight_bundle().is_some(),
+            "the bundle never reached the DA layer and is still in flight"
+        );
+        assert_eq!(publisher.flush().await.unwrap().len(), 1, "published again");
+        assert_eq!(commit(&mut publisher, 2).accepted, 1);
+        let record = glass_core::ledger::sigil_log::SigilRecord::of(&reused, key().public());
+        let ledger = publisher.validator().lock().unwrap();
+        assert!(ledger.accepted_root(&record).is_some());
+        drop(ledger);
+        assert!(publisher.in_flight_bundle().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
