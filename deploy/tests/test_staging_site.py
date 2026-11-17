@@ -1,0 +1,92 @@
+"""The staging deploy's inputs: the network.json it builds and the files it copies."""
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from deploy_test_support import ROOT, workflow_step
+
+STAGING = ROOT / 'deploy/staging'
+WORKFLOW = 'deploy-staging.yml'
+
+
+class StagingSite(unittest.TestCase):
+    def build(self, host='staging.example.org'):
+        with tempfile.TemporaryDirectory() as temporary:
+            network = Path(temporary) / 'network.json'
+            shutil.copy2(ROOT / 'web/client/network.json', network)
+            result = subprocess.run(
+                [sys.executable, str(STAGING / 'network-json.py'), host, str(STAGING / 'glass_coins.toml'), str(network)],
+                capture_output=True, text=True)
+            return result, json.loads(network.read_text())
+
+    def test_network_json_names_the_staging_origin_and_pins_the_config_keys(self):
+        result, network = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = (STAGING / 'glass_coins.toml').read_text()
+        for key, path in [('publisher', 'publisher'), ('vrpc', 'vrpc'), ('archive', 'archive'),
+                          ('courier', 'courier'), ('validator_url', 'validator'),
+                          ('explorer_api', 'explorer-api'), ('faucet', 'faucet'),
+                          ('bridge', 'bridge'), ('captcha', 'create'), ('metrics', 'metrics')]:
+            self.assertEqual(network[key], f'https://staging.example.org/{path}')
+        self.assertEqual(network['chain'], 'test')
+        self.assertEqual(network['sequencing'], 'validator')
+        # Each pinned key is the one its section of the config sets.
+        for key, section in [('validator', 'validator'), ('publisher_key', 'publisher'), ('bridge_key', 'bridge')]:
+            body = config.split(f'\n[{section}]\n', 1)[1].split('\n[', 1)[0]
+            self.assertIn(f'pubkey = "{network[key]}"', body)
+        self.assertEqual(len({network['validator'], network['publisher_key'], network['bridge_key']}), 3)
+        # No address of the checked-in local file survives.
+        self.assertNotIn('127.0.0.1', json.dumps(network))
+
+    def test_network_json_refuses_a_host_that_is_not_a_bare_name(self):
+        for host in ['staging.example.org/x', 'https://staging.example.org', 'a b', '']:
+            result, network = self.build(host)
+            self.assertNotEqual(result.returncode, 0, host)
+            self.assertEqual(network['chain'], 'local', 'the file is left as it was')
+
+    def test_every_route_of_the_site_reaches_a_port_the_config_or_a_unit_binds(self):
+        config = (STAGING / 'glass_coins.toml').read_text()
+        units = ''.join(path.read_text() for path in STAGING.glob('*.service'))
+        bound = set(re.findall(r'addr = "127\.0\.0\.1:(\d+)"', config)) | set(re.findall(r'PORT=(\d+)', units))
+        proxied = set(re.findall(r'reverse_proxy 127\.0\.0\.1:(\d+)', (STAGING / 'site.caddy').read_text()))
+        self.assertTrue(proxied)
+        self.assertLessEqual(proxied, bound)
+        # The welcome listener is loopback only.
+        welcome = re.search(r'welcome_addr = "127\.0\.0\.1:(\d+)"', config).group(1)
+        self.assertNotIn(welcome, proxied)
+        self.assertIn(f'FAUCET_WELCOME_URL=http://127.0.0.1:{welcome}/welcome', units)
+
+    def test_the_workflow_copies_only_files_that_exist_and_no_environment_file(self):
+        copy = workflow_step('Copy the binary, config, units, app and Caddy site', WORKFLOW)
+        copied = re.findall(r'deploy/[\w./-]+', copy)
+        self.assertGreaterEqual(len(copied), 8)
+        for name in copied:
+            self.assertTrue((ROOT / name).is_file(), name)
+        workflow = (ROOT / '.github/workflows' / WORKFLOW).read_text()
+        # The keys stay on the host: the job has the deploy key and no other secret.
+        self.assertEqual(set(re.findall(r'secrets\.(\w+)', workflow)), {'DEPLOY_SSH_KEY'})
+        self.assertNotIn('.env', copy)
+
+    def test_remote_scripts_travel_over_quoted_stdin(self):
+        workflow = (ROOT / '.github/workflows' / WORKFLOW).read_text()
+        self.assertEqual(workflow.count("bash -s -- \"$STAGE\" <<'REMOTE'"), 4)
+        for body in re.findall(r"<<'REMOTE'\n(.*?)\n\s*REMOTE\n", workflow, re.S):
+            self.assertNotIn('${{', body)
+
+    def test_units_run_as_the_staging_user_and_read_the_installed_config(self):
+        for path in STAGING.glob('*.service'):
+            unit = path.read_text()
+            self.assertIn('User=glass-faucet-test\n', unit, path.name)
+        for name in ['node', 'faucet']:
+            unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
+            self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
+        self.assertIn('RestartPreventExitStatus=65', (STAGING / 'glass-faucet-test-node.service').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
