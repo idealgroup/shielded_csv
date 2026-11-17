@@ -988,6 +988,23 @@ function namedContacts(contacts) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// An earlier wallet's Faucet contact is kept as a label for Activity, not as
+// a contact of this wallet: only the Faucet contact at `faucetAddress` stays,
+// with any whose address is in `shown`.
+function withoutRetiredFaucets(contacts, faucetAddress, shown) {
+  return Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
+    !contact.faucet || address === faucetAddress || !!shown?.has(address)));
+}
+
+// The contacts whose names are taken, in Send and Activity. A retired Faucet
+// label reserves its name only where it is on screen (`shown`, the addresses
+// Activity lists), so no two addresses there read alike. Every stored name
+// is kept until the current faucet address loads.
+function contactsForNaming(contacts, faucetAddress, shown) {
+  if (wallet.FAUCET && !faucetAddress) return contacts;
+  return withoutRetiredFaucets(contacts, faucetAddress, shown);
+}
+
 // Send's address book, in a modal like the backup words: a tap on a contact
 // pays it, its pen edits it, and Add contact takes a name and a payment
 // request typed or pasted. One with no request to pay (named in Activity on
@@ -1003,7 +1020,7 @@ function ContactBook({ contacts, faucetAddress, offer, onOffered, onPick, onChan
   const nameField = useRef(null);
   // Older wallet addresses retain their Activity labels, but only this
   // wallet's Faucet belongs in its address book.
-  const listedContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) => !contact.faucet || address === faucetAddress));
+  const listedContacts = withoutRetiredFaucets(contacts, faucetAddress);
   const named = namedContacts(listedContacts);
   useEffect(() => {
     if (!offer) return;
@@ -1048,7 +1065,7 @@ function ContactBook({ contacts, faucetAddress, offer, onOffered, onPick, onChan
                 <ContactForm
                   contact={editing}
                   contacts={contacts}
-                  nameContacts={wallet.FAUCET && !faucetAddress ? contacts : listedContacts}
+                  nameContacts={contactsForNaming(contacts, faucetAddress)}
                   nameField={nameField}
                   onSave={(address, contact) => {
                     if (editing.address && editing.address !== address) onChange(editing.address, null);
@@ -3304,7 +3321,7 @@ function GiftButton({ secret, received, onRemove }) {
 
 // A row's label, which names its counterparty: tapping it gives the address
 // a name, and a payee whose request is remembered can be paid again from here.
-function ContactLabel({ tx, contacts, onName, onPay }) {
+function ContactLabel({ tx, contacts, nameContacts, onName, onPay }) {
   const contact = contacts[tx.counterparty] ?? {};
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -3315,7 +3332,7 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
     // A name another address has would put that contact's name on this one;
     // the name this address already has is kept as it is.
     const taken = given && given !== contact.name?.trim().toLowerCase() &&
-      Object.entries(contacts).some(([address, c]) => address !== tx.counterparty && c.name?.trim().toLowerCase() === given);
+      Object.entries(nameContacts).some(([address, c]) => address !== tx.counterparty && c.name?.trim().toLowerCase() === given);
     if (taken) return setError(`Another contact is called ${name.trim()}`);
     onName(tx.counterparty, { name: name.trim() || undefined });
     setOpen(false);
@@ -3525,7 +3542,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3583,7 +3600,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
                         {tx.counterparty && !tx.withdrawal ? (
-                          <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
+                          <ContactLabel tx={tx} contacts={contacts} nameContacts={nameContacts} onName={onName} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
                         )}
@@ -4599,6 +4616,7 @@ export function App() {
                                   requested={shownRequested}
                                   price={price}
                                   contacts={contacts}
+                                  nameContacts={contactsForNaming(contacts, faucetContactAddress, new Set([...shownTransfers.map((tx) => tx.counterparty), ...shownRequested.map((entry) => entry.address)]))}
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
