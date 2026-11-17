@@ -20,6 +20,26 @@
 	admin unix//run/caddy/admin.sock
 }
 
+# Faucet UI and OAuth live on their own origin. Only this page and its
+# static assets are served here; the wallet entry point stays on DEPLOY_HOST.
+https://faucet.ideal.group {
+	handle_path /faucet/* {
+		reverse_proxy 127.0.0.1:8140
+	}
+	@page path / /faucet-page
+	handle @page {
+		rewrite * /faucet-page
+		reverse_proxy 127.0.0.1:3000
+	}
+	@assets path /assets/* /fonts/* /images/*
+	handle @assets {
+		reverse_proxy 127.0.0.1:3000
+	}
+	handle {
+		respond "Not found" 404
+	}
+}
+
 import /etc/caddy/sites/*.caddy
 
 https://DEPLOY_HOST {

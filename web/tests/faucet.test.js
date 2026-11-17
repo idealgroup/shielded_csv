@@ -59,7 +59,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
   vm.runInNewContext(code, context);
   const { FaucetPane, useFaucetOffers } = context.module.exports;
   function App() {
-    const offers = useFaucetOffers();
+    const offers = useFaucetOffers("/faucet", "/welcome-retry");
     currentOffers = offers;
     const [ask, setAsk] = React.useState(initialAsk);
     const [busy, setBusy] = React.useState(false);

@@ -64,8 +64,11 @@ addr = "127.0.0.1:8130"
 # demo host in place of DEPLOY_HOST, as in the Caddyfile.
 [faucet]
 addr = "127.0.0.1:8140"
-url = "https://DEPLOY_HOST/faucet"
-app = "https://DEPLOY_HOST/"
+url = "https://faucet.ideal.group/faucet"
+app = "https://faucet.ideal.group/"
+# Keep the original token identity across the host move. Existing enrolments,
+# wallet-derived blinded requests and unspent tokens continue to verify.
+issuer = "https://DEPLOY_HOST/faucet"
 data_dir = "/var/lib/glasscoins/faucet"
 # The courier the app's requests name, network.json's.
 courier = "https://DEPLOY_HOST/courier"
@@ -81,6 +84,6 @@ welcome_addr = "127.0.0.1:8141"
 # writes their secrets to
 # /etc/glasscoins/faucet.env (see .github/workflows/deploy.yml). Providers
 # need a host name in DEPLOY_HOST, not a bare IP address, and the redirect URI
-# https://DEPLOY_HOST/faucet/callback/<provider> allowed in the OAuth app.
+# https://faucet.ideal.group/faucet/callback/<provider> allowed in the OAuth app.
 # Keep this the end of the file, with [faucet] the last section: the lines
 # and sections are appended.

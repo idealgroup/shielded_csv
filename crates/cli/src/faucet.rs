@@ -585,7 +585,7 @@ pub struct Faucet {
     redeemer: Redeemer,
     /// How many accounts may enrol, and how fast.
     enrolment: Enrolment,
-    /// The faucet's name as a token issuer: its public URL.
+    /// The faucet's stable name as a token issuer, independent of HTTP routing.
     issuer_name: String,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
@@ -837,6 +837,11 @@ impl Faucet {
             .as_deref()
             .context("[faucet] url is required: the providers send users back to it")?
             .trim_end_matches('/');
+        let issuer_name = section
+            .issuer
+            .as_deref()
+            .unwrap_or(url)
+            .trim_end_matches('/');
         let app = Url::parse(
             section
                 .app
@@ -990,7 +995,7 @@ impl Faucet {
             None => None,
         };
         let issuer = Issuer::open(FileStorage::open(&token_files[1])?).await?;
-        let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, url).await?;
+        let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, issuer_name).await?;
         // A stop between a claim's coin and the record of its token: the
         // wallet's history says which of the two it was. Before anything
         // is paid, and a record that cannot be settled stops the faucet,
@@ -1054,7 +1059,7 @@ impl Faucet {
                 first_day: section.enrolments_first_day,
                 per_day: section.enrolments_per_day,
             },
-            issuer_name: url.to_owned(),
+            issuer_name: issuer_name.to_owned(),
             logins: Default::default(),
             providers,
             cutoff,

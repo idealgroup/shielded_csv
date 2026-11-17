@@ -12,6 +12,7 @@ import { createRoot } from "react-dom/client";
 import { activityHistory } from "../client/src/activity.js";
 import * as helpers from "../client/src/faucet-asks.js";
 import * as attempts from "../client/src/faucet-attempts.js";
+import * as faucetTab from "../client/src/faucet-tab.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
@@ -160,7 +161,8 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
   globalThis.fetch = api.fetch;
   const submitted = [], navigations = [], welcomeUpdates = [], inspected = [];
   const walletListeners = new Set();
-  const faucetPage = returnUrl ? callbackPage(returnUrl) : { faucetOutcome: outcome, clearFaucetOutcome() {} };
+  const faucetPage = returnUrl ? callbackPage(returnUrl) : {
+    readFaucetOutcome: callbackPage({ href: "https://wallet.test/" }).readFaucetOutcome, faucetOutcome: outcome, clearFaucetOutcome() {} };
   const tabWindow = new dom.window.EventTarget();
   const tabIdentity = {};
   if (!browserViews.has(rawStorage)) browserViews.set(rawStorage, new Set());
@@ -272,6 +274,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
       if (name === "./faucet.jsx") return faucetPage;
       if (name === "./faucet-asks.js") return helpers;
       if (name === "./faucet-attempts.js") return attempts;
+      if (name === "./faucet-tab.js") return faucetTab;
       if (name === "./request-history.js") return { keepRequestHistory };
       if (name.includes("get-coins")) return { inspectFaucetPayment: async (request, _url, solve) => {
         assert.equal(typeof solve, "function", "the hook must supply its existing captcha worker solver");
@@ -2354,6 +2357,138 @@ function signedIn(provider, tabSession = session()) {
   return { entry, tabSession };
 }
 const issued = (provider) => ({ state: "asked", note: "", step: "claiming", resume: provider });
+
+test("a separate faucet page resumes only the saved attempt and redeems in the wallet tab", async () => {
+  dom.window.localStorage.clear();
+  const recorded = [];
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded }) });
+  let binding, login;
+  try {
+    await app.ask({ provider: "github", navigate: (url, value) => { login = url; binding = value; } });
+    assert.equal(app.navigations.length, 0, "the wallet tab never navigates away");
+    assert.match(login, /login\/github\?tokens=/);
+    assert.equal(binding.attempt, app.state().ask.attempt);
+    const search = "?faucet=issued&provider=github";
+    await assert.rejects(app.state().onReturn({ ...binding, attempt: "old-attempt", search }), /earlier wallet/);
+    await assert.rejects(app.state().onReturn({ ...binding, search: "?faucet=issued&provider=x" }), /earlier wallet/);
+    assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
+    recorded.push("ask:github:3");
+    await act(async () => { await app.state().onReturn({ ...binding, search }); await tick(); });
+    assert.equal(app.state().ask.state, "queued");
+    assert.equal(app.state().ask.attempt, binding.attempt);
+    const redeemed = app.api.calls.filter(call => call.url.endsWith("/redeem"));
+    assert.deepEqual(redeemed.map(call => call.body), [{ token: "github-0", request: app.state().ask.request }]);
+    assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
+    assert.equal(app.state().welcomed, null, "token redemption is not proof receipt or a welcome");
+  } finally { await app.close(); }
+});
+
+test("a separate-page return is answered once its outcome is saved, and its claim goes on after", async () => {
+  dom.window.localStorage.clear();
+  const recorded = ["ask:github:3"];
+  const api = faucetApi({ recorded });
+  let releaseRedeem, redeeming;
+  const reached = new Promise(resolve => { redeeming = resolve; });
+  const gate = new Promise(resolve => { releaseRedeem = resolve; });
+  const fetch = api.fetch;
+  api.fetch = async (url, options) => {
+    if (url.endsWith("/redeem")) { redeeming(); await gate; }
+    return fetch(url, options);
+  };
+  const app = await harness({ offered: withTokens, api });
+  let binding;
+  try {
+    await app.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    let answered = false;
+    await act(async () => {
+      await app.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" });
+      answered = true;
+      await reached;
+    });
+    assert.equal(answered, true, "the return resolves while the claim waits at the faucet");
+    assert.equal(app.state().ask.state, "asked");
+    assert.equal(app.state().ask.step, "claiming");
+    assert.equal(app.state().busy, true, "the wallet still shows the claim under way");
+    await act(async () => { releaseRedeem(); for (let i = 0; i < 10; i++) await tick(); });
+    assert.equal(app.state().ask.state, "queued");
+    assert.equal(api.calls.filter(call => call.url.endsWith("/redeem")).length, 1);
+  } finally { releaseRedeem(); await app.close(); }
+});
+
+// The wallet tab reloads while the user is at the provider: its faucet tab
+// record (written by the faucet-tab controller) still holds the sign-in.
+const faucetTabRecord = (binding, login = { id: "login-a", attempt: binding.attempt, scope: binding.scope }) =>
+  JSON.stringify({ scope: binding.scope, session: "faucet-session", login, returned: null });
+
+test("a sign-in still pending in the faucet page survives the wallet tab's reload and its result is taken", async () => {
+  dom.window.localStorage.clear();
+  const first = await harness({ offered: withTokens });
+  let binding;
+  await first.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+  assert.equal(first.state().ask.state, "asked");
+  const tabSession = first.tabSession;
+  tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding));
+  await first.close();
+
+  const reloaded = await harness({ offered: withTokens, tabSession, navigationType: "reload" });
+  try {
+    await reloaded.settle();
+    assert.equal(reloaded.state().ask.state, "asked", "the wallet's own reload does not end a sign-in pending elsewhere");
+    assert.equal(reloaded.state().ask.attempt, binding.attempt);
+    assert.equal(attempts.readFaucetAttempt(tabSession)?.attempt, binding.attempt, "its marker is kept for the result");
+    assert.equal(reloaded.context().token, binding.scope, "the reloaded wallet has the binding's token");
+    await act(async () => { await reloaded.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" }); await tick(); });
+    await reloaded.settle();
+    assert.equal(reloaded.state().ask.state, "queued", "the result is accepted and the claim goes on");
+    assert.equal(reloaded.state().ask.attempt, binding.attempt);
+    assert.equal(reloaded.api.calls.filter(call => call.url.endsWith("/redeem")).length, 1);
+    assert.equal(attempts.readFaucetAttempt(tabSession), null);
+  } finally { await reloaded.close(); }
+});
+
+test("without a pending sign-in in the faucet tab record, a reload still ends the abandoned sign-in", async () => {
+  for (const record of ["none", "other-attempt", "no-login", "other-scope"]) {
+    dom.window.localStorage.clear();
+    const first = await harness({ offered: withTokens });
+    let binding;
+    await first.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    const tabSession = first.tabSession;
+    if (record === "other-attempt") tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding, { id: "login-a", attempt: "older-attempt", scope: binding.scope }));
+    if (record === "no-login") tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding, null));
+    if (record === "other-scope") tabSession.setItem(faucetTab.TAB_KEY, JSON.stringify({ ...JSON.parse(faucetTabRecord(binding)), scope: "another-wallet" }));
+    await first.close();
+
+    const reloaded = await harness({ offered: withTokens, tabSession, navigationType: "reload" });
+    try {
+      await reloaded.settle();
+      assert.equal(reloaded.state().ask.state, "failed", record);
+      assert.match(reloaded.state().ask.note, /Sign-in did not finish/, record);
+      assert.equal(attempts.readFaucetAttempt(tabSession), null, `${record}: the marker is forgotten`);
+      await assert.rejects(reloaded.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" }), /earlier wallet/, record);
+    } finally { await reloaded.close(); }
+  }
+});
+
+test("a separate-page callback stays retryable after a failed durable save", async () => {
+  dom.window.localStorage.clear();
+  const app = await harness({ offered: withTokens });
+  let binding;
+  try {
+    await app.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    app.failNextWrite();
+    await act(async () => {
+      await assert.rejects(app.state().onReturn({ ...binding, search: "?faucet=denied" }), /save/i);
+      await tick();
+    });
+    assert.equal(attempts.readFaucetAttempt(app.tabSession).attempt, binding.attempt);
+    await act(async () => { await app.state().onReturn({ ...binding, search: "?faucet=denied" }); await tick(); });
+    assert.equal(app.state().ask.state, "failed");
+    assert.equal(app.state().ask.note, "Sign-in cancelled");
+    assert.notEqual(app.state().notice?.title, "Opening sign-in…");
+    assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
+    assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
+  } finally { await app.close(); }
+});
 
 test("a sign-in sends the wallet's token requests and no payment request", async () => {
   dom.window.localStorage.clear();

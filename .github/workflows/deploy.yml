@@ -37,7 +37,7 @@
 # welcome_budget as the campaign needs them). Without it the faucet stays
 # welcomes-only. With it, each sign-in is offered once its variable is set:
 # FAUCET_GITHUB_CLIENT_ID and FAUCET_X_CLIENT_ID (OAuth apps whose callback
-# is https://<host>/faucet/callback/<provider>), with their client secrets in
+# is https://faucet.ideal.group/faucet/callback/<provider>), with their client secrets in
 # the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
 # /etc/glasscoins/faucet.env. Providers need a host name: they do not take a
 # bare IP address in a redirect URI.
@@ -101,7 +101,7 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://${{ vars.DEPLOY_HOST }}/faucet"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://faucet.ideal.group/faucet", "faucet_page": "https://faucet.ideal.group/"#' client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
@@ -310,6 +310,8 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
+          curl -fsS -o /dev/null https://faucet.ideal.group/
+          curl -fsS -o /dev/null https://faucet.ideal.group/faucet/status
 
       # Whatever happened above, the host keeps no staged copy of the files
       # (the binary, the DA key) ...

@@ -94,6 +94,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       return {};
     },
   };

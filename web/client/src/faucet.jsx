@@ -11,8 +11,6 @@
 // the pane offers Claim today's coins, with no sign-in.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
-import { WELCOME_RETRY } from "./captcha.js";
-import { FAUCET } from "./client-wallet.js";
 import { discoverFaucetActions } from "./get-coins.js";
 import { STALLED, faucetAskStalled } from "./faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
@@ -25,7 +23,7 @@ import { formatBtc } from "./shell.jsx";
 // whole status (`status`), which names its claim tokens' issuer, campaign
 // and keys. Checked in the background, and again when the browser comes
 // back online or to the tab.
-export function useFaucetOffers() {
+export function useFaucetOffers(faucet, retry) {
   const [providers, setProviders] = useState([]);
   const [welcome, setWelcome] = useState(false);
   const [amounts, setAmounts] = useState({ welcome: null, claim: null, first: null });
@@ -37,14 +35,14 @@ export function useFaucetOffers() {
     setWelcome(false);
   }, []);
   useEffect(() => {
-    if (!FAUCET) return;
+    if (!faucet) return;
     let generation = 0, active = true;
     const check = () => {
       const current = ++generation;
       blocked.current = false;
       const fresh = () => active && current === generation;
       discoverFaucetActions({
-        faucet: FAUCET, retry: WELCOME_RETRY,
+        faucet, retry,
         onProviders: value => { if (fresh()) setProviders(value); },
         // Known sign-ins are kept on a transport failure.
         onProvidersError: () => {},
@@ -60,7 +58,7 @@ export function useFaucetOffers() {
     window.addEventListener("online", check);
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
-  }, []);
+  }, [faucet, retry]);
   return { providers, welcome, amounts, status, onUnavailable };
 }
 
@@ -244,8 +242,8 @@ export function tooNew(before) {
   return `This account is too new: the faucet pays accounts made before ${day ?? "its cutoff date"}`;
 }
 
-function readOutcome() {
-  const params = callbackParams;
+export function readFaucetOutcome(search) {
+  const params = new URLSearchParams(search);
   const outcome = params.get("faucet");
   if (!outcome) return null;
   // The sign-in went through, and nothing is paid yet: the ask goes on
@@ -258,7 +256,7 @@ function readOutcome() {
 
 // Keep the public callback in the URL until the ask update succeeds, so a
 // failed browser-storage write can be retried by reloading the page.
-export const faucetOutcome = readOutcome();
+export const faucetOutcome = readFaucetOutcome(location.search);
 
 export function clearFaucetOutcome() {
   if (!faucetOutcome) return;

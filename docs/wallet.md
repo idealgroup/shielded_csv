@@ -1011,6 +1011,20 @@ days they missed and nothing else. The first token is what the app claims
 straight after the sign-in; it is not tied to that day so that a claim the
 faucet could not pay then (busy, or out of coins) is not lost.
 
+The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
+url` without trailing slashes. When moving its HTTP service, set `issuer` to
+the original name and change only `url` (the OAuth callback base) and `app`
+(the faucet page receiving the callback). Both `/status` and redemption use
+that stable issuer name. Existing seed-derived requests, recorded enrolments
+and token challenges then remain identical, without changing token bytes or
+persistence formats. Changing the issuer name during a campaign instead
+invalidates that compatibility.
+
+The web UI opens the separate faucet page from its wallet tab. It retains
+keys, claim tokens, receiving requests and durable ask state in the wallet;
+the faucet page relays only selected actions and public login outcomes. See
+[the web faucet](../web/README.md#the-faucet) for tab recovery and deployment.
+
 The tokens are Privacy Pass privately verifiable tokens
 ([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
 P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
