@@ -1239,6 +1239,18 @@ function Steps({ items }) {
 // right) or back.
 const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
 
+// Filtering a draft keeps its selected survivor, or the next surviving
+// payment when that selection was removed. An empty draft starts afresh.
+function filterSendDraft(saved, keep) {
+  if (!saved) return null;
+  const list = saved.list.filter(keep);
+  if (!list.some((p) => p.address)) return null;
+  if (list.length === saved.list.length) return saved;
+  const selected = list.findIndex((p) => p.id === saved.list[saved.at].id);
+  const next = saved.list.slice(0, saved.at).filter(keep).length;
+  return { ...saved, list, at: selected < 0 ? Math.min(next, list.length - 1) : selected };
+}
+
 // Send, in two steps: first who to pay (a payment request pasted or
 // scanned, or a contact), then the amount on the number pad, and slide to
 // send. + beside 0 keeps that payment and begins again for another; the
@@ -1271,6 +1283,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setRequested(null);
       setStatus("");
     }
+    setSendError("");
     move(next);
   };
   // What the bridge pays, with this wallet's identity as `owner`, once a
@@ -1300,17 +1313,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
-  // A confirmed sender may still be waiting for the link after this pane
-  // closes. Keep the view's subscription until acceptance, but do not stop
-  // the sender's wait on navigation.
-  const handedPending = useRef(null);
+  const attempt = useRef(null);
   const dropPending = () => {
-    if (pending.current !== handedPending.current) pending.current?.stop();
+    pending.current?.stop();
     pending.current = null;
   };
   const reads = useRef(0);
   const [reading, setReading] = useState(false);
   useEffect(() => () => {
+    if (attempt.current) attempt.current.closed = true;
     reads.current += 1;
     dropPending();
   }, []);
@@ -1320,36 +1331,99 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const [listHeight, setListHeight] = useState(undefined);
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
-  const [sent, setSent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [sendError, setSendError] = useState("");
   const [confirmation, setConfirmation] = useState(0);
+  // The slide control now on screen. A pointer drag outlives the control
+  // it began on, and its release still calls that control's `confirm`.
+  const control = useRef(confirmation);
+  control.current = confirmation;
   // Every payment the slide makes, all on one sigil: `[{ id, address,
   // amount, recipient, queued? }]`, with a queue ID on a payment opened
   // from Activity. The one at `at` is on the pad (or being chosen on the
   // first step); its entry is updated when the pad moves on.
   const ids = useRef(restored ? Math.max(...restored.list.map((p) => p.id)) + 1 : 1);
-  const fresh = () => ({ id: ids.current++, address: "", amount: 0, recipient: null, kept: false });
+  const fresh = () => ({ id: ids.current++, intent: {}, address: "", amount: 0, recipient: null, kept: false });
   const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued }]);
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
   const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
   const present = useIsPresent();
   useEffect(() => {
-    if (!present) cancelRead();
+    if (!present) {
+      if (attempt.current) attempt.current.closed = true;
+      cancelRead();
+    }
   }, [present]);
 
-  // Activity follows a moment after the slide, unless this pane is already
-  // leaving for a tab chosen meanwhile.
+  // Accepting the handoff starts the short transition to Activity. The
+  // wallet operation and a payment link's wait continue in App, rather
+  // than holding this pad until the network answers.
   useEffect(() => {
-    if (!sent || !present) return;
-    const timer = setTimeout(onDone, 450);
+    if (!submitting || !present) return;
+    const current = attempt.current;
+    const timer = setTimeout(() => {
+      current.closed = true;
+      onDone();
+    }, 450);
     return () => clearTimeout(timer);
-  }, [sent, present]);
+  }, [submitting, present]);
 
   const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
   const { sats, shake } = amount;
+
+  // A terminal read failure gives recipient selection back its controls.
+  // Clearing the wait invalidates every local callback attached to it. A
+  // payment link that expired or read badly is unusable (`clear`), so its
+  // address and amount go; any other payee keeps them, since the same read
+  // may succeed next time (a bridge that could not be reached).
+  const failRead = (message, read, { clear = false } = {}) => {
+    if (read !== reads.current) return false;
+    dropPending();
+    setReading(false);
+    setRecipient(null);
+    setRequested(null);
+    if (clear) {
+      setAddress("");
+      amount.set(0);
+    }
+    setStatus("");
+    setSendError("");
+    setRecipientError(message);
+    move("to");
+    return false;
+  };
+
+  // The view owns a link only before handoff, or after an established
+  // no-payment rejection returns it for retry. Reattaching to the same
+  // promise also handles a request that arrived during that handoff.
+  const watchLink = (arriving, read, fail) => {
+    pending.current = arriving;
+    arriving.then(async (invoice) => {
+      if (read !== reads.current || pending.current !== arriving) return;
+      try {
+        const request = await wallet.parseRequest(invoice);
+        if (read !== reads.current || pending.current !== arriving) return;
+        setAddress(invoice);
+        setRecipient({ ...request, link: true });
+        if (request.amount) {
+          setRequested(Number(request.amount));
+          amount.set(Number(request.amount));
+          // The request has set the amount under a slide that may already
+          // be under way. A fresh control ends a key hold, and `confirm`
+          // refuses a drag released on the old one, so nothing is sent
+          // except by a slide begun on the amount now shown.
+          setConfirmation((value) => value + 1);
+        }
+      } catch {
+        fail("Not a payment request");
+      }
+    }, (e) => {
+      if (read === reads.current && pending.current === arriving) fail(uiError(e, "This payment link has expired"));
+    });
+  };
 
   // Read what was typed, pasted or scanned: a payment link or a request.
   // One that reads moves on to the pad (true); one that does not stays on
@@ -1360,18 +1434,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setRecipientError("");
     setRequested(null);
     setStatus("");
+    setSendError("");
     if (!preserve) {
       amount.set(0);
-      setPayments((list) => list.map((p, i) => i === at ? { ...p, queued: undefined, kept: false } : p));
+      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false } : p));
     }
-    const fail = (message) => {
-      if (read !== reads.current) return false;
-      setReading(false);
-      setRecipient(null);
-      setRecipientError(message);
-      move("to");
-      return false;
-    };
+    const fail = (message) => failRead(message, read);
     // A gift link is swept into this wallet, as when it is opened.
     const gift = giftFromLink(value);
     if (gift) {
@@ -1389,29 +1457,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setReading(false);
       move("pad");
       const arriving = awaitPaymentLink(link);
-      pending.current = arriving;
-      arriving.then(
-        async (invoice) => {
-          if (read !== reads.current || pending.current !== arriving) return;
-          try {
-            const request = await wallet.parseRequest(invoice);
-            if (read !== reads.current || pending.current !== arriving) return;
-            setAddress(invoice);
-            // Its origin still makes this a payment made on its own.
-            setRecipient({ ...request, link: true });
-            if (request.amount) {
-              setRequested(Number(request.amount));
-              amount.set(Number(request.amount));
-            }
-          } catch {
-            fail("Not a payment request");
-          }
-        },
-        (e) => {
-          if (pending.current !== arriving) return;
-          fail(uiError(e, "This payment link has expired"));
-        },
-      );
+      watchLink(arriving, read, (message) => failRead(message, read, { clear: true }));
       return true;
     }
     const card = contactFromLink(value);
@@ -1536,8 +1582,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     nameField.current?.focus({ preventScroll: true });
   };
 
-  const enter = (value = "") => {
+  const enter = (value = "", { preserveError = false } = {}) => {
     cancelRead();
+    if (!preserveError) {
+      setRecipientError("");
+      setSendError("");
+    }
     setTyped(value);
     setTyping(true);
   };
@@ -1555,7 +1605,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
     if (read !== reads.current) return;
     const resolved = await resolve(text.trim(), { read });
-    if (resolved === false && read === reads.current) enter(text.trim());
+    if (resolved === false && read === reads.current) enter(text.trim(), { preserveError: true });
   };
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -1612,7 +1662,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // during its first render, before this one is gone.
   useEffect(() => {
     if (!present) return;
-    const leaving = sent || submitting ? null : { list: withPad(), at };
+    const leaving = submitting ? null : { list: withPad(), at };
     draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
   });
 
@@ -1631,6 +1681,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     dropPending();
     setRecipientError("");
     setStatus("");
+    setSendError("");
     setRequested(null);
     setRecipient(null);
     setAddress(list[i].address);
@@ -1694,39 +1745,72 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     return true;
   };
 
-  const dispatch = (payment, handoff = null) => {
-    const result = onSend(payment);
-    if (result === false) return false;
-    if (handoff) handedPending.current = handoff;
-    const release = (accepted) => {
-      if (!handoff) return;
-      if (accepted === false) {
-        if (pending.current !== handoff) handoff.stop();
-      } else if (pending.current === handoff) pending.current = null;
-      if (handedPending.current === handoff) handedPending.current = null;
-    };
-    if (result?.then) {
-      setSubmitting(true);
-      Promise.resolve(result).then((accepted) => {
-        release(accepted);
-        setSubmitting(false);
-        if (accepted === false) setConfirmation((value) => value + 1);
-        else setSent(true);
-      }, (e) => {
-        release(false);
-        setSubmitting(false);
-        setStatus(uiError(e, "Could not send payment"));
-        setConfirmation((value) => value + 1);
-      });
-    } else {
-      release(true);
-      setSent(true);
+  // A refusal can retire queue rows while this pad is still open. These
+  // survivors already passed the confirmation checks; preserve their
+  // amounts and the current pad when its selected payment survives.
+  const removeQueuedPayments = (removedQueued) => {
+    if (!removedQueued?.length) return;
+    const removed = new Set(removedQueued);
+    const previous = { list: withPad(), at };
+    const saved = filterSendDraft(previous, (p) => !removed.has(p.queued));
+    if (saved?.list.length === previous.list.length) return;
+    cancelRead();
+    setRecipientError("");
+    setStatus("");
+    const list = saved?.list ?? [fresh()];
+    const nextAt = saved?.at ?? 0;
+    const next = list[nextAt];
+    setPayments(list);
+    setAt(nextAt);
+    if (next.id !== previous.list[at].id) {
+      setAddress(next.address);
+      setRecipient(next.recipient);
+      setRequested(next.recipient?.amount ? Number(next.recipient.amount) : null);
+      amount.set(next.amount);
     }
+    move(next.address ? "pad" : "to");
+  };
+
+  const dispatch = (payment, handoff = null) => {
+    const current = { closed: false };
+    attempt.current = current;
+    setSendError("");
+    const reject = (failure) => {
+      if (current.closed || attempt.current !== current) return;
+      current.closed = true;
+      const { reason, removedQueued } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      removeQueuedPayments(removedQueued);
+      if (handoff && removedQueued?.includes(payment.queued)) {
+        // This wait belonged to the retired row, not its fresh replacement.
+        handoff.stop();
+      } else if (handoff) {
+        const read = ++reads.current;
+        watchLink(handoff, read, (message) => failRead(message, read, { clear: true }));
+      }
+      setSubmitting(false);
+      setSendError(reason || "Could not send payment");
+      setConfirmation((value) => value + 1);
+    };
+    const result = onSend(payment, reject);
+    if (result?.accepted !== true) {
+      reject({ ...result, reason: result?.reason || "Payment was not started" });
+      return false;
+    }
+    if (current.closed) return false;
+    if (handoff) {
+      // App owns this wait now. Invalidate its local callbacks without
+      // stopping the promise that the background sender is awaiting.
+      reads.current += 1;
+      pending.current = null;
+    }
+    setSubmitting(true);
     return true;
   };
 
   const confirm = () => {
     if (submitting) return false;
+    // Called by a control since replaced: its payee and amount are stale.
+    if (control.current !== confirmation) return false;
     if (!ready()) return false;
     if (!many) {
       if (recipient.withdraw) {
@@ -1740,7 +1824,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.waiting ? pending.current : address;
-      return dispatch({ address: to, amount: sats, queued: payments[at].queued }, recipient.waiting ? pending.current : null);
+      return dispatch({ address: to, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
@@ -1904,9 +1988,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               {reading && <span role="status">Reading request…</span>}
             </div>
             <AnimatePresence initial={false}>
-              {recipientError && (
-                <Collapse key={recipientError}>
-                  <p className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>
+              {(recipientError || sendError) && (
+                <Collapse key={recipientError || sendError}>
+                  <p role="alert" className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
                 </Collapse>
               )}
             </AnimatePresence>
@@ -1965,6 +2049,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
+            {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
             <div inert={submitting || undefined}>
               <AmountLine
                 amount={amount}
@@ -1991,7 +2076,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                   key={confirmation}
                   onConfirm={mode === "gift" ? makeGift : confirm}
                   label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
-                  confirmedLabel={mode === "gift" ? "Made" : submitting ? "Sending" : "Sent"}
+                  confirmedLabel={mode === "gift" ? "Made" : "Sending"}
                 />
               </div>
             </div>
@@ -2032,7 +2117,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           className="flex flex-col gap-2"
         >
           {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
-          <FloatingLabelInput label={start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={setTyped} autoComplete="off" hintRow={false} />
+          <FloatingLabelInput label={start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} autoComplete="off" hintRow={false} />
           <PressDepth type="submit" wrapperClassName="self-end">
             Done
           </PressDepth>
@@ -3768,15 +3853,23 @@ export function App() {
   const [pendingChanges, setPendingChanges] = useState(new Map());
   const shownList = (key, saved) => [...pendingChanges.values()].reduce(
     (list, pending) => pending.key === key ? pending.change(list) : list, saved);
-  const changeLocally = (key, operation, change, save) => {
+  const changeLocally = (key, operation, change, save, retainOnFailure = false) => {
     const id = JSON.stringify([metadata.identity, walletGeneration.current, key, operation]);
     const existing = localChanges.current.get(id);
-    if (existing) return existing.promise;
-    const pending = { key, change };
+    if (existing && !existing.failed) return existing.promise;
+    const pending = { key, operation, change };
     localChanges.current.set(id, pending);
     setPendingChanges(new Map(localChanges.current));
     // Start now, capturing the wallet binding before any await or switch.
-    pending.promise = save().finally(() => {
+    let retained = false;
+    pending.promise = save().then((saved) => {
+      // Queue has consumed its source draft. Keep its unsaved rows visible
+      // as the one recoverable intent while Retry saving is available.
+      retained = retainOnFailure && saved === false;
+      pending.failed = retained;
+      return saved;
+    }).finally(() => {
+      if (retained) return;
       if (localChanges.current.get(id) !== pending) return;
       localChanges.current.delete(id);
       setPendingChanges(new Map(localChanges.current));
@@ -3874,7 +3967,7 @@ export function App() {
       });
       return saved;
     };
-    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save);
+    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save, key === QUEUED_KEY && operation.startsWith("add:"));
   };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
@@ -4178,18 +4271,7 @@ export function App() {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
-    const saved = sendDraft.current.current;
-    if (saved) {
-      const kept = (p) => !p.queued || !removedQueued.current.has(p.queued);
-      const list = saved.list.filter(kept);
-      if (list.length !== saved.list.length) {
-        const selected = list.findIndex((p) => p.id === saved.list[saved.at].id);
-        const next = saved.list.slice(0, saved.at).filter(kept).length;
-        sendDraft.current.current = list.some((p) => p.address)
-          ? { ...saved, list, at: selected < 0 ? Math.min(next, list.length - 1) : selected }
-          : null;
-      }
-    }
+    sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
     setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
@@ -4256,100 +4338,141 @@ export function App() {
   const remember = (request) =>
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
 
-  // The slide can reject a retired queue item before showing success.
-  // A removal while a wallet read waits instead reports that nothing was
-  // sent, and keeps the surviving draft available for an explicit review.
-  const send = (payment) => {
+  // A synchronous acknowledgement accepts only the handoff. App owns the
+  // background operation; one report path supplies both the banner and pad.
+  const send = (payment, onRejected) => {
     const holder = sendDraft.current;
     const saved = holder.current;
     const current = () => renderedGeneration === walletGeneration.current && holder === sendDraft.current;
-    const rejectRemoved = () => {
-      if (!current()) return false;
-      setFailure({
-        key: Date.now(),
-        title: "Scheduled payment changed",
-        detail: "A queued payment was removed or already sent. Nothing was sent.",
-        actionLabel: "Review payments",
-        action: () => {
-          if (!current()) return;
-          holder.current = saved;
-          setFailure(null);
-          openSend();
-        },
-      });
-      return false;
-    };
     const scheduled = payment.batch ?? [payment];
-    if (scheduled.some((p) => p.queued && removedQueued.current.has(p.queued))) return rejectRemoved();
+    // A local removal blocks spending before its durable save acknowledges it.
+    const removed = () => scheduled.filter((p) => p.queued && (
+      removedQueued.current.has(p.queued) || [...localChanges.current.values()].some((pending) => pending.key === QUEUED_KEY && pending.operation === `remove:${p.queued}`)
+    )).map((p) => p.queued);
+    const report = (failure, outcome, details = {}, notify = true) => {
+      if (!current()) return null;
+      if (!failure) { setFailure(null); return null; }
+      const refusal = { reason: failure.detail || failure.title, ...details };
+      setFailure(failure);
+      if (outcome === "not-made" && notify) onRejected(refusal);
+      return refusal;
+    };
+    const rejectRemoved = (ids = removed(), notify = true) => report({
+      key: Date.now(),
+      title: "Scheduled payment changed",
+      detail: "A queued payment was removed or already sent. Nothing was sent.",
+      actionLabel: "Review payments",
+      action: () => {
+        if (!current()) return;
+        // The refused rows stay out of the draft given back, including one
+        // whose removal is not saved yet: it would only be refused again.
+        holder.current ??= filterSendDraft(saved, (p) => !ids.includes(p.queued));
+        setFailure(null);
+        openSend();
+      },
+    }, "not-made", { removedQueued: ids }, notify);
+    const beforePay = () => {
+      if (!current()) throw Object.assign(new Error("This wallet was replaced"), { walletReplaced: true });
+      const ids = removed();
+      if (ids.length) throw Object.assign(new Error("Scheduled payment changed"), { removedQueued: ids });
+    };
+    const ids = removed();
+    if (ids.length) return { accepted: false, ...rejectRemoved(ids, false) };
     setFailure(null);
-    if (payment.batch) return sendBatch(payment.batch, rejectRemoved);
-    if (payment.withdraw) return sendWithdrawal(payment.withdraw);
-    return sendPayment(payment, rejectRemoved);
+    const context = { holder, current, removed, beforePay, rejectRemoved, report };
+    const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
+      : sendPayments(scheduled, !!payment.batch, context);
+    // An unexpected error cannot establish that no payment was made.
+    operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
+    return { accepted: true };
   };
 
-  // One payment, with its original queue item retired only after it is made.
-  const sendPayment = async ({ address: to, amount, queued: resent }, rejectRemoved) => {
-    let owner = metadata.identity;
-    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
-    let address = typeof to === "string" ? to : "";
-    let before = null;
+  // Queueing transfers the attempt's draft entries into the optimistic
+  // queue, including when its durable save needs retrying. An entry is the
+  // attempt's own by its intent token alone, so a later independent draft
+  // stays, even one for the same payee and amount; a new payee read onto an
+  // entry gives it a new token. An amount changed on the pad since the
+  // refusal is the one queued, so the entry never stays behind as a second
+  // payment of the same intent.
+  const queuePayments = (items, { holder, current }) => {
+    const created = new Date().toISOString();
+    const ids = items.map((p) => p.queued ? null : randomToken(8));
+    return () => {
+      if (!current()) return;
+      const drafted = holder.current?.list ?? [];
+      const payments = items.map((item) => {
+        const entry = item.intent && drafted.find((p) => p.intent === item.intent);
+        return entry?.amount > 0 ? { ...item, amount: entry.amount } : item;
+      });
+      const additions = payments.flatMap((p, i) => p.queued ? [] : [{ id: ids[i], address: p.address, amount: p.amount, created }]);
+      holder.current = filterSendDraft(holder.current, (p) => !items.some((item) => item.intent && p.intent === item.intent));
+      setFailure(null);
+      updateQueued(`add:${additions.map((p) => p.id).join(":")}`, (list) => [
+        ...list.map((saved) => {
+          const payment = payments.find((p) => p.queued === saved.id);
+          return payment ? { ...saved, address: payment.address, amount: payment.amount } : saved;
+        }),
+        ...additions.filter((p) => !list.some((saved) => saved.id === p.id)),
+      ]);
+    };
+  };
+
+  // The driver classifies each attempt while holding its wallet turn. Both
+  // singleton and batch recovery use that evidence, never a separate global
+  // history count that another tab could advance between wallet calls.
+  const sendPayments = async (scheduled, batch, context) => {
+    const { current, removed, beforePay, rejectRemoved, report } = context;
+    let items = scheduled;
+    let attempted = false;
+    const total = items.reduce((sum, p) => sum + p.amount, 0);
+    const title = batch ? `Sending ${formatBtc(total)} to ${items.length} payees` : `Sending ${formatBtc(total)}`;
+    const complete = () => items.forEach((p) => {
+      completeQueued(p.queued);
+      remember(p.address);
+    });
     try {
-      address = await to;
+      items = await Promise.all(scheduled.map(async (p) => ({ ...p, address: await p.address })));
       await opened;
-      owner ??= metadata.identity;
       if (!current()) return;
-      before = await wallet.transferCount();
+      beforePay();
+      attempted = true;
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay });
       if (!current()) return;
-      if (resent && removedQueued.current.has(resent)) return rejectRemoved();
-      await wallet.pay(address, amount);
-      if (!current()) return;
-      completeQueued(resent);
-      remember(address);
-      // The payee hears of it once the pending row is on screen.
+      complete();
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
-      if (owner && !current()) return;
-      // The wallet's own wording (glass-wallet's PublicationPending) is for
-      // the CLI; here it is a wait, not a fault.
-      const landing = /not in the ledger yet/.test(e?.message);
-      // A made payment must not be created twice. Lost answers are retried
-      // in the background; permanent refusals use the publication pause.
-      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
-      if (owner && !current()) return;
-      if (!landing && before !== null && after > before) {
-        completeQueued(resent);
-        remember(address);
-        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
-          key: Date.now(),
-          landing: true,
-          resending: true,
-          title: `Sending ${formatBtc(amount)}`,
-        });
+      if (!current() || e?.walletReplaced) return;
+      const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
+      if (outcome === "made") {
+        complete();
+        report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
       }
-      // A queued payment stays queued.
-      const queueable = landing && !resent;
-      const retry = () => {
-        if (!current()) return;
-        setFailure(null);
-        openSend(address, amount, resent);
-      };
-      const queuedPayment = { id: randomToken(8), address, amount, created: new Date().toISOString() };
-      const queue = () => {
-        if (!current()) return;
-        setFailure(null);
-        updateQueued(`add:${queuedPayment.id}`, (list) => list.some((q) => q.id === queuedPayment.id) ? list : [...list, queuedPayment]);
-      };
-      setFailure({
-        key: Date.now(),
-        landing,
-        title: landing ? "Last payment still landing" : `Sending ${formatBtc(amount)} failed`,
-        detail: landing ? "" : uiError(e, "Could not send payment"),
-        actionLabel: queueable ? "Queue" : "Retry",
-        action: queueable ? queue : retry,
-      });
+      const ids = removed();
+      if (outcome === "not-made" && ids.length) return rejectRemoved(ids);
+      const landing = /not in the ledger yet/.test(e?.message);
+      const detail = uiError(e, "Could not send payment");
+      if (outcome !== "not-made") {
+        report({ key: Date.now(), title: "Payment outcome unavailable", detail, actionLabel: "Refresh", action: () => current() && refresh() }, "unknown");
+      } else {
+        const queueable = batch || (landing && !items[0].queued);
+        report({
+          key: Date.now(),
+          landing,
+          title: landing ? "Last payment still landing" : `${title} failed`,
+          detail: landing ? "" : detail,
+          actionLabel: queueable ? "Queue" : "Retry",
+          action: queueable ? queuePayments(items, context) : () => {
+            if (!current()) return;
+            setFailure(null);
+            const payment = items[0];
+            openSend(payment.address, payment.amount, payment.queued);
+          },
+        }, outcome);
+      }
     }
     if (current()) refresh();
   };
@@ -4359,7 +4482,7 @@ export function App() {
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner }) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner }, report) => {
     try {
       await opened;
       await withdrawWithTokens({
@@ -4385,7 +4508,7 @@ export function App() {
       // was spent, and the wallet on screen now did not ask for this.
       if (e?.walletReplaced) return;
       const landing = /not in the ledger yet/.test(e?.message);
-      setFailure({
+      report({
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Withdrawing ${formatBtc(amount)} failed`,
@@ -4395,7 +4518,7 @@ export function App() {
           setFailure(null);
           openSend(to, amount);
         },
-      });
+      }, "not-made");
     }
   };
 
@@ -4415,77 +4538,6 @@ export function App() {
     });
     refresh().then(() => wallet.deliverPending());
     return giftUrl(secret);
-  };
-
-  // While the last payment lands, the payees can be queued, one row each;
-  // any other failure only says what went wrong.
-  const sendBatch = async (batch, rejectRemoved) => {
-    let owner = metadata.identity;
-    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
-    const removed = () => batch.some((b) => b.queued && removedQueued.current.has(b.queued));
-    if (removed()) return rejectRemoved();
-    const total = batch.reduce((sum, b) => sum + b.amount, 0);
-    let before = null;
-    try {
-      await opened;
-      owner ??= metadata.identity;
-      if (!current()) return;
-      before = await wallet.transferCount();
-      if (!current()) return;
-      if (removed()) return rejectRemoved();
-      await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
-      if (!current()) return;
-      batch.forEach((b) => {
-        completeQueued(b.queued);
-        remember(b.address);
-      });
-      refresh().then(() => current() && wallet.deliverPending());
-      return;
-    } catch (e) {
-      if (owner && !current()) return;
-      const landing = /not in the ledger yet/.test(e?.message);
-      // As for one payment: preserve created coins and surface any permanent
-      // refusal through the saved publication pause.
-      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
-      if (owner && !current()) return;
-      if (!landing && before !== null && after > before) {
-        batch.forEach((b) => {
-          completeQueued(b.queued);
-          remember(b.address);
-        });
-        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
-          key: Date.now(),
-          landing: true,
-          resending: true,
-          title: `Sending ${formatBtc(total)} to ${batch.length} payees`,
-        });
-        refresh();
-        return;
-      }
-      const created = new Date().toISOString();
-      const queuedPayments = batch.filter((b) => !b.queued).map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
-      // Keep existing queue IDs and their edited terms; only new payees
-      // need new queued rows. Removed items are never recreated.
-      setFailure({
-        key: Date.now(),
-        landing,
-        title: landing ? "Last payment still landing" : `Sending ${formatBtc(total)} to ${batch.length} payees failed`,
-        detail: landing ? "" : uiError(e, "Could not send payment"),
-        actionLabel: "Queue",
-        action: () => {
-          if (!current()) return;
-          setFailure(null);
-          updateQueued(`add:${queuedPayments.map((q) => q.id).join(":")}`, (list) => [
-            ...list.map((saved) => {
-              const payment = batch.find((b) => b.queued === saved.id);
-              return payment ? { ...saved, address: payment.address, amount: payment.amount } : saved;
-            }),
-            ...queuedPayments.filter((q) => !list.some((saved) => saved.id === q.id)),
-          ]);
-        },
-      });
-    }
-    if (current()) refresh();
   };
 
   // Taps on the prerendered screens before the app took over (index.html).

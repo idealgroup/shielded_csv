@@ -36,7 +36,7 @@ const deferred = () => {
 const invoice = address => ({ address, courier: "https://courier.test" });
 const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 
-async function harness({ start = {}, draft = { current: null }, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => {}, parseRequest = async value => {
+async function harness({ start = {}, draft = { current: null }, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 } } = {}) {
@@ -82,7 +82,14 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange }) => React.createElement("input", { "aria-label": label, value, onChange: event => onChange(event.target.value) }) };
       if (name.includes("modal")) return { Modal: ({ open, children }) => open ? React.createElement("section", null, children) : null };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => React.createElement("button", { onClick: onConfirm, "data-confirmed-label": confirmedLabel }, label) };
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
+        // As the real control does, keep the last handler it was rendered
+        // with: `release` is a drag let go, which the motion library still
+        // reports to a control that has been unmounted.
+        const latest = React.useRef(onConfirm);
+        latest.current = onConfirm;
+        return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, "data-confirmed-label": confirmedLabel }, label);
+      } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
@@ -98,7 +105,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
       contacts: { alice: { name: "Alice", request: "alice" } }, onContact() {},
-      onSend: payment => { sent.push(payment); return onSend(payment); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
+      onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
     await tick();
@@ -202,6 +209,36 @@ for (const kind of ["link", "withdrawal"]) {
   });
 }
 
+test("Send: a restored withdrawal keeps its address and amount when the bridge cannot be reached", async () => {
+  const draft = { current: null };
+  let reachable = true;
+  const options = { draft, withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: async () => {
+    if (!reachable) throw new Error("Bridge unavailable");
+    return bridge;
+  } } };
+  const first = await harness(options);
+  try {
+    await first.type("bc1-target"); await first.click("5");
+  } finally { await first.close(); }
+  reachable = false;
+  const failed = await harness(options);
+  try {
+    assert.match(failed.host.textContent, /Bridge unavailable/);
+    assert.equal(Boolean(failed.button("Slide to withdraw")), false, "an unchecked withdrawal cannot be confirmed");
+    const saved = failed.draft.current?.list[failed.draft.current.at];
+    assert.equal(saved?.address, "bc1-target", "one failed bridge read does not discard the payee");
+    assert.equal(saved?.amount, 5, "or its amount");
+  } finally { await failed.close(); }
+  reachable = true;
+  const app = await harness(options);
+  try {
+    assert.ok(app.button("Slide to withdraw"), "the next open reads the same withdrawal again");
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent[0]?.withdraw?.to, "bc1-target");
+    assert.equal(app.sent[0]?.withdraw?.amount, 5);
+  } finally { await app.close(); }
+});
+
 test("Send: a resolved payment link remains single-only after its draft is restored", async () => {
   const draft = { current: null };
   const first = await harness({ draft });
@@ -224,38 +261,95 @@ test("Send: a resolved payment link remains single-only after its draft is resto
   } finally { await app.close(); }
 });
 
-test("Send: an asynchronous refusal keeps the payment on the pad without reporting Sent", async () => {
-  const acknowledgement = deferred();
+test("Send: a background refusal before navigation keeps the payment on the pad without reporting Sent", async () => {
+  const completion = deferred();
   let retryAccepted = false;
-  const app = await harness({ onSend: () => retryAccepted ? true : acknowledgement.promise });
+  const app = await harness({ onSend: (_payment, onRejected) => {
+    if (!retryAccepted) completion.promise.then(reason => onRejected?.(reason));
+    return { accepted: true };
+  } });
   try {
     await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
     assert.equal(app.button("Slide to send").getAttribute("data-confirmed-label"), "Sending");
     await app.click("Slide to send");
-    assert.equal(app.sent.length, 1, "an outstanding acknowledgement prevents another submission");
-    await app.finishNavigation();
-    assert.equal(app.done(), 0, "submission alone must not leave Send");
-    await app.settle(() => acknowledgement.resolve(false));
+    assert.equal(app.sent.length, 1, "an accepted in-flight task prevents another submission");
+    await app.settle(() => completion.resolve("Payment was not made"));
     assert.ok(app.button("Slide to send"), "a refused send remains available to retry");
     assert.ok(app.draft.current, "a refusal does not consume the draft");
+    assert.match(app.host.textContent, /Payment was not made/);
     await app.finishNavigation();
     assert.equal(app.done(), 0);
     retryAccepted = true;
     await app.click("Slide to send"); await app.finishNavigation();
     assert.equal(app.sent.length, 2);
     assert.equal(app.done(), 1, "an accepted retry can complete the flow");
-  } finally { acknowledgement.resolve(false); await app.close(); }
+  } finally { await app.close(); completion.resolve("Payment was not made"); }
 });
 
-for (const asynchronous of [false, true]) {
-  test(`Send: a ${asynchronous ? "delayed" : "synchronous"} refusal preserves a waiting payment link for retry`, async () => {
-    const acknowledgement = deferred();
+for (const kind of ["ordinary payment", "batch", "withdrawal", "waiting payment link"]) {
+  test(`Send: handing off a pending ${kind} returns to Activity promptly without reporting Sent`, async () => {
+    const completion = deferred();
+    let finished = false;
+    const app = await harness({
+      onSend: (_payment, onRejected) => {
+        completion.promise.then(reason => { finished = true; if (reason) onRejected?.(reason); });
+        return { accepted: true };
+      },
+      withdrawals: { available: kind === "withdrawal", isAddress: async value => value === "bc1-target" },
+    });
+    try {
+      if (kind === "withdrawal") await app.type("bc1-target");
+      else if (kind === "waiting payment link") await app.type("https://wallet.test/?pay-link#pending");
+      else await app.click("Pay Alice");
+      await app.click(kind === "batch" ? "2" : "5");
+      if (kind === "batch") {
+        await app.click("Add another payment"); await app.type("original"); await app.click("3");
+      }
+      const label = kind === "withdrawal" ? "Slide to withdraw" : kind === "batch" ? "Slide to send 2 payments" : "Slide to send";
+      await app.click(label);
+      assert.equal(app.sent.length, 1);
+      assert.equal(app.button(label).getAttribute("data-confirmed-label"), "Sending", "handoff does not yet establish that a payment was made");
+      await app.click(label);
+      assert.equal(app.sent.length, 1, "an accepted in-flight task cannot be submitted twice");
+      await app.finishNavigation();
+      assert.equal(app.done(), 1, "the 450 ms handoff transition does not wait for the payment or bridge");
+      assert.equal(finished, false, "the sender continues its task in the background");
+      await app.settle(() => completion.resolve("Background payment failure"));
+      assert.doesNotMatch(app.host.textContent, /Background payment failure/, "a late outcome belongs to Activity after the handoff closes");
+      assert.equal(app.done(), 1);
+    } finally { await app.close(); completion.resolve(undefined); }
+  });
+}
+
+test("Send: a rejected handoff shows its reason on the pad without consuming the payment", async () => {
+  const reason = "Wallet changed; retry with the current wallet";
+  const app = await harness({ onSend: () => ({ accepted: false, reason }) });
+  try {
+    await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
+    assert.match(app.host.textContent, /Wallet changed; retry with the current wallet/);
+    assert.ok(app.button("Slide to send"));
+    assert.ok(app.draft.current, "a payment known not to have been made stays available to correct");
+    await app.finishNavigation();
+    assert.equal(app.done(), 0, "a known refusal must not be reported as Sent or close the pad");
+  } finally { await app.close(); }
+});
+
+for (const delayed of [false, true]) {
+  test(`Send: a ${delayed ? "background" : "synchronous"} refusal preserves a waiting payment link for retry`, async () => {
+    const completion = deferred();
     let attempts = 0;
-    const app = await harness({ onSend: () => ++attempts === 1 ? (asynchronous ? acknowledgement.promise : false) : true });
+    const app = await harness({ onSend: (_payment, onRejected) => {
+      attempts++;
+      if (attempts === 1) {
+        if (!delayed) return { accepted: false, reason: "Try this payment again" };
+        completion.promise.then(reason => onRejected?.(reason));
+      }
+      return { accepted: true };
+    } });
     try {
       await app.type("https://wallet.test/?pay-link#refused"); await app.click("5");
       await app.click("Slide to send");
-      if (asynchronous) await app.settle(() => acknowledgement.resolve(false));
+      if (delayed) await app.settle(() => completion.resolve("Try this payment again"));
       await app.finishNavigation();
       assert.equal(app.done(), 0);
       await app.deliverRequest("alice");
@@ -263,7 +357,172 @@ for (const asynchronous of [false, true]) {
       assert.equal(app.sent.length, 2);
       assert.equal(await app.sent[1].address, "alice", "a refused handoff must not lose the request being watched");
       assert.equal(app.sent[1].amount, 5);
-    } finally { acknowledgement.resolve(false); await app.close(); }
+    } finally { await app.close(); completion.resolve("Try this payment again"); }
+  });
+}
+
+for (const delayed of [false, true]) {
+  for (const outcome of ["expiry", "invalid request"]) {
+    test(`Send: a ${delayed ? "background" : "synchronous"} refusal followed by link ${outcome} returns to recipient selection`, async () => {
+      let reject;
+      const app = await harness({ onSend: (_payment, onRejected) => {
+        reject = onRejected;
+        return delayed ? { accepted: true } : { accepted: false, reason: "Try this payment again" };
+      } });
+      try {
+        await app.type("https://wallet.test/?pay-link#refused-then-unusable"); await app.click("5");
+        await app.click("Slide to send");
+        if (delayed) await app.settle(() => reject("Try this payment again"));
+        if (outcome === "expiry") await app.expireLink();
+        else await app.deliverRequest("invalid");
+        assert.ok(app.button("Scan"), "an unusable link no longer occupies the amount pad");
+        assert.ok(app.button("Paste"));
+        assert.equal(Boolean(app.button("Slide to send")), false);
+        assert.equal(Boolean(app.button("Change the payment to Payment link")), false);
+        assert.match(app.host.textContent, outcome === "expiry" ? /The payee has not answered this payment link/ : /Not a payment request/);
+        await app.finishNavigation();
+        assert.equal(app.done(), 0);
+        await app.click("Pay Alice"); await app.click("3"); await app.click("Slide to send");
+        assert.equal(app.sent[1].address, "alice", "recipient selection can replace the failed link immediately");
+        assert.equal(app.sent[1].amount, 3);
+      } finally { await app.close(); }
+    });
+  }
+}
+
+for (const delayed of [false, true]) {
+  for (const selected of [0, 1, 2, "all removed"]) {
+    test(`Send: a ${delayed ? "background" : "synchronous"} queued-row refusal reconciles ${selected === "all removed" ? "an emptied draft" : `selection ${selected}`} immediately`, async () => {
+      const reason = "A queued payment was removed. Nothing was sent.";
+      const list = ["alice", "original", "third"].map((address, i) => ({
+        id: i + 1, address, amount: i + 2, recipient: invoice(address), queued: `q-${i}`, kept: true, intent: {},
+      }));
+      const removedQueued = selected === "all removed" ? ["q-0", "q-1", "q-2"] : ["q-0"];
+      let reject, attempts = 0;
+      const app = await harness({ draft: { current: { list, at: selected === "all removed" ? 1 : selected } }, parseRequest: async value => invoice(value), onSend: (_payment, onRejected) => {
+        if (++attempts > 1) return { accepted: true };
+        reject = onRejected;
+        return delayed ? { accepted: true } : { accepted: false, reason, removedQueued };
+      } });
+      try {
+        await app.click("Slide to send 3 payments");
+        if (delayed) await app.settle(() => reject({ reason, removedQueued }));
+        assert.equal(Boolean(app.button("Change the payment to Alice")), false, "the removed payee leaves the active draft");
+        assert.match(app.host.textContent, /A queued payment was removed\. Nothing was sent\./);
+        await app.finishNavigation();
+        assert.equal(app.done(), 0, "a refused batch stays available to correct");
+        if (selected === "all removed") {
+          assert.ok(app.button("Scan"));
+          assert.ok(app.button("Paste"));
+          assert.equal(Boolean(app.button("Slide to send")), false);
+          assert.equal(app.draft.current, null);
+        } else {
+          const expected = selected === 2 ? "third…third" : "original…original";
+          assert.ok(app.button(`Change the payment to ${expected}`).querySelector("span").classList.contains("font-bold"), "the selected survivor stays selected, or the next survivor replaces a removed selection");
+          await app.click("Slide to send 2 payments");
+          assert.deepEqual(Array.from(app.sent[1].batch, ({ address, amount }) => ({ address, amount })), [{ address: "original", amount: 3 }, { address: "third", amount: 4 }]);
+        }
+      } finally { await app.close(); }
+    });
+  }
+}
+
+for (const outcome of ["request", "expiry"]) {
+  test(`Send: retiring a queued waiting link after its ${outcome} cannot repopulate the fresh draft`, async () => {
+    const reason = "A queued payment was removed. Nothing was sent.";
+    let reject;
+    const app = await harness({
+      start: { address: "https://wallet.test/?pay-link#retired-queue", amount: 5, queued: "q-retired" },
+      onSend: (_payment, onRejected) => { reject = onRejected; return { accepted: true }; },
+    });
+    try {
+      await app.click("Slide to send");
+      if (outcome === "request") await app.deliverRequest("alice");
+      else await app.expireLink();
+      await app.settle(() => reject({ reason, removedQueued: ["q-retired"] }));
+      assert.ok(app.button("Scan"));
+      assert.ok(app.button("Paste"));
+      assert.equal(Boolean(app.button("Change the payment to Payment link")), false, "the retired wait cannot give its recipient to the replacement entry");
+      assert.equal(app.draft.current, null);
+      assert.match(app.host.textContent, /A queued payment was removed\. Nothing was sent\./);
+      assert.doesNotMatch(app.host.textContent, /The payee has not answered this payment link/);
+      await app.finishNavigation();
+      assert.equal(app.done(), 0);
+      await app.click("Pay Alice"); await app.click("3"); await app.click("Slide to send");
+      assert.equal(app.sent[1].address, "alice");
+      assert.equal(app.sent[1].queued, undefined);
+    } finally { await app.close(); }
+  });
+}
+
+test("Send: an accepted sender keeps watching its payment link after the pad closes", async () => {
+  let request;
+  const app = await harness({ onSend: payment => { request = payment.address; return { accepted: true }; } });
+  let closed = false;
+  try {
+    await app.type("https://wallet.test/?pay-link#owned-by-sender"); await app.click("5");
+    await app.click("Slide to send"); await app.finishNavigation();
+    assert.equal(app.done(), 1);
+    await app.close(); closed = true;
+    await app.deliverRequest("alice");
+    assert.equal(await request, "alice", "closing Send cannot stop the request its sender owns");
+  } finally { if (!closed) await app.close(); }
+});
+
+test("Send: a payment link's fixed amount arriving under a slide ends that gesture", async () => {
+  const app = await harness({ parseRequest: async value => ({ ...invoice(value), amount: 9 }) });
+  try {
+    await app.type("https://wallet.test/?pay-link#mid-slide"); await app.click("5");
+    const control = app.button("Slide to send");
+    await app.deliverRequest("alice");
+    assert.match(app.host.textContent, /₿ 9/);
+    assert.equal(control.isConnected, false, "a key hold begun on the typed amount ends with its control");
+    let released;
+    await app.settle(() => { released = control.release(); });
+    assert.equal(released, false, "a drag begun on the typed amount is refused when it is let go");
+    assert.equal(app.sent.length, 0, "neither amount is sent by the earlier gesture");
+    await app.click("Slide to send");
+    assert.equal(app.sent[0]?.amount, 9, "a fresh slide confirms the amount now shown");
+  } finally { await app.close(); }
+});
+
+for (const outcome of ["expiry", "fixed-amount request"]) {
+  test(`Send: an accepted payment link's ${outcome} cannot change its confirmed pad during handoff`, async () => {
+    let task;
+    const app = await harness({
+      onSend: payment => {
+        task = Promise.resolve(payment.address).then(request => ({ request }), error => ({ error: error.message }));
+        return { accepted: true };
+      },
+      parseRequest: async value => ({ ...invoice(value), amount: 9 }),
+    });
+    try {
+      await app.type("https://wallet.test/?pay-link#handed-off"); await app.click("5");
+      await app.click("Slide to send");
+      if (outcome === "expiry") await app.expireLink();
+      else await app.deliverRequest("alice");
+      assert.ok(app.button("Slide to send"), "the sender owns the link outcome after accepting the handoff");
+      assert.equal(app.button("Slide to send").getAttribute("data-confirmed-label"), "Sending");
+      assert.match(app.host.textContent, /₿ 5/);
+      assert.doesNotMatch(app.host.textContent, /₿ 9|The payee has not answered this payment link/);
+      const result = await task;
+      if (outcome === "expiry") assert.match(result.error, /The payee has not answered this payment link/);
+      else assert.equal(result.request, "alice");
+      await app.finishNavigation();
+      assert.equal(app.done(), 1, "a local link callback cannot cancel the accepted handoff");
+    } finally { await app.close(); }
+  });
+}
+
+for (const acknowledgement of [undefined, true]) {
+  test(`Send: ${acknowledgement === undefined ? "an absent" : "a boolean"} acknowledgement cannot claim a payment was accepted`, async () => {
+    const app = await harness({ onSend: () => acknowledgement });
+    try {
+      await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
+      assert.ok(app.draft.current, "handoff requires an explicit acceptance result");
+      await app.finishNavigation();
+      assert.equal(app.done(), 0);
+    } finally { await app.close(); }
   });
 }
 
@@ -321,6 +580,30 @@ for (const clipboard of ["", "not a payment request"]) {
     } finally { await app.close(); }
   });
 }
+
+test("Send: opening manual entry clears an earlier request error", async () => {
+  const app = await harness();
+  try {
+    await app.click("Scan"); await app.scan("invalid-request");
+    assert.match(app.host.textContent, /Not a payment request/);
+    await app.click("Enter request");
+    assert.ok(app.host.querySelector("input"));
+    assert.doesNotMatch(app.host.textContent, /Not a payment request/, "manual entry starts a new attempt without the previous error");
+    await app.fill("alice"); await app.click("Done");
+    assert.ok(app.button("Slide to send"));
+  } finally { await app.close(); }
+});
+
+test("Send: invalid clipboard entry keeps the reason for correcting its prefilled text", async () => {
+  const app = await harness({ clipboard: async () => "invalid-request" });
+  try {
+    await app.click("Paste");
+    assert.equal(app.host.querySelector("input")?.value, "invalid-request");
+    assert.match(app.host.textContent, /Not a payment request/, "automatic correction keeps the failure that just opened the field");
+    await app.fill("alice");
+    assert.doesNotMatch(app.host.textContent, /Not a payment request/, "editing the request retires the error for its old value");
+  } finally { await app.close(); }
+});
 
 test("Send: opening Unlock waits for its bridge without offering recipient selection", async () => {
   const status = deferred();
