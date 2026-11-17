@@ -1,0 +1,41 @@
+# The staging site (.github/workflows/deploy-staging.yml), a file of its own
+# that the host's Caddyfile imports from /etc/caddy/conf.d: the app, the six
+# node services, the faucet and the bridge from one origin, the paths the
+# app's network.json names. The workflow puts the host name in place of
+# DEPLOY_HOST.
+DEPLOY_HOST {
+	handle_path /publisher/* {
+		reverse_proxy 127.0.0.1:9480
+	}
+	handle_path /vrpc/* {
+		reverse_proxy 127.0.0.1:9490
+	}
+	handle_path /archive/* {
+		reverse_proxy 127.0.0.1:9500
+	}
+	handle_path /validator/* {
+		reverse_proxy 127.0.0.1:9520
+	}
+	handle_path /courier/* {
+		reverse_proxy 127.0.0.1:9510
+	}
+	handle_path /explorer-api/* {
+		reverse_proxy 127.0.0.1:9530
+	}
+	handle_path /faucet/* {
+		reverse_proxy 127.0.0.1:9540
+	}
+	handle_path /bridge/* {
+		reverse_proxy 127.0.0.1:9560
+	}
+	# A stand-in for X: the bridge's post gate reads posts made here.
+	redir /x-standin /x-standin/
+	handle_path /x-standin/* {
+		reverse_proxy 127.0.0.1:9570
+	}
+	header X-Robots-Tag noindex
+	# The wallet app's own server: the pages, the captcha and the welcome.
+	handle {
+		reverse_proxy 127.0.0.1:9550
+	}
+}

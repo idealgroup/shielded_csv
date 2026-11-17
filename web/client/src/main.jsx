@@ -988,124 +988,21 @@ function namedContacts(contacts) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// Send's address book, in a modal like the backup words: a tap on a contact
-// pays it, its pen edits it, and Add contact takes a name and a payment
-// request typed or pasted. One with no request to pay (named in Activity on
-// one of this wallet's own addresses, or its request cleared) is edited by
-// a tap instead. Share my contact shows this wallet's own contact card. A
-// contact link opened, scanned or pasted (`offer`) opens the form with it
-// filled in, once (`onOffered`). The list and the views cross-fade.
-function ContactBook({ contacts, faucetAddress, offer, onOffered, onPick, onChange }) {
-  const [open, setOpen] = useState(false);
-  // The contact being edited, {} for a new one, or null for the list.
-  const [editing, setEditing] = useState(null);
-  const [sharing, setSharing] = useState(false);
-  const nameField = useRef(null);
-  // Older wallet addresses retain their Activity labels, but only this
-  // wallet's Faucet belongs in its address book.
-  const listedContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) => !contact.faucet || address === faucetAddress));
-  const named = namedContacts(listedContacts);
-  useEffect(() => {
-    if (!offer) return;
-    setSharing(false);
-    setEditing(offer);
-    setOpen(true);
-    onOffered();
-  }, [offer]);
-  const view = editing ? (editing.address ? "edit" : "add") : sharing ? "card" : "list";
-  // The form's name field focused in the tap that opens it, keyboard and
-  // all: iOS raises the keyboard only for a focus within the tap.
-  const edit = (contact) => {
-    flushSync(() => setEditing(contact));
-    nameField.current?.focus({ preventScroll: true });
-  };
-  return (
-    <>
-      <PressDepth
-        aria-label="Contacts"
-        onClick={() => {
-          setEditing(null);
-          setSharing(false);
-          setOpen(true);
-        }}
-      >
-        <Icon path={PERSON_ICON} className="size-[18px]" />
-      </PressDepth>
-      {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal
-        open={open}
-        onClose={() => setOpen(false)}
-        title={<Swap id={view}>{{ edit: "Edit contact", add: "Add contact", card: "Share my contact", list: "Contacts" }[view]}</Swap>}
-      >
-        <div className="relative">
-          <AnimatePresence initial={false} mode="popLayout">
-            {sharing && !editing ? (
-              <motion.div key="card" {...FADE}>
-                <MyContact onBack={() => setSharing(false)} />
-              </motion.div>
-            ) : editing ? (
-              <motion.div key="form" {...FADE}>
-                <ContactForm
-                  contact={editing}
-                  contacts={contacts}
-                  nameContacts={wallet.FAUCET && !faucetAddress ? contacts : listedContacts}
-                  nameField={nameField}
-                  onSave={(address, contact) => {
-                    if (editing.address && editing.address !== address) onChange(editing.address, null);
-                    onChange(address, contact);
-                    setEditing(null);
-                  }}
-                  onDelete={() => {
-                    onChange(editing.address, null);
-                    setEditing(null);
-                  }}
-                  onBack={() => setEditing(null)}
-                />
-              </motion.div>
-            ) : (
-              <motion.div key="list" {...FADE} className="flex flex-col gap-2">
-                {named.length ? (
-                  named.map((c) => (
-                    <div key={c.address} className="flex items-center gap-2">
-                      <PressDepth
-                        onClick={() => {
-                          if (!c.request) return edit(c);
-                          setOpen(false);
-                          onPick(c.request);
-                        }}
-                        wrapperClassName="min-w-0 flex-1"
-                        className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
-                      >
-                        <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-                        <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
-                          {c.request ? shortAddress(c.address) : "No payment request"}
-                        </span>
-                      </PressDepth>
-                      <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
-                        <Icon path={EDIT_ICON} className="size-[16px]" />
-                      </PressDepth>
-                    </div>
-                  ))
-                ) : (
-                  <p>No contacts yet. Add one with their contact link or payment request, or name a payee in Activity.</p>
-                )}
-                <div className="mt-1 flex justify-between gap-2">
-                  <PressDepth onClick={() => setSharing(true)}>
-                    <Icon path={SHARE_ICON} className="size-[16px]" />
-                    Share my contact
-                  </PressDepth>
-                  <PressDepth onClick={() => edit({})}>
-                    <Icon path={ADD_ICON} className="size-[16px]" />
-                    Add contact
-                  </PressDepth>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
-      </Modal>
-    </>
-  );
+// An earlier wallet's Faucet contact is kept as a label for Activity, not as
+// a contact of this wallet: only the Faucet contact at `faucetAddress` stays,
+// with any whose address is in `shown`.
+function withoutRetiredFaucets(contacts, faucetAddress, shown) {
+  return Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
+    !contact.faucet || address === faucetAddress || !!shown?.has(address)));
+}
+
+// The contacts whose names are taken, in Send and Activity. A retired Faucet
+// label reserves its name only where it is on screen (`shown`, the addresses
+// Activity lists), so no two addresses there read alike. Every stored name
+// is kept until the current faucet address loads.
+function contactsForNaming(contacts, faucetAddress, shown) {
+  if (wallet.FAUCET && !faucetAddress) return contacts;
+  return withoutRetiredFaucets(contacts, faucetAddress, shown);
 }
 
 // A contact's name and the payment request it is paid by, read as Send
@@ -1138,7 +1035,7 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
     // named in Activity, or a payee whose request was cleared.
     if (!text && contact.address) {
       if (taken(contact.address)) return clash();
-      return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+      return onSave(contact.address, { name: name.trim(), request: undefined });
     }
     setBusy(true);
     let parsed;
@@ -1152,8 +1049,7 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
     if (taken(parsed.address)) return clash();
-    // The key on a contact card: requests signed by it show under this name.
-    onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
+    onSave(parsed.address, { name: name.trim(), request: text });
   };
   return (
     <form
@@ -1355,112 +1251,246 @@ function Steps({ items }) {
   );
 }
 
-// Send: the number pad straight away, with the request it pays in the top
-// section above the tab bar (typed, pasted or scanned), then slide to send;
-// or, for a gift, the amount alone, and the link it makes.
-function SendFlow({ start, balance, price, header, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+// A mode's place in Send, so a change of mode slides forward (from the
+// right) or back.
+const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
+
+// Filtering a draft keeps its selected survivor, or the next surviving
+// payment when that selection was removed. An empty draft starts afresh.
+function filterSendDraft(saved, keep) {
+  if (!saved) return null;
+  const list = saved.list.filter(keep);
+  if (!list.some((p) => p.address)) return null;
+  if (list.length === saved.list.length) return saved;
+  const selected = list.findIndex((p) => p.id === saved.list[saved.at].id);
+  const next = saved.list.slice(0, saved.at).filter(keep).length;
+  return { ...saved, list, at: selected < 0 ? Math.min(next, list.length - 1) : selected };
+}
+
+// Send, in two steps: first who to pay (a payment request pasted or
+// scanned, or a contact), then the amount on the number pad, and slide to
+// send. + beside 0 keeps that payment and begins again for another; the
+// payments kept are listed over the pad, every one paid by the slide. Or,
+// for a gift, the amount alone, and the link it makes. The contacts' two
+// actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
+// The payments scheduled when Send last closed (`draft`, a ref the App
+// keeps) come back, unless Send opens with a request of its own.
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
-  // "pad", "scan", "gift" (the pad making a gift), "link" (the gift made)
-  // or "unlock" (the post that unlocks withdrawals).
-  const [mode, setMode] = useState("pad");
+  const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
+  // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
+  // making a gift), "link" (the gift made) or "unlock" (the post that
+  // unlocks withdrawals), and the side the view it brought came in from.
+  const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
+  const { mode, side } = view;
+  const move = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
+  // Navigation abandons the read that belonged to the previous view.
+  const cancelRead = () => {
+    reads.current += 1;
+    dropPending();
+    setReading(false);
+  };
+  const go = (next) => {
+    cancelRead();
+    if (mode === "gift" || next === "gift") {
+      amount.set(0);
+      setAddress("");
+      setRecipient(null);
+      setRequested(null);
+      setStatus("");
+    }
+    setSendError("");
+    move(next);
+  };
   // What the bridge pays, with this wallet's identity as `owner`, once a
   // Bitcoin address is on the pad; null until it answers.
   const [bridge, setBridge] = useState(null);
-
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
-  const [address, setAddress] = useState("");
-  // The parsed request, or `{ link: true }` for a payment link; null while
-  // there is none.
+  const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
+  // Payment links retain `link` after their request arrives; `waiting`
+  // means confirmation must hand the in-flight request to the sender.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
-  const [touched, setTouched] = useState(false);
   // A contact link opened, scanned or pasted, offered to the contacts to save.
   const [offer, setOffer] = useState(start.contact ?? null);
+  const [contactOpen, setContactOpen] = useState(false);
+  // The contact being edited, {} for a new one, or null for the card.
+  const [editing, setEditing] = useState(null);
+  const nameField = useRef(null);
+  // Older wallet addresses retain their Activity labels, but only this
+  // wallet's Faucet belongs among its contacts.
+  const listedContacts = withoutRetiredFaucets(contacts, faucetAddress);
+  const named = namedContacts(listedContacts);
+  const contactView = editing ? (editing.address ? "edit" : "add") : "card";
+  // A request typed where the clipboard cannot be read.
+  const [typing, setTyping] = useState(false);
+  const [typed, setTyped] = useState("");
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
+  const attempt = useRef(null);
   const dropPending = () => {
     pending.current?.stop();
     pending.current = null;
   };
-  useEffect(() => () => pending.current?.stop(), []);
   const reads = useRef(0);
-  const field = useRef(null);
+  const [reading, setReading] = useState(false);
+  useEffect(() => () => {
+    if (attempt.current) attempt.current.closed = true;
+    reads.current += 1;
+    dropPending();
+  }, []);
+  // The pad's spacer, and the payments list over the top section down to it.
+  const room = useRef(null);
+  const frame = useRef(null);
+  const [listHeight, setListHeight] = useState(undefined);
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
-  const [sent, setSent] = useState(false);
-  // Every payment the slide makes, all on one sigil: `[{ address, amount }]`,
-  // the one at `at` on the pad, which holds its request and amount while
-  // it is on show (its entry here is updated when the pad moves on).
-  const [payments, setPayments] = useState([{ address: "", amount: 0 }]);
-  const [at, setAt] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [sendError, setSendError] = useState("");
+  const [confirmation, setConfirmation] = useState(0);
+  // The slide control now on screen. A pointer drag outlives the control
+  // it began on, and its release still calls that control's `confirm`.
+  const control = useRef(confirmation);
+  control.current = confirmation;
+  // Every payment the slide makes, all on one sigil: `[{ id, address,
+  // amount, recipient, queued? }]`, with a queue ID on a payment opened
+  // from Activity. The one at `at` is on the pad (or being chosen on the
+  // first step); its entry is updated when the pad moves on.
+  const ids = useRef(restored ? Math.max(...restored.list.map((p) => p.id)) + 1 : 1);
+  const fresh = () => ({ id: ids.current++, intent: {}, address: "", amount: 0, recipient: null, kept: false });
+  const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued }]);
+  const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
   const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
   const present = useIsPresent();
-
-  // Activity follows a moment after the slide, unless this pane is already
-  // leaving for a tab chosen meanwhile.
   useEffect(() => {
-    if (!sent || !present) return;
-    const timer = setTimeout(onDone, 450);
+    if (!present) {
+      if (attempt.current) attempt.current.closed = true;
+      cancelRead();
+    }
+  }, [present]);
+
+  // Accepting the handoff starts the short transition to Activity. The
+  // wallet operation and a payment link's wait continue in App, rather
+  // than holding this pad until the network answers.
+  useEffect(() => {
+    if (!submitting || !present) return;
+    const current = attempt.current;
+    const timer = setTimeout(() => {
+      current.closed = true;
+      onDone();
+    }, 450);
     return () => clearTimeout(timer);
-  }, [sent, present]);
+  }, [submitting, present]);
 
   const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
   const { sats, shake } = amount;
 
-  // Read what was typed, pasted or scanned: a payment link or a request.
-  const resolve = async (value) => {
-    const read = ++reads.current;
+  // A terminal read failure gives recipient selection back its controls.
+  // Clearing the wait invalidates every local callback attached to it. A
+  // payment link that expired or read badly is unusable (`clear`), so its
+  // address and amount go; any other payee keeps them, since the same read
+  // may succeed next time (a bridge that could not be reached).
+  const failRead = (message, read, { clear = false } = {}) => {
+    if (read !== reads.current) return false;
     dropPending();
+    setReading(false);
+    setRecipient(null);
+    setRequested(null);
+    if (clear) {
+      setAddress("");
+      amount.set(0);
+    }
+    setStatus("");
+    setSendError("");
+    setRecipientError(message);
+    move("to");
+    return false;
+  };
+
+  // The view owns a link only before handoff, or after an established
+  // no-payment rejection returns it for retry. Reattaching to the same
+  // promise also handles a request that arrived during that handoff.
+  const watchLink = (arriving, read, fail, linkSource) => {
+    pending.current = arriving;
+    arriving.then(async (invoice) => {
+      if (read !== reads.current || pending.current !== arriving) return;
+      try {
+        const request = await wallet.parseRequest(invoice);
+        if (read !== reads.current || pending.current !== arriving) return;
+        setAddress(invoice);
+        setRecipient({ ...request, link: true, linkSource });
+        if (request.amount) {
+          setRequested(Number(request.amount));
+          amount.set(Number(request.amount));
+          // The request has set the amount under a slide that may already
+          // be under way. A fresh control ends a key hold, and `confirm`
+          // refuses a drag released on the old one, so nothing is sent
+          // except by a slide begun on the amount now shown.
+          setConfirmation((value) => value + 1);
+        }
+      } catch {
+        fail("Not a payment request");
+      }
+    }, (e) => {
+      if (read === reads.current && pending.current === arriving) fail(uiError(e, "This payment link has expired"));
+    });
+  };
+
+  // Read what was typed, pasted or scanned: a payment link or a request.
+  // One that reads moves on to the pad (true); one that does not stays on
+  // the first step with the reason (false).
+  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current } = {}) => {
+    dropPending();
+    setReading(true);
     setRecipientError("");
     setRequested(null);
     setStatus("");
+    setSendError("");
+    if (!preserve) {
+      amount.set(0);
+      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false } : p));
+    }
+    const fail = (message) => failRead(message, read);
     // A gift link is swept into this wallet, as when it is opened.
     const gift = giftFromLink(value);
     if (gift) {
       setAddress("");
       setRecipient(null);
+      setReading(false);
       onGiftLink(gift);
       onDone();
-      return;
+      return true;
     }
     const link = payLinkRoom(value);
     if (link) {
-      setAddress(String(value).trim());
-      setRecipient({ link: true });
+      const source = String(value).trim();
+      setAddress(source);
+      setRecipient({ link: true, waiting: true, linkSource: source });
+      setReading(false);
+      move("pad");
       const arriving = awaitPaymentLink(link);
-      pending.current = arriving;
-      arriving.then(
-        (invoice) => {
-          if (pending.current !== arriving) return;
-          setAddress(invoice);
-          setRecipient({});
-        },
-        (e) => {
-          if (pending.current !== arriving) return;
-          setRecipient(null);
-          setTouched(true);
-          setRecipientError(uiError(e, "This payment link has expired"));
-        },
-      );
-      return;
+      watchLink(arriving, read, (message) => failRead(message, read, { clear: true }), source);
+      return true;
     }
     const card = contactFromLink(value);
     if (card) setOffer(card);
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
-    if (!normalized) return;
+    if (!normalized) return fail(start.withdraw ? "Enter a Bitcoin address" : "Enter a payment request");
     // A Bitcoin address is a withdrawal through the bridge, made on its own.
     if (wallet.withdrawals.available && (await wallet.withdrawals.isAddress(normalized).catch(() => false))) {
       if (read !== reads.current) return;
       setRecipient({ withdraw: normalized });
       setStatus("From a demo pool, while it lasts");
       setBridge(null);
+      setReading(false);
+      move("pad");
       wallet.withdrawals.status().then(
         async (status) => {
           // The wallet that answered: everything after is asked of it, and
@@ -1474,18 +1504,15 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
         },
         (e) => {
           if (read !== reads.current) return;
-          setRecipient(null);
-          setTouched(true);
-          setRecipientError(uiError(e, "The bridge cannot be reached"));
+          fail(uiError(e, "The bridge cannot be reached"));
         },
       );
-      return;
+      return true;
     }
     if (read !== reads.current) return;
     // Opened for a withdrawal: anything but a Bitcoin address is refused.
     if (start.withdraw) {
-      setRecipientError("Not a Bitcoin address");
-      return;
+      return fail("Not a Bitcoin address");
     }
     try {
       const request = await wallet.parseRequest(normalized);
@@ -1496,52 +1523,128 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
         setRequested(fixed);
         amount.set(fixed);
       }
-      const named = contacts[request.address]?.name;
-      setStatus(named ? `To ${named}` : "");
       setRecipientError("");
-      setRecipient(request);
+      setRecipient(singleLink ? { ...request, link: true, linkSource } : request);
+      setReading(false);
+      move("pad");
+      return true;
     } catch (e) {
-      if (read === reads.current) setRecipientError("Not a payment request");
+      if (read !== reads.current) return;
+      return fail("Not a payment request");
+    }
+  };
+
+  const loadUnlock = async () => {
+    const read = ++reads.current;
+    setReading(true);
+    setRecipientError("");
+    try {
+      const status = await wallet.withdrawals.status();
+      if (read !== reads.current) return;
+      if (!status.gate) return onDone();
+      await settleWithdrawalTokens(status.owner, status.gate).catch(() => {});
+      if (read === reads.current) setBridge(status);
+    } catch (e) {
+      if (read === reads.current) setRecipientError(uiError(e, "The bridge cannot be reached"));
+    } finally {
+      if (read === reads.current) setReading(false);
     }
   };
 
   useEffect(() => {
-    if (start.address) resolve(start.address);
+    if (start.address) resolve(start.address, { preserve: true, singleLink: !!start.link, linkSource: start.link ?? undefined });
+    else if (restored) show(restored.at, restored.list);
     // Opened to unlock a waiting withdrawal: the post step at once, for the
     // wallet that answers.
     if (start.unlock) {
-      wallet.withdrawals.status().then(
-        async (status) => {
-          if (!status.gate) return onDone();
-          await settleWithdrawalTokens(status.owner, status.gate).catch(() => {});
-          setBridge(status);
-          setMode("unlock");
-        },
-        (e) => {
-          setTouched(true);
-          setRecipientError(uiError(e, "The bridge cannot be reached"));
-        },
-      );
+      loadUnlock();
     }
   }, []);
+
+  useEffect(() => {
+    if (!offer) return;
+    setEditing(offer);
+    setContactOpen(true);
+    setOffer(null);
+  }, [offer]);
+
+  useEffect(() => {
+    onFoot(mode === "to" && !start.withdraw);
+  }, [mode]);
+
+  // The list's height: from the top of the top section to 8px above the
+  // amount line, which the spacer's bottom is.
+  useLayoutEffect(() => {
+    if (mode !== "pad") return;
+    const measure = () => {
+      const pane = room.current?.getBoundingClientRect();
+      const top = frame.current?.getBoundingClientRect();
+      if (pane && top) setListHeight(Math.round(pane.bottom - top.top - 8));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    if (room.current) watch.observe(room.current);
+    if (frame.current) watch.observe(frame.current);
+    return () => watch.disconnect();
+  }, [mode, header]);
+
+  // The form's name field focused in the tap that opens it, keyboard and
+  // all: iOS raises the keyboard only for a focus within the tap.
+  const edit = (contact) => {
+    cancelRead();
+    flushSync(() => {
+      setEditing(contact);
+      setContactOpen(true);
+    });
+    nameField.current?.focus({ preventScroll: true });
+  };
+
+  const enter = (value = "", { preserveError = false } = {}) => {
+    cancelRead();
+    if (!preserveError) {
+      setRecipientError("");
+      setSendError("");
+    }
+    setTyped(value);
+    setTyping(true);
+  };
+
+  const paste = async () => {
+    const read = ++reads.current;
+    dropPending();
+    setReading(true);
+    let text;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      if (read === reads.current) enter();
+      return;
+    }
+    if (read !== reads.current) return;
+    const resolved = await resolve(text.trim(), { read });
+    if (resolved === false && read === reads.current) enter(text.trim(), { preserveError: true });
+  };
 
   // Check the payee on the pad: false, with the reason shown, when it
   // cannot be paid (`together`: with others on one sigil).
   const ready = (together = many) => {
+    if (reading) {
+      shake();
+      return false;
+    }
     if (recipient?.link && together) {
-      setTouched(true);
-      setRecipientError("A payment link is paid on its own");
+      setStatus("A payment link is paid on its own");
+      shake();
       return false;
     }
     if (recipient?.withdraw && together) {
-      setTouched(true);
-      setRecipientError("A withdrawal is made on its own");
+      setStatus("A withdrawal is made on its own");
+      shake();
       return false;
     }
     if (!recipient) {
-      setTouched(true);
       if (!recipientError) setRecipientError("Enter a payment request");
-      field.current?.focus();
+      go("to");
       return false;
     }
     if (!sats) {
@@ -1568,42 +1671,77 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
   };
 
   // The payments with the pad's own taken in.
-  const withPad = () => payments.map((p, i) => (i === at ? { address, amount: sats } : p));
+  const withPad = (kept = false) => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient, kept } : p));
+
+  // What Send leaves behind for next time: the payments as they stand,
+  // unless they were sent or none has a payee yet. Kept current after every
+  // render, since a Send opened again while this one slides away reads it
+  // during its first render, before this one is gone.
+  useEffect(() => {
+    if (!present) return;
+    const leaving = submitting ? null : { list: withPad(), at };
+    draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
+  });
+
+  // The payments as they stand, for the list: the pad's own as it is, and
+  // on the first step the one being chosen as it was kept, if it was.
+  const standing = withPad();
+  const listed = standing.map((p, i) => ({ ...p, i })).filter((p) => p.address && (p.recipient || p.kept));
 
   // Put payment `i` of `list` on the pad: its request read again (and its
-  // amount fixed if the request names one), its amount on the pad.
+  // amount fixed if the request names one), its amount on the pad; one
+  // without a request yet goes to the first step.
   const show = (i, list) => {
     setPayments(list);
     setAt(i);
     reads.current += 1;
     dropPending();
-    setTouched(false);
     setRecipientError("");
     setStatus("");
+    setSendError("");
     setRequested(null);
     setRecipient(null);
     setAddress(list[i].address);
     amount.set(list[i].amount);
-    if (list[i].address) resolve(list[i].address);
+    move(list[i].address ? "pad" : "to");
+    if (list[i].address) resolve(list[i].address, { preserve: true, singleLink: !!list[i].recipient?.link, linkSource: list[i].recipient?.linkSource });
+    else setReading(false);
   };
 
-  // "+": the payment on the pad is kept, and a new one comes on the pad.
+  // +: the payment on the pad is kept, and a new one is begun.
   const addAnother = () => {
     if (!ready(true)) return;
-    const list = [...withPad(), { address: "", amount: 0 }];
+    const list = [...withPad(true), fresh()];
     show(list.length - 1, list);
   };
 
-  // ‹ ›: step to another payment to check or change it, once the one on the
-  // pad can be paid (or is still empty), so every payment kept can be.
-  const step = (by) => {
-    if ((address || sats) && !ready(true)) return;
-    show(at + by, withPad());
+  // A payment listed, tapped: it comes onto the pad to check or change,
+  // once the one on the pad can be paid, so every payment kept can be. On
+  // the first step the one being chosen is left as it was kept, or dropped
+  // if it never was.
+  const pick = (i) => {
+    if (mode === "pad") {
+      if (i === at) return;
+      if (!ready(true)) return;
+      show(i, withPad(true));
+      return;
+    }
+    if (i === at) return show(i, withPad());
+    // The active draft has not passed ready(true). A failed read cannot
+    // promote a link, withdrawal or incomplete request into kept payments.
+    const list = withPad().filter((_, j) => j !== at);
+    show(i > at ? i - 1 : i, list);
   };
 
-  // ×: drop the payment on the pad.
-  const drop = () => {
-    const list = payments.filter((_, i) => i !== at);
+  // ×: the payment listed is dropped; the pad's own gives way to the next.
+  const drop = (i) => {
+    const list = withPad().filter((_, j) => j !== i);
+    if (i !== at) {
+      setPayments(list);
+      if (i < at) setAt(at - 1);
+      return;
+    }
+    if (!list.length) list.push(fresh());
     show(Math.min(at, list.length - 1), list);
   };
 
@@ -1620,104 +1758,170 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
       return false;
     }
     setGift(onGift(sats));
-    setMode("link");
+    go("link");
+    return true;
+  };
+
+  // A refusal can retire queue rows while this pad is still open. These
+  // survivors already passed the confirmation checks; preserve their
+  // amounts and the current pad when its selected payment survives.
+  const removeQueuedPayments = (removedQueued) => {
+    if (!removedQueued?.length) return;
+    const removed = new Set(removedQueued);
+    const previous = { list: withPad(), at };
+    const saved = filterSendDraft(previous, (p) => !removed.has(p.queued));
+    if (saved?.list.length === previous.list.length) return;
+    cancelRead();
+    setRecipientError("");
+    setStatus("");
+    const list = saved?.list ?? [fresh()];
+    const nextAt = saved?.at ?? 0;
+    const next = list[nextAt];
+    setPayments(list);
+    setAt(nextAt);
+    if (next.id !== previous.list[at].id) {
+      setAddress(next.address);
+      setRecipient(next.recipient);
+      setRequested(next.recipient?.amount ? Number(next.recipient.amount) : null);
+      amount.set(next.amount);
+    }
+    move(next.address ? "pad" : "to");
+  };
+
+  const dispatch = (payment, handoff = null) => {
+    const current = { closed: false };
+    attempt.current = current;
+    setSendError("");
+    const reject = (failure) => {
+      if (current.closed || attempt.current !== current) return;
+      current.closed = true;
+      const { reason, removedQueued } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      removeQueuedPayments(removedQueued);
+      if (handoff && removedQueued?.includes(payment.queued)) {
+        // This wait belonged to the retired row, not its fresh replacement.
+        handoff.stop();
+      } else if (handoff) {
+        const read = ++reads.current;
+        watchLink(handoff, read, (message) => failRead(message, read, { clear: true }), recipient.linkSource);
+      }
+      setSubmitting(false);
+      setSendError(reason || "Could not send payment");
+      setConfirmation((value) => value + 1);
+    };
+    const result = onSend(payment, reject);
+    if (result?.accepted !== true) {
+      reject({ ...result, reason: result?.reason || "Payment was not started" });
+      return false;
+    }
+    if (current.closed) return false;
+    if (handoff) {
+      // App owns this wait now. Invalidate its local callbacks without
+      // stopping the promise that the background sender is awaiting.
+      reads.current += 1;
+      pending.current = null;
+    }
+    setSubmitting(true);
     return true;
   };
 
   const confirm = () => {
+    if (submitting) return false;
+    // Called by a control since replaced: its payee and amount are stale.
+    if (control.current !== confirmation) return false;
+    if (!ready()) return false;
     if (!many) {
-      if (!ready()) return false;
       if (recipient.withdraw) {
         // A bridge with a post gate takes one token with each withdrawal;
         // with none kept, the post that earns them comes first.
         if (bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
-          setMode("unlock");
+          go("unlock");
           return false;
         }
-        onSend({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
-        setSent(true);
-        return true;
+        return dispatch({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
       }
       // The send waits for a link's request itself, so Send closing no longer stops it.
-      const to = recipient.link ? pending.current : address;
-      pending.current = null;
-      onSend({ address: to, amount: sats, queued: start.queued });
-      setSent(true);
-      return true;
+      const to = recipient.waiting ? pending.current : address;
+      return dispatch({ address: to, retryAddress: recipient.linkSource || address, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
     }
-    // A payment begun on the pad must be complete; an empty one is left out.
-    // The others were checked as the pad moved on from them.
-    if ((address || sats) && !ready()) return false;
-    onSend({ batch: withPad().filter((p) => p.address && p.amount) });
-    setSent(true);
-    return true;
+    const batch = withPad(true);
+    if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
+      setStatus("Check each payment before sending");
+      shake();
+      return false;
+    }
+    return dispatch({ batch });
   };
 
-  // Scanning and gifts come in from the right, the pad back from the
-  // left; with reduced motion they only fade.
-  const side = reduced ? 0 : mode === "pad" ? -1 : 1;
+  // A listed payment's name: its contact's, or the address it pays.
+  const label = (p) => {
+    if (p.recipient?.link) return "Payment link";
+    if (p.recipient?.withdraw) return `Bitcoin · ${shortAddress(p.recipient.withdraw)}`;
+    const to = p.recipient?.address;
+    return (to && contacts[to]?.name) || shortAddress(to || p.address);
+  };
+
+  // What its request is: the address it pays (its start and end), then the
+  // courier its proof goes to and the payee's message.
+  const details = (p) => {
+    const request = p.recipient;
+    if (request?.link && !request.address) return "Waiting for the request";
+    // A withdrawal is made on its own, so the bridge is the pad's.
+    if (request?.withdraw) {
+      return bridge
+        ? `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
+        : "Checking the bridge";
+    }
+    if (!request?.address) return "";
+    const via = request.courier ? hostOf(request.courier) : "No courier";
+    return [shortAddress(request.address), via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
+  };
+
+  // The payments listed, in Activity's frame.
+  const paymentList = (
+    <div inert={submitting || undefined} className="no-scrollbar h-full overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      <AnimatePresence initial={false} mode="popLayout">
+        {listed.map((p) => (
+          <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+            <PressDepth
+              depth={0}
+              aria-label={`Change the payment to ${label(p)}`}
+              onClick={() => pick(p.i)}
+              wrapperClassName="min-w-0 flex-1"
+              className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+            >
+              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-semibold"}`}>{label(p)}</span>
+              <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
+            </PressDepth>
+            <div className="text-right tabular-nums">
+              <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
+              <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+            </div>
+            <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-8! w-8! border-0! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          </motion.div>
+        ))}
+      </AnimatePresence>
+    </div>
+  );
+
   const top =
     mode === "pad" ? (
-      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
-        <FloatingLabelInput
-          label={many ? `Payment ${at + 1} of ${payments.length}` : start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"}
-          value={address}
-          inputRef={field}
-          onChange={(value) => {
-            setTouched(false);
-            resolve(value);
-          }}
-          onBlur={() => setTouched(true)}
-          autoComplete="off"
-          hint={touched ? recipientError : ""}
-          invalid={touched && !!recipientError}
-          trailing={
-            (many || (!address && navigator.clipboard?.readText)) && (
-              <span className="flex items-center gap-1">
-                {!address && navigator.clipboard?.readText && (
-                  <PasteButton
-                    compact
-                    onPaste={(text) => {
-                      setTouched(true);
-                      resolve(text.trim());
-                    }}
-                  />
-                )}
-                {many && (
-                  <PressDepth depth={2} aria-label="Remove this payment" onClick={drop} className="h-6! w-6! px-0!">
-                    <Icon path={CLOSE_ICON} className="size-[12px]" />
-                  </PressDepth>
-                )}
-              </span>
-            )
-          }
-          className="min-w-0 flex-1"
-        />
-        <div className="flex gap-1.5 pt-[20px]">
-          {/* Opened for a withdrawal: an address is typed, pasted or scanned. */}
-          {!start.withdraw && (
-            <ContactBook
-              contacts={contacts}
-              faucetAddress={faucetAddress}
-              offer={offer}
-              onOffered={() => setOffer(null)}
-              onChange={onContact}
-              onPick={(request) => {
-                setTouched(true);
-                resolve(request);
-              }}
-            />
-          )}
-          <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
-            <Icon path={SCAN_ICON} className="size-[18px]" />
-          </PressDepth>
-          {!start.withdraw && (
-            <PressDepth aria-label="Send a gift link" onClick={() => setMode("gift")}>
-              <Icon path={QR_ICON} className="size-[18px]" />
-            </PressDepth>
-          )}
+      <Slide key="pad-list" dir={side} className="absolute inset-0">
+        <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight }}>
+          {paymentList}
         </div>
       </Slide>
+    ) : mode === "to" ? (
+      listed.length ? (
+        <Slide key="to-list" dir={side} className="absolute inset-0">
+          {paymentList}
+        </Slide>
+      ) : (
+        <Slide key="balance" dir={side} className="absolute inset-0">
+          <Balance balance={balance} usd={formatUsd(balance, price)} />
+        </Slide>
+      )
     ) : (
       // Above the body: on a short screen the steps and Back reach past
       // the header's box, and the pad below would take Back's presses.
@@ -1729,12 +1933,16 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
                 : mode === "unlock"
                   ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
-                : mode === "gift"
-                  ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
-                  : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
+                  : mode === "gift"
+                    ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
+                    : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
             }
           />
-          {(mode === "gift" || mode === "unlock") && <PressDepth onClick={() => (start.unlock ? onDone() : setMode("pad"))}>Back</PressDepth>}
+          {mode === "gift" && <PressDepth onClick={() => go("to")}>Back</PressDepth>}
+          {mode === "unlock" && <PressDepth onClick={() => {
+            if (start.unlock) { cancelRead(); onDone(); }
+            else go("pad");
+          }}>Back</PressDepth>}
         </div>
       </Slide>
     );
@@ -1748,28 +1956,84 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
           </AnimatePresence>,
           header,
         )}
+      {foot &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            {mode === "to" && (
+              <motion.span key="contacts" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+                <TextAction
+                  icon={SHARE_ICON}
+                  onClick={() => {
+                    cancelRead();
+                    setEditing(null);
+                    setContactOpen(true);
+                  }}
+                >
+                  Share my contact
+                </TextAction>
+                <TextAction icon={ADD_ICON} onClick={() => edit({})}>
+                  Add contact
+                </TextAction>
+              </motion.span>
+            )}
+          </AnimatePresence>,
+          foot,
+        )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
+        {mode === "to" && (
+          <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
+            <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
+              <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                <Icon path={SCAN_ICON} className="size-[26px]" />
+                Scan
+              </PressDepth>
+              <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                <Icon path={PASTE_ICON} className="size-[26px]" />
+                Paste
+              </PressDepth>
+              {/* A gift is made on its own, not among payments kept, and
+                  not when Send is opened for a withdrawal. */}
+              {!listed.length && !start.withdraw && (
+                <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                  <Icon path={QR_ICON} className="size-[26px]" />
+                  Gift
+                </PressDepth>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
+              <TextAction icon={EDIT_ICON} onClick={() => enter()}>{start.withdraw ? "Enter Bitcoin address" : "Enter request"}</TextAction>
+              {reading && <span role="status">Reading request…</span>}
+            </div>
+            <AnimatePresence initial={false}>
+              {(recipientError || sendError) && (
+                <Collapse key={recipientError || sendError}>
+                  <p role="alert" className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                </Collapse>
+              )}
+            </AnimatePresence>
+            {/* Opened for a withdrawal: an address is pasted or scanned. */}
+            {!start.withdraw && (
+              <div className="flex min-h-0 flex-1 flex-col pt-3">
+                <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
+              </div>
+            )}
+          </Slide>
+        )}
         {mode === "scan" && (
           <Slide key="scan" dir={side}>
             <Scanner
-              onBack={() => setMode("pad")}
-              onResult={(value) => {
-                setMode("pad");
-                resolve(value);
-              }}
+              onBack={() => go("to")}
+              onResult={resolve}
               onCancel={(message) => {
-                setMode("pad");
-                if (message) {
-                  setTouched(true);
-                  setRecipientError(message);
-                }
+                go("to");
+                if (message) setRecipientError(message);
               }}
             />
           </Slide>
         )}
         {mode === "link" && (
           <Slide key="link" dir={side} className="flex flex-1 flex-col">
-            <GiftQr gift={gift} onBack={() => setMode("pad")} />
+            <GiftQr gift={gift} onBack={() => go("to")} />
           </Slide>
         )}
         {mode === "unlock" && bridge?.gate && (
@@ -1784,110 +2048,99 @@ function SendFlow({ start, balance, price, header, contacts, faucetAddress, onCo
                   return onDone();
                 }
                 setStatus(`Unlocked: ${withdrawalTokens.left(bridge.owner, bridge.gate)} withdrawals`);
-                setMode("pad");
+                go("pad");
               }}
             />
           </Slide>
         )}
+        {mode === "unlock" && !bridge?.gate && (
+          <Slide key="unlock-loading" dir={side} className="flex flex-1 flex-col items-center justify-center gap-3">
+            {recipientError ? (
+              <>
+                <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>
+                <PressDepth onClick={loadUnlock}>Retry</PressDepth>
+              </>
+            ) : <p role="status">Checking the bridge</p>}
+          </Slide>
+        )}
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
-            <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
-              {recipient?.withdraw && mode === "pad" && (
-                <Swap id={`withdraw:${recipient.withdraw}:${!!bridge}`} className="max-w-full">
-                  <WithdrawDetails to={recipient.withdraw} bridge={bridge} />
-                </Swap>
-              )}
-              {recipient?.address && (
-                <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
-                  <RequestDetails request={recipient} />
-                </Swap>
-              )}
-            </div>
-            <AmountLine
-              amount={amount}
-              price={price}
-              side={
-                // Two buttons: ‹ back to the payment before, once there is
-                // one; and + for another payee once the one on the pad has a
-                // request and an amount, which is › to the next one while
-                // the pad is not on the last.
-                <span className="flex shrink-0 items-center gap-1.5">
-                  <AnimatePresence initial={false} mode="popLayout">
-                    {at > 0 && (
-                      <motion.span key="back" {...FADE} className="flex">
-                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    )}
-                    {at < payments.length - 1 ? (
-                      <motion.span key="next" {...FADE} className="flex">
-                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    ) : (
-                      recipient &&
-                      !recipient.link &&
-                      !recipient.withdraw &&
-                      sats > 0 && (
-                        <motion.span key="add" {...FADE} className="flex">
-                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
-                            <Icon path={ADD_ICON} className="size-[16px]" />
-                          </PressDepth>
-                        </motion.span>
-                      )
-                    )}
-                  </AnimatePresence>
-                </span>
-              }
-              sub={
-                // With several payments, the total in place of the pad's
-                // other currency; which payment is on the pad is the field's
-                // label, and × beside it drops it.
-                many ? (
-                  <span className="truncate">
-                    <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
-                  </span>
-                ) : (
-                  <span className="truncate">
-                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
-                    {" · "}
-                    <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
-                  </span>
-                )
-              }
-            />
-            <Keypad onPress={amount.press} />
-            <div className="mt-2">
-              <SlideToConfirm
-                onConfirm={mode === "gift" ? makeGift : confirm}
-                label={mode === "gift" ? "Slide to send a gift" : recipient?.withdraw || start.withdraw ? "Slide to withdraw" : "Slide to send"}
-                confirmedLabel={mode === "gift" ? "Made" : "Sent"}
+            <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
+            {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
+            <div inert={submitting || undefined}>
+              <AmountLine
+                amount={amount}
+                price={price}
+                sub={
+                  // With several payments, the total in place of the pad's
+                  // other currency.
+                  many ? (
+                    <span className="truncate">
+                      <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
+                    </span>
+                  ) : (
+                    <span className="truncate">
+                      {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
+                      {" · "}
+                      <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
+                    </span>
+                  )
+                }
               />
+              <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} />
+              <div className="mt-2">
+                <SlideToConfirm
+                  key={confirmation}
+                  onConfirm={mode === "gift" ? makeGift : confirm}
+                  label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
+                  confirmedLabel={mode === "gift" ? "Made" : "Sending"}
+                />
+              </div>
             </div>
           </Slide>
         )}
       </AnimatePresence>
+      {/* Left as it is while it closes, so it fades out whole. */}
+      <Modal open={contactOpen} onClose={() => setContactOpen(false)} title={{ edit: "Edit contact", add: "Add contact", card: "Share my contact" }[contactView]}>
+        {editing ? (
+          <ContactForm
+            contact={editing}
+            contacts={contacts}
+            nameContacts={contactsForNaming(contacts, faucetAddress)}
+            nameField={nameField}
+            onSave={(address, contact) => {
+              if (editing.address && editing.address !== address) onContact(editing.address, null);
+              onContact(address, contact);
+              setContactOpen(false);
+            }}
+            onDelete={() => {
+              onContact(editing.address, null);
+              setContactOpen(false);
+            }}
+            onBack={() => setContactOpen(false)}
+          />
+        ) : (
+          <MyContact onBack={() => setContactOpen(false)} />
+        )}
+      </Modal>
+      <Modal open={typing} onClose={() => setTyping(false)} title={start.withdraw ? "Bitcoin address" : "Payment request"}>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            setTyping(false);
+            if (typed.trim()) resolve(typed.trim());
+            else setRecipientError(start.withdraw ? "Enter a Bitcoin address" : "Enter a payment request");
+          }}
+          className="flex flex-col gap-2"
+        >
+          {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
+          <FloatingLabelInput label={start.withdraw ? "Bitcoin address" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} autoComplete="off" hintRow={false} />
+          <PressDepth type="submit" wrapperClassName="self-end">
+            Done
+          </PressDepth>
+        </form>
+      </Modal>
     </>
-  );
-}
-
-// What a withdrawal on Send's pad is, for the band above the amount: the
-// Bitcoin address it pays (its start and end) and what the bridge pays. The
-// line under the amount says where the money comes from: the pool is
-// whatever the bridge's payout key was funded with, so it promises nothing.
-function WithdrawDetails({ to, bridge }) {
-  const short = to.length > 24 ? `${to.slice(0, 12)}…${to.slice(-8)}` : to;
-  return (
-    <div className="flex flex-col items-center gap-0.5 px-2 text-center text-[12px] text-black dark:text-white">
-      <div className="max-w-full truncate text-[13.5px] font-medium">Bitcoin · {short}</div>
-      <div className="max-w-full truncate">
-        {bridge
-          ? `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
-          : "Checking the bridge"}
-      </div>
-    </div>
   );
 }
 
@@ -1960,19 +2213,6 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
           {busy ? "Checking the post" : "Unlock withdrawals"}
         </PressDepth>
       </div>
-    </div>
-  );
-}
-
-// What the payment request on Send's pad is, in two lines for the band above
-// the amount: the address it pays (its start and end), then the courier its
-// proof goes to and the payee's message.
-function RequestDetails({ request }) {
-  const via = request.courier ? hostOf(request.courier) : "No courier";
-  return (
-    <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
-      <span className="font-medium tabular-nums">{shortAddress(request.address)}</span>
-      <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
     </div>
   );
 }
@@ -2057,8 +2297,9 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// Digits and delete, with the corner beside 0 left empty.
-function Keypad({ onPress }) {
+// Digits and delete; `onAdd` puts a + key in the corner beside 0, styled
+// like delete: Send's next payment.
+function Keypad({ onPress, onAdd }) {
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -2070,6 +2311,10 @@ function Keypad({ onPress }) {
             className="h-9! w-full text-[20px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
+          </PressDepth>
+        ) : onAdd ? (
+          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full">
+            <Icon path={ADD_ICON} className="size-6" />
           </PressDepth>
         ) : (
           <span key="blank" />
@@ -2829,11 +3074,11 @@ function MessageBox({ value, onChange }) {
   );
 }
 
-// The contacts as rows in Activity's frame, for Request: a tap picks one
-// to ask (only one with a request can be), its pen edits it; one kept
-// without a request is dimmed. `faucet`: the faucet's row, `{ first, line }`,
+// The contacts as rows in Activity's frame, for Request and Send: a tap
+// picks one to ask or pay (`verb`; only one with a request can be), its pen
+// edits it; one kept without a request is dimmed. `faucet`: the faucet's row, `{ first, line }`,
 // first while it has something to pay and last otherwise, with no pen.
-function ContactRows({ contacts, empty, faucet, onPick, onPickFaucet, onEdit }) {
+function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit }) {
   const faucetRow = faucet && (
     <div key="faucet" className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
       <PressDepth
@@ -2856,7 +3101,7 @@ function ContactRows({ contacts, empty, faucet, onPick, onPickFaucet, onEdit }) 
           <PressDepth
             depth={0}
             onClick={() => (c.request ? onPick(c) : onEdit(c))}
-            aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
+            aria-label={c.request ? `${verb} ${c.name}` : `Edit ${c.name}`}
             wrapperClassName="min-w-0 flex-1"
             className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
           >
@@ -3305,12 +3550,19 @@ function GiftButton({ secret, received, onRemove }) {
 
 // A row's label, which names its counterparty: tapping it gives the address
 // a name, and a payee whose request is remembered can be paid again from here.
-function ContactLabel({ tx, contacts, onName, onPay }) {
+function ContactLabel({ tx, contacts, nameContacts, onName, onPay }) {
   const contact = contacts[tx.counterparty] ?? {};
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  const [error, setError] = useState("");
   const label = historyLabel(tx, contacts);
   const save = () => {
+    const given = name.trim().toLowerCase();
+    // A name another address has would put that contact's name on this one;
+    // the name this address already has is kept as it is.
+    const taken = given && given !== contact.name?.trim().toLowerCase() &&
+      Object.entries(nameContacts).some(([address, c]) => address !== tx.counterparty && c.name?.trim().toLowerCase() === given);
+    if (taken) return setError(`Another contact is called ${name.trim()}`);
     onName(tx.counterparty, { name: name.trim() || undefined });
     setOpen(false);
   };
@@ -3319,7 +3571,10 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       label={tx.direction === "INCOMING" ? "Name who you gave this address" : "Name this payee"}
       open={open}
       onOpenChange={(next) => {
-        if (next) setName(contact.name ?? "");
+        if (next) {
+          setName(contact.name ?? "");
+          setError("");
+        }
         setOpen(next);
       }}
       side="bottom"
@@ -3343,12 +3598,17 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
         <FloatingLabelInput
           label={tx.direction === "INCOMING" ? "Who you gave this address" : "Name"}
           value={name}
-          onChange={setName}
+          onChange={(value) => {
+            setName(value);
+            setError("");
+          }}
           maxLength={40}
           autoComplete="off"
           // One line, whatever the font: a label that wraps runs into the field. The count sits by Save.
           className="[&_label]:whitespace-nowrap"
-          hintRow={false}
+          hint={error}
+          invalid={!!error}
+          hintRow={!!error}
         />
         <div className="flex flex-wrap items-center gap-2">
           <PressDepth type="submit">Save</PressDepth>
@@ -3460,13 +3720,12 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
   );
 }
 
-// A request sent to this wallet, among the history: whom it is from (the
-// contact whose saved card carries the key that signed it, else the address
-// it pays) and what it asks, with its message. A tap, or Pay, opens Send
-// with it; Paid once this wallet has paid it; the bin dismisses it.
+// A request sent to this wallet, among the history: the address it pays,
+// by the name saved for that address if any, and what it asks, with its
+// message. A tap, or Pay, opens Send with it; Paid once this wallet has paid
+// it; the bin dismisses it.
 function RequestedRow({ entry, contacts, onPay, onDismiss }) {
-  const signer = entry.signer && namedContacts(contacts).find((c) => c.key === entry.signer);
-  const who = signer?.name ?? shortAddress(entry.address);
+  const who = contacts[entry.address]?.name ?? shortAddress(entry.address);
   const lines = (
     <>
       <span className="w-full truncate text-[14px] font-medium">
@@ -3512,7 +3771,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3570,7 +3829,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
                         {tx.counterparty && !tx.withdrawal ? (
-                          <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
+                          <ContactLabel tx={tx} contacts={contacts} nameContacts={nameContacts} onName={onName} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
                         )}
@@ -3625,15 +3884,23 @@ export function App() {
   const [pendingChanges, setPendingChanges] = useState(new Map());
   const shownList = (key, saved) => [...pendingChanges.values()].reduce(
     (list, pending) => pending.key === key ? pending.change(list) : list, saved);
-  const changeLocally = (key, operation, change, save) => {
+  const changeLocally = (key, operation, change, save, retainOnFailure = false) => {
     const id = JSON.stringify([metadata.identity, walletGeneration.current, key, operation]);
     const existing = localChanges.current.get(id);
-    if (existing) return existing.promise;
-    const pending = { key, change };
+    if (existing && !existing.failed) return existing.promise;
+    const pending = { key, operation, change };
     localChanges.current.set(id, pending);
     setPendingChanges(new Map(localChanges.current));
     // Start now, capturing the wallet binding before any await or switch.
-    pending.promise = save().finally(() => {
+    let retained = false;
+    pending.promise = save().then((saved) => {
+      // Queue has consumed its source draft. Keep its unsaved rows visible
+      // as the one recoverable intent while Retry saving is available.
+      retained = retainOnFailure && saved === false;
+      pending.failed = retained;
+      return saved;
+    }).finally(() => {
+      if (retained) return;
       if (localChanges.current.get(id) !== pending) return;
       localChanges.current.delete(id);
       setPendingChanges(new Map(localChanges.current));
@@ -3652,6 +3919,9 @@ export function App() {
   // Reduced motion: panes only fade.
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
+  // Each wallet session owns a draft holder. Exiting panes retain the old
+  // holder, so their late effects cannot restore the replaced wallet's draft.
+  const sendDraft = useRef({ current: null });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   // Paid or successfully removed rows must not become sendable again from
   // stale hydration or an earlier queued-add retry during this wallet session.
@@ -3684,13 +3954,16 @@ export function App() {
   const [requestLink, setRequestLink] = useState("");
   // Activity opens a code for this visit without changing the preferred mode.
   const [requestInitialMode, setRequestInitialMode] = useState(null);
-  // The top section above the tab bar, where Send puts its payment request field.
+  // The top section above the tab bar: Send puts the balance or the payments there.
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
   // Request's foot above the tab bar, which Request fills by view: none on
   // its pad, whose room then goes to the pane, as on Send.
   const [requestFoot, setRequestFoot] = useState(null);
+  // Send's foot above the tab bar: the contacts' two actions, which Send puts there while it asks who to pay.
+  const [sendFoot, setSendFoot] = useState(null);
+  const [sendHasFoot, setSendHasFoot] = useState(false);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
@@ -3725,7 +3998,7 @@ export function App() {
       });
       return saved;
     };
-    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save);
+    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save, key === QUEUED_KEY && operation.startsWith("add:"));
   };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
@@ -3828,6 +4101,7 @@ export function App() {
       seen.current = null;
       if (switched) {
         walletGeneration.current++;
+        sendDraft.current = { current: null };
         removedQueued.current.clear();
         localChanges.current.clear();
         setPendingChanges(new Map());
@@ -4024,9 +4298,12 @@ export function App() {
   // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
   // `unlock`: straight to the post that unlocks withdrawals, for a claim
   // waiting on a token.
-  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false) => {
+  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false, link = null) => {
     if (queued && removedQueued.current.has(queued)) return;
-    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
+    // Remove only retired queue items: the other scheduled payments and
+    // the selected survivor keep their place in Send.
+    sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
+    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, link, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -4088,77 +4365,202 @@ export function App() {
     }
   }, [screen, faucetContext, faucetContactAddress, requests, contacts, contactHistory, metadataIdentity, renderedGeneration, updateContact, retainFaucetContacts]);
 
-  // Remembered so the payee, once named, can be paid again.
+  // Remembered so the payee, once named, can be paid again. A request saved
+  // for the address stays: anyone can post a request that pays it, with a
+  // courier and amount of their own.
   const remember = (request) =>
-    wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
+    wallet.parseRequest(request).then((parsed) => {
+      if (!readJson(CONTACTS_KEY, {})[parsed.address]?.request) updateContact(parsed.address, { request });
+    }, () => {});
 
-  // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
-  const send = async ({ address: to, amount, queued: resent, batch, withdraw }) => {
-    let owner = metadata.identity;
-    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
-    if (resent && removedQueued.current.has(resent)) return;
+  // A synchronous acknowledgement accepts only the handoff. App owns the
+  // background operation; one report path supplies both the banner and pad.
+  const send = (payment, onRejected) => {
+    const holder = sendDraft.current;
+    const saved = holder.current;
+    const current = () => renderedGeneration === walletGeneration.current && holder === sendDraft.current;
+    const scheduled = payment.batch ?? [payment];
+    // A local removal blocks spending before its durable save acknowledges it.
+    const removed = () => scheduled.filter((p) => p.queued && (
+      removedQueued.current.has(p.queued) || [...localChanges.current.values()].some((pending) => pending.key === QUEUED_KEY && pending.operation === `remove:${p.queued}`)
+    )).map((p) => p.queued);
+    const report = (failure, outcome, details = {}, notify = true) => {
+      if (!current()) return null;
+      if (!failure) { setFailure(null); return null; }
+      const refusal = { reason: failure.detail || failure.title, ...details };
+      setFailure(failure);
+      if (outcome === "not-made" && notify) onRejected(refusal);
+      return refusal;
+    };
+    const rejectRemoved = (ids = removed(), notify = true) => report({
+      key: Date.now(),
+      title: "Scheduled payment changed",
+      detail: "A queued payment was removed or already sent. Nothing was sent.",
+      actionLabel: "Review payments",
+      action: () => {
+        if (!current()) return;
+        // The refused rows stay out of the draft given back, including one
+        // whose removal is not saved yet: it would only be refused again.
+        holder.current ??= filterSendDraft(saved, (p) => !ids.includes(p.queued));
+        setFailure(null);
+        openSend();
+      },
+    }, "not-made", { removedQueued: ids }, notify);
+    const beforePay = () => {
+      if (!current()) throw Object.assign(new Error("This wallet was replaced"), { walletReplaced: true });
+      const ids = removed();
+      if (ids.length) throw Object.assign(new Error("Scheduled payment changed"), { removedQueued: ids });
+    };
+    const ids = removed();
+    if (ids.length) return { accepted: false, ...rejectRemoved(ids, false) };
     setFailure(null);
-    if (batch) return sendBatch(batch);
-    if (withdraw) return sendWithdrawal(withdraw);
-    let address = typeof to === "string" ? to : "";
-    let before = null;
+    const context = { holder, current, removed, beforePay, rejectRemoved, report };
+    const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
+      : sendPayments(scheduled, !!payment.batch, context);
+    // An unexpected error cannot establish that no payment was made.
+    operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
+    return { accepted: true };
+  };
+
+  // Queueing transfers the attempt's draft entries into the optimistic
+  // queue, including when its durable save needs retrying. An entry is the
+  // attempt's own by its intent token alone, so a later independent draft
+  // stays, even one for the same payee and amount; a new payee read onto an
+  // entry gives it a new token. An amount changed on the pad since the
+  // refusal is the one queued, so the entry never stays behind as a second
+  // payment of the same intent.
+  const queuePayments = (items, { holder, current }) => {
+    const created = new Date().toISOString();
+    const ids = items.map((p) => p.queued ? null : randomToken(8));
+    let edits, owners;
+    return function queue() {
+      if (!current()) return;
+      if (!edits) {
+        const drafted = holder.current?.list ?? [];
+        const payments = items.map((item) => {
+          const entry = item.intent && drafted.find((p) => p.intent === item.intent);
+          return entry ? { ...item, amount: entry.amount } : item;
+        });
+        if (payments.some((p) => !(p.amount > 0))) {
+          setFailure({
+            key: Date.now(), title: "Choose an amount before queueing", actionLabel: "Review payments",
+            action: () => { if (current()) { setFailure(null); openSend(); } },
+          });
+          return;
+        }
+        let durable;
+        try {
+          durable = JSON.parse(metadata.getItem(QUEUED_KEY) ?? "[]");
+          if (!Array.isArray(durable)) throw new Error("Saved queued payments could not be read");
+        } catch (error) {
+          setFailure({
+            key: Date.now(), title: "Could not read queued payments", detail: uiError(error, "Browser storage unavailable"),
+            actionLabel: "Retry queueing", action: queue,
+          });
+          return;
+        }
+        owners = holder.queueEdits ??= new Map();
+        edits = payments.map((payment, i) => {
+          const id = payment.queued ?? ids[i];
+          const expected = durable.find((p) => p.id === id) ?? null;
+          const previous = owners.get(id);
+          const edit = {
+            id, expected,
+            // A newer edit of an unsaved local creation must be able to
+            // save that same ID; its older retained creation no longer can.
+            create: !payment.queued || (!expected && previous?.create === true),
+            value: { ...(expected ?? previous?.value), id, address: payment.address, amount: payment.amount, created: expected?.created ?? previous?.value.created ?? created, edit: randomToken(8) },
+          };
+          return edit;
+        });
+        for (const edit of edits) owners.set(edit.id, edit);
+      }
+      holder.current = filterSendDraft(holder.current, (p) => !items.some((item) => item.intent && p.intent === item.intent));
+      setFailure(null);
+      // Both the optimistic overlay and a durable retry use this guard.
+      // A newer local Queue owns its ID. Durable terms and the edit token
+      // must still match, including when another edit restored old terms.
+      const owns = (edit) => owners.get(edit.id) === edit;
+      updateQueued(`add:${edits.map((edit) => edit.id).join(":")}`, (list) => {
+        const updated = list.map((saved) => {
+          const edit = edits.find((p) => p.id === saved.id);
+          return edit && owns(edit) && edit.expected && edit.expected.address === saved.address && edit.expected.amount === saved.amount && (edit.expected.edit ?? null) === (saved.edit ?? null)
+            ? { ...saved, address: edit.value.address, amount: edit.value.amount, edit: edit.value.edit }
+            : saved;
+        });
+        return [...updated, ...edits.filter((edit) => owns(edit) && edit.create && !list.some((p) => p.id === edit.id)).map((edit) => edit.value)];
+      }, () => {
+        // Once saved, the durable row is the only record of these terms.
+        // A row another tab then pays or removes is not created again by a
+        // later Queue that still carries its ID.
+        for (const edit of edits) if (owns(edit)) owners.delete(edit.id);
+      });
+    };
+  };
+
+  // The driver classifies each attempt while holding its wallet turn. Both
+  // singleton and batch recovery use that evidence, never a separate global
+  // history count that another tab could advance between wallet calls.
+  const sendPayments = async (scheduled, batch, context) => {
+    const { current, removed, beforePay, rejectRemoved, report } = context;
+    let items = scheduled;
+    let attempted = false;
+    const total = items.reduce((sum, p) => sum + p.amount, 0);
+    const title = batch ? `Sending ${formatBtc(total)} to ${items.length} payees` : `Sending ${formatBtc(total)}`;
+    const complete = () => items.forEach((p) => {
+      completeQueued(p.queued);
+      remember(p.address);
+    });
     try {
-      address = await to;
+      items = await Promise.all(scheduled.map(async (p) => ({ ...p, address: await p.address })));
       await opened;
-      owner ??= metadata.identity;
       if (!current()) return;
-      before = await wallet.transferCount();
+      beforePay();
+      attempted = true;
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay });
       if (!current()) return;
-      if (resent && removedQueued.current.has(resent)) return;
-      await wallet.pay(address, amount);
-      if (!current()) return;
-      completeQueued(resent);
-      remember(address);
-      // The payee hears of it once the pending row is on screen.
+      complete();
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
-      if (owner && !current()) return;
-      // The wallet's own wording (glass-wallet's PublicationPending) is for
-      // the CLI; here it is a wait, not a fault.
-      const landing = /not in the ledger yet/.test(e?.message);
-      // A made payment must not be created twice. Lost answers are retried
-      // in the background; permanent refusals use the publication pause.
-      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
-      if (owner && !current()) return;
-      if (!landing && before !== null && after > before) {
-        completeQueued(resent);
-        remember(address);
-        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
-          key: Date.now(),
-          landing: true,
-          resending: true,
-          title: `Sending ${formatBtc(amount)}`,
-        });
+      if (!current() || e?.walletReplaced) return;
+      const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
+      if (outcome === "made") {
+        complete();
+        report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
       }
-      // A queued payment stays queued.
-      const queueable = landing && !resent;
-      const retry = () => {
-        if (!current()) return;
-        setFailure(null);
-        openSend(address, amount, resent);
-      };
-      const queuedPayment = { id: randomToken(8), address, amount, created: new Date().toISOString() };
-      const queue = () => {
-        if (!current()) return;
-        setFailure(null);
-        updateQueued(`add:${queuedPayment.id}`, (list) => list.some((q) => q.id === queuedPayment.id) ? list : [...list, queuedPayment]);
-      };
-      setFailure({
-        key: Date.now(),
-        landing,
-        title: landing ? "Last payment still landing" : `Sending ${formatBtc(amount)} failed`,
-        detail: landing ? "" : uiError(e, "Could not send payment"),
-        actionLabel: queueable ? "Queue" : "Retry",
-        action: queueable ? queue : retry,
-      });
+      const ids = removed();
+      if (outcome === "not-made" && ids.length) return rejectRemoved(ids);
+      const landing = /not in the ledger yet/.test(e?.message);
+      const detail = uiError(e, "Could not send payment");
+      if (outcome !== "not-made") {
+        report({ key: Date.now(), title: "Payment outcome unavailable", detail, actionLabel: "Refresh", action: () => current() && refresh() }, "unknown");
+      } else {
+        const queueable = batch || (landing && !items[0].queued);
+        report({
+          key: Date.now(),
+          landing,
+          title: landing ? "Last payment still landing" : `${title} failed`,
+          detail: landing ? "" : detail,
+          actionLabel: queueable ? "Queue" : "Retry",
+          action: queueable ? queuePayments(items, context) : () => {
+            if (!current()) return;
+            setFailure(null);
+            const payment = items[0];
+            // A rejected link wait is still a promise here: retry the
+            // original link rather than sending it to the string parser.
+            // A link whose request arrived is retried from that request,
+            // still as a link (`link`), without waiting on the courier
+            // for an answer already in hand.
+            const source = typeof payment.retryAddress === "string" ? payment.retryAddress : "";
+            const arrived = typeof payment.address === "string";
+            openSend(arrived ? payment.address : source, payment.amount, payment.queued, null, false, false, arrived && source !== payment.address ? source : null);
+          },
+        }, outcome);
+      }
     }
     if (current()) refresh();
   };
@@ -4168,7 +4570,7 @@ export function App() {
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner }) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner }, report) => {
     try {
       await opened;
       await withdrawWithTokens({
@@ -4194,7 +4596,7 @@ export function App() {
       // was spent, and the wallet on screen now did not ask for this.
       if (e?.walletReplaced) return;
       const landing = /not in the ledger yet/.test(e?.message);
-      setFailure({
+      report({
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Withdrawing ${formatBtc(amount)} failed`,
@@ -4204,7 +4606,7 @@ export function App() {
           setFailure(null);
           openSend(to, amount);
         },
-      });
+      }, "not-made");
     }
   };
 
@@ -4224,64 +4626,6 @@ export function App() {
     });
     refresh().then(() => wallet.deliverPending());
     return giftUrl(secret);
-  };
-
-  // While the last payment lands, the payees can be queued, one row each;
-  // any other failure only says what went wrong.
-  const sendBatch = async (batch) => {
-    let owner = metadata.identity;
-    const current = () => renderedGeneration === walletGeneration.current && metadata.isCurrent(owner);
-    const total = batch.reduce((sum, b) => sum + b.amount, 0);
-    let before = null;
-    try {
-      await opened;
-      owner ??= metadata.identity;
-      if (!current()) return;
-      before = await wallet.transferCount();
-      if (!current()) return;
-      await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
-      if (!current()) return;
-      batch.forEach((b) => remember(b.address));
-      refresh().then(() => current() && wallet.deliverPending());
-      return;
-    } catch (e) {
-      if (owner && !current()) return;
-      const landing = /not in the ledger yet/.test(e?.message);
-      // As for one payment: preserve created coins and surface any permanent
-      // refusal through the saved publication pause.
-      const after = !landing && before !== null ? await wallet.transferCount().catch(() => before) : before;
-      if (owner && !current()) return;
-      if (!landing && before !== null && after > before) {
-        batch.forEach((b) => remember(b.address));
-        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
-          key: Date.now(),
-          landing: true,
-          resending: true,
-          title: `Sending ${formatBtc(total)} to ${batch.length} payees`,
-        });
-        refresh();
-        return;
-      }
-      const created = new Date().toISOString();
-      const queuedPayments = batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created }));
-      // Either way the payees are kept: queued, each to send on its own later.
-      setFailure({
-        key: Date.now(),
-        landing,
-        title: landing ? "Last payment still landing" : `Sending ${formatBtc(total)} to ${batch.length} payees failed`,
-        detail: landing ? "" : uiError(e, "Could not send payment"),
-        actionLabel: "Queue",
-        action: () => {
-          if (!current()) return;
-          setFailure(null);
-          updateQueued(`add:${queuedPayments.map((q) => q.id).join(":")}`, (list) => [
-            ...list,
-            ...queuedPayments.filter((q) => !list.some((saved) => saved.id === q.id)),
-          ]);
-        },
-      });
-    }
-    if (current()) refresh();
   };
 
   // Taps on the prerendered screens before the app took over (index.html).
@@ -4538,6 +4882,8 @@ export function App() {
                   <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, null, true)} /> : null} />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
+                ) : tab === "send" && sendHasFoot ? (
+                  <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
               top={
@@ -4582,6 +4928,7 @@ export function App() {
                                   requested={shownRequested}
                                   price={price}
                                   contacts={contacts}
+                                  nameContacts={contactsForNaming(contacts, faucetContactAddress, new Set([...shownTransfers.map((tx) => tx.counterparty), ...shownRequested.map((entry) => entry.address)]))}
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
@@ -4634,7 +4981,10 @@ export function App() {
                     {tab === "send" && (
                       <SendFlow
                         start={sendStart}
+                        draft={sendDraft.current}
                         header={sendTop}
+                        foot={sendFoot}
+                        onFoot={setSendHasFoot}
                         contacts={contacts}
                         faucetAddress={faucetContactAddress}
                         onContact={updateContact}

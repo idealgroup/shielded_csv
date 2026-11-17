@@ -646,20 +646,17 @@ request for this wallet's network it finds there
 once however often or wherever it was posted); `WalletService::has_paid` says
 whether this wallet has paid a request's address, which is the request's own.
 
-A request names a contact only by its signature: `PaymentRequest::signer`
-is the key whose signature over it verifies, and the web app shows a
-contact's name only when that is the key on the card saved for that contact.
-This proves the request was made by whoever holds the seed behind that card,
-for the address, amount, courier and memo it shows, so having a contact's card
-(or link) does not let anyone ask in their name. It proves no more than the
-card: whoever handed over a card with their own key under someone else's name
-is that name to this wallet, and a card saved before cards carried a key (or
-a bare request) never names anyone. Nothing else is checked: unsigned
-requests, and requests signed by a key on no saved card, are still listed, by
-the address they pay; anyone who has one of the wallet's addresses can post
-one; and the courier holds every request in plaintext, so it sees who asks
-whom for what — the one key links every request a wallet sends — and can
-withhold or alter a request, though an altered one names no contact.
+A request is named only by the address it pays: the web app shows a
+contact's name only when that address is the one saved for the contact, so
+paying a request named after a contact pays that contact's saved address, and
+a request can never borrow a contact's name for another address. A name is the
+user's own note on an address and decides nothing else; the signature
+(`PaymentRequest::signer`) is not used to name a request. A request a
+contact sends on a fresh address is therefore listed by that address, like
+any other. Nothing else is checked: anyone who has one of the wallet's
+addresses can post a request, and the courier holds every request in
+plaintext, so it sees who asks whom for what (the one contact key links every
+request a wallet sends) and can withhold or alter a request.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
 for now; a request is only ever paid by the user. Listing a request changes
@@ -802,7 +799,11 @@ Before the coin is made the wallet fetches the bridge's policy
 (`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
 checks the script's type and the amount against the policy and the script's
 dust limit: a coin to a script the bridge will not pay is spent and unpayable,
-like a deposit with a malformed `OP_RETURN`. Then one coin, one `publish`, and
+like a deposit with a malformed `OP_RETURN`. The policy's minimum already
+covers the payout's fee: a bridge refuses to start with a `min_value` below the
+1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
+claim for a smaller coin whatever its policy says, since it would otherwise
+record as paid a coin no transaction could pay. Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
@@ -829,12 +830,19 @@ failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
 The recorded outcome is **paid**, with
-the DA height and confirmations the bridge recorded the payout at; **expired**,
+the time the bridge recorded the payout (the bridge does not tell where on the
+ledger the coin was finalised: a paid claim's key is public, in the payout's
+`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone);
+**expired**,
 no retained inclusion was found and the anchor is now stale (on a pruned
 node the sigil may have landed earlier); or **rejected**, the bridge could not
 complete the proof from the landed sigil. An unpaid pending claim, including an
 acknowledged or rejected one, may be replaced by a verified pending handoff at a
-later exclusion ordinal, or a completed proof of the same coin. A held completed
+later exclusion ordinal, or a completed proof of the same coin. The ordinal is
+the bridge's own ledger's for the handoff's exclusion root: a pending claim
+whose root that ledger has not had, or whose stated ordinal differs from the
+ledger's, is refused, so a later handoff takes a sigil signed over a later root
+and its receipt, and an unlanded claim expires by the ledger's count. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
@@ -874,7 +882,12 @@ last line on startup, and refuses malformed complete lines. A log write failure
 blocks further appends until restart and makes `/health` return HTTP 503.
 Depth counts only from a verified L1 location carrying the complete canonical
 block at the coin proof's anchor. A pending handoff must also name a sigil in
-that block; partial carriers and orphaned locations do not count.
+that block; partial carriers and orphaned locations do not count. Of several
+complete locations the earliest still on the chain is the one counted from:
+anyone can post a copy of a signed bundle or batch in a later DA block, and a
+copy that moved the location forward would hold a withdrawal below depth for
+as long as it was repeated. After a reorganisation orphans the earliest
+location, the next one takes its place.
 The default depth is 1: this provides no reorg margin, and a paid record is
 final. Configure a larger depth for a confirmation margin. Bridge policy from
 `/status` is unsigned and depends on the configured endpoint's transport integrity;
@@ -902,7 +915,8 @@ hash domains and claim/acknowledgement encodings over version 10. Sigil ingestio
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19, and format 21 the withdrawal token of an unacknowledged claim; older
+19, format 21 the withdrawal token of an unacknowledged claim, and format 22
+drops the DA height and confirmations from a paid outcome; older
 formats are refused.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1027,10 +1041,13 @@ for the wallet's side):
   wallet it signed in from for the whole campaign. A new account needs a
   place (see Enrolment below).
 - The **redeemer** knows tokens, not accounts. It checks a token under the
-  first tokens' key or today's, and this faucet's challenge, holds its nonce
-  in memory while the claim is paid, and writes it out as spent once a coin
-  is made (`<data_dir>/wallet/spent.json`: the first tokens' nonces for the
-  campaign, and today's; one write at a time). A second claim with a token
+  first tokens' key or today's, and this faucet's challenge, and holds its
+  nonce in memory while the claim waits to be paid. Just before the coin is
+  made it writes the nonce out as being paid, with the payment the coin will
+  be (its id in the faucet wallet's history, and its payee), and once the
+  coin is made as spent (`<data_dir>/wallet/spent.json`: the first tokens'
+  nonces for the campaign, today's, and the claims being paid; one write at
+  a time). A second claim with a token
   still being paid is told so (`pending`), apart from one already paid
   (`spent`), so a wallet retrying after a lost answer keeps its token.
   The day it keeps nonces for only moves forward: a claim that read the
@@ -1114,7 +1131,13 @@ rest on are unaudited pre-releases or carry no audit this project knows of.
 
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
-requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
+requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`).
+`first` is the day the requests were made on, which must be today (UTC). In
+the ten minutes after midnight it may also be the day before, for requests
+made just before it: that is as long as a login lasts. Any later, a sign-in
+naming yesterday would be signed today's token along with the first, a day's
+amount more than a sign-in today is owed, so it starts no login
+(`?faucet=request`). The faucet keeps
 each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
@@ -1148,10 +1171,31 @@ on the sigil once it lands. The separate delivery worker uploads the finalised
 proofs and retries failed deliveries without holding the wallet lock across
 courier calls.
 A wallet signs one sigil at a time, so a claim arriving while the last payout
-is still landing waits for it, up to two minutes. The token is written out as
-spent only once its coin is made, so a restart during that wait does not
-count it. A client that leaves during the wait does not cancel the claim: it
+is still landing waits for it, up to two minutes, with its token held in
+memory only: a restart during that wait does not count it.
+
+The wallet saves a coin before it publishes it, and the faucet can be stopped
+anywhere in between, so the token is on record before the coin is. Holding
+the wallet, a claim first writes its token out as being paid, naming the
+payment its coin will be: the next id in the wallet's history, and the payee.
+A token that cannot be written is not paid (`failed`), and keeps. Then the
+coin is made, and the token written out as spent; a claim that made no coin
+takes its entry back before it releases the wallet. When the faucet starts,
+before it pays anything, each claim still on record as being paid is settled
+against the wallet's history: if the payment it names is there, the coin was
+made, the background step publishes it, and the token is spent; if not, the
+token is free again. Either way a claim cut short by a restart is paid once:
+its retry finds the token `spent` and the coin on its way, or is paid as if
+for the first time. If that settlement cannot be written the faucet does not
+start. A client that leaves during the wait does not cancel the claim: it
 runs to the end, paid or released.
+
+Both listeners are served as the node's services are
+([HTTP API](../API.md)): a connection that takes over 30 s to send the head
+of a request is closed, and a request that takes over 60 s is answered
+`503`. `POST /redeem` alone has three minutes, the two it may wait for a
+payout and one for the payment. That limit ends the answer and not the
+claim, which runs on as it does when a client leaves.
 
 A sign-in spends the account's enrolment on the token requests it was started
 with, and a user already signed in
@@ -1172,8 +1216,10 @@ the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
 enrolled, its nullifier, the day it signed in and the hash of
-the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's), both written atomically under a
-lock like the keyfile. Neither names a provider, an account or a wallet; a
+the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's; and for a claim being paid, its nonce, its payment's id and its payee), both written atomically under a
+lock like the keyfile. Neither names a provider or an account, and the only
+wallet named is the payee of a claim being paid, in `spent.json` until its
+coin is made or given up (the keyfile's history holds every payee for good); a
 provider's account ids are not secret, so `issued.json` is only as private
 as the token secret beside it. The faucet pays only requests naming
 its own courier (`[faucet] courier`), since the delivery worker posts the
@@ -1526,7 +1572,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 22 keep only the recording time of a paid
+withdrawal, without the DA height and confirmations the bridge no longer
+tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent

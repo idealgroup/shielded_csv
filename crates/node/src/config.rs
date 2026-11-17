@@ -115,12 +115,14 @@ pub struct PublisherSection {
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
     /// Maximum sigils per published bundle; defaults to the most that always
-    /// fit one DA payload.
+    /// fit one DA payload. Receipts for queued sigils count on it: lowering
+    /// it over a non-empty persisted queue can expire some, which the node
+    /// reports at startup.
     pub bundle: Option<usize>,
     /// Maximum sigils the queue holds; beyond it submissions are answered
     /// `429 backlogged`. Defaults to 10 000.
     pub max_queue: Option<usize>,
-    /// Seconds between publish (flush) attempts.
+    /// Seconds between publish (flush) attempts; at least 1.
     pub interval: Option<u64>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
@@ -135,6 +137,8 @@ pub struct VrpcSection {
     pub addr: Option<String>,
     /// Retention `B'`: how many recent nullifier-bearing blocks the vRPC keeps
     /// in full (at least `B`), which bounds how far back it can serve proofs.
+    /// Not used beside an enabled `[archive]`, whose shared ledger keeps
+    /// every block; the node says so at startup.
     pub retention: Option<u32>,
     /// Directory to persist the window + scan cursor in.
     pub data_dir: Option<PathBuf>,
@@ -180,7 +184,8 @@ pub struct ValidatorSection {
     pub url: Option<String>,
     /// Under validator sequencing, the minimum time between ledger blocks
     /// `T_L2`, in milliseconds; default 2000. Local to the validator: no
-    /// other node can check it.
+    /// other node can check it. Not used under L1 sequencing, which the node
+    /// says at startup.
     pub block_time_ms: Option<u64>,
 }
 
@@ -204,7 +209,9 @@ pub struct BridgeSection {
     /// `D`: the L1 confirmations the DA block carrying a sigil's block needs
     /// before its withdrawals are paid; default 1.
     pub depth: Option<u32>,
-    /// The least value of a withdrawal, in satoshis; default 1000.
+    /// The least value of a withdrawal, in satoshis; default 1000. Refused
+    /// at startup when below what a payout to any of `scripts` needs: its
+    /// fee plus the script's dust limit.
     pub min_value: Option<u64>,
     /// The greatest value of a withdrawal, in satoshis; no ceiling when
     /// unset.
@@ -607,6 +614,58 @@ mod tests {
             Some("L2_PUBLISHER_PUBKEY")
         );
         assert!(config.faucet.addr.is_none(), "no faucet on this network");
+    }
+
+    /// The staging site's config (`deploy/staging/glass_coins.toml`), which
+    /// every push to main is deployed with: it parses, so an option main
+    /// renames or removes fails here and not at the deploy, and it carries
+    /// the three things staging has beyond the demo network (validator
+    /// sequencing, a faucet campaign with both sign-ins, a gated bridge)
+    /// without any key.
+    #[test]
+    fn the_staging_config_parses_with_its_three_differences_and_no_keys() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/glass_coins.toml");
+        let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.da.as_deref(), Some("mutinynet"));
+        let demo: Config = toml::from_str(
+            &fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(config.marker, demo.marker, "a network of its own");
+        assert!(config.scan_start_height.is_some());
+
+        assert_eq!(config.sequencing.as_deref(), Some("validator"));
+        assert!(config.validator.block_time_ms.is_some());
+
+        assert!(config.faucet.campaign_start.is_some());
+        assert!(config.faucet.campaign_days.is_some());
+        for provider in [&config.faucet.github, &config.faucet.x] {
+            assert!(provider.client_id.is_some());
+            assert!(provider.client_secret.is_none(), "from faucet.env");
+        }
+        assert!(
+            config
+                .faucet
+                .url
+                .as_deref()
+                .is_some_and(|url| url == "https://DEPLOY_HOST/faucet"),
+            "the deploy puts the host name in"
+        );
+
+        assert_eq!(config.bridge.enable, Some(true));
+        assert!(config.bridge.data_dir.is_some(), "payouts need a claim log");
+        assert!(config.bridge.gate.issuer.is_some());
+        assert!(config.bridge.gate.oembed.is_some());
+
+        assert!(config.secret.is_none(), "the DA key comes from node.env");
+        assert!(config.publisher.secret.is_none());
+        assert!(config.validator.secret.is_none());
+        assert!(config.bridge.secret.is_none());
+        assert!(config.bridge.payout_secret.is_none());
     }
 
     /// situational options commented (`#option = ...`; prose comments use

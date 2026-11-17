@@ -143,9 +143,13 @@ proof }`. Two handoffs build on it (`crates/core/src/relations/coin.rs`):
 Both go over the wire as a `CoinHandoff`, a tagged bincode enum (`Proof` or
 `Pending`), so neither reads as the other, and as a hex string for a manual
 handoff. Every coin one sigil finalises shares `R`, `N` and the time, so the
-payees of one finalisation can see they were paid together; nothing else about
-the sender shows — not its account anchor, the previous sigil's publication
-root, which would link them to the previous finalisation's payees. The receiver
+payees of one finalisation can see they were paid together. Payees of
+different finalisations by one account can link those too: `N` is the
+account's lifetime sent count, and a peak of the earlier accumulator stays a
+node of the later one, so openings under the two roots can contain the same
+MMR nodes. `R` and `N` are exposed so that one prepared sigil serves every
+coin it finalises. The rest of the sender's state stays out of the handoff,
+including its account anchor, the previous sigil's publication root. The receiver
 checks the time is a root the pinned validator attested, or one such a root
 extends (`CoinProof::anchor_is_attested` over an `AttestedRoot`, a check made
 outside the relations), moves its own ledger state up to that root, and then

@@ -38,6 +38,7 @@ use ::bitcoin::{
 
 use crate::da::annex::{DaError, KEY_SPEND_WITNESS_WEIGHT, taproot_key_spend_sign};
 use crate::da::network::{BitcoinNetwork, PayoutMempool};
+use glass_core::claim::withdrawal::{ScriptType, WithdrawalPolicy};
 use glass_core::hash::Digest;
 
 /// The watch-only wallet an RPC backend keeps for the bridge's address,
@@ -209,11 +210,46 @@ impl Payer {
         (tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu()).div_ceil(4)
     }
 
+    /// The least coin a payout to `script` can carry: [`Self::minimum_fee`]
+    /// plus the script's dust limit. The bridge admits no smaller coin.
     pub fn minimum_value(script: &[u8]) -> u64 {
         Self::minimum_fee(script)
             + ScriptBuf::from_bytes(script.to_vec())
                 .minimal_non_dust()
                 .to_sat()
+    }
+
+    /// [`Self::minimum_value`] of every script of type `kind`: a standard
+    /// type's scripts share one length and one dust limit.
+    pub fn minimum_value_of(kind: ScriptType) -> u64 {
+        Self::minimum_value(&Self::script_of(kind))
+    }
+
+    /// A script of type `kind`, over zeroes.
+    fn script_of(kind: ScriptType) -> Vec<u8> {
+        match kind {
+            ScriptType::P2wpkh => [&[0x00, 0x14][..], &[0; 20]].concat(),
+            ScriptType::P2wsh => [&[0x00, 0x20][..], &[0; 32]].concat(),
+            ScriptType::P2tr => [&[0x51, 0x20][..], &[0; 32]].concat(),
+            ScriptType::P2pkh => [&[0x76, 0xa9, 0x14][..], &[0; 20], &[0x88, 0xac]].concat(),
+            ScriptType::P2sh => [&[0xa9, 0x14][..], &[0; 20], &[0x87]].concat(),
+        }
+    }
+
+    /// Whether `policy.min_value` covers a payout to every script type the
+    /// policy pays; if not, the first type it does not cover and what that
+    /// type needs. A lower minimum would advertise withdrawals the bridge
+    /// then refuses, after the wallet has spent the coin.
+    pub fn covers_minimum(policy: &WithdrawalPolicy) -> Result<(), (ScriptType, u64)> {
+        match policy
+            .scripts
+            .iter()
+            .map(|kind| (*kind, Self::minimum_value_of(*kind)))
+            .find(|(_, needed)| policy.min_value.0 < *needed)
+        {
+            Some(short) => Err(short),
+            None => Ok(()),
+        }
     }
 
     pub fn change_script(&self) -> ScriptBuf {
@@ -433,6 +469,59 @@ mod tests {
             payer().build(&[utxo(2, minimum)], &p2wpkh(), minimum - 1, &[2; 32]),
             Err(PayoutError::BelowDust { .. })
         ));
+    }
+
+    /// Each type's minimum is that of a script the type's test recognises,
+    /// the default policy covers all five, and a minimum between a type's
+    /// dust limit and its payout minimum is named as too low.
+    #[test]
+    fn a_policy_minimum_must_cover_every_script_type_it_pays() {
+        use glass_core::resource::value::Value;
+        // Type, dust limit, payout minimum: the figures the example config
+        // quotes.
+        let all = [
+            (ScriptType::P2wpkh, 294, 436),
+            (ScriptType::P2wsh, 330, 484),
+            (ScriptType::P2tr, 330, 484),
+            (ScriptType::P2pkh, 546, 691),
+            (ScriptType::P2sh, 540, 683),
+        ];
+        for (kind, dust, quoted) in all {
+            let script = Payer::script_of(kind);
+            assert_eq!(ScriptType::of(&script), Some(kind));
+            let minimum = Payer::minimum_value_of(kind);
+            assert_eq!(minimum, Payer::minimum_fee(&script) + dust);
+            assert_eq!(minimum, quoted, "{kind:?}");
+            assert!(minimum <= WithdrawalPolicy::default().min_value.0);
+        }
+        assert_eq!(
+            Payer::minimum_value_of(ScriptType::P2wpkh),
+            Payer::minimum_value(&p2wpkh())
+        );
+        let policy = |min: u64, scripts: &[ScriptType]| WithdrawalPolicy {
+            scripts: scripts.to_vec(),
+            min_value: Value(min),
+            max_value: None,
+        };
+        let every: Vec<_> = all.iter().map(|(kind, ..)| *kind).collect();
+        assert_eq!(Payer::covers_minimum(&policy(1_000, &every)), Ok(()));
+        let wpkh = Payer::minimum_value_of(ScriptType::P2wpkh);
+        assert_eq!(
+            Payer::covers_minimum(&policy(400, &[ScriptType::P2wpkh])),
+            Err((ScriptType::P2wpkh, wpkh))
+        );
+        assert_eq!(
+            Payer::covers_minimum(&policy(wpkh, &[ScriptType::P2wpkh])),
+            Ok(())
+        );
+        // Enough for P2WPKH, not for the larger P2PKH output beside it.
+        assert_eq!(
+            Payer::covers_minimum(&policy(wpkh, &[ScriptType::P2wpkh, ScriptType::P2pkh])),
+            Err((
+                ScriptType::P2pkh,
+                Payer::minimum_value_of(ScriptType::P2pkh)
+            ))
+        );
     }
 
     #[test]

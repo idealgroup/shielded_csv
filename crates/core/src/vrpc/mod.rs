@@ -38,6 +38,7 @@ use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
 use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::mmr::MmrConsistencyProof;
+use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
@@ -45,6 +46,26 @@ use crate::ledger::{
 };
 use crate::parameters::Consensus;
 use crate::resource::id::PublicKey;
+
+/// The most history leaves a consistency proof served to a client spans:
+/// the blocks between its two roots. No bound yet.
+///
+/// The proof carries 32 bytes for each leaf, so its size and what making it
+/// reads and hashes grow with the gap, and the genesis root, which everyone
+/// knows, is as far from the tip as the history is long. A bound would stop
+/// that, and [`root_consistency`] refuses past whatever this is set to, but
+/// a wallet has no way to cross a longer gap in steps: it takes one proof
+/// from the root it holds to the root it moves to. With a bound, a payment
+/// whose publication is more than that many blocks old could not be
+/// received at all (the recipient chains the sender's anchor to the tip in
+/// one proof), and an account still bound to an old root (one made offline
+/// binds the genesis root) could not advance. So this stays unbounded until
+/// wallets can catch up in bounded steps, which needs intermediate roots
+/// they accept or a proof that does not carry every leaf: wire changes
+/// both. What a long proof costs the node meanwhile is bounded by how many
+/// are made at once, and it is read under one hold of the ledger and hashed
+/// outside it.
+pub const MAX_CONSISTENCY_LEAVES: u64 = u64::MAX;
 
 /// Configuration for a [`Vrpc`] service.
 #[derive(Debug, Clone, Copy)]
@@ -196,10 +217,20 @@ impl<S: SigilStore> VrpcService<S> {
         from: &StateRoot,
         to: &StateRoot,
     ) -> Option<RootConsistencyResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        Some(RootConsistencyResponse {
-            proof: ledger.history_consistency_between_roots(&from.digest(), &to.digest())?,
-        })
+        self.root_consistency_within(from, to, u64::MAX).ok()
+    }
+
+    /// [`Self::root_consistency_between`] over at most `max_leaves` blocks,
+    /// saying why not when there is no proof: what a node serves, with
+    /// [`MAX_CONSISTENCY_LEAVES`]. The ledger is held to read the proof's
+    /// parts and let go before they are hashed.
+    pub fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<RootConsistencyResponse, ConsistencyRefusal> {
+        root_consistency(&self.ledger, from, to, max_leaves)
     }
 
     /// A complete *range* non-inclusion response: `nullifier`
@@ -214,8 +245,7 @@ impl<S: SigilStore> VrpcService<S> {
         nullifier: Nullifier,
         anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
-        let end = self.ledger.lock().unwrap().root();
-        self.range_non_inclusion_as_of(nullifier, anchor, &end)
+        range_non_inclusion(&self.ledger, nullifier, anchor, None)
     }
 
     /// [`Self::range_non_inclusion`] ending at `end` rather than the tip: a
@@ -229,13 +259,7 @@ impl<S: SigilStore> VrpcService<S> {
         anchor: &StateRoot,
         end: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        Some(RangeNonInclusionResponse {
-            nullifier,
-            range: ledger.range_non_inclusion(&nullifier, anchor, end)?,
-            root: *end,
-            tip_height: ledger.last_height(),
-        })
+        range_non_inclusion(&self.ledger, nullifier, anchor, Some(end))
     }
 
     /// A complete *inclusion* response for `nullifier`, or
@@ -243,37 +267,13 @@ impl<S: SigilStore> VrpcService<S> {
     /// the caller falls back to an archive). What a payment recipient checks
     /// (the sender's transition landed), and what an account finalises with.
     pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        let (record, block_proof, block) = ledger.recent_nullifier_inclusion(&nullifier)?;
-        let root = ledger.root_after(block.ordinal)?;
-        Some(InclusionResponse {
-            nullifier,
-            commitment: record.commitment,
-            signature: record.signature,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: ledger.last_height(),
-        })
+        recent_inclusion(&self.ledger, nullifier)
     }
 }
 
 impl ArchiveApi for FullVrpc {
     fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        let (record, block_proof, block) = ledger.prove_nullifier_inclusion(&nullifier)?;
-        let root = ledger.root_after(block.ordinal)?;
-        Some(InclusionResponse {
-            nullifier,
-            commitment: record.commitment,
-            signature: record.signature,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: ledger.last_height(),
-        })
+        full_inclusion(&self.ledger, nullifier)
     }
 
     fn range_non_inclusion(
@@ -301,6 +301,15 @@ impl ArchiveApi for FullVrpc {
         FullVrpc::root_consistency_between(self, from, to)
     }
 
+    fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<RootConsistencyResponse, ConsistencyRefusal> {
+        FullVrpc::root_consistency_within(self, from, to, max_leaves)
+    }
+
     fn tip_height(&self) -> Option<u32> {
         FullVrpc::tip_height(self)
     }
@@ -308,6 +317,85 @@ impl ArchiveApi for FullVrpc {
     fn ledger_config(&self) -> LedgerConfig {
         *self.ledger.lock().unwrap().config()
     }
+}
+
+/// The inclusion response for a located sigil: its record, its path in its
+/// block's sigil tree and the block's commitment, under the root the ledger
+/// had right after that block.
+fn inclusion_response<I: SigilStore>(
+    ledger: &Ledger<I>,
+    nullifier: Nullifier,
+    (record, block_proof, block): (SigilRecord, BlockTreeProof, BlockCommitment),
+) -> Option<InclusionResponse> {
+    Some(InclusionResponse {
+        nullifier,
+        commitment: record.commitment,
+        signature: record.signature,
+        publisher: record.publisher,
+        block_proof,
+        root: ledger.root_after(block.ordinal)?,
+        block,
+        tip_height: ledger.last_height(),
+    })
+}
+
+/// An inclusion response for `nullifier` within the blocks `ledger` retains
+/// ([`VrpcService::inclusion`]), under one hold of whatever guards it.
+pub fn recent_inclusion<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located = ledger.recent_nullifier_inclusion(&nullifier)?;
+        inclusion_response(ledger, nullifier, located)
+    })
+}
+
+/// An inclusion response for `nullifier` anywhere in the history of an
+/// archival `ledger` ([`Archive::inclusion`](crate::archive::Archive::inclusion)),
+/// under one hold of whatever guards it: the sigil log's index finds the
+/// record, so the hold does not grow with the history.
+pub fn full_inclusion(
+    ledger: &impl WithLedger<Archival>,
+    nullifier: Nullifier,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located = ledger.prove_nullifier_inclusion(&nullifier)?;
+        inclusion_response(ledger, nullifier, located)
+    })
+}
+
+/// A range non-inclusion response for `nullifier` from the anchor root
+/// `anchor` to `end`, or to the root `ledger` has when the proof is begun:
+/// the response every service gives, from whatever guards its ledger
+/// ([`WithLedger`]), which is held only between the tiles' hashing
+/// ([`serving::range_non_inclusion`]).
+pub fn range_non_inclusion<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    anchor: &StateRoot,
+    end: Option<&StateRoot>,
+) -> Option<RangeNonInclusionResponse> {
+    let served = serving::range_non_inclusion(ledger, &nullifier, anchor, end)?;
+    Some(RangeNonInclusionResponse {
+        nullifier,
+        range: served.range,
+        root: served.root,
+        tip_height: served.tip_height,
+    })
+}
+
+/// A consistency proof between two roots `ledger` has had, over at most
+/// `max_leaves` blocks: the response every service gives, from whatever
+/// guards its ledger ([`WithLedger`]).
+pub fn root_consistency<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    from: &StateRoot,
+    to: &StateRoot,
+    max_leaves: u64,
+) -> Result<RootConsistencyResponse, ConsistencyRefusal> {
+    serving::consistency_between_roots(ledger, &from.digest(), &to.digest(), max_leaves)
+        .map(|proof| RootConsistencyResponse { proof })
 }
 
 /// A non-inclusion proof for a nullifier, bundled with the root it verifies
@@ -532,6 +620,15 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
+    /// Receiving a payment chains the sender's anchor to the tip in one
+    /// consistency proof, and a wallet cannot cross a gap in steps, so a
+    /// bound on served proofs would expire every payment older than it.
+    /// Lower this only together with a catch-up path for wallets.
+    #[test]
+    fn served_consistency_proofs_refuse_no_gap() {
+        assert_eq!(super::MAX_CONSISTENCY_LEAVES, u64::MAX);
+    }
+
     use super::*;
     use crate::testing::{bundle, sigil};
 

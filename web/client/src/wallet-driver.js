@@ -63,6 +63,72 @@ export function createWalletDriver({
     return wallet;
   }
 
+  // Never mutate a binding's error: it may be frozen, and its publisher or
+  // wallet-replacement metadata must survive the attempt classification.
+  function paymentFailure(error, outcome) {
+    const failure = new Error(error?.message ?? String(error), { cause: error });
+    failure.name = error?.name ?? "Error";
+    if (error !== null && (typeof error === "object" || typeof error === "function")) {
+      for (const key of Reflect.ownKeys(error)) {
+        if (key !== "cause" && key !== "paymentOutcome") {
+          Object.defineProperty(failure, key, Object.getOwnPropertyDescriptor(error, key));
+        }
+      }
+    }
+    failure.paymentOutcome = outcome;
+    return failure;
+  }
+
+  function sentIds(wallet) {
+    try {
+      const ids = wallet.history().filter((transfer) => transfer.direction === "sent").map((transfer) => {
+        if (transfer.id === undefined || transfer.id === null) throw new Error("Missing payment id");
+        return String(transfer.id);
+      });
+      return new Set(ids);
+    } catch {
+      return null;
+    }
+  }
+
+  // Both history snapshots and the failure they describe belong to this
+  // wallet turn. An unrelated payment can run only after this evidence is
+  // captured, and cannot turn this attempt's refusal into a made payment.
+  async function payItems(owner, items, beforePay) {
+    let outcome = "not-made";
+    try {
+      return await serialized(async () => {
+        const wallet = walletActedOn(owner);
+        beforePay?.();
+        const before = sentIds(wallet);
+        outcome = "unknown";
+        try {
+          const payment = await wallet.pay(items, 0);
+          outcome = "made";
+          return payment;
+        } catch (error) {
+          if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
+            // WalletService names persisted coins even if reading history
+            // has failed, so this attempt must not be made again.
+            outcome = "made";
+          } else {
+            const after = sentIds(wallet);
+            if (before && after) {
+              if ([...after].some((id) => !before.has(id))) outcome = "made";
+              else if (before.size === after.size && [...before].every((id) => after.has(id))) outcome = "not-made";
+            }
+          }
+          throw error;
+        }
+      });
+    } catch (error) {
+      // A lock adapter can also fail after the body returns. Retain the
+      // outcome already established inside that turn rather than calling
+      // a successfully made payment a preflight refusal.
+      throw paymentFailure(error, outcome);
+    }
+  }
+
   // Keep older confirmed deliveries running while the SDK guards pending
   // account transitions. A failed ratchet that changed account state stops.
   async function cycle() {
@@ -142,28 +208,37 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats) {
-    const owner = acting();
-    if (!request) throw new Error("a payment request is required");
-    const amount = Number(sats || 0);
-    if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
-    const to = String(request).trim();
-    const parsed = await parseRequest(to);
-    const payment = await serialized(() =>
-      walletActedOn(owner).pay([{ to, amount, download: !parsed.courier }], 0),
-    );
+  async function pay(request, sats, { beforePay } = {}) {
+    let owner, items;
+    try {
+      owner = acting();
+      if (!request) throw new Error("a payment request is required");
+      const amount = Number(sats || 0);
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+      const to = String(request).trim();
+      const parsed = await parseRequest(to);
+      items = [{ to, amount, download: !parsed.courier }];
+    } catch (error) {
+      throw paymentFailure(error, "not-made");
+    }
+    const payment = await payItems(owner, items, beforePay);
     return String(payment.ids[0]);
   }
 
-  async function payMany(recipients) {
-    const owner = acting();
-    const items = await Promise.all(
-      recipients.map(async ({ to, amount }) => {
-        const request = await parseRequest(to);
-        return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
-      }),
-    );
-    const payment = await serialized(() => walletActedOn(owner).pay(items, 0));
+  async function payMany(recipients, { beforePay } = {}) {
+    let owner, items;
+    try {
+      owner = acting();
+      items = await Promise.all(
+        recipients.map(async ({ to, amount }) => {
+          const request = await parseRequest(to);
+          return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
+        }),
+      );
+    } catch (error) {
+      throw paymentFailure(error, "not-made");
+    }
+    const payment = await payItems(owner, items, beforePay);
     return payment.ids.map(String);
   }
 

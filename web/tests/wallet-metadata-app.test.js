@@ -31,8 +31,11 @@ const motion = new Proxy({}, { get: (_, tag) => {
   return motionTags.get(tag);
 } });
 const request = (id, memo, amount = 7) => ({ request: id, address: id, memo, amount, paid: 0, created: "2026-11-14T00:00:00.000Z" });
+const paymentFailure = (message, outcome = "not-made") => Object.assign(new Error(message), { paymentOutcome: outcome });
+const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[aria-label="Queued payment"]')]
+  .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, controlPaymentLinkTimeout = false, onPaymentLinkWatch = null } = {}) {
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
@@ -84,6 +87,24 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   const providerRequests = new Map();
   const sentRequests = [];
   const subscriptions = new Set();
+  // Hold only the short Send-to-Activity transition. A pending wallet call
+  // or payment-link timeout must not determine whether this timer exists.
+  const sendTransitions = new Map();
+  const paymentLinkTimeouts = new Map();
+  const appSetTimeout = (callback, delay, ...args) => {
+    if (controlPaymentLinkTimeout && delay === 10 * 60 * 1000) {
+      const id = Symbol("Payment link timeout");
+      paymentLinkTimeouts.set(id, () => callback(...args));
+      return id;
+    }
+    if (!controlSendTransition || delay !== 450) return setTimeout(callback, delay, ...args);
+    const id = Symbol("Send transition");
+    sendTransitions.set(id, () => callback(...args));
+    return id;
+  };
+  const appClearTimeout = id => {
+    if (!sendTransitions.delete(id) && !paymentLinkTimeouts.delete(id)) clearTimeout(id);
+  };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
     hasStoredWallet: () => storedWallet, unlockStored: () => opening,
@@ -115,7 +136,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: [], publicationFailure: null }),
     backupError: () => null,
-    transferCount: async () => 0, pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
+    pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
     createRequest: async (amount, memo) => `request-${metadata.identity}-${++issued}`,
@@ -130,7 +151,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
     navigator: { userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
-    matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
+    matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout: appSetTimeout, clearTimeout: appClearTimeout, setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     addEventListener: window.addEventListener.bind(window), removeEventListener: window.removeEventListener.bind(window),
     fetch: async () => ({ json: async () => ({ USD: 100 }) }),
@@ -139,6 +160,10 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "react") return React;
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
+      if (name === "./rendezvous.js") return {
+        post: async () => {},
+        watch: (secret, role, receive, signal) => onPaymentLinkWatch?.({ secret, role, receive, signal }),
+      };
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
@@ -175,7 +200,14 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name.includes("collapsible-banner")) return { CollapsibleBanner: ({ title, description, action, onDismiss, dismissLabel, dismissible = true }) => React.createElement("section", { role: "alert" }, title, description, action,
         dismissible && onDismiss && React.createElement("button", { onClick: onDismiss }, dismissLabel ?? "Dismiss notice")) };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label }) => React.createElement("button", { onClick: onConfirm }, label) };
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
+        const [confirmed, setConfirmed] = React.useState(false);
+        return React.createElement("button", {
+          "aria-label": label,
+          "data-confirmed-label": confirmed ? confirmedLabel : undefined,
+          onClick: () => { if (onConfirm() !== false) setConfirmed(true); },
+        }, confirmed ? confirmedLabel : label);
+      } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
@@ -222,6 +254,28 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       await act(async () => {
         Object.getOwnPropertyDescriptor(input.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype, "value").set.call(input, value);
         input.dispatchEvent(new window.Event("input", { bubbles: true }));
+        await tick();
+      });
+    },
+    // Send's first step: Paste, where the clipboard cannot be read, opens
+    // a field to type the request in.
+    async payTo(value) { await this.click("Paste"); await this.fill(wallet.withdrawals.available ? "Request or address" : "Payment request", value); await this.click("Done"); },
+    pendingSendTransitions: () => sendTransitions.size,
+    async finishSendTransition() {
+      await act(async () => {
+        for (const [id, callback] of [...sendTransitions]) {
+          sendTransitions.delete(id);
+          callback();
+        }
+        await tick();
+      });
+    },
+    async expirePaymentLinks() {
+      await act(async () => {
+        for (const [id, callback] of [...paymentLinkTimeouts]) {
+          paymentLinkTimeouts.delete(id);
+          callback();
+        }
         await tick();
       });
     },
@@ -359,16 +413,16 @@ test("real App: a delayed old-wallet send failure cannot queue data in the repla
   try {
     await app.activate("old-wallet");
     await app.click("Send");
-    await app.fill("Payment request", "payee");
+    await app.payTo("payee");
     await app.click("5");
     await app.click("Slide to send");
     await paying;
     await app.activate("new-wallet");
-    await app.settle(() => rejectPay(new Error("not in the ledger yet")));
+    await app.settle(() => rejectPay(paymentFailure("not in the ledger yet")));
     assert.doesNotMatch(app.host.textContent, /Last payment still landing|Sending .*failed/);
     assert.equal(app.button("Queue"), undefined);
     assert.equal(app.metadata.getItem("glass_queued"), null);
-  } finally { rejectPay?.(new Error("test finished")); await app.close(); }
+  } finally { rejectPay?.(paymentFailure("test finished")); await app.close(); }
 });
 
 
@@ -509,15 +563,262 @@ for (const existing of [false, true]) {
 
 test("real App: finishing initial wallet loading preserves a typed Send draft", async () => {
   const app = await harness();
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
   try {
     await app.click("Send");
-    await app.fill("Payment request", "payee-before-loading");
+    await app.payTo("payee-before-loading");
     await app.click("5");
     await app.activate("wallet-a");
-    assert.equal(app.host.querySelector('input[aria-label="Payment request"]').value, "payee-before-loading");
+    assert.ok(app.button("Change the payment to payee-befo…re-loading"), "the payment typed before loading stays listed");
     assert.match(app.host.textContent, /₿ 5/);
+    await app.click("Activity"); await app.click("Send");
+    assert.ok(app.button("Change the payment to payee-befo…re-loading"), "the initial draft also survives reopening Send");
+    await app.click("Slide to send");
+    assert.deepEqual(paid, [{ to: "payee-before-loading", amount: 5 }]);
   } finally { await app.close(); }
 });
+
+test("real App: returning to Send preserves the current wallet's scheduled payments", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const paid = [];
+  app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Add another payment");
+    await app.payTo("bob"); await app.click("3");
+    await app.click("Activity"); await app.click("Send");
+    assert.ok(app.button("Change the payment to alice…alice"));
+    assert.ok(app.button("Change the payment to bob…bob"));
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(paid, [[{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }]]);
+  } finally { await app.close(); }
+});
+
+for (const kind of ["single payment", "batch", "withdrawal", "payment link"]) {
+  test(`real App: accepting a ${kind} leaves Send before its background operation finishes`, async () => {
+    let watch;
+    const app = await harness({
+      initiallyActive: "wallet-a", controlSendTransition: true,
+      onPaymentLinkWatch: value => { watch = value; },
+    });
+    let release;
+    const waiting = new Promise(resolve => { release = resolve; });
+    let started = false, finished = false;
+    const operation = async () => { started = true; await waiting; finished = true; };
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = app.wallet.payMany = operation;
+    if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
+      available: true, isAddress: async value => value === "bitcoin-destination",
+      owner: async () => "wallet-a", states: async () => [], list: async () => [],
+      status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+      withdraw: operation,
+    });
+    const label = kind === "withdrawal" ? "Slide to withdraw" : kind === "batch" ? "Slide to send 2 payments" : "Slide to send";
+    try {
+      await app.activate("wallet-a"); await app.click("Send");
+      await app.payTo(kind === "withdrawal" ? "bitcoin-destination" : kind === "payment link" ? "https://wallet.test/?pay-link#waiting-request" : "alice");
+      await app.click("2");
+      if (kind === "batch") {
+        await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
+      }
+      await app.click(label);
+      assert.equal(finished, false);
+      assert.equal(started, kind !== "payment link", "a link can be accepted before its request arrives");
+      assert.equal(app.pendingSendTransitions(), 1, "handoff schedules Activity without awaiting the wallet");
+      assert.equal(app.button(label).dataset.confirmedLabel, "Sending", "handoff does not claim the payment is sent");
+      await app.finishSendTransition();
+      assert.equal(Boolean(app.button(label)), false, "the pad closes while the operation remains pending");
+      assert.match(app.host.textContent, /No transactions yet/);
+      assert.equal(finished, false);
+      if (kind === "payment link") {
+        assert.ok(watch);
+        assert.equal(watch.signal.aborted, false, "leaving Send must preserve App's payment-link wait");
+        await app.settle(() => watch.receive({ type: "request", request: "arrived-after-send-closed" }));
+        assert.equal(started, true, "App starts the payment when the request arrives after Send closed");
+      }
+      await app.settle(() => release());
+      assert.equal(finished, true, "App continues owning the operation after the pad unmounts");
+    } finally {
+      await app.settle(() => { watch?.receive({ type: "request", request: "cleanup-request" }); release(); });
+      await app.close();
+    }
+  });
+}
+
+test("real App: retrying a payment link whose request had arrived pays that request without another wait", async () => {
+  const source = "https://wallet.test/?pay-link#answered";
+  const watches = [], paid = [];
+  let refusing = true;
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, onPaymentLinkWatch: watch => watches.push(watch) });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  app.wallet.pay = async (to, amount) => {
+    if (refusing) throw paymentFailure("The publisher refused this payment");
+    paid.push({ to, amount });
+  };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo(source); await app.click("5");
+    await app.settle(() => watches[0].receive({ type: "request", request: "arrived-invoice" }));
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.match(app.host.textContent, /The publisher refused this payment/);
+    refusing = false;
+    await app.click("Retry");
+    assert.equal(watches.length, 1, "the request already read is not waited for again");
+    assert.match(app.host.textContent, /₿ 5/, "Retry keeps the amount");
+    await app.click("Add another payment");
+    assert.match(app.host.textContent, /A payment link is paid on its own/, "the retried request is still a payment link's");
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.deepEqual(paid, [{ to: "arrived-invoice", amount: 5 }]);
+  } finally { await app.close(); }
+});
+
+test("real App: retrying a payment link that expired after handoff starts a fresh wait and pays once", async () => {
+  const source = "https://wallet.test/?pay-link#late%2Frequest%20secret";
+  const watches = [], parsed = [], paid = [];
+  const app = await harness({
+    initiallyActive: "wallet-a", controlSendTransition: true, controlPaymentLinkTimeout: true,
+    onPaymentLinkWatch: watch => watches.push(watch),
+  });
+  app.wallet.parseRequest = async value => {
+    parsed.push(value);
+    assert.equal(typeof value, "string");
+    assert.notEqual(value, "[object Promise]");
+    return { address: value, courier: "https://courier.test" };
+  };
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo(source); await app.click("5");
+    assert.equal(watches.length, 1);
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to send")), false, "Activity opens before the payee answers");
+    assert.deepEqual(paid, []);
+    await app.expirePaymentLinks();
+    assert.match(app.host.textContent, /The payee has not answered this payment link/);
+    assert.equal(watches[0].signal.aborted, true);
+    await app.click("Retry");
+    assert.equal(watches.length, 2, "Retry reads the original link rather than its expired promise");
+    assert.deepEqual(watches.map(watch => watch.secret), ["late/request secret", "late/request secret"], "the encoded original URL identifies the same rendezvous on retry");
+    assert.equal(watches[1].signal.aborted, false);
+    assert.match(app.host.textContent, /₿ 5/, "Retry preserves the amount confirmed before handoff");
+    assert.equal(parsed.includes("[object Promise]"), false);
+    await app.settle(() => watches[1].receive({ type: "request", request: "arrived-invoice" }));
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.deepEqual(paid, [{ to: "arrived-invoice", amount: 5 }]);
+    assert.equal(Boolean(app.button("Queued payment")), false);
+    assert.doesNotMatch(app.host.textContent, /\[object Promise\]/);
+  } finally { await app.expirePaymentLinks(); await app.close(); }
+});
+
+for (const kind of ["single payment", "batch", "withdrawal"]) {
+  test(`real App: an early ${kind} failure keeps its reason on the pad without confirming Sent`, async () => {
+    const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+    const reason = `The ${kind} could not be started`;
+    const fail = async () => { throw paymentFailure(reason); };
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = app.wallet.payMany = fail;
+    if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
+      available: true, isAddress: async value => value === "bitcoin-destination",
+      owner: async () => "wallet-a", states: async () => [], list: async () => [],
+      status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+      withdraw: fail,
+    });
+    const label = kind === "withdrawal" ? "Slide to withdraw" : kind === "batch" ? "Slide to send 2 payments" : "Slide to send";
+    try {
+      await app.activate("wallet-a"); await app.click("Send");
+      await app.payTo(kind === "withdrawal" ? "bitcoin-destination" : "alice"); await app.click("2");
+      if (kind === "batch") {
+        await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
+      }
+      await app.click(label);
+      assert.ok([...app.host.querySelectorAll('[role="alert"]')].some(alert => alert.textContent.includes(reason)),
+        "the failure reason must appear on the pad without opening Activity");
+      assert.ok(app.button(label), "the rejected attempt leaves the pad open for correction");
+      assert.equal(app.button(label).dataset.confirmedLabel, undefined, "a rejected attempt resets confirmation");
+      assert.equal(Boolean(app.host.querySelector('[data-confirmed-label="Sent"]')), false);
+      assert.equal(app.pendingSendTransitions(), 0, "known no-payment failures cancel the transition");
+      await app.finishSendTransition();
+      assert.ok(app.button(label));
+      await app.click("Activity");
+      assert.match(app.host.textContent, new RegExp(reason), "Activity also retains the operation's error");
+    } finally { await app.close(); }
+  });
+}
+
+test("real App: a payment failure after the handoff transition remains visible on Activity", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  let reject;
+  const paying = new Promise((_, fail) => { reject = fail; });
+  app.wallet.pay = () => paying;
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to send")), false, "the handoff closes the pad before the reply");
+    await app.settle(() => reject(paymentFailure("The publisher could not be reached")));
+    assert.match(app.host.textContent, /The publisher could not be reached/);
+    assert.equal(Boolean(app.button("Slide to send")), false, "late failure reporting must not reopen the departed pad");
+  } finally {
+    await app.settle(() => reject(paymentFailure("cleanup")));
+    await app.close();
+  }
+});
+
+for (const batch of [false, true]) {
+  test(`real App: an unknown ${batch ? "batch" : "single payment"} outcome does not report a known no-payment failure`, async () => {
+    const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+    let attempts = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = app.wallet.payMany = async () => {
+      attempts++;
+      throw paymentFailure("The publisher's answer was lost", "unknown");
+    };
+    const label = batch ? "Slide to send 2 payments" : "Slide to send";
+    try {
+      await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+      if (batch) {
+        await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
+      }
+      await app.click(label);
+      assert.equal(attempts, 1);
+      assert.equal(app.button(label).dataset.confirmedLabel, "Sending", "an unknown outcome must not reset confirmation for another attempt");
+      assert.equal(app.pendingSendTransitions(), 1, "the transition continues while Activity reports the uncertain result");
+      assert.equal([...app.host.querySelectorAll('[role="alert"]')].some(alert => alert.textContent.includes("The publisher's answer was lost")), false,
+        "an uncertain attempt cannot establish an inline no-payment rejection");
+      await app.finishSendTransition();
+      assert.equal(Boolean(app.button(label)), false);
+      assert.match(app.host.textContent, /The publisher's answer was lost/, "Activity still reports the operation's failure");
+      assert.equal(attempts, 1, "showing the uncertain result cannot make another payment");
+    } finally { await app.close(); }
+  });
+}
+
+for (const replacement of ["identity", "generation"]) {
+  for (const leaveSend of [false, true]) {
+    test(`real App: replacing the wallet ${replacement} clears its Send draft ${leaveSend ? "after leaving Send" : "while Send is open"}`, async () => {
+      const app = await harness({ initiallyActive: "wallet-a" });
+      try {
+        await app.activate("wallet-a");
+        await app.click("Send"); await app.payTo("old-payee"); await app.click("5");
+        if (leaveSend) await app.click("Activity");
+        if (replacement === "generation") {
+          const other = createWalletMetadata({ scope: ["app-test"], storage: {
+            getItem: key => app.stored.get(key) ?? null,
+            setItem: (key, value) => app.stored.set(key, value),
+            removeItem: key => app.stored.delete(key),
+          } });
+          other.activate("wallet-a"); other.activate("wallet-b"); other.activate("wallet-a");
+        }
+        await app.activate(replacement === "identity" ? "wallet-b" : "wallet-a");
+        await app.click("Send");
+        assert.equal(Boolean(app.button("Change the payment to old-payee…old-payee")), false, "the previous wallet lifetime's payment must not be restored");
+        assert.equal(Boolean(app.button("Slide to send")), false, "the replacement starts by choosing a payee");
+        assert.ok(app.button("Scan"));
+        assert.ok(app.button("Paste"));
+        assert.ok(app.button("Gift"));
+      } finally { await app.close(); }
+    });
+  }
+}
 
 test("real App: finishing initial wallet loading preserves a typed Request draft", async () => {
   const app = await harness();
@@ -548,6 +849,130 @@ test("real App: Show QR tapped before initial activation saves once through the 
   } finally { await app.close(); }
 });
 
+test("real App: a request is named only by the address it pays, never by its signer", async () => {
+  const bea = "b".repeat(64), other = "c".repeat(64);
+  const own = { ...request("from-bea", "OWN ADDRESS"), address: bea, paid: false };
+  const forged = { ...request("forged", "FORGED"), address: other, signer: "bea-key", paid: false };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored, metadata }) {
+    stored.set("glass_contacts", JSON.stringify({ [bea]: { name: "Bea", request: "bea-request", key: "bea-key" } }));
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requested", JSON.stringify([own, forged]));
+  } });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Bea requests ₿[^]*OWN ADDRESS/);
+    assert.match(app.host.textContent, new RegExp(`${other.slice(0, 10)}…${other.slice(-10)} requests`));
+    assert.equal(app.host.textContent.match(/Bea requests/g).length, 1);
+  } finally { await app.close(); }
+});
+
+test("real App: naming a payee in Activity refuses a name another contact has", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.getHistory = async () => ({ transfers: [{
+    id: "to-mallory", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "mallory",
+    status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  }], requested: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    await app.click("Sent");
+    await app.fill("Name", " alice "); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory, undefined);
+    await app.fill("Name", "Mallory"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory.name, "Mallory");
+  } finally { await app.close(); }
+});
+
+for (const faucet of [null, {}]) {
+  test(`real App: Activity ignores retired Faucet names ${faucet ? "after its faucet address loads" : "without a configured faucet"}`, async () => {
+    const app = await harness({ faucet, initiallyActive: "wallet-a", seed({ stored }) {
+      stored.set("glass_contacts", JSON.stringify({
+        retired: { name: "Alice", faucet: true },
+        "faucet-wallet-a": { name: "Wallet faucet", faucet: true },
+        bob: { name: "Bob", request: "bob-card" },
+      }));
+    } });
+    app.wallet.getHistory = async () => ({ transfers: [{
+      id: "to-alice", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "alice-current",
+      status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+    }], requested: [], publicationFailure: null });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      if (faucet) assert.equal(app.faucetState().address, "faucet-wallet-a");
+      await app.click("Sent");
+      for (const name of [" bOB ", ...(faucet ? [" wallet faucet "] : [])]) {
+        await app.fill("Name", name); await app.click("Save");
+        assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined,
+          "ordinary contacts and the current Faucet still reserve their names");
+      }
+      await app.fill("Name", "Alice"); await app.click("Save");
+      const contacts = JSON.parse(app.stored.get("glass_contacts"));
+      assert.equal(contacts["alice-current"]?.name, "Alice");
+      assert.deepEqual(contacts.retired, { name: "Alice", faucet: true }, "the retired history label stays stored");
+      assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
+    } finally { await app.close(); }
+  });
+}
+
+test("real App: Activity keeps the name of a retired Faucet label it shows", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ retired: { name: "Alice", faucet: true } }));
+  } });
+  const row = (id, direction, counterparty) => ({
+    id, coin: id[0].repeat(64), direction, counterparty, status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  });
+  app.wallet.getHistory = async () => ({
+    transfers: [row("d-to-alice", "OUTGOING", "alice-current"), row("e-from-retired", "INCOMING", "retired")],
+    requested: [], publicationFailure: null,
+  });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Sent"); await app.fill("Name", "Alice"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined);
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'));
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Activity protects stored names until its faucet address loads", async () => {
+  const app = await harness({ faucet: {}, initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ retired: { name: "Alice", faucet: true } }));
+  } });
+  let finishAddress;
+  app.wallet.faucetRequest = () => new Promise(resolve => { finishAddress = resolve; });
+  app.wallet.getHistory = async () => ({ transfers: [{
+    id: "to-alice", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "alice-current",
+    status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  }], requested: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(app.faucetState().address, null);
+    await app.click("Sent"); await app.fill("Name", "Alice"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined);
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'));
+    await app.settle(() => finishAddress("faucet-wallet-a"));
+    assert.equal(app.faucetState().address, "faucet-wallet-a");
+    await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"]?.name, "Alice");
+  } finally { await app.close(); }
+});
+
+test("real App: paying another request for a contact's address keeps the contact's saved request", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.parseRequest = async request => ({ address: request === "forged" ? "alice" : request, courier: "https://courier.test" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.payTo("forged"); await app.click("5"); await app.click("Slide to send");
+    await app.click("Send"); await app.payTo("carol"); await app.click("5"); await app.click("Slide to send");
+    const contacts = JSON.parse(app.stored.get("glass_contacts"));
+    assert.equal(contacts.alice.request, "alice-card");
+    assert.equal(contacts.carol.request, "carol");
+  } finally { await app.close(); }
+});
+
 test("real App: Ask tapped before initial activation records and sends the request once", async () => {
   const app = await harness({ seed({ stored }) {
     stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-request" } }));
@@ -573,10 +998,10 @@ test("real App: Ask tapped before initial activation records and sends the reque
 
 test("real App: background save failures preserve Queue and stay dismissed until recovery", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
-  app.wallet.pay = async () => { throw new Error("not in the ledger yet"); };
+  app.wallet.pay = async () => { throw paymentFailure("not in the ledger yet"); };
   try {
     await app.activate("wallet-a");
-    await app.click("Send"); await app.fill("Payment request", "payee"); await app.click("5"); await app.click("Slide to send");
+    await app.click("Send"); await app.payTo("payee"); await app.click("5"); await app.click("Slide to send");
     await app.click("Activity");
     assert.ok(app.button("Queue"), `a failed send must offer Queue before storage fails: ${app.host.textContent}`);
     app.block();
@@ -584,14 +1009,15 @@ test("real App: background save failures preserve Queue and stay dismissed until
     assert.ok(app.button("Queue"), "background save errors must not replace send recovery");
     assert.match(app.host.textContent, /Last payment still landing/);
     assert.match(app.host.textContent, /Could not save wallet data/);
-    // Queueing while reads still fail keeps a separate retry with the
-    // payment's intent, even when another received-request poll also fails.
+    // Queue needs a fresh baseline before it can consume the draft. A
+    // failed read keeps its retry separate from background save errors.
     const queueOffer = app.button("Queue");
     await app.settle(() => { queueOffer.click(); queueOffer.click(); });
     await app.emit();
     const errors = [...app.host.querySelectorAll('[role="alert"]')].filter(alert => alert.textContent.includes("Could not save wallet data"));
-    assert.equal(errors.length, 2, "the received-request poll must not erase the queued-payment save retry");
-    const queueRetry = [...errors[1].querySelectorAll("button")].find(button => button.textContent === "Retry saving");
+    assert.equal(errors.length, 1, "the queue read failure does not pretend a mutation was attempted");
+    assert.match(app.host.textContent, /Could not read queued payments/);
+    const queueRetry = app.button("Retry queueing");
     app.recover();
     await app.settle(() => { queueRetry.click(); queueRetry.click(); });
     const queued = JSON.parse(app.metadata.getItem("glass_queued"));
@@ -679,8 +1105,661 @@ test("real App: a restored same-identity generation resets the old contact view 
   } finally { await app.close(); }
 });
 
+test("real App: a queued Send draft retains its queue association across tabs and removes the paid item", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  let paid = 0;
+  app.wallet.pay = async () => { paid++; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Activity"); await app.click("Send");
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.equal(paid, 1);
+    assert.equal(Boolean(app.button("Queued payment")), false, "the paid draft's original queue item must not remain sendable");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+  } finally { await app.close(); }
+});
+
+test("real App: replacing a queued payee in Send preserves the original queue item", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Remove the payment to payee…payee");
+    await app.payTo("other-payee"); await app.click("3");
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.deepEqual(paid, [{ to: "other-payee", amount: 3 }]);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment]);
+    assert.ok(app.button("Queued payment"), "paying the replacement must not complete the original queued intent");
+  } finally { await app.close(); }
+});
+
+for (const batch of [false, true]) {
+  test(`real App: queueing an early refused ${batch ? "batch" : "payment"} transfers its draft to the queue`, async () => {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    const paid = [];
+    let refusing = true;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = async (to, amount) => {
+      if (refusing) throw paymentFailure("Last payment is not in the ledger yet");
+      paid.push({ to, amount });
+    };
+    app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+      if (batch) { await app.click("Add another payment"); await app.payTo("bob"); await app.click("3"); }
+      await app.click(batch ? "Slide to send 2 payments" : "Slide to send");
+      await app.click("Activity"); await app.click("Queue");
+      const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+      assert.equal(saved.length, batch ? 2 : 1);
+      await app.click("Send");
+      assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
+        "a saved queue intent cannot also remain as an independently sendable draft");
+      assert.equal(Boolean(app.button("Slide to send")), false);
+      assert.ok(app.button("Paste"));
+      refusing = false;
+      for (const _ of saved) {
+        await app.click("Activity"); await app.click("Queued payment"); await app.click("Send");
+        await app.click("Slide to send");
+      }
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [], "sending each queued intent retires it");
+      assert.deepEqual(paid.sort((a, b) => a.to.localeCompare(b.to)), batch ? [{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }] : [{ to: "alice", amount: 2 }]);
+    } finally { await app.close(); }
+  });
+}
+
+test("real App: Queue takes a refused payment at the amount its draft was changed to", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.ok(app.button("Slide to send"), "the refusal arrived while the pad was open");
+    await app.click("3");
+    await app.click("Activity"); await app.click("Queue");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 23 }],
+      "the queued row carries the amount last chosen for this intent");
+    await app.click("Send");
+    assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
+      "an edited draft entry cannot stay behind as a second payment of the same intent");
+    assert.ok(app.button("Paste"));
+  } finally { await app.close(); }
+});
+
+for (const replacement of [{ address: "carol", amount: 3 }, { address: "alice", amount: 2 }]) {
+  for (const delayedSave of [false, true]) {
+    test(`real App: ${delayedSave ? "retrying a failed" : "saving an older"} queued intent preserves a newer independent Send draft with ${replacement.address === "alice" ? "identical" : "different"} payment terms`, async () => {
+      const app = await harness({ initiallyActive: "wallet-a" });
+      app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+      try {
+        await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+        await app.click("Slide to send"); await app.click("Activity");
+        if (delayedSave) {
+          app.blockQueueWrites(); await app.click("Queue");
+          assert.match(app.host.textContent, /Could not save wallet data/);
+          assert.ok(app.button("Queued payment"), "the unsaved intent remains available as its optimistic queued row");
+          await app.click("Send");
+          assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
+            "even a failed durable save transfers the intent out of its source draft");
+          assert.ok(app.button("Paste"));
+        } else {
+          await app.click("Send");
+          await app.click("Remove the payment to alice…alice");
+        }
+        await app.payTo(replacement.address); await app.click(String(replacement.amount)); await app.click("Activity");
+        if (delayedSave) { app.recover(); await app.click("Retry saving"); }
+        else await app.click("Queue");
+        assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+        await app.click("Send");
+        assert.ok(app.button(`Change the payment to ${replacement.address}…${replacement.address}`),
+          "only the source draft may be consumed, even when a new intent has identical payment terms");
+        if (replacement.address !== "alice") assert.equal(Boolean(app.button("Change the payment to alice…alice")), false);
+      } finally { await app.close(); }
+    });
+  }
+}
+
+test("real App: retrying a failed queue save cannot revive its optimistic queued payment after it was paid", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  let refusing = true, paid = 0;
+  app.wallet.pay = async () => {
+    if (refusing) throw paymentFailure("Last payment is not in the ledger yet");
+    paid++;
+  };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send"); await app.click("Activity");
+    app.blockQueueWrites(); await app.click("Queue");
+    assert.ok(app.button("Retry saving"));
+    assert.ok(app.button("Queued payment"), "the unsaved queued intent remains reachable");
+    await app.click("Send");
+    assert.equal(Boolean(app.button("Change the payment to alice…alice")), false, "the queue is the intent's only sendable representation");
+    await app.click("Activity"); await app.click("Queued payment"); await app.click("Send");
+    refusing = false;
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.equal(paid, 1);
+    app.recover();
+    const retries = [...app.host.querySelectorAll("button")].filter(button => button.textContent === "Retry saving");
+    assert.ok(retries.length);
+    for (const retry of retries) await app.click(retry);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), [],
+      "a delayed queued-add retry must not recreate an optimistic queue item that was already paid");
+    assert.equal(Boolean(app.button("Queued payment")), false);
+  } finally { await app.close(); }
+});
+
+for (const oldSave of ["failed", "stalled"]) {
+  test(`real App: a ${oldSave} older queue save cannot replace newer queued terms in storage or its optimistic overlay`, async () => {
+    const payment = { id: "q-one", address: "alice", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    let holdSave = false, finishSave;
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    }, transact(apply) {
+      if (!holdSave) return Promise.resolve().then(apply);
+      holdSave = false;
+      return new Promise(resolve => { finishSave = () => resolve(apply()); });
+    } });
+    app.wallet.getBalance = async () => ({ available: 100 });
+    app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      await app.click("Delete"); await app.click("3");
+      await app.click("Add another payment"); await app.payTo("bob"); await app.click("2");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      if (oldSave === "failed") app.blockQueueWrites();
+      else holdSave = true;
+      await app.click("Queue");
+      if (oldSave === "failed") { assert.ok(app.button("Retry saving")); app.recover(); }
+      else assert.ok(finishSave);
+      await app.click(queuedWithAmount(app, 3)); await app.click("Send");
+      await app.click("Delete"); await app.click("4");
+      await app.click("Add another payment"); await app.payTo("carol"); await app.click("1");
+      await app.click("Slide to send 2 payments"); await app.click("Activity"); await app.click("Queue");
+      const newest = JSON.parse(app.metadata.getItem("glass_queued")).find(row => row.id === payment.id);
+      assert.equal(newest.amount, 4);
+      assert.ok(queuedWithAmount(app, 4), "an older optimistic update cannot cover the newer saved amount");
+      assert.equal(Boolean(queuedWithAmount(app, 3)), false);
+      assert.equal(typeof newest.edit, "string");
+      if (oldSave === "failed") await app.click("Retry saving");
+      else await app.settle(() => finishSave());
+      const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+      assert.deepEqual(saved.find(row => row.id === payment.id), newest, "an older save must preserve newer terms and their edit token");
+      assert.deepEqual(saved.filter(row => row.id !== payment.id).map(({ address, amount }) => ({ address, amount })).sort((a, b) => a.address.localeCompare(b.address)),
+        [{ address: "bob", amount: 2 }, { address: "carol", amount: 1 }], "superseding one entry still saves the old operation's independent payee");
+      assert.ok(queuedWithAmount(app, 4));
+      assert.equal(Boolean(queuedWithAmount(app, 3)), false);
+    } finally { await app.settle(() => finishSave?.()); await app.close(); }
+  });
+}
+
+test("real App: an unreadable Queue baseline preserves a newer draft until a fresh read can save its edits", async () => {
+  const payment = { id: "q-one", address: "alice", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+  let holdSave = false, finishSave, releaseSecond, attempts = 0, predecessorSaved = false;
+  const secondTurn = new Promise(resolve => { releaseSecond = resolve; });
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, seed({ metadata }) {
+    metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+  }, transact(apply) {
+    if (!holdSave) return Promise.resolve().then(apply);
+    holdSave = false;
+    return new Promise(resolve => { finishSave = () => resolve(apply()); });
+  } });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  app.wallet.payMany = async (_items, options) => {
+    if (++attempts === 2) {
+      await secondTurn;
+      assert.equal(predecessorSaved, true, "the newer wallet turn follows its predecessor's metadata acknowledgement");
+      options.beforePay();
+    }
+    throw paymentFailure("Last payment is not in the ledger yet");
+  };
+  try {
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.click("Delete"); await app.click("3");
+    await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
+    await app.click("Slide to send 2 payments"); await app.click("Activity");
+    holdSave = true; await app.click("Queue"); assert.ok(finishSave);
+    await app.click(queuedWithAmount(app, 3)); await app.click("Send");
+    await app.click("Delete"); await app.click("4");
+    await app.click("Add another payment"); await app.payTo("carol"); await app.click("1");
+    await app.click("Slide to send 2 payments");
+    await app.settle(() => finishSave());
+    predecessorSaved = true;
+    await app.settle(() => releaseSecond());
+    await app.click("Activity");
+    assert.equal(JSON.parse(app.metadata.getItem("glass_queued")).find(row => row.id === payment.id).amount, 3);
+    app.block(); await app.click("Queue");
+    assert.match(app.host.textContent, /Could not read queued payments/);
+    assert.ok(app.button("Retry queueing"));
+    assert.equal(Boolean(queuedWithAmount(app, 4)), false, "a failed baseline read does not install an optimistic edit");
+    await app.click("Send");
+    assert.match(app.button("Change the payment to alice…alice").parentElement.textContent, /-₿ 4/, "the newer amount remains in its source draft");
+    assert.ok(app.button("Change the payment to carol…carol"), "the other source payment is preserved too");
+    await app.click("Activity"); app.recover(); await app.click("Retry queueing");
+    const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+    assert.deepEqual(saved.map(({ address, amount }) => ({ address, amount })).sort((a, b) => a.address.localeCompare(b.address)),
+      [{ address: "alice", amount: 4 }, { address: "bob", amount: 1 }, { address: "carol", amount: 1 }], "retry uses the fresh revision while retaining the predecessor's independent payee");
+    await app.click("Send");
+    assert.ok(app.button("Paste"));
+    assert.equal(Boolean(app.button("Slide to send")), false, "successful queueing consumes the source only once");
+  } finally { app.recover(); await app.settle(() => { finishSave?.(); releaseSecond(); }); await app.close(); }
+});
+
+for (const saved of ["{", "{}"]) {
+  test(`real App: Queue refuses a ${saved === "{" ? "malformed" : "non-array"} baseline without consuming its draft`, async () => {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+      await app.click("Slide to send"); await app.click("Activity");
+      app.metadata.setItem("glass_queued", saved);
+      await app.click("Queue");
+      assert.match(app.host.textContent, /Could not read queued payments/);
+      assert.ok(app.button("Retry queueing"));
+      await app.click("Send");
+      assert.ok(app.button("Change the payment to alice…alice"));
+      await app.click("Activity"); app.metadata.setItem("glass_queued", "[]");
+      await app.click("Retry queueing");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const returnToOldAmount of [false, true]) {
+  test(`real App: a queued retry respects another tab's newer edit${returnToOldAmount ? " even when its amount returns to the baseline" : ""}`, async () => {
+    const payment = { id: "q-one", address: "alice", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    app.wallet.getBalance = async () => ({ available: 100 });
+    app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      await app.click("Delete"); await app.click("3");
+      await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      app.blockQueueWrites(); await app.click("Queue"); app.recover();
+      const other = createWalletMetadata({ scope: ["app-test"], storage: {
+        getItem: key => app.stored.get(key) ?? null,
+        setItem: (key, value) => app.stored.set(key, value),
+        removeItem: key => app.stored.delete(key),
+      } });
+      other.activate("wallet-a");
+      other.setItem("glass_queued", JSON.stringify([{ ...payment, amount: 4, edit: "other-edit-1" }]));
+      const newest = { ...payment, amount: returnToOldAmount ? 2 : 4, edit: returnToOldAmount ? "other-edit-2" : "other-edit-1" };
+      if (returnToOldAmount) other.setItem("glass_queued", JSON.stringify([newest]));
+      const key = [...app.stored.keys()].find(key => key.includes('"glass_queued"'));
+      await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key })));
+      assert.ok(queuedWithAmount(app, newest.amount), "retained optimistic edits respect another tab's revision too");
+      assert.equal(Boolean(queuedWithAmount(app, 3)), false);
+      await app.click("Retry saving");
+      const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+      assert.deepEqual(saved.find(row => row.id === payment.id), newest);
+      assert.deepEqual(saved.filter(row => row.id !== payment.id).map(({ address, amount }) => ({ address, amount })), [{ address: "bob", amount: 1 }]);
+    } finally { await app.close(); }
+  });
+}
+
+test("real App: editing an unsaved queued creation persists its latest amount under the same ID", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  app.wallet.pay = app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send"); await app.click("Activity");
+    app.blockQueueWrites(); await app.click("Queue");
+    const before = queuedWithAmount(app, 2);
+    assert.ok(before);
+    app.recover(); await app.click(before); await app.click("Send");
+    await app.click("Delete"); await app.click("3");
+    await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
+    await app.click("Slide to send 2 payments"); await app.click("Activity"); await app.click("Queue");
+    const newest = JSON.parse(app.metadata.getItem("glass_queued")).find(row => row.address === "alice");
+    assert.ok(newest, "the superseding edit saves the local creation even before its original retry");
+    assert.equal(newest.amount, 3);
+    await app.click("Retry saving");
+    const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+    assert.deepEqual(saved.filter(row => row.address === "alice"), [newest], "the older creation cannot return beside, or replace, its newer edit");
+    assert.ok(queuedWithAmount(app, 3));
+    assert.equal(Boolean(queuedWithAmount(app, 2)), false);
+  } finally { await app.close(); }
+});
+
+test("real App: Queue does not recreate a saved creation that another tab has since removed", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  app.wallet.pay = app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send"); await app.click("Activity"); await app.click("Queue");
+    assert.equal(JSON.parse(app.metadata.getItem("glass_queued")).length, 1, "the creation is saved");
+    await app.click(queuedWithAmount(app, 2)); await app.click("Send");
+    await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
+    await app.click("Slide to send 2 payments"); await app.click("Activity");
+    const other = createWalletMetadata({ scope: ["app-test"], storage: {
+      getItem: key => app.stored.get(key) ?? null,
+      setItem: (key, value) => app.stored.set(key, value),
+      removeItem: key => app.stored.delete(key),
+    } });
+    other.activate("wallet-a");
+    other.setItem("glass_queued", "[]");
+    const key = [...app.stored.keys()].find(key => key.includes('"glass_queued"'));
+    await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key })));
+    await app.click("Queue");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })),
+      [{ address: "bob", amount: 1 }], "only the payee with no queue row is queued; the retired row stays retired");
+  } finally { await app.close(); }
+});
+
+for (const batch of [false, true]) {
+  test(`real App: zeroing a refused ${batch ? "batch entry" : "payment"} rejects Queue atomically and preserves the draft`, async () => {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.wallet.getBalance = async () => ({ available: 100 });
+    app.wallet.pay = app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+      if (batch) { await app.click("Add another payment"); await app.payTo("bob"); await app.click("3"); }
+      await app.click(batch ? "Slide to send 2 payments" : "Slide to send");
+      await app.click("Delete"); await app.click("Activity"); await app.click("Queue");
+      assert.match(app.host.textContent, /Choose an amount before queueing/);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), [], "Queue neither revives the previous positive amount nor partially queues valid peers");
+      await app.click("Review payments");
+      assert.ok(app.button("Change the payment to alice…alice"));
+      if (batch) assert.ok(app.button("Change the payment to bob…bob"));
+      assert.match(app.host.textContent, /₿ 0/, "the edited zero remains available for correction");
+      assert.equal(Boolean(app.button("Paste")), false, "rejection did not consume the source draft");
+    } finally { await app.close(); }
+  });
+}
+
+for (const selected of [null, "payee", "first", "second"]) {
+  test(`real App: a queued removal completed after reopening Send reconciles on refusal with ${selected ?? "no survivors"}`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    let deferRemoval = false, finishRemoval;
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    }, transact(apply) {
+      if (!deferRemoval) return Promise.resolve().then(apply);
+      deferRemoval = false;
+      return new Promise(resolve => { finishRemoval = () => resolve(apply()); });
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async items => { paid.push(Array.from(items, item => ({ ...item }))); };
+    try {
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      if (selected) {
+        await app.click("Add another payment"); await app.payTo("first"); await app.click("3");
+        await app.click("Add another payment"); await app.payTo("second"); await app.click("4");
+        if (selected !== "second") await app.click(`Change the payment to ${selected}…${selected}`);
+      }
+      await app.click("Activity"); await app.click("Queued payment");
+      deferRemoval = true;
+      await app.click("Remove");
+      assert.ok(finishRemoval, "the requested removal waits for its durable metadata turn");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment]);
+      await app.click("Send");
+      assert.ok(app.button("Change the payment to payee…payee"), "the draft reopened before retirement became durable");
+      await app.settle(() => finishRemoval());
+      await app.click(selected ? "Slide to send 3 payments" : "Slide to send");
+      assert.deepEqual(paid, [], "the stale queued item is refused before any payment is made");
+      assert.equal(Boolean(app.button("Change the payment to payee…payee")), false,
+        "the refusal reconciles the open pad without navigating to Activity or Review payments");
+      if (!selected) {
+        assert.ok(app.button("Paste"));
+        assert.equal(Boolean(app.button("Slide to send")), false);
+      } else {
+        const expected = selected === "payee" ? "first" : selected;
+        for (const payee of ["first", "second"]) {
+          const row = app.button(`Change the payment to ${payee}…${payee}`);
+          assert.ok(row, "unrelated scheduled payments remain on the open pad");
+          assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected);
+        }
+        await app.click("Slide to send 2 payments");
+        assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
+      }
+    } finally { await app.settle(() => finishRemoval?.()); await app.close(); }
+  });
+}
+
+test("real App: a pending queued removal refuses its reopened draft before metadata acknowledges it", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+  let deferRemoval = false, finishRemoval, paid = 0;
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, seed({ metadata }) {
+    metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+  }, transact(apply) {
+    if (!deferRemoval) return Promise.resolve().then(apply);
+    deferRemoval = false;
+    return new Promise(resolve => { finishRemoval = () => resolve(apply()); });
+  } });
+  app.wallet.pay = async () => { paid++; };
+  try {
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.click("Activity"); await app.click("Queued payment");
+    deferRemoval = true;
+    await app.click("Remove");
+    assert.ok(finishRemoval, "removal is still waiting for its metadata turn");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment]);
+    await app.click("Send");
+    assert.ok(app.button("Change the payment to payee…payee"), "the draft reopened before the queued removal was acknowledged");
+    await app.click("Slide to send");
+    assert.equal(paid, 0, "a requested removal cancels the queued intent before persistence acknowledges it");
+    assert.equal(Boolean(app.button("Change the payment to payee…payee")), false, "the structured refusal removes the stale intent from the open draft");
+    assert.ok(app.button("Paste"));
+    assert.equal(app.pendingSendTransitions(), 0, "the refused intent cannot be handed off in the meantime");
+    await app.click("Activity"); await app.click("Review payments");
+    assert.equal(Boolean(app.button("Change the payment to payee…payee")), false, "reviewing the refusal does not give back the row whose removal is still pending");
+    assert.ok(app.button("Paste"));
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment], "no metadata completion was needed to enforce the cancellation");
+  } finally { await app.settle(() => finishRemoval?.()); await app.close(); }
+});
+
+test("real App: another tab's unrelated payment cannot retire an unpaid queued batch", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  let attempts = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  app.wallet.payMany = async () => {
+    attempts++;
+    throw paymentFailure("The batch made no payment");
+  };
+  try {
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.click("Add another payment"); await app.payTo("other"); await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.equal(attempts, 1);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment], "only this attempt's own outcome can complete its queue IDs");
+    assert.ok([...app.host.querySelectorAll('[role="alert"]')].some(alert => alert.textContent.includes("The batch made no payment")));
+    await app.click("Activity");
+    assert.ok(app.button("Queued payment"), "an unrelated transfer does not make this unpaid intent disappear");
+  } finally { await app.close(); }
+});
+
 for (const lostReply of [false, true]) {
-  test(`real App: a ${lostReply ? "recorded payment with a lost reply" : "successful payment"} stays unsendable while its saved queue removal fails`, async () => {
+  test(`real App: a restored batch ${lostReply ? "recorded before a lost reply" : "paid successfully"} completes its original queue item`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async batch => {
+      paid.push(Array.from(batch, payment => ({ ...payment })));
+      if (lostReply) throw paymentFailure("Publisher reply was lost", "made");
+    };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Add another payment");
+      await app.payTo("other-payee"); await app.click("3");
+      await app.click("Activity"); await app.click("Send");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      assert.deepEqual(paid, [[{ to: "payee", amount: 5 }, { to: "other-payee", amount: 3 }]]);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+      assert.equal(Boolean(app.button("Queued payment")), false, "a completed batch must retire the queued intent it paid");
+    } finally { await app.close(); }
+  });
+}
+
+for (const batch of [false, true]) {
+  test(`real App: a queued item removed while its ${batch ? "batch" : "single payment"} draft is closed leaves only surviving payees on return`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+    app.wallet.payMany = async () => { assert.fail("the retired payee must not remain in a batch"); };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      if (batch) {
+        await app.click("Add another payment");
+        await app.payTo("other-payee"); await app.click("3");
+      }
+      await app.click("Activity");
+      await app.click("Queued payment"); await app.click("Remove");
+      await app.click("Send");
+      assert.equal(app.button("Change the payment to payee…payee"), undefined, "the retired payee is removed from the draft");
+      if (batch) {
+        assert.ok(app.button("Change the payment to other-paye…ther-payee"), "unrelated scheduled payments survive queue removal");
+        await app.click("Slide to send");
+      } else {
+        assert.equal(app.button("Slide to send"), undefined);
+      }
+      assert.deepEqual(paid, batch ? [{ to: "other-payee", amount: 3 }] : []);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+    } finally { await app.close(); }
+  });
+}
+
+for (const selected of ["payee", "first", "second"]) {
+  test(`real App: removing a queued draft entry preserves survivors with ${selected} selected`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    const paid = [];
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Add another payment"); await app.payTo("first"); await app.click("3");
+      await app.click("Add another payment"); await app.payTo("second"); await app.click("4");
+      if (selected !== "second") await app.click(`Change the payment to ${selected}…${selected}`);
+      await app.click("Activity"); await app.click("Queued payment"); await app.click("Remove");
+      await app.click("Send");
+      const expected = selected === "payee" ? "first" : selected;
+      for (const payee of ["first", "second"]) {
+        const row = app.button(`Change the payment to ${payee}…${payee}`);
+        assert.ok(row, "every independent payee remains scheduled");
+        assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected,
+          "the selected surviving payment remains on the pad, or the next one replaces a removed selection");
+      }
+      await app.click("Slide to send 2 payments");
+      assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const batch of [false, true]) {
+  test(`real App: a queued ${batch ? "batch item" : "payment"} removed while its wallet turn waits reports no send`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 2, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a"); metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    let release, paid = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    const turn = async (options) => {
+      await new Promise(resolve => { release = resolve; });
+      try { options.beforePay(); }
+      catch (error) { error.paymentOutcome = "not-made"; throw error; }
+      paid++;
+    };
+    app.wallet.pay = (_to, _amount, options) => turn(options);
+    app.wallet.payMany = (_items, options) => turn(options);
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      if (batch) {
+        await app.click("Add another payment"); await app.payTo("other-payee"); await app.click("3");
+      }
+      await app.click(batch ? "Slide to send 2 payments" : "Slide to send");
+      assert.ok(release, "the wallet turn is waiting before its final signing check");
+      await app.click("Activity"); await app.click("Queued payment"); await app.click("Remove");
+      await app.settle(() => release());
+      assert.equal(paid, 0, "retired queue items cannot be signed after another tab had the wallet turn");
+      assert.match(app.host.textContent, /Scheduled payment changed/);
+      assert.match(app.host.textContent, /Nothing was sent/);
+      await app.click("Review payments");
+      assert.equal(app.button("Change the payment to payee…payee"), undefined);
+      if (batch) assert.ok(app.button("Change the payment to other-paye…ther-payee"), "the rejected send keeps its other payees for review");
+      else assert.equal(app.button("Slide to send"), undefined);
+    } finally { release?.(); await app.close(); }
+  });
+}
+
+for (const removeOriginal of [false, true]) {
+  test(`real App: queueing a failed restored batch ${removeOriginal ? "does not recreate its removed queued payee" : "updates its queued payee without duplication"}`, async () => {
+    const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+    const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_queued", JSON.stringify([payment]));
+    } });
+    let attempts = 0;
+    app.wallet.getBalance = async () => ({ available: 20 });
+    app.wallet.payMany = async () => { attempts++; throw paymentFailure("Last payment not in the ledger yet"); };
+    try {
+      await app.activate("wallet-a");
+      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Delete"); await app.click("3");
+      await app.click("Add another payment");
+      await app.payTo("other-payee"); await app.click("2");
+      await app.click("Activity"); await app.click("Send");
+      await app.click("Slide to send 2 payments"); await app.click("Activity");
+      if (removeOriginal) {
+        await app.click("Queued payment"); await app.click("Remove");
+      }
+      await app.click("Queue");
+      const queued = JSON.parse(app.metadata.getItem("glass_queued"));
+      assert.equal(attempts, 1);
+      assert.equal(queued.length, removeOriginal ? 1 : 2, "only the new payee needs another queue item");
+      const originals = queued.filter(row => row.address === "payee");
+      if (removeOriginal) assert.deepEqual(originals, []);
+      else {
+        assert.equal(originals.length, 1);
+        const { edit, ...terms } = originals[0];
+        assert.deepEqual(terms, { ...payment, amount: 3 }, "editing an old row preserves its ID and creation time");
+        assert.match(edit, /^[A-Za-z0-9_-]{8,}$/, "the updated terms receive an edit token even when the old row had none");
+      }
+      assert.deepEqual(queued.filter(row => row.address === "other-payee").map(({ address, amount }) => ({ address, amount })), [{ address: "other-payee", amount: 2 }]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const { restoredDraft, lostReply } of [
+  { restoredDraft: false, lostReply: false },
+  { restoredDraft: false, lostReply: true },
+  { restoredDraft: true, lostReply: false },
+  { restoredDraft: true, lostReply: true },
+]) {
+  test(`real App: a ${lostReply ? "recorded payment with a lost reply" : "successful payment"}${restoredDraft ? " from a reopened Send draft" : ""} stays unsendable while its saved queue removal fails`, async () => {
     const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
     const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
       metadata.activate("wallet-a");
@@ -689,11 +1768,10 @@ for (const lostReply of [false, true]) {
     let paid = 0;
     let savedRemovals = 0;
     app.wallet.getBalance = async () => ({ available: 20 - paid * 5 });
-    app.wallet.transferCount = async () => paid;
-    app.wallet.pay = async () => {
+      app.wallet.pay = async () => {
       paid++;
       app.blockQueueWrites();
-      if (lostReply) throw new Error("Publisher reply was lost");
+      if (lostReply) throw paymentFailure("Publisher reply was lost", "made");
     };
     const queueKey = [...app.stored.keys()].find(key => key.includes('"glass_queued"'));
     const set = app.stored.set.bind(app.stored);
@@ -705,6 +1783,9 @@ for (const lostReply of [false, true]) {
       await app.activate("wallet-a");
       await app.click("Queued payment");
       await app.click("Send");
+      if (restoredDraft) {
+        await app.click("Activity"); await app.click("Send");
+      }
       await app.click("Slide to send");
       await app.click("Activity");
       assert.equal(paid, 1);
@@ -940,8 +2021,8 @@ for (const fail of [false, true]) {
       if (!fail) {
         // A new queued row can also be removed before its add reaches the
         // lock. Both intents must persist in order, ending with no row.
-        app.wallet.pay = async () => { throw new Error("Last payment is not in the ledger yet"); };
-        await app.click("Send"); await app.fill("Payment request", "new-payee"); await app.click("5");
+        app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+        await app.click("Send"); await app.payTo("new-payee"); await app.click("5");
         await app.click("Slide to send"); await app.click("Activity"); await app.click("Queue");
         assert.ok(app.button("Queued payment"), "queued additions give immediate feedback too");
         await app.click("Queued payment"); await app.click("Remove");
@@ -980,8 +2061,8 @@ test("real App: retrying a failed queued addition does not revive a row removed 
     const app = await harness({ initiallyActive: "wallet-a", transact: driver.serialized });
     try {
       await app.activate("wallet-a");
-      app.wallet.pay = async () => { throw new Error("Last payment is not in the ledger yet"); };
-      await app.click("Send"); await app.fill("Payment request", "payee"); await app.click("5");
+      app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+      await app.click("Send"); await app.payTo("payee"); await app.click("5");
       await app.click("Slide to send"); await app.click("Activity");
       const held = driver.serialized(() => gate);
       await app.click("Queue");
@@ -1151,7 +2232,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const contacts = JSON.parse(app.stored.get("glass_contacts"));
     assert.deepEqual(contacts[welcome.address], { name: "Faucet", faucet: true });
     assert.deepEqual(contacts[claim.address], { name: "Faucet", faucet: true }, "the separate claim address retains its Activity label");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     const rows = [...app.host.querySelectorAll("button")].filter(button => button.textContent.startsWith("Faucet"));
     assert.equal(rows.length, 1, "only the canonical Faucet appears in Send's contact book");
     assert.doesNotMatch(app.host.textContent, new RegExp(claim.address));
@@ -1229,7 +2310,7 @@ test("real App faucet: Send contacts keeps only the current wallet's marked Fauc
   const markedRows = () => [...app.host.querySelectorAll("button")].filter(button => button.textContent === "FaucetNo payment request");
   try {
     await app.activate("wallet-a");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.equal(markedRows().length, 1);
     assert.doesNotMatch(app.host.textContent, /Retired Faucet one|Retired Faucet two/);
     assert.ok(app.button("Faucetordinary-f…ary-faucet"), "an ordinary contact named Faucet stays visible");
@@ -1240,7 +2321,7 @@ test("real App faucet: Send contacts keeps only the current wallet's marked Fauc
       "the visible marked Faucet row belongs to the active wallet");
 
     await app.activate("wallet-b");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.equal(markedRows().length, 1, "another wallet adds no stale marked Faucet row to Send");
     assert.doesNotMatch(app.host.textContent, /Wallet A faucet|Retired Faucet one|Retired Faucet two/);
     assert.ok(app.button("Faucetordinary-f…ary-faucet"));
@@ -1265,7 +2346,7 @@ test("real App faucet: Send hides marked Faucet contacts until the initial walle
   } });
   const markedRows = () => [...app.host.querySelectorAll("button")].filter(button => button.textContent === "FaucetNo payment request");
   try {
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.equal(markedRows().length, 0, "no marked contact is current before wallet activation");
     assert.doesNotMatch(app.host.textContent, /Retired Faucet/);
     assert.ok(app.button("Faucetordinary-f…ary-faucet"));
@@ -1290,7 +2371,7 @@ test("real App faucet: hidden prior-wallet Faucet names do not block saving the 
   } });
   try {
     await app.activate("wallet-a");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     const current = [...app.host.querySelectorAll("button")].find(button => button.textContent === "FaucetNo payment request");
     assert.ok(current);
     await app.click(current);
@@ -1350,7 +2431,7 @@ test("real App faucet: Request reserves the current Faucet name without duplicat
     assert.equal(Boolean(app.host.querySelector('input[aria-label="Name"]')), true,
       "the current wallet's Faucet still reserves its name in Request");
     assert.equal(JSON.parse(app.stored.get("glass_contacts"))["another-faucet-request"], undefined);
-    await app.click("Back"); await app.click("Send"); await app.click("Contacts");
+    await app.click("Back"); await app.click("Send");
     const faucetRows = [...app.host.querySelectorAll("button")].filter(button => button.textContent === "FaucetNo payment request");
     assert.equal(faucetRows.length, 1, "Send has only the existing current Faucet row");
     assert.ok(app.button("Alicealice…alice"));
@@ -1392,7 +2473,7 @@ test("real App faucet: Send protects existing Faucet names while its wallet addr
   try {
     assert.equal(app.metadata.identity, null);
     assert.equal(app.faucetState().address, null);
-    await app.click("Send"); await app.click("Contacts"); await app.click("Add contact");
+    await app.click("Send"); await app.click("Add contact");
     await app.fill("Name", "Bob"); await app.fill("Contact link or payment request", "bob-new"); await app.click("Save");
     assert.equal(Boolean(app.host.querySelector('input[aria-label="Name"]')), false,
       "loading still permits an ordinary contact with an unused name");
@@ -1426,7 +2507,7 @@ test("real App: Send ignores retired Faucet names when no faucet is configured",
   } });
   try {
     await app.activate("wallet-b");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.equal(app.button("Edit Alice"), undefined, "retired marked contacts remain hidden without a configured faucet");
     assert.ok(app.button("Edit Bob"));
     await app.click("Add contact");
@@ -1495,7 +2576,7 @@ test("real App faucet: a successful retry restores the address, contact label an
     assert.equal(app.faucetState().ask, null);
     assert.ok(app.faucetState().welcomed, "Request can now use the saved welcome to offer recovery");
     assert.equal(JSON.parse(app.metadata.getItem("glass_faucet_welcome")).address, address);
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.ok(app.button("FaucetNo payment request"), "the current Faucet is visible in Send after the lookup recovers");
   } finally { await app.close(); }
 });
@@ -1532,7 +2613,7 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
     assert.equal(rows.find(row => row.attempt === welcome.attempt).state, "queued");
     assert.deepEqual(Object.keys(JSON.parse(app.stored.get("glass_contacts"))).sort(), [welcome.address, github.address, x.address].sort(),
       "cancelled attempts cannot accumulate hidden Faucet contacts");
-    await app.click("Send"); await app.click("Contacts");
+    await app.click("Send");
     assert.equal([...app.host.querySelectorAll("button")].filter(button => button.textContent.startsWith("Faucet")).length, 1);
 
     app.wallet.getHistory = async () => ({ transfers: [{

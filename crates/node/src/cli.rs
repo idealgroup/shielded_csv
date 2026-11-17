@@ -237,6 +237,31 @@ fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// Settings the config file sets that this node, as configured, never
+/// reads: each is reported at startup, so an operator does not tune a value
+/// that changes nothing.
+fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
+    let mut ignored = Vec::new();
+    if let Some(ms) = file.validator.block_time_ms
+        && sequencing == Sequencing::L1
+    {
+        ignored.push(format!(
+            "[validator] block_time_ms = {ms} is not used under L1 sequencing: the validator \
+             sequences no blocks, and bundles go out every [publisher] interval seconds"
+        ));
+    }
+    if let Some(retention) = file.vrpc.retention
+        && file.vrpc.enable.unwrap_or(false)
+        && file.archive.enable.unwrap_or(false)
+    {
+        ignored.push(format!(
+            "[vrpc] retention = {retention} is not used beside an enabled [archive]: the two \
+             share one ledger that keeps every block, so the vRPC serves proofs over all history"
+        ));
+    }
+    ignored
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
@@ -247,6 +272,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .map(|name| name.parse().map_err(anyhow::Error::msg))
         .transpose()?
         .unwrap_or_default();
+    for ignored in ignored_settings(&file, sequencing) {
+        eprintln!("warning: {ignored}");
+    }
 
     let validator_secret = opts
         .validator_secret
@@ -343,6 +371,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     if max_queue == 0 {
         anyhow::bail!("[publisher] max_queue must be at least 1");
     }
+    // The flush loop sleeps this long between rounds: zero would make it a
+    // busy loop against the DA backend.
+    let interval = file.publisher.interval.unwrap_or(2);
+    anyhow::ensure!(interval > 0, "[publisher] interval must be positive");
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -469,6 +501,32 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         {
             anyhow::bail!("[bridge] max_value is below min_value");
         }
+        let policy = WithdrawalPolicy {
+            scripts,
+            min_value: file
+                .bridge
+                .min_value
+                .map(glass_core::resource::value::Value)
+                .unwrap_or(defaults.min_value),
+            max_value: file
+                .bridge
+                .max_value
+                .map(glass_core::resource::value::Value),
+        };
+        // The spec's `MIN_WITHDRAWAL` is above dust plus the bridge's fee.
+        // A wallet checks an amount against `min_value` before it makes the
+        // coin, so a minimum the payer cannot pay would have it spend a coin
+        // the bridge then refuses.
+        if let Err((kind, needed)) = Payer::covers_minimum(&policy) {
+            anyhow::bail!(
+                "[bridge] min_value {} is below the {needed} sats a {} payout needs (its 1 sat/vB \
+                 fee plus the script's dust limit): raise min_value to at least {needed}, or drop \
+                 {} from scripts",
+                policy.min_value.0,
+                kind.name(),
+                kind.name()
+            );
+        }
         let gate = match &file.bridge.gate.issuer {
             Some(issuer) => {
                 let gate = &file.bridge.gate;
@@ -503,18 +561,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             data_dir: file.bridge.data_dir.clone(),
             key,
             depth: file.bridge.depth.unwrap_or(1).max(1),
-            policy: WithdrawalPolicy {
-                scripts,
-                min_value: file
-                    .bridge
-                    .min_value
-                    .map(glass_core::resource::value::Value)
-                    .unwrap_or(defaults.min_value),
-                max_value: file
-                    .bridge
-                    .max_value
-                    .map(glass_core::resource::value::Value),
-            },
+            policy,
             payout_key: file
                 .bridge
                 .payout_secret
@@ -573,7 +620,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
                 bundle,
                 max_queue,
-                interval: file.publisher.interval.unwrap_or(2),
+                interval,
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
                 sequencing: (sequencing == Sequencing::Validator)
@@ -1079,6 +1126,17 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
         publisher
             .persist(dir)
             .context("opening the publisher's queue and publication log")?;
+        let at_risk = publisher.queued_past_admission_bound();
+        if at_risk > 0 {
+            eprintln!(
+                "warning: {at_risk} of the {} queued sigils were admitted, and given receipts, \
+                 under a bound that [publisher] bundle = {} no longer meets: with fewer sigils \
+                 per bundle they wait behind more blocks than their anchors stay fresh for, and \
+                 would be dropped. Restore the previous, larger [publisher] bundle.",
+                publisher.pending(),
+                config.max_bundle_size,
+            );
+        }
     }
     Ok(Arc::new(Mutex::new(publisher)))
 }
@@ -1115,6 +1173,38 @@ const SCAN_POLL: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
+/// The DA tip, if the scan is about to read the chain from height 0 through
+/// it without having been asked to: the ledger is checkpointed, so the scan
+/// resumes instead of seeding at the tip, but it never recorded a block and
+/// no `scan_start_height` says where to begin. A node first started on an
+/// empty chain is in this state, with nothing to read. So is a validator
+/// whose ledger was rebuilt around its kept signed-block log: the publisher
+/// replays the log into the fresh ledger and checkpoints it before the scan
+/// starts. `None` when the scan has a cursor, an origin or a replay, when the
+/// ledger is fresh, and while the chain is shorter than a scan trail.
+async fn unrequested_genesis_scan<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> anyhow::Result<Option<u32>> {
+    if services.committer.cursor().await.is_some()
+        || services
+            .committer
+            .with_trail(|ledger| {
+                !ledger.has_checkpoint()
+                    || ledger.has_replay()
+                    || ledger.scan_start_height().is_some()
+            })
+            .await
+    {
+        return Ok(None);
+    }
+    let tip = da
+        .tip_height()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+    Ok(tip.filter(|tip| *tip >= SCAN_TRAIL_LEN as u32))
+}
+
 /// Checkpoint the replay policy and starting cursor before any service answers.
 /// Explicit origins keep only their immediate predecessor as a reorg anchor;
 /// an unset origin preserves tip-seeding with the usual bounded scan trail.
@@ -1122,6 +1212,14 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
     recover_publications(services)
         .await
         .context("recovering the interrupted publication index write")?;
+    if let Some(tip) = unrequested_genesis_scan(services, da).await? {
+        eprintln!(
+            "warning: the ledger has no scan cursor and scan_start_height is not set, so the \
+             scan starts at DA height 0 and services wait until it reaches the tip ({tip}). A \
+             validator ledger rebuilt around its signed-block log starts this way: rebuild it \
+             with scan_start_height at or before its first batch to bound the scan."
+        );
+    }
     if services.committer.cursor().await.is_some()
         || services
             .committer
@@ -1929,17 +2027,7 @@ where
                 PubHandle::Pruned(p) => explorer::pending_from(p),
                 PubHandle::Full(p) => explorer::pending_from(p),
             });
-        // The DA chain's transactions when the backend has them, else the
-        // publisher's log.
-        let bundles = chain_bundles.or_else(|| {
-            services
-                .publisher
-                .as_ref()
-                .map(|handle| match handle.clone() {
-                    PubHandle::Pruned(p) => explorer::bundles_from(p),
-                    PubHandle::Full(p) => explorer::bundles_from(p),
-                })
-        });
+        let bundles = chain_bundles;
         // The validator's own blocks, on the node that sequences them.
         let l2 = services
             .publisher
@@ -2087,10 +2175,16 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
             }
         }
     }
-    spawn_scan(services.clone(), da);
+    spawn_scan(services.clone(), da.clone());
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings, None, None)?;
+    spawn_servers(
+        &mut set,
+        &services,
+        &settings,
+        Some(explorer::bundles_from_memory(da)),
+        None,
+    )?;
     join_servers(set).await
 }
 
@@ -2176,6 +2270,69 @@ mod tests {
         assert_eq!(
             secret_from_env("PATH", Some(true)),
             std::env::var("PATH").ok()
+        );
+    }
+
+    /// Regression: `min_value = 400` clears P2WPKH's dust limit but not the
+    /// payout's fee on top of it, so a 400-sat withdrawal would be recorded
+    /// as paid and never paid. The node refuses to start with it.
+    #[tokio::test]
+    async fn a_bridge_minimum_no_payout_could_carry_is_refused_at_startup() {
+        let start = |name: &str, bridge: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "glass-bridge-minimum-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                format!("[publisher]\nenable = true\n[bridge]\nenable = true\n{bridge}\n"),
+            )
+            .unwrap();
+            async move {
+                let result = run(NodeArgs {
+                    config: Some(path.clone()),
+                    da: None,
+                    da_publish: None,
+                    uniqueness_window: None,
+                    max_anchor_age: None,
+                    secret: None,
+                    marker: None,
+                    scan_start_height: None,
+                    validator_secret: None,
+                    sequencing: None,
+                })
+                .await;
+                std::fs::remove_file(path).unwrap();
+                result.unwrap_err().to_string()
+            }
+        };
+        let needed = Payer::minimum_value_of(glass_core::claim::withdrawal::ScriptType::P2wpkh);
+        assert_eq!(
+            start("low", "min_value = 400").await,
+            format!(
+                "[bridge] min_value 400 is below the {needed} sats a p2wpkh payout needs (its 1 \
+                 sat/vB fee plus the script's dust limit): raise min_value to at least {needed}, \
+                 or drop p2wpkh from scripts"
+            )
+        );
+        // The same minimum is enough once it covers every type paid: the
+        // node gets past the policy to the next thing a bridge needs.
+        assert!(
+            start(
+                "enough",
+                &format!("min_value = {needed}\nscripts = [\"p2wpkh\"]")
+            )
+            .await
+            .starts_with("[bridge] checks claims against this node's own ledger view")
+        );
+        // A type with a larger output needs more than the default pays for.
+        assert!(
+            start(
+                "legacy",
+                &format!("min_value = {needed}\nscripts = [\"p2wpkh\", \"p2pkh\"]")
+            )
+            .await
+            .contains("a p2pkh payout needs")
         );
     }
 
@@ -2266,6 +2423,16 @@ payout_secret = "{}"
         assert!(
             zero_time.contains("block_time_ms must be positive"),
             "{zero_time}"
+        );
+        // A zero flush interval would spin the publish loop.
+        let zero_interval = run_with(
+            "[publisher]\nenable = true\ninterval = 0\n",
+            "zero-interval",
+        )
+        .await;
+        assert!(
+            zero_interval.contains("[publisher] interval must be positive"),
+            "{zero_interval}"
         );
         let publisher_alone = run_with(
             "sequencing = \"validator\"\n[publisher]\nenable = true\n",
@@ -2394,6 +2561,38 @@ payout_secret = "{}"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the genuine deferred block and its DA location were not recovered");
+    }
+
+    /// A setting the node's configuration never reads is named at startup:
+    /// the block time without validator sequencing, and the vRPC's retention
+    /// on a ledger the archive makes unbounded.
+    #[test]
+    fn settings_the_configuration_ignores_are_reported() {
+        let ignored = |config: &str, sequencing| {
+            ignored_settings(&toml::from_str(config).unwrap(), sequencing)
+        };
+        let both = "[vrpc]\nenable = true\nretention = 400\n[archive]\nenable = true\n\
+                    [validator]\nenable = true\nblock_time_ms = 500\n";
+        let reported = ignored(both, Sequencing::L1);
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported[0].contains("[validator] block_time_ms = 500"));
+        assert!(reported[1].contains("[vrpc] retention = 400"));
+
+        // Under validator sequencing the block time is the sequencing loop's.
+        let reported = ignored(both, Sequencing::Validator);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("[vrpc] retention"));
+
+        // Without the archive the vRPC's retention sizes the ledger; unset
+        // values and a disabled vRPC have nothing to report.
+        for used in [
+            "[vrpc]\nenable = true\nretention = 400\n",
+            "[vrpc]\nenable = true\n[archive]\nenable = true\n",
+            "[vrpc]\nretention = 400\n[archive]\nenable = true\n",
+            "",
+        ] {
+            assert!(ignored(used, Sequencing::L1).is_empty(), "{used}");
+        }
     }
 
     #[test]

@@ -1,0 +1,18 @@
+[Unit]
+Description=Glass Coins staging stand-in for X (the bridge's post gate reads posts here)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glass-faucet-test
+Environment=PORT=9570
+ExecStart=/usr/bin/node /opt/glass-faucet-test/x-standin.mjs
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

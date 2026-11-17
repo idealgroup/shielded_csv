@@ -43,8 +43,11 @@
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
 //!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
 //!   the chain, so `404` for a transaction without our marker or
-//!   publication, `502` if the backend cannot be read; on the memory DA from
-//!   the publisher's log, shown as an annex.
+//!   publication, `502` if the backend cannot be read, and `429` once the
+//!   node's budget of backend lookups is spent (answers are remembered for a
+//!   while, so only txids without a recent one cost a lookup); on the memory
+//!   DA `{txid}` is the block height the index gives a publication, read from
+//!   the in-memory chain and shown as an annex.
 //! - `GET /block/{ordinal}` — under validator sequencing, one ledger block
 //!   as the validator signed it, whether or not a batch carries it yet:
 //!   `{ kind: "block", state, ordinal, publisher, count, sigils, root,
@@ -54,9 +57,13 @@
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
 //!   publication index's lookups, as the vRPC and archive serve them.
 
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ::bitcoin::Txid;
 
 use axum::{
     Json, Router,
@@ -69,6 +76,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
 use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart};
+use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
@@ -139,33 +147,202 @@ where
     })
 }
 
+/// Why the publication a transaction carried could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleError {
+    /// The node has spent its budget of DA backend lookups for now.
+    Busy,
+    /// The DA backend could not be read.
+    Backend(String),
+}
+
 /// Where the explorer reads the publication a transaction carried: `None`
 /// when there is none, an error when the source could not be read.
 pub type BundleSource = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Carried>, String>> + Send>>
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Carried>, BundleError>> + Send>>
         + Send
         + Sync,
 >;
 
-/// The bundles in the publisher's log, by the id of a transaction that
-/// carried one: the id is read as a DA handle, which on Mutinynet is its
-/// transaction id. The log does not record the carrier, so each is shown as
-/// an annex: for the memory DA, which has no transactions.
-pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
+/// DA backend lookups `/bundle/{txid}` may start at once: the burst.
+const LOOKUP_BURST: u32 = 10;
+/// How long one spent lookup takes to come back.
+const LOOKUP_REFILL: Duration = Duration::from_secs(1);
+/// How long "no such publication" is remembered: a transaction can appear
+/// later, once it is broadcast or the backend has indexed it.
+const ABSENT_TTL: Duration = Duration::from_secs(30);
+/// How long a publication found is remembered. Not for good: a txid does not
+/// commit to the witness, where the publication sits, so its signer can make
+/// two valid transactions with one txid and different publications, and the
+/// backend can come to hold the other (a replacement while pending, or a
+/// reorganisation). The scanner reads what is mined; an answer this old is
+/// read again, so the two disagree for no longer than this.
+const FOUND_TTL: Duration = Duration::from_secs(300);
+/// The most answers remembered, and the most bytes they hold between them
+/// ([`held_bytes`]): a payload is at most 360 kB, but a reveal made of empty
+/// pushes has megabytes of framing around no payload at all.
+const LOOKUP_CACHE_ENTRIES: usize = 512;
+const LOOKUP_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The memory a remembered answer keeps allocated: its payload, its framing
+/// parts (one per data push of a reveal, however short the push), and the
+/// framing's hex strings. An absence holds none.
+fn held_bytes(answer: &Option<Carried>) -> usize {
+    let Some(carried) = answer else {
+        return 0;
+    };
+    let strings: usize = carried
+        .framing
+        .iter()
+        .map(|part| match part {
+            FramingPart::AnnexPrefix { hex }
+            | FramingPart::AnnexTag { hex }
+            | FramingPart::Signature { hex }
+            | FramingPart::Key { hex }
+            | FramingPart::EnvelopeTag { hex }
+            | FramingPart::ControlBlock { hex } => hex.capacity(),
+            FramingPart::Op { .. } | FramingPart::Data { .. } => 0,
+        })
+        .sum();
+    carried.payload.capacity()
+        + carried.framing.capacity() * std::mem::size_of::<FramingPart>()
+        + strings
+}
+
+/// What `/bundle/{txid}` may cost the DA backend. Anyone can ask for any
+/// 64-hex string with the marker, and each miss is one request on the client
+/// the scanner reads the chain with, so answers are remembered (a
+/// transaction's publication for [`FOUND_TTL`], an absence for [`ABSENT_TTL`])
+/// and lookups that reach the backend are rationed for all callers together.
+/// What is remembered is bounded by count and by the bytes it holds.
+#[derive(Debug)]
+struct ChainLookups {
+    answers: HashMap<Txid, (Instant, Option<Carried>)>,
+    /// Insertion order, the oldest first: what eviction drops.
+    order: VecDeque<Txid>,
+    /// [`held_bytes`] of every remembered answer, summed.
+    bytes: usize,
+    tokens: u32,
+    refilled: Instant,
+}
+
+impl ChainLookups {
+    fn new(now: Instant) -> Self {
+        Self {
+            answers: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            tokens: LOOKUP_BURST,
+            refilled: now,
+        }
+    }
+
+    /// The remembered answer for `txid`, if one still stands.
+    fn known(&self, txid: &Txid, now: Instant) -> Option<Option<Carried>> {
+        let (at, answer) = self.answers.get(txid)?;
+        let ttl = if answer.is_some() {
+            FOUND_TTL
+        } else {
+            ABSENT_TTL
+        };
+        (now.duration_since(*at) < ttl).then(|| answer.clone())
+    }
+
+    /// Take one backend lookup from the budget, if any is left.
+    fn spend(&mut self, now: Instant) -> bool {
+        let back = (now.duration_since(self.refilled).as_millis() / LOOKUP_REFILL.as_millis())
+            .min(u128::from(LOOKUP_BURST)) as u32;
+        if back > 0 {
+            self.tokens = (self.tokens + back).min(LOOKUP_BURST);
+            self.refilled = if self.tokens == LOOKUP_BURST {
+                now
+            } else {
+                self.refilled + LOOKUP_REFILL * back
+            };
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+
+    fn remember(&mut self, txid: Txid, answer: Option<Carried>, now: Instant) {
+        let size = held_bytes(&answer);
+        // An answer the bound cannot hold is not kept, and must not push
+        // every other answer out on its way through; what was remembered
+        // for the txid before no longer stands either.
+        if size > LOOKUP_CACHE_BYTES {
+            if let Some((_, old)) = self.answers.remove(&txid) {
+                self.bytes -= held_bytes(&old);
+                self.order.retain(|held| *held != txid);
+            }
+            return;
+        }
+        self.bytes += size;
+        match self.answers.insert(txid, (now, answer)) {
+            Some((_, old)) => self.bytes -= held_bytes(&old),
+            None => self.order.push_back(txid),
+        }
+        while self.order.len() > LOOKUP_CACHE_ENTRIES || self.bytes > LOOKUP_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old)) = self.answers.remove(&oldest) {
+                self.bytes -= held_bytes(&old);
+            }
+        }
+    }
+}
+
+/// Answer for `txid` from what `lookups` remembers, else through `fetch`
+/// when the budget allows, remembering what it finds. A failed fetch is not
+/// remembered, and still costs its lookup.
+async fn rationed<F>(
+    lookups: &Mutex<ChainLookups>,
+    txid: Txid,
+    fetch: F,
+) -> Result<Option<Carried>, BundleError>
 where
-    D: NullifierDa + Send + 'static,
-    D::Handle: Send,
-    S: SigilStore + Send + 'static,
+    F: Future<Output = Result<Option<Carried>, String>>,
 {
-    Arc::new(move |txid| {
-        let publisher = publisher.clone();
+    {
+        let mut lookups = lookups.lock().unwrap();
+        let now = Instant::now();
+        if let Some(answer) = lookups.known(&txid, now) {
+            return Ok(answer);
+        }
+        if !lookups.spend(now) {
+            return Err(BundleError::Busy);
+        }
+    }
+    let answer = fetch.await.map_err(BundleError::Backend)?;
+    lookups
+        .lock()
+        .unwrap()
+        .remember(txid, answer.clone(), Instant::now());
+    Ok(answer)
+}
+
+/// The publication in a memory-DA block, by the id the scan gives it: the
+/// memory DA has no transactions, so the publication index names a
+/// publication by the height of the block that carried it, and that is what
+/// a client holds as its `txid`. Read from the in-memory chain and shown as
+/// an annex, the carrier the framing constants below describe. `None` for
+/// anything but a height in canonical decimal, a height above the tip, and a
+/// block that does not carry exactly one payload: the node's own publisher
+/// mines one per block, and with several the id does not say which.
+pub fn bundles_from_memory(da: MemoryDa) -> BundleSource {
+    Arc::new(move |id| {
+        let da = da.clone();
         Box::pin(async move {
-            let Ok(handle) = serde_json::from_value::<D::Handle>(serde_json::Value::String(txid))
-            else {
+            let Some(height) = id.parse::<u32>().ok().filter(|h| h.to_string() == id) else {
                 return Ok(None);
             };
-            let bytes = publisher.lock().await.bundle_carried_by(&handle);
-            Ok(bytes.map(|payload| Carried {
+            let Some(Ok([payload])) = da.payloads(height).map(<[Vec<u8>; 1]>::try_from) else {
+                return Ok(None);
+            };
+            Ok(Some(Carried {
                 carrier: Carrier::Annex,
                 framing: vec![
                     FramingPart::AnnexPrefix {
@@ -184,14 +361,21 @@ where
 
 /// The publication in a transaction, read from the DA chain: its carrier and
 /// bytes are what was mined, whoever published it and whatever this node's
-/// `da_publish` is.
+/// `da_publish` is. A txid without the marker is answered without a lookup;
+/// the rest go through [`ChainLookups`].
 pub fn bundles_from_chain(da: &'static AnnexDa) -> BundleSource {
+    let lookups = Arc::new(Mutex::new(ChainLookups::new(Instant::now())));
     Arc::new(move |txid| {
+        let lookups = lookups.clone();
         Box::pin(async move {
-            let Ok(txid) = txid.parse() else {
+            let Ok(txid) = txid.parse::<Txid>() else {
                 return Ok(None);
             };
-            da.carried(txid).await.map_err(|e| e.to_string())
+            if !da.has_marker(&txid) {
+                return Ok(None);
+            }
+            let fetch = async { da.carried(txid).await.map_err(|e| e.to_string()) };
+            rationed(&lookups, txid, fetch).await
         })
     })
 }
@@ -503,7 +687,7 @@ fn l2_block_view(index: &PublicationIndex, scanned: Option<u32>, entry: L2Entry)
 }
 
 /// The annex framing a payload is published in (see `da::annex`), for a
-/// payload read from the publisher's log.
+/// payload read from the memory DA.
 const ANNEX_PREFIX: &str = "50";
 const ANNEX_DATA_TAG: &str = "00";
 
@@ -631,6 +815,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
         return StatusCode::NOT_FOUND.into_response();
     };
     let carried = match bundles(txid).await {
+        Err(BundleError::Busy) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Ok(Some(carried)) => carried,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -711,6 +896,291 @@ mod tests {
     use crate::publisher::{Publisher, PublisherConfig};
     use glass_core::parameters::MAX_ANCHOR_AGE;
     use glass_core::testing::{sigil, test_publisher};
+
+    fn txid(i: u8) -> Txid {
+        use ::bitcoin::hashes::Hash;
+        Txid::from_byte_array([i; 32])
+    }
+
+    fn carried(len: usize) -> Carried {
+        Carried {
+            carrier: Carrier::Annex,
+            framing: Vec::new(),
+            payload: vec![0; len],
+            bytes: len + 2,
+        }
+    }
+
+    /// Backend lookups are rationed for all callers together: a burst, then
+    /// one more per refill interval.
+    #[test]
+    fn chain_lookups_are_budgeted() {
+        let start = Instant::now();
+        let mut lookups = ChainLookups::new(start);
+        for _ in 0..LOOKUP_BURST {
+            assert!(lookups.spend(start));
+        }
+        assert!(!lookups.spend(start), "the burst is spent");
+        assert!(!lookups.spend(start + LOOKUP_REFILL / 2));
+        assert!(lookups.spend(start + LOOKUP_REFILL));
+        assert!(!lookups.spend(start + LOOKUP_REFILL));
+        // The half interval left over when a token comes back is not lost.
+        assert!(lookups.spend(start + LOOKUP_REFILL * 5 / 2));
+        assert!(!lookups.spend(start + LOOKUP_REFILL * 5 / 2));
+        assert!(lookups.spend(start + LOOKUP_REFILL * 3));
+        assert!(!lookups.spend(start + LOOKUP_REFILL * 3));
+        // An idle node has the burst again, never more.
+        let later = start + LOOKUP_REFILL * 1000;
+        for _ in 0..LOOKUP_BURST {
+            assert!(lookups.spend(later));
+        }
+        assert!(!lookups.spend(later));
+    }
+
+    /// A publication is remembered for a while and an absence for a shorter
+    /// one, and the cache stays within its entry and byte bounds. Neither is
+    /// kept for good: a txid does not fix the witness the publication is in.
+    #[test]
+    fn chain_answers_are_remembered_within_bounds() {
+        let start = Instant::now();
+        let mut lookups = ChainLookups::new(start);
+        assert_eq!(lookups.known(&txid(1), start), None);
+        lookups.remember(txid(1), None, start);
+        lookups.remember(txid(2), Some(carried(10)), start);
+        let soon = start + ABSENT_TTL - Duration::from_millis(1);
+        assert_eq!(lookups.known(&txid(1), soon), Some(None));
+        assert_eq!(lookups.known(&txid(1), start + ABSENT_TTL), None);
+        let late = start + FOUND_TTL - Duration::from_millis(1);
+        assert_eq!(lookups.known(&txid(2), late), Some(Some(carried(10))));
+        assert_eq!(lookups.known(&txid(2), start + FOUND_TTL), None);
+        // Read again, the backend holds the same txid with another witness:
+        // that publication replaces the old one, in place.
+        lookups.remember(txid(2), Some(carried(4)), start + FOUND_TTL);
+        assert_eq!(
+            lookups.known(&txid(2), start + FOUND_TTL),
+            Some(Some(carried(4)))
+        );
+        // A later answer replaces an absence in place.
+        lookups.remember(txid(1), Some(carried(7)), start + ABSENT_TTL);
+        assert_eq!((lookups.order.len(), lookups.bytes), (2, 11));
+
+        // Full-size payloads: the oldest answers go once the bytes are over.
+        let full = crate::publisher::MAX_BATCH_BYTES;
+        for i in 10..40 {
+            lookups.remember(txid(i), Some(carried(full)), start);
+        }
+        assert!(lookups.bytes <= LOOKUP_CACHE_BYTES);
+        assert_eq!(lookups.bytes, lookups.order.len() * full);
+        assert_eq!(lookups.answers.len(), lookups.order.len());
+        assert_eq!(lookups.known(&txid(2), start), None, "evicted");
+        assert!(lookups.known(&txid(39), start).is_some());
+
+        // Absences are small, so they are bounded by count.
+        let mut lookups = ChainLookups::new(start);
+        for i in 0..(LOOKUP_CACHE_ENTRIES as u32 + 50) {
+            use ::bitcoin::hashes::Hash;
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            lookups.remember(Txid::from_byte_array(bytes), None, start);
+        }
+        assert_eq!(lookups.answers.len(), LOOKUP_CACHE_ENTRIES);
+    }
+
+    /// A reveal whose leaf script is all empty pushes carries no payload
+    /// bytes and one framing part per push: the framing is what a remembered
+    /// answer holds, so it counts against the byte bound, and an answer
+    /// larger than the whole bound is not remembered at all.
+    #[test]
+    fn remembered_framing_counts_against_the_cache_bound() {
+        let start = Instant::now();
+        // A standard-size reveal: about 400 000 one-byte empty pushes.
+        let empty_pushes = |pushes: usize| Carried {
+            carrier: Carrier::Witness,
+            framing: vec![FramingPart::Data { bytes: 0 }; pushes],
+            payload: Vec::new(),
+            bytes: pushes,
+        };
+        let held = |carried: &Carried| {
+            carried.framing.len() * std::mem::size_of::<FramingPart>() + carried.payload.len()
+        };
+        let reveal = empty_pushes(100_000);
+        assert!(held(&reveal) > 2 * 1024 * 1024, "megabytes of framing");
+
+        let mut lookups = ChainLookups::new(start);
+        for i in 0..40 {
+            lookups.remember(txid(i), Some(reveal.clone()), start);
+        }
+        assert!(lookups.bytes >= held(&reveal), "the framing is counted");
+        assert!(lookups.bytes <= LOOKUP_CACHE_BYTES);
+        let kept: usize = lookups
+            .answers
+            .values()
+            .filter_map(|(_, answer)| answer.as_ref().map(held))
+            .sum();
+        assert!(
+            kept <= LOOKUP_CACHE_BYTES,
+            "what is held is within the bound"
+        );
+        assert!(lookups.answers.len() < 40, "older answers were evicted");
+
+        // Framing strings count too.
+        let mut lookups = ChainLookups::new(start);
+        let mut with_hex = carried(0);
+        with_hex.framing = vec![FramingPart::ControlBlock {
+            hex: "ab".repeat(500),
+        }];
+        lookups.remember(txid(1), Some(with_hex), start);
+        assert!(lookups.bytes >= 1000);
+
+        // A non-standard reveal can be larger than the whole bound: it is
+        // served, not kept, and evicts nothing.
+        let oversized = empty_pushes(LOOKUP_CACHE_BYTES / std::mem::size_of::<FramingPart>() + 1);
+        let before = lookups.bytes;
+        lookups.remember(txid(2), Some(oversized), start);
+        assert_eq!(lookups.known(&txid(2), start), None);
+        assert!(lookups.known(&txid(1), start).is_some());
+        assert_eq!((lookups.bytes, lookups.order.len()), (before, 1));
+    }
+
+    /// Asking for the same transaction again, present or absent, does not
+    /// reach the backend again; new txids stop reaching it once the budget
+    /// is spent, and a failed read is neither remembered nor free.
+    #[tokio::test]
+    async fn repeated_and_excess_bundle_lookups_do_not_reach_the_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lookups = Mutex::new(ChainLookups::new(Instant::now()));
+        let fetched = AtomicUsize::new(0);
+        let fetch = |answer: Result<Option<Carried>, String>| {
+            let fetched = &fetched;
+            async move {
+                fetched.fetch_add(1, Ordering::SeqCst);
+                answer
+            }
+        };
+        for _ in 0..3 {
+            let found = rationed(&lookups, txid(1), fetch(Ok(Some(carried(3))))).await;
+            assert_eq!(found, Ok(Some(carried(3))));
+            let absent = rationed(&lookups, txid(2), fetch(Ok(None))).await;
+            assert_eq!(absent, Ok(None));
+        }
+        assert_eq!(fetched.load(Ordering::SeqCst), 2);
+
+        let failed = rationed(&lookups, txid(3), fetch(Err("down".into()))).await;
+        assert_eq!(failed, Err(BundleError::Backend("down".into())));
+        let retried = rationed(&lookups, txid(3), fetch(Ok(None))).await;
+        assert_eq!(retried, Ok(None));
+        assert_eq!(fetched.load(Ordering::SeqCst), 4);
+
+        // Distinct txids: the rest of the burst, then refusals that fetch
+        // nothing, while remembered answers are still served.
+        let mut busy = 0;
+        for i in 10..(10 + LOOKUP_BURST as u8) {
+            match rationed(&lookups, txid(i), fetch(Ok(None))).await {
+                Ok(None) => {}
+                Err(BundleError::Busy) => busy += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(busy, 4, "four lookups of the burst were already spent");
+        assert_eq!(fetched.load(Ordering::SeqCst), LOOKUP_BURST as usize);
+        assert_eq!(
+            rationed(&lookups, txid(1), fetch(Ok(None))).await,
+            Ok(Some(carried(3)))
+        );
+    }
+
+    /// A spent lookup budget is `429`, apart from a backend failure's `502`.
+    #[tokio::test]
+    async fn a_spent_lookup_budget_answers_429() {
+        let state = |answer: Result<Option<Carried>, BundleError>| ExplorerState {
+            index: PublicationIndex::default(),
+            marker: String::new(),
+            sequencing: Sequencing::L1,
+            scanned: Arc::new(|| Box::pin(async { None })),
+            pending: None,
+            bundles: Some(Arc::new(move |_| {
+                let answer = answer.clone();
+                Box::pin(async move { answer })
+            })),
+            l2: None,
+        };
+        let status = |answer| async {
+            bundle(State(state(answer)), Path("00".repeat(32)))
+                .await
+                .status()
+        };
+        assert_eq!(
+            status(Err(BundleError::Busy)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status(Err(BundleError::Backend("down".into()))).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(status(Ok(None)).await, StatusCode::NOT_FOUND);
+    }
+
+    /// On the memory DA the index names a publication by its block's
+    /// height, and `/bundle/{that}` serves it: the route used to read the id
+    /// as a memory handle, which no string is, and never answered.
+    #[tokio::test]
+    async fn the_memory_da_serves_a_bundle_by_the_id_the_index_gives_it() {
+        use crate::da::ScannedBlock;
+        use crate::da::{NullifierDa, NullifierScanner};
+        let da = MemoryDa::default();
+        let mut publisher = Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                max_queue: 100,
+                uniqueness_window: 200,
+                max_anchor_age: MAX_ANCHOR_AGE,
+            },
+            test_publisher(),
+        );
+        da.mine(vec![]);
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        da.mine(vec![vec![1], vec![2]]);
+
+        // The id a scan, and so the index and `/blocks`, gives the bundle.
+        let mut scanner = da.scanner(1);
+        let scanned = scanner.next_block().await.unwrap().publications();
+        let [(id, payload)] = scanned.as_slice() else {
+            panic!("one publication, got {scanned:?}");
+        };
+        assert_eq!(id, "1");
+
+        let state = ExplorerState {
+            index: PublicationIndex::default(),
+            marker: String::new(),
+            sequencing: Sequencing::L1,
+            scanned: Arc::new(|| Box::pin(async { None })),
+            pending: None,
+            bundles: Some(bundles_from_memory(da.clone())),
+            l2: None,
+        };
+        let response = bundle(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["kind"], "bundle");
+        assert_eq!(view["carrier"], "annex");
+        assert_eq!(view["bytes"], payload.len() + 2);
+        assert_eq!(
+            view["groups"][0]["sigils"][0]["nullifier"],
+            sigil(1).nullifier().to_string()
+        );
+
+        // No publication, two payloads under one id, no such block, and ids
+        // that are not a height as the index writes it.
+        for absent in ["0", "2", "3", "01", "+1", "1 ", "", &"11".repeat(32)] {
+            let response = bundle(State(state.clone()), Path(absent.to_string())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{absent:?}");
+        }
+    }
 
     /// `/pending` lists the first `MAX_PENDING` queued nullifiers and counts
     /// them all.
@@ -818,7 +1288,11 @@ mod tests {
         assert_eq!(rows[0]["number"], 2);
         assert_eq!(rows[0]["root"], hex::encode(second.root.0));
         assert_eq!(rows[1]["number"], 1);
-        assert_eq!(rows[1]["height"], 3);
+        assert_eq!(
+            rows[1]["height"], 1,
+            "a copy of the batch at height 3 does not move the block"
+        );
+        assert_eq!(rows[1]["confirmations"], 3);
         assert_eq!(rows[1]["state"], "l1_confirmed");
         index.rewind_after(2).unwrap();
         drop(index);
@@ -831,7 +1305,7 @@ mod tests {
         assert_eq!(restored[1].1.root, hex::encode(first.root.0));
         assert_eq!(
             restored[1].1.height, 1,
-            "rewind restores the older canonical carrier"
+            "the rewind orphans the copy, not the canonical carrier"
         );
         // Oversized historical pages must be bounded before cloning records,
         // including the scan-only fallback (no publisher L2 source).
