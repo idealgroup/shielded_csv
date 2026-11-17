@@ -1156,7 +1156,11 @@ each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
 others short rather than locking everyone out) and sets the `state` as an
-HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https.
+GitHub is sent `prompt=select_account`, so it shows its account picker and a
+browser signed in to one GitHub account, which GitHub would otherwise pass
+straight through, can choose another. X's authorization page documents no
+such parameter, so switching X accounts means signing out at X first. It
 exchanges the code, reads the account's stable id and creation date from
 the provider's user info (GitHub `id` and `created_at`, X `data.id` and
 `data.created_at`), puts the requests on record under the account's
@@ -1212,10 +1216,10 @@ payout and one for the payment. That limit ends the answer and not the
 claim, which runs on as it does when a client leaves.
 
 A sign-in spends the account's enrolment on the token requests it was started
-with, and a user already signed in
-at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's enrolment on
-its own wallet. The `state` cookie refuses a callback in another browser
+with, and a user already signed in at a provider that remembers their
+consent has little in the way: GitHub stops at its account picker, which one
+click passes, and X may pass the login with no page at all. So two checks
+keep another site from spending a user's enrolment on its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
 their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a

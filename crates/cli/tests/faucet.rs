@@ -178,6 +178,7 @@ struct Authorize {
     state: String,
     code_challenge: String,
     code_challenge_method: String,
+    prompt: Option<String>,
     user: String,
 }
 
@@ -194,6 +195,8 @@ fn provider_router(provider: Provider) -> Router {
             "/authorize",
             get(|State(p): State<Provider>, Query(q): Query<Authorize>| async move {
                 assert_eq!(q.code_challenge_method, "S256");
+                // The stand-in is GitHub's: its account picker is asked for.
+                assert_eq!(q.prompt.as_deref(), Some("select_account"));
                 let code = format!("code-{}", q.state);
                 p.codes
                     .lock()
