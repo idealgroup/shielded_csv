@@ -35,6 +35,7 @@ class StagingSite(unittest.TestCase):
             self.assertEqual(network[key], f'https://staging.example.org/{path}')
         self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
         self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
+        self.assertEqual(network['faucet_wallet_origin'], 'https://staging.example.org')
         self.assertEqual(network['chain'], 'test')
         self.assertEqual(network['sequencing'], 'validator')
         # Each pinned key is the one its section of the config sets.
@@ -59,6 +60,7 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(network['validator_url'], 'https://dev-wallet.ideal.group/validator')
         self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
         self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
+        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.ideal.group')
 
     def test_dev_faucet_origin_serves_only_its_page_assets_and_faucet_api(self):
         site = (STAGING / 'site.caddy').read_text()

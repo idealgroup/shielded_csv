@@ -4,7 +4,10 @@ These checks read workflow control fields; they never dispatch a run or use
 the deployment credentials. The legacy validator-demo network is separate
 from dev-wallet and is deliberately outside this automatic pipeline.
 """
+import json
 import re
+import tempfile
+from pathlib import Path
 import subprocess
 import unittest
 
@@ -104,6 +107,24 @@ class DeployAutomation(unittest.TestCase):
                             'the child must not wait on or cancel its caller concurrency group')
         self.assertEqual(value(main_lock, 'cancel-in-progress', 2), 'false')
         self.assertEqual(value(dev_lock, 'cancel-in-progress', 2), 'false')
+
+    def test_main_build_configures_the_faucet_trusted_wallet_origin(self):
+        sed = re.search(r"(?ms)^          sed -i .*?client/network.json$", self.main).group()
+        sed = sed.replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        with tempfile.TemporaryDirectory() as temporary:
+            client = Path(temporary) / 'client'
+            client.mkdir()
+            network = client / 'network.json'
+            network.write_text((ROOT / 'web/client/network.json').read_text())
+            # BSD sed needs an explicit empty backup suffix on macOS.
+            import sys
+            if sys.platform == 'darwin':
+                sed = sed.replace('sed -i ', "sed -i '' ", 1)
+            result = subprocess.run(['bash', '-c', sed], cwd=temporary, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(network.read_text())
+            self.assertEqual(config['faucet_wallet_origin'], 'https://wallet.ideal.group')
+            self.assertEqual(config['faucet_page'], 'https://faucet.ideal.group/')
 
     def test_last_step_extraction_stops_before_the_reusable_job(self):
         cleanup = workflow_step('Remove the ssh key and config')

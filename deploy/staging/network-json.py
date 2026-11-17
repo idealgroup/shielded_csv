@@ -49,6 +49,7 @@ def main(host, config_path, network_path):
     # deployed faucet configuration rather than the wallet's origin.
     network["faucet"] = setting(config, "faucet", "url").replace("DEPLOY_HOST", host)
     network["faucet_page"] = setting(config, "faucet", "app").replace("DEPLOY_HOST", host)
+    network["faucet_wallet_origin"] = origin
     network["chain"] = "test"
     network["sequencing"] = setting(config, "", "sequencing")
     network["validator"] = setting(config, "validator", "pubkey")

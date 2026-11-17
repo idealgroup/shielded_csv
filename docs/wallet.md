@@ -1225,7 +1225,10 @@ sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
 login for requests not its user's: the faucet never shows which wallet a
 login is for, and trusts the app to start one only with the requests of the
-wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+wallet it runs. The separate faucet page therefore accepts its opener only
+at the deployed `faucet_wallet_origin` (its own origin if unset), before any
+state or login message is processed. The fragment's claimed wallet origin
+must match that configuration; it does not establish trust. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account

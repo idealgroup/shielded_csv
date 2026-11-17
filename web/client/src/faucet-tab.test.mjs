@@ -128,7 +128,7 @@ test("a failed ask or returned sign-in is reported as a failed request, not as a
 test("a welcome-only main wallet uses the separate page without OAuth or BroadcastChannel", async () => {
   const app = walletPage({ getState: () => ({ ...state(), offers: { ...state().offers, providers: [] } }) });
   let shown;
-  const connection = connectFaucetPage({ host: app.page, onState: value => { shown = value; },
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState: value => { shown = value; },
     onError: error => assert.fail(error), onDisconnected: () => assert.fail("wallet is connected") });
   try {
     assert.deepEqual(shown.offers.providers, []);
@@ -154,7 +154,7 @@ test("sign-in survives provider opener isolation and a faucet-page reload, clear
   let openedInTap = false;
   app.page.open = () => { openedInTap = true; return auth; };
   const errors = [], states = [];
-  const connect = () => connectFaucetPage({ host: app.page, onState: value => states.push(value), onError: value => errors.push(value), onDisconnected: () => {} });
+  const connect = () => connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState: value => states.push(value), onError: value => errors.push(value), onDisconnected: () => {} });
   let connection = connect(), callback;
   try {
     connection.ask("signin", "github");
@@ -189,7 +189,7 @@ test("a sign-in tab that reads closed after its login began still returns its re
   const auth = browser("about:blank"); auth.BroadcastChannel = app.page.BroadcastChannel;
   app.page.open = () => auth;
   const busy = [];
-  const connection = connectFaucetPage({ host: app.page, onState() {}, onError: error => assert.fail(error), onDisconnected() {}, onBusy: value => busy.push(value) });
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState() {}, onError: error => assert.fail(error), onDisconnected() {}, onBusy: value => busy.push(value) });
   let callback;
   try {
     connection.ask("signin", "x");
@@ -240,7 +240,7 @@ test("a sign-in tab closed before its login began is forgotten", async () => {
   const auth = browser("about:blank");
   app.page.open = () => auth;
   const busy = [];
-  const connection = connectFaucetPage({ host: app.page, onState() {}, onError() {}, onDisconnected() {}, onBusy: value => busy.push(value) });
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState() {}, onError() {}, onDisconnected() {}, onBusy: value => busy.push(value) });
   try {
     connection.ask("signin", "github");
     await tick();
@@ -273,7 +273,7 @@ test("blocked sign-in tabs and visits without a wallet connection cannot submit"
   const app = walletPage();
   const errors = [];
   app.page.BroadcastChannel = broadcast(); app.page.open = () => null;
-  const connection = connectFaucetPage({ host: app.page, onState() {}, onError: error => errors.push(error), onDisconnected() {} });
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState() {}, onError: error => errors.push(error), onDisconnected() {} });
   try {
     connection.ask("signin", "github");
     assert.match(errors[0], /Allow the sign-in tab/);
@@ -294,6 +294,52 @@ test("an unrelated broadcast cannot consume an OAuth callback", async () => {
     other.postMessage({ type: "saved", id: "another-login" }); await tick();
     assert.equal(saved, false); assert.ok(host.location.search);
   } finally { dispose(); other.close(); }
+});
+
+
+test("faucet pages reject unconfigured openers before accepting state or opening sign-in", async () => {
+  for (const walletOrigin of ["https://wallet.test", undefined, "invalid", "data:text/plain,opaque"]) {
+    const host = browser("https://faucet.test/#session=chosen&wallet=https%3A%2F%2Funrelated.test");
+    host.opener = { postMessage: () => assert.fail("must not start a handshake") };
+    host.open = () => assert.fail("must not open sign-in");
+    let disconnected = false;
+    assert.equal(connectFaucetPage({ host, walletOrigin,
+      onState: () => assert.fail("must not accept state"),
+      onDisconnected: () => { disconnected = true; },
+    }), null);
+    assert.equal(disconnected, true);
+    await host.emit({ protocol, session: "chosen", type: "state", state: state() }, "https://unrelated.test", host.opener);
+  }
+});
+
+test("a fragment naming the trusted wallet cannot authorize a different message origin or window", async () => {
+  const host = browser("https://faucet.test/#session=chosen&wallet=https%3A%2F%2Fwallet.test");
+  host.opener = { postMessage() {} };
+  let states = 0;
+  const connection = connectFaucetPage({ host, walletOrigin: "https://wallet.test",
+    onState: () => { states++; }, onDisconnected: () => assert.fail("configured origin"),
+  });
+  const data = { protocol, session: "chosen", type: "state", state: state() };
+  try {
+    await host.emit(data, "https://unrelated.test", host.opener);
+    await host.emit(data, "https://wallet.test", {});
+    assert.equal(states, 0);
+    await host.emit(data, "https://wallet.test", host.opener);
+    assert.equal(states, 1);
+  } finally { connection.dispose(); }
+});
+
+test("local faucet pages default to their own origin", async () => {
+  const host = browser("http://127.0.0.1:3000/faucet-page#session=local&wallet=http%3A%2F%2F127.0.0.1%3A3000");
+  host.opener = { postMessage() {} };
+  let shown;
+  const connection = connectFaucetPage({ host, onState: value => { shown = value; },
+    onDisconnected: () => assert.fail("same-origin wallet is allowed"),
+  });
+  try {
+    await host.emit({ protocol, session: "local", type: "state", state: state() }, host.location.origin, host.opener);
+    assert.deepEqual(shown, state());
+  } finally { connection.dispose(); }
 });
 
 // A wallet tab reloaded while the user is at the provider: the faucet page and

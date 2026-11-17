@@ -115,6 +115,15 @@ wallet opens `/faucet-page` on its own origin for local development. The page
 is a separate build entry (`client/src/faucet-page.jsx`), with no wallet SDK or
 keyfile access. Direct visitors are told to open it from their wallet.
 
+`faucet_wallet_origin` in the faucet page's built network configuration is the
+only wallet origin allowed to connect. Main and staging deployments set it
+from their own `DEPLOY_HOST`, so each faucet trusts its matching wallet.
+Without this setting, only the page's own origin is allowed for local use.
+A separately hosted custom wallet must set this field to its exact origin
+and rebuild the faucet page. The `wallet` URL fragment cannot grant trust:
+rejecting other openers prevents unrelated sites from starting social login
+with their own token requests through the trusted faucet page.
+
 The page exchanges presentation state and a fixed set of faucet actions with
 the wallet through `postMessage`, checking both the exact window and origin
 and a random session identifier. It receives no seed, keyfile, bearer token,

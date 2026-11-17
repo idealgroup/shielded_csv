@@ -32,8 +32,10 @@ function FaucetPage() {
       setStatus(refused ? "Saving this result to your wallet… Keep the wallet and faucet tabs open." : "Finishing sign-in… Keep the wallet and faucet tabs open.");
       return callback;
     }
+    const network = JSON.parse(document.getElementById("network").textContent);
     bridge.current = connectFaucetPage({
-      faucet: JSON.parse(document.getElementById("network").textContent).faucet,
+      faucet: network.faucet,
+      walletOrigin: network.faucet_wallet_origin,
       onState: (value) => { setState(value); setStatus(null); },
       onError: setError, onBusy: setBusy,
       onDisconnected: () => {

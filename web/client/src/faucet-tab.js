@@ -150,13 +150,21 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
 // The faucet page has no wallet of its own. An OAuth tab returns through a
 // same-origin BroadcastChannel so provider opener isolation cannot break the
 // wallet connection. Its result is retained until the wallet saves it.
-export function connectFaucetPage({ host = window, faucet = "/faucet", onState, onError, onDisconnected, onBusy = () => {} }) {
+export function connectFaucetPage({ host = window, faucet = "/faucet", walletOrigin = host.location.origin, onState, onError, onDisconnected, onBusy = () => {} }) {
   const params = new URLSearchParams(host.location.hash.slice(1));
   const session = params.get("session");
   const wallet = params.get("wallet");
   if (!session || !wallet || !host.opener) { onDisconnected(); return null; }
   let origin;
-  try { origin = new URL(wallet).origin; } catch { onDisconnected(); return null; }
+  try {
+    const allowed = new URL(walletOrigin);
+    origin = new URL(wallet).origin;
+    // The URL fragment is routing metadata, never authority to start OAuth.
+    // Only the wallet origin configured in this deployment may supply requests.
+    if (!["https:", "http:"].includes(allowed.protocol) || origin !== allowed.origin) {
+      onDisconnected(); return null;
+    }
+  } catch { onDisconnected(); return null; }
   const api = new URL(faucet, host.location.href);
   let auth = null, channel = null, lastReturn = null, received = false, lastSeen = Date.now();
   const send = (type, body) => host.opener.postMessage(packet(session, type, body), origin);
