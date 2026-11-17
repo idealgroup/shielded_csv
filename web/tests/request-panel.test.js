@@ -44,6 +44,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     addEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       // The module's entry-point mount is outside this test. Mount the exported
       // panel below with React DOM; there is no test flag in production code.

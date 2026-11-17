@@ -70,6 +70,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
     TestUnlock: () => React.createElement("section", null, "Unlock form"),
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
