@@ -37,8 +37,10 @@ pub struct BridgeStatus {
     pub gate: Option<Gate>,
 }
 
-/// A recorded payout: what the L1 transaction the demo bridge does not make
-/// would carry.
+/// A recorded payout as the bridge tells it: what its L1 transaction
+/// carries, made or not, and when the bridge recorded it. The bridge does
+/// not say where on the ledger the coin was finalised: a paid claim's key
+/// is public, so that would tie the L1 payout to a ledger block for anyone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Payout {
     /// The withdrawal key, hex.
@@ -46,12 +48,7 @@ pub struct Payout {
     /// The `scriptPubKey` paid, hex.
     pub script: String,
     pub value: u64,
-    /// The coin's time, hex.
-    pub anchor: String,
-    /// The DA block carrying the sigil's block, and its confirmations when
-    /// the payout was recorded.
-    pub height: u32,
-    pub confirmations: u32,
+    /// Unix seconds.
     pub recorded_at: u64,
 }
 

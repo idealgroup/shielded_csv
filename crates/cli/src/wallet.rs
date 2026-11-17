@@ -1052,14 +1052,9 @@ async fn withdrawals(
             .cloned()
             .context("a withdrawal's payment is in the history")?;
         let standing = match (&w.outcome, w.claimed()) {
-            (
-                Some(WithdrawalOutcome::Paid {
-                    height,
-                    confirmations,
-                    ..
-                }),
-                _,
-            ) => format!("paid (recorded at DA height {height}, {confirmations} confirmations)"),
+            (Some(WithdrawalOutcome::Paid { recorded_at }), _) => {
+                format!("paid (payout recorded at Unix time {recorded_at})")
+            }
             (Some(WithdrawalOutcome::Expired), _) => {
                 "expired: no retained inclusion; retry with a later handoff or completed proof"
                     .to_string()

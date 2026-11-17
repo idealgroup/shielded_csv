@@ -16,7 +16,10 @@
 //!
 //! - checks the claim as a payee checks a handoff, plus the opening and its
 //!   script policy ([`WithdrawalClaim::verify`]), and the receipt against
-//!   the key its network pins; a completed proof's anchor must be a root
+//!   the key its network pins; a pending coin's exclusion root must be at
+//!   its stated ordinal in this node's own ledger, which is what orders
+//!   replacements and expires a claim that never lands; a completed proof's
+//!   anchor must be a root
 //!   this node's own ledger has had — never a validator's signature alone,
 //!   since a validator that signed a root with an invalid sigil could
 //!   otherwise have coins under it paid out;
@@ -58,8 +61,11 @@
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown.
-//! - `GET /payouts` — every payout recorded, oldest first, each with its
-//!   transaction once signed (JSON).
+//! - `GET /payouts` — every payout recorded, oldest first: its key, script,
+//!   value and time, and its transaction once signed (JSON).
+//!
+//! No route says where on the ledger a paid coin was finalised: the anchor
+//! and DA height stay in the bridge's own record and log ([`Payout`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -122,7 +128,9 @@ pub struct BridgeConfig {
 }
 
 /// A payout the bridge recorded: what its L1 transaction carries, whether
-/// or not this bridge makes one.
+/// or not this bridge makes one, and where its coin was finalised. The
+/// bridge's own record and log line; the API tells less of it
+/// (`PublicPayout`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payout {
     /// The withdrawal key, hex: what the payout's `OP_RETURN` would carry.
@@ -420,6 +428,19 @@ pub enum SubmitError {
     BadToken,
     /// The withdrawal token was spent on another coin.
     TokenSpent,
+    /// A pending coin whose exclusion root (`prepared.end`) this node's
+    /// ledger has not had, so its ordinal cannot be told. A ledger that is
+    /// behind the wallet's has it later.
+    UnknownEnd,
+    /// A pending coin whose stated `prepared.end_ordinal` is not where this
+    /// node's ledger has its exclusion root.
+    WrongOrdinal,
+    /// The coin is worth less than `min` satoshis: a payout's own fee plus
+    /// the script's dust limit ([`Payer::minimum_value`]), so no transaction
+    /// could pay it.
+    Unpayable {
+        min: u64,
+    },
 }
 
 impl std::fmt::Display for SubmitError {
@@ -442,6 +463,16 @@ impl std::fmt::Display for SubmitError {
             Self::TokenRequired => f.write_str("a withdrawal token is required"),
             Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
             Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
+            Self::UnknownEnd => {
+                f.write_str("the sigil's exclusion root is not a root this ledger has had")
+            }
+            Self::WrongOrdinal => f.write_str(
+                "the sigil's exclusion root is not at its stated ordinal in this ledger",
+            ),
+            Self::Unpayable { min } => write!(
+                f,
+                "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
+            ),
         }
     }
 }
@@ -583,7 +614,8 @@ impl<S: SigilStore> Bridge<S> {
         &self.config
     }
 
-    /// The claims held, oldest first.
+    /// The claims held, oldest first: a copy of every record with its
+    /// claim, so not for a path that runs per request or per pass.
     pub fn records(&self) -> Vec<Record> {
         self.store.lock().unwrap().records.clone()
     }
@@ -617,7 +649,11 @@ impl<S: SigilStore> Bridge<S> {
     /// The script policy is an admission check: it applies to a coin the
     /// bridge holds no claim for. A held key was admitted under the policy
     /// in force when its coin was spent, so its retries and replacements
-    /// are not refused under a later, tighter one.
+    /// are not refused under a later, tighter one. The policy includes the
+    /// payer's own floor: a coin worth less than a payout's fee plus the
+    /// script's dust limit ([`Payer::minimum_value`]) is refused
+    /// ([`SubmitError::Unpayable`]), since it would be recorded as paid and
+    /// no transaction could ever pay it.
     pub async fn submit(&self, claim: WithdrawalClaim) -> Result<Acknowledged, SubmitError> {
         self.submit_with(claim, None).await
     }
@@ -642,8 +678,15 @@ impl<S: SigilStore> Bridge<S> {
         // know whether the bridge already holds a claim for this coin: one
         // it admitted earlier stays payable and recoverable.
         let policy_error = match claim.verify(&self.config.policy) {
-            Ok(()) => None,
-            Err(error @ ClaimError::Policy(_)) => Some(error),
+            Ok(()) => {
+                // Part of the admission policy, whatever `min_value` says
+                // and whether or not this bridge has a payer: a recorded
+                // payout is one a payer could make, and a bridge given a
+                // payer later pays what it recorded before.
+                let min = Payer::minimum_value(&claim.opening.script);
+                (claim.coin().amount.0 < min).then_some(SubmitError::Unpayable { min })
+            }
+            Err(error @ ClaimError::Policy(_)) => Some(SubmitError::Claim(error)),
             Err(error) => return Err(SubmitError::Claim(error)),
         };
         match &claim.handoff {
@@ -654,6 +697,17 @@ impl<S: SigilStore> Bridge<S> {
                     &pending.receipt,
                 ) {
                     return Err(SubmitError::BadReceipt);
+                }
+                // The handoff binds the sigil's anchor to `end`'s digest but
+                // nothing binds `end_ordinal` (the recursive proof that
+                // would is a stub), and both replacement and expiry turn on
+                // it. So it is this ledger's to say, not the claim's.
+                match self.end_ordinal(&pending.prepared.end).await {
+                    None => return Err(SubmitError::UnknownEnd),
+                    Some(ordinal) if ordinal != pending.prepared.end_ordinal => {
+                        return Err(SubmitError::WrongOrdinal);
+                    }
+                    Some(_) => {}
                 }
             }
             CoinHandoff::Proof(proof) => {
@@ -670,7 +724,7 @@ impl<S: SigilStore> Bridge<S> {
         if let Some(error) = policy_error
             && store.find(&key).is_none()
         {
-            return Err(SubmitError::Claim(error));
+            return Err(error);
         }
         let spend = if self.gate.is_some() && store.find(&key).is_none() {
             let nonce = nonce
@@ -704,6 +758,10 @@ impl<S: SigilStore> Bridge<S> {
                 ClaimState::Acknowledged | ClaimState::Expired | ClaimState::Rejected { .. }
                     if match (&held.claim.handoff, &claim.handoff) {
                         (CoinHandoff::Pending(old), CoinHandoff::Pending(new)) => {
+                            // `new`'s ordinal is the ledger's, checked above,
+                            // and its receipt is over a sigil anchored at
+                            // that root: a later handoff takes another
+                            // receipt, not another number.
                             new.prepared.end_ordinal > old.prepared.end_ordinal
                         }
                         (CoinHandoff::Proof(old), CoinHandoff::Proof(new)) => {
@@ -760,15 +818,29 @@ impl<S: SigilStore> Bridge<S> {
         *root == tip || ledger.root_consistency_between(root, &tip).is_some()
     }
 
+    /// The ordinal of `end`'s newest block in this node's ledger: one less
+    /// than the leaf count its history had at that root, the genesis leaf
+    /// being ordinal 0. `None` for a root the ledger has not had.
+    async fn end_ordinal(&self, end: &StateRoot) -> Option<u64> {
+        let ledger = self.ledger.lock().await;
+        ordinal_of(&ledger, end)
+    }
+
     /// One settlement pass over every acknowledged claim: complete the coin
     /// proof of each whose sigil has landed, and pay those whose block has
     /// depth. Each outcome is logged before it is applied.
     pub async fn settle(&self) -> io::Result<Settled> {
         let mut settled = Settled::default();
+        // Only these are copied: a pass costs what is unsettled, not what
+        // the log has ever held.
         let pending: Vec<Record> = self
-            .records()
-            .into_iter()
+            .store
+            .lock()
+            .unwrap()
+            .records
+            .iter()
             .filter(|r| r.state == ClaimState::Acknowledged)
+            .cloned()
             .collect();
         if pending.is_empty() {
             return Ok(settled);
@@ -787,8 +859,14 @@ impl<S: SigilStore> Bridge<S> {
                 CoinHandoff::Proof(proof) => Outcome::Proven((**proof).clone()),
                 CoinHandoff::Pending(pending) => match ledger.inclusion(pending.nullifier()) {
                     None => {
-                        if tip_ordinal.saturating_sub(pending.prepared.end_ordinal) > max_anchor_age
-                        {
+                        // Admission checked the stated ordinal against this
+                        // ledger. Ask again all the same: a claim in a log
+                        // written before that check states what it likes.
+                        // The stated one stands only while the ledger lacks
+                        // the root, as it may while replaying a reorg.
+                        let end_ordinal = ordinal_of(&ledger, &pending.prepared.end)
+                            .unwrap_or(pending.prepared.end_ordinal);
+                        if tip_ordinal.saturating_sub(end_ordinal) > max_anchor_age {
                             Outcome::Expired
                         } else {
                             Outcome::Waiting
@@ -922,10 +1000,21 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(Vec::new());
         };
         let _one_pass = self.paying.lock().await;
-        let paid: Vec<Record> = self
-            .records()
-            .into_iter()
+        // What a payout needs of each paid claim, without its handoff: the
+        // paid set only grows, and a claim is up to `MAX_CLAIM_BYTES`.
+        let paid: Vec<PaidClaim> = self
+            .store
+            .lock()
+            .unwrap()
+            .records
+            .iter()
             .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
+            .map(|r| PaidClaim {
+                key: r.key,
+                script: r.claim.opening.script.clone(),
+                value: r.claim.coin().amount.0,
+                transaction: r.transaction.clone(),
+            })
             .collect();
         // Dust entries describe only unresolved claims, never historical payouts.
         let active: HashSet<_> = paid
@@ -977,7 +1066,7 @@ impl<S: SigilStore> Bridge<S> {
                 {
                     return false;
                 }
-                if r.claim.coin().amount.0 < Payer::minimum_value(&r.claim.opening.script) {
+                if r.value < Payer::minimum_value(&r.script) {
                     self.dust_impossible.lock().unwrap().insert(r.key);
                     if self.build_reported.lock().unwrap().insert(r.key) {
                         eprintln!(
@@ -1061,12 +1150,7 @@ impl<S: SigilStore> Bridge<S> {
             if self.deferred_inputs.lock().unwrap().get(&record.key) == Some(&utxos) {
                 continue;
             }
-            let signed = match payer.build(
-                &utxos,
-                &record.claim.opening.script,
-                record.claim.coin().amount.0,
-                &record.key,
-            ) {
+            let signed = match payer.build(&utxos, &record.script, record.value, &record.key) {
                 Ok(signed) => signed,
                 Err(e @ (PayoutError::BelowDust { .. } | PayoutError::TooHeavy { .. })) => {
                     self.deferred_inputs
@@ -1150,6 +1234,26 @@ impl<S: SigilStore> Bridge<S> {
     }
 }
 
+/// The ordinal of `root`'s newest block in `ledger`'s history, if the
+/// ledger has had `root`.
+fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Option<u64> {
+    ledger
+        .ledger()
+        .lock()
+        .unwrap()
+        .history_leaf_count_of(&root.digest())?
+        .checked_sub(1)
+}
+
+/// A paid claim as a payout pass reads it.
+struct PaidClaim {
+    key: Digest,
+    script: Vec<u8>,
+    /// The coin's value in satoshis.
+    value: u64,
+    transaction: Option<SignedPayout>,
+}
+
 enum Outcome {
     Waiting,
     Expired,
@@ -1219,7 +1323,7 @@ struct AcknowledgedResponse {
     acknowledgement: String,
     new: bool,
     #[serde(flatten)]
-    state: ClaimState,
+    state: StateResponse,
 }
 
 #[derive(Serialize)]
@@ -1230,7 +1334,7 @@ struct RecordResponse {
     acknowledgement: String,
     received_at: u64,
     #[serde(flatten)]
-    state: ClaimState,
+    state: StateResponse,
     #[serde(flatten)]
     transaction: Option<TransactionResponse>,
 }
@@ -1258,10 +1362,65 @@ impl TransactionResponse {
     }
 }
 
+/// A payout as the API tells it, in the public list and in a claim's
+/// record alike: what its L1 transaction carries, and when it was recorded.
+/// Not the ledger anchor it was proved under, the DA height of the sigil's
+/// block or the confirmations counted from it (which give the height
+/// back): those place an L1 payout at one ledger block, often one sigil,
+/// and the spec has the payout link to nothing on the ledger. Every route
+/// that tells a payout is open to whoever names its key, and a paid
+/// claim's key is public (the list and the payout's `OP_RETURN` carry it),
+/// so the bridge keeps them in its own record ([`Payout`]) and its log.
+#[derive(Serialize)]
+struct PublicPayout {
+    key: String,
+    script: String,
+    value: u64,
+    recorded_at: u64,
+}
+
+impl From<&Payout> for PublicPayout {
+    fn from(payout: &Payout) -> Self {
+        Self {
+            key: payout.key.clone(),
+            script: payout.script.clone(),
+            value: payout.value,
+            recorded_at: payout.recorded_at,
+        }
+    }
+}
+
+/// [`ClaimState`] as the API tells it: a paid claim's payout without its
+/// place on the ledger.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum StateResponse {
+    Acknowledged,
+    Paid { payout: PublicPayout },
+    Expired,
+    Rejected { reason: String },
+}
+
+impl From<&ClaimState> for StateResponse {
+    fn from(state: &ClaimState) -> Self {
+        match state {
+            ClaimState::Acknowledged => Self::Acknowledged,
+            ClaimState::Paid { payout } => Self::Paid {
+                payout: payout.into(),
+            },
+            ClaimState::Expired => Self::Expired,
+            ClaimState::Rejected { reason } => Self::Rejected {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// A row of `GET /payouts`.
 #[derive(Serialize)]
 struct PayoutResponse {
     #[serde(flatten)]
-    payout: Payout,
+    payout: PublicPayout,
     #[serde(flatten)]
     transaction: Option<TransactionResponse>,
 }
@@ -1273,7 +1432,7 @@ fn record_response(record: &Record) -> RecordResponse {
         value: record.claim.coin().amount.0,
         acknowledgement: hex::encode(record.acknowledgement.0.serialize()),
         received_at: record.received_at,
-        state: record.state.clone(),
+        state: (&record.state).into(),
         transaction: TransactionResponse::of(record),
     }
 }
@@ -1298,13 +1457,28 @@ where
         .layer(crate::rpc::cors())
 }
 
-/// Serve the bridge on `addr`.
+/// Serve the bridge on `addr`, as every service of a node is served
+/// ([`crate::rpc::serve`]).
 pub async fn serve<S>(bridge: SharedBridge<S>, addr: &str) -> io::Result<()>
 where
     S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(bridge)).await
+    serve_on(listener, bridge, crate::rpc::HEADER_TIMEOUT).await
+}
+
+/// Serve the bridge on `listener`, closing a connection that takes longer
+/// than `header_timeout` to send the head of a request: the node's services
+/// share its file descriptors, so idle connections to one would stop all.
+async fn serve_on<S>(
+    listener: tokio::net::TcpListener,
+    bridge: SharedBridge<S>,
+    header_timeout: Duration,
+) -> io::Result<()>
+where
+    S: SigilStore + Send + 'static,
+{
+    crate::rpc::serve_with(listener, router(bridge), header_timeout).await
 }
 
 /// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it.
@@ -1476,7 +1650,7 @@ where
                 key: hex::encode(acknowledged.key),
                 acknowledgement: hex::encode(acknowledged.acknowledgement.0.serialize()),
                 new: acknowledged.new,
-                state: acknowledged.state,
+                state: (&acknowledged.state).into(),
             }),
         )
             .into_response(),
@@ -1516,12 +1690,17 @@ async fn payouts<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
+    // Read in place: this route is open to anyone, and a copy of every
+    // record with its claim per request would be theirs to ask for.
     let payouts: Vec<PayoutResponse> = bridge
-        .records()
+        .store
+        .lock()
+        .unwrap()
+        .records
         .iter()
         .filter_map(|record| match &record.state {
             ClaimState::Paid { payout } => Some(PayoutResponse {
-                payout: payout.clone(),
+                payout: payout.into(),
                 transaction: TransactionResponse::of(record),
             }),
             _ => None,
@@ -1632,6 +1811,31 @@ mod tests {
                 }],
             })
             .unwrap();
+    }
+
+    /// Record `claim` as acknowledged without admitting it: what the log of
+    /// a bridge that admitted it under earlier rules holds.
+    fn hold<S: SigilStore>(bridge: &Bridge<S>, claim: &WithdrawalClaim) {
+        let key = claim.key();
+        let acknowledgement = bridge.config.key.acknowledge(&key);
+        let mut store = bridge.store.lock().unwrap();
+        store
+            .append(&LogEntry::Claimed {
+                key: hex::encode(key),
+                claim: claim.to_string(),
+                acknowledgement: hex::encode(acknowledgement.0.serialize()),
+                received_at: 0,
+                token: None,
+            })
+            .unwrap();
+        store.put(Record {
+            key,
+            claim: claim.clone(),
+            acknowledgement,
+            received_at: 0,
+            state: ClaimState::Acknowledged,
+            transaction: None,
+        });
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1865,8 +2069,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let payer = || Payer::new(SecretKey::from_slice(&[7; 32]).unwrap(), &backend);
         let dir = temp_dir("signing-order");
-        let mut policy = config(1);
-        policy.policy.min_value = Value(1);
+        let policy = config(1);
         let withdrawals: Vec<_> = (1..=6)
             .map(|i| withdrawal(p2wpkh(i), i, if i == 6 { 400 } else { 5_000 }, i))
             .collect();
@@ -1882,7 +2085,17 @@ mod tests {
                 handoff: CoinHandoff::Pending(Box::new(pending)),
                 opening,
             };
-            bridge.submit(claim.clone()).await.unwrap();
+            if i == 5 {
+                // Too small for any payout: admission refuses it now, so
+                // it is held as a log written before that check would be.
+                assert!(matches!(
+                    bridge.submit(claim.clone()).await,
+                    Err(SubmitError::Claim(ClaimError::Policy(_)))
+                ));
+                hold(&bridge, &claim);
+            } else {
+                bridge.submit(claim.clone()).await.unwrap();
+            }
             claims.push(claim);
         }
         let nullifier = match &claims[0].handoff {
@@ -2677,6 +2890,259 @@ mod tests {
         ));
     }
 
+    /// Regression: a coin worth less than its payout's own fee plus the
+    /// script's dust limit can never be paid, so it is refused at admission
+    /// whatever `min_value` says, before any key is recorded. It used to be
+    /// admitted, recorded as paid and then skipped by every payout pass.
+    #[tokio::test]
+    async fn a_coin_no_payout_could_carry_is_refused_at_admission() {
+        let minimum = Payer::minimum_value(&p2wpkh(4));
+        let claim_of = |amount: u64| {
+            let (opening, coin) = withdrawal(p2wpkh(4), 4, amount, 4);
+            let (vrpc, pending, _) = sender(&[coin], 0);
+            let claim = WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening,
+            };
+            (vrpc, claim)
+        };
+        let (vrpc, small) = claim_of(400);
+        assert!(
+            400 < minimum,
+            "above P2WPKH's dust limit, below the fee on top of it"
+        );
+        let mut low = config(1);
+        low.policy.min_value = Value(400);
+        assert_eq!(small.verify(&low.policy), Ok(()));
+        let bridge = Bridge::open(
+            low,
+            Arc::new(Mutex::new(vrpc)),
+            PublicationIndex::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bridge.submit(small).await,
+            Err(SubmitError::Unpayable { min: minimum })
+        );
+        assert!(bridge.records().is_empty());
+        // The least coin a payout can carry is admitted.
+        let (_, least) = claim_of(minimum);
+        assert!(bridge.submit(least).await.unwrap().new);
+    }
+
+    /// Regression: the ordinal of a pending coin's exclusion root is this
+    /// ledger's to say. Nothing in the handoff binds the stated one (the
+    /// receipt is over the sigil, whose anchor is the root's digest), so it
+    /// used to be taken on trust: one receipt's holder could resubmit the
+    /// claim at ever higher ordinals, each a "later" replacement appended to
+    /// the log, and at `u64::MAX` a claim that never lands never expired.
+    #[tokio::test]
+    async fn a_pending_claims_ordinal_is_its_exclusion_roots_in_this_ledger() {
+        let (opening, coin) = withdrawal(p2wpkh(23), 23, 5_000, 23);
+        let (vrpc, pending, _) = sender(&[coin], 0);
+        let stated = pending.prepared.end_ordinal;
+        let claim_at = |ordinal: u64| {
+            let mut pending = pending.clone();
+            pending.prepared.end_ordinal = ordinal;
+            WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening: opening.clone(),
+            }
+        };
+        let honest = claim_at(stated);
+        // Every one of them verifies as a handoff and carries the receipt.
+        assert_eq!(
+            claim_at(u64::MAX).verify(&WithdrawalPolicy::default()),
+            Ok(())
+        );
+        let dir = temp_dir("stated-ordinal");
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let bridge = Bridge::open(
+            config(1),
+            vrpc.clone(),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .unwrap();
+        let claimed = || {
+            std::fs::read_to_string(dir.join(LOG_FILE))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""event":"claimed""#))
+                .count()
+        };
+
+        assert_eq!(
+            bridge.submit(claim_at(u64::MAX)).await,
+            Err(SubmitError::WrongOrdinal)
+        );
+        assert!(bridge.records().is_empty());
+        assert!(bridge.submit(honest.clone()).await.unwrap().new);
+        for later in [stated + 1, stated + 2, u64::MAX] {
+            assert_eq!(
+                bridge.submit(claim_at(later)).await,
+                Err(SubmitError::WrongOrdinal),
+                "one receipt admits one claim, not a replacement per ordinal"
+            );
+        }
+        assert_eq!(bridge.record(&honest.key()).unwrap().claim, honest);
+        assert_eq!(claimed(), 1);
+
+        // A root this ledger has not had has no ordinal here.
+        let behind = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(range_vrpc())),
+            PublicationIndex::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            behind.submit(honest.clone()).await,
+            Err(SubmitError::UnknownEnd)
+        );
+
+        // A claim held from a log written before the check expires by the
+        // ledger's ordinal for its root, not by the one it states.
+        let (old_opening, old_coin) = withdrawal(p2wpkh(24), 24, 5_000, 24);
+        let (_, mut old_pending, _) = sender(&[old_coin], 0);
+        old_pending.prepared.end_ordinal = u64::MAX;
+        let old = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(old_pending)),
+            opening: old_opening,
+        };
+        hold(&bridge, &old);
+        let a = glass_core::parameters::MAX_ANCHOR_AGE;
+        for height in 2..(a + 10) {
+            let mut vrpc = vrpc.lock().await;
+            let root = vrpc.ledger().lock().unwrap().root();
+            vrpc.ingest_block(
+                height,
+                [bundle(&[sigil_anchored(u128::from(height) * 1_000, root)])],
+            );
+        }
+        let mut expired = bridge.settle().await.unwrap().expired;
+        expired.sort_unstable();
+        let mut both = vec![honest.key(), old.key()];
+        both.sort_unstable();
+        assert_eq!(expired, both);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: `GET /payouts` is read by anyone, and used to list each
+    /// payout's ledger anchor and DA height beside its script, value and
+    /// transaction, which placed an L1 payout at one ledger block. So did
+    /// the claim's record, which is served to whoever names the key, and a
+    /// paid claim's key is public: the list and the payout's `OP_RETURN`
+    /// carry it. No reply says where a paid coin was finalised; the bridge
+    /// keeps that to itself.
+    #[tokio::test]
+    async fn no_reply_places_a_payout_on_the_ledger() {
+        let (opening, coin) = withdrawal(p2wpkh(25), 25, 5_000, 25);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Arc::new(Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap());
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+
+        let url = crate::testing::spawn_router(router(bridge.clone())).await;
+        let get = |path: String| {
+            let address = format!("{url}/{path}");
+            async move {
+                reqwest::get(address)
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let payouts = get("payouts".into()).await;
+        let listed = payouts[0].as_object().unwrap();
+        let mut fields: Vec<_> = listed.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["key", "recorded_at", "script", "value"]);
+        assert_eq!(listed["key"], hex::encode(claim.key()));
+        assert_eq!(listed["script"], hex::encode(p2wpkh(25)));
+        assert_eq!(listed["value"], 5_000);
+        assert!(!payouts.to_string().contains(&hex::encode(root.digest())));
+
+        // Nor does the claim's record, read by the key the list gives, or
+        // the reply to the claim submitted again.
+        let record = get(format!("claims/{}", hex::encode(claim.key()))).await;
+        let again: serde_json::Value = reqwest::Client::new()
+            .post(format!("{url}/claims"))
+            .body(glass_core::wire::encode(&claim))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for reply in [&record, &again] {
+            assert_eq!(reply["state"], "paid");
+            let payout = reply["payout"].as_object().unwrap();
+            let mut fields: Vec<_> = payout.keys().map(String::as_str).collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["key", "recorded_at", "script", "value"]);
+            assert_eq!(payout["key"], hex::encode(claim.key()));
+            assert!(!reply.to_string().contains(&hex::encode(root.digest())));
+        }
+        // The bridge's own record, and its log, keep them.
+        let kept = &bridge.payouts()[0];
+        assert_eq!(kept.anchor, hex::encode(root.digest()));
+        assert_eq!((kept.height, kept.confirmations), (2, 1));
+    }
+
+    /// Regression: the bridge was the one service served by `axum::serve`,
+    /// which waits for a request for as long as the client likes, so idle
+    /// connections could hold the node's file descriptors, which every
+    /// service shares. Its listener closes one that sends no request, as
+    /// the others' do, and goes on serving.
+    #[tokio::test]
+    async fn a_connection_that_sends_no_request_is_closed() {
+        let bridge = Arc::new(
+            Bridge::open(
+                config(1),
+                Arc::new(Mutex::new(range_vrpc())),
+                PublicationIndex::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_on(listener, bridge, Duration::from_millis(300)));
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            use std::net::TcpStream;
+            let mut idle = TcpStream::connect(addr).unwrap();
+            idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(
+                matches!(idle.read(&mut [0u8; 64]), Ok(0)),
+                "the server closes it: a read of zero bytes, not a timeout"
+            );
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            let mut response = [0u8; 256];
+            let n = conn.read(&mut response).unwrap();
+            assert!(response[..n].starts_with(b"HTTP/1.1 200"));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn the_api_takes_claims_and_reports_them() {
         let (opening, coin) = withdrawal(p2wpkh(5), 5, 5_000, 5);
@@ -2808,7 +3274,7 @@ mod tests {
         assert_eq!(record["state"], "paid");
         assert_eq!(record["value"], 5_000);
         assert_eq!(record["script"], hex::encode(p2wpkh(5)));
-        assert_eq!(record["payout"]["height"], 2);
+        assert_eq!(record["payout"]["value"], 5_000);
         let payouts: serde_json::Value = http
             .get(format!("{url}/payouts"))
             .send()

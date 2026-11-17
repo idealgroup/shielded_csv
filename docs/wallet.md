@@ -799,7 +799,11 @@ Before the coin is made the wallet fetches the bridge's policy
 (`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
 checks the script's type and the amount against the policy and the script's
 dust limit: a coin to a script the bridge will not pay is spent and unpayable,
-like a deposit with a malformed `OP_RETURN`. Then one coin, one `publish`, and
+like a deposit with a malformed `OP_RETURN`. The policy's minimum already
+covers the payout's fee: a bridge refuses to start with a `min_value` below the
+1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
+claim for a smaller coin whatever its policy says, since it would otherwise
+record as paid a coin no transaction could pay. Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
@@ -826,12 +830,19 @@ failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
 The recorded outcome is **paid**, with
-the DA height and confirmations the bridge recorded the payout at; **expired**,
+the time the bridge recorded the payout (the bridge does not tell where on the
+ledger the coin was finalised: a paid claim's key is public, in the payout's
+`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone);
+**expired**,
 no retained inclusion was found and the anchor is now stale (on a pruned
 node the sigil may have landed earlier); or **rejected**, the bridge could not
 complete the proof from the landed sigil. An unpaid pending claim, including an
 acknowledged or rejected one, may be replaced by a verified pending handoff at a
-later exclusion ordinal, or a completed proof of the same coin. A held completed
+later exclusion ordinal, or a completed proof of the same coin. The ordinal is
+the bridge's own ledger's for the handoff's exclusion root: a pending claim
+whose root that ledger has not had, or whose stated ordinal differs from the
+ledger's, is refused, so a later handoff takes a sigil signed over a later root
+and its receipt, and an unlanded claim expires by the ledger's count. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
@@ -899,7 +910,8 @@ hash domains and claim/acknowledgement encodings over version 10. Sigil ingestio
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19, and format 21 the withdrawal token of an unacknowledged claim; older
+19, format 21 the withdrawal token of an unacknowledged claim, and format 22
+drops the DA height and confirmations from a paid outcome; older
 formats are refused.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1555,7 +1567,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 22 keep only the recording time of a paid
+withdrawal, without the DA height and confirmations the bridge no longer
+tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
