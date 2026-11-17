@@ -2520,7 +2520,7 @@ payout_secret = "{}"
     /// an invalid first copy cannot hide the genuine block or its L1 source.
     #[tokio::test]
     async fn scanning_replays_future_alternatives_and_indexes_the_genuine_source() {
-        use glass_core::ledger::batch::{Batch, L2Block};
+        use glass_core::ledger::batch::Batch;
         use glass_core::testing::test_validator;
         let da = MemoryDa::default();
         let validator = test_validator();
@@ -2538,10 +2538,9 @@ payout_secret = "{}"
         let second = source
             .sequence_block(&test_publisher(), &[sigil(2)], &validator)
             .unwrap();
-        let bad = L2Block {
-            sigils: vec![sigil(99)],
-            ..second.clone()
-        };
+        // A validly bundled body the validator signed under the second
+        // block's root, which it does not produce.
+        let bad = glass_core::testing::rebundled(&second, vec![sigil(99)]);
         da.mine(vec![Batch::encode_blocks(&[bad])]);
         da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
         da.mine(vec![Batch::encode_blocks(&[first])]);
