@@ -12,11 +12,11 @@ const matches = (data, session) => data?.protocol === PROTOCOL && data.session =
 export function faucetPageState({ offers, asks = [], welcomed, busy, coordinationAvailable, claims, notice }) {
   return {
     offers: { providers: offers.providers, welcome: offers.welcome, amounts: offers.amounts },
-    asks: asks.map(({ provider, state, step, note, created, amount, recovery, auto, claim }) =>
-      ({ provider, state, step, note, created, amount, recovery, auto, claim })),
+    asks: asks.map(({ provider, state, step, note, created, amount, recovery, auto, claim, refused }) =>
+      ({ provider, state, step, note, created, amount, recovery, auto, claim, refused })),
     welcomed, busy, coordinationAvailable,
     claims: claims && { claimable: claims.claimable, first: claims.first, provider: claims.provider,
-      enrolled: claims.enrolled, signable: claims.signable },
+      enrolled: claims.enrolled, signable: claims.signable, tokens: claims.tokens, covered: claims.covered },
     notice: notice && { title: notice.title, description: notice.description, error: notice.error },
   };
 }
@@ -91,7 +91,8 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
       }
       asking = true;
       try {
-        await onAsk({ provider: data.action === "signin" ? data.provider : null, claim: data.action === "claim",
+        // A claim may name the sign-in whose coins it is for.
+        await onAsk({ provider: data.action !== "welcome" && isFaucetProvider(data.provider) ? data.provider : null, claim: data.action === "claim",
           navigate: (href, binding) => {
             if (session !== activeSession || !child || child.closed) throw new Error("Open Faucet again to continue sign-in.");
             const target = new URL(href);

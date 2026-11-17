@@ -274,6 +274,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
       if (name === "./faucet.jsx") return faucetPage;
       if (name === "./faucet-asks.js") return helpers;
       if (name === "./faucet-attempts.js") return attempts;
+      if (name === "./faucet-providers.js") return faucetProviders;
       if (name === "./faucet-tab.js") return faucetTab;
       if (name === "./request-history.js") return { keepRequestHistory };
       if (name.includes("get-coins")) return { inspectFaucetPayment: async (request, _url, solve) => {
@@ -2484,6 +2485,10 @@ test("a separate-page callback stays retryable after a failed durable save", asy
     await act(async () => { await app.state().onReturn({ ...binding, search: "?faucet=denied" }); await tick(); });
     assert.equal(app.state().ask.state, "failed");
     assert.equal(app.state().ask.note, "Sign-in cancelled");
+    // Marked as the callback's refusal, so the pane leaves it to the faucet
+    // tab and Activity.
+    assert.equal(app.state().ask.refused, true);
+    assert.equal(storedRows(app.storage).find(row => row.attempt === binding.attempt).refused, true);
     assert.notEqual(app.state().notice?.title, "Opening sign-in…");
     assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
     assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
@@ -2520,7 +2525,7 @@ test("back from a sign-in the ask goes on: its tokens are fetched and the first 
     assert.ok(!("resume" in storedRows(app.storage)[0]));
     assert.equal(storedRows(app.storage)[0].step, null);
     // Tomorrow's token is kept; GitHub is not offered again meanwhile.
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
     await app.history(received("claim-coin", 9));
     await app.settle();
     assert.equal(app.state().ask, null, "the payment settles the ask");
@@ -2539,7 +2544,10 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
     await app.settle();
     assert.equal(app.state().ask.state, "failed");
     assert.match(app.state().ask.note, /too few coins/);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    // Not a sign-in's refusal: the pane shows why under the sign-in's name.
+    assert.notEqual(app.state().ask.refused, true);
+    assert.notEqual(storedRows(app.storage)[0].refused, true);
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
     // Claimed again from the pane: the sign-in's own ask, with no sign-in
     // and no navigation, for what a first claim pays.
     answer = [200, "paid"];
@@ -2549,12 +2557,59 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
     assert.deepEqual([ask.state, ask.provider, ask.claim, ask.amount], ["queued", "github", true, 800]);
     assert.deepEqual(app.navigations, []);
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
     // Nothing left today: a further claim says so and asks nothing.
     const calls = api.calls.length;
     await app.ask({ claim: true });
     assert.equal(app.state().notice.title, "Nothing to claim today");
     assert.equal(api.calls.length, calls);
+  } finally { await app.close(); }
+});
+
+// A wallet holding a first token for GitHub only, from a sign-in that came
+// back to no ask of this tab's.
+async function claimableGitHub() {
+  dom.window.localStorage.clear();
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded: ["ask:github:3"] }), outcome: issued("github") });
+  await app.settle();
+  assert.deepEqual(app.state().claims.tokens, { github: "first" });
+  return app;
+}
+const redeems = (app) => app.api.calls.filter((call) => call.url.endsWith("/redeem")).map((call) => call.body.token);
+
+test("a claim naming a sign-in with nothing to claim is refused, never paid with another's token", async () => {
+  const app = await claimableGitHub();
+  try {
+    const rows = storedRows(app.storage).length;
+    await app.ask({ claim: true, provider: "x" });
+    await app.settle();
+    assert.deepEqual(redeems(app), [], "GitHub's token is not spent for X's button");
+    assert.equal(storedRows(app.storage).length, rows, "no ask is written");
+    assert.equal(app.state().ask, null);
+    const { title, description, error } = app.state().notice;
+    assert.deepEqual([title, description, error], ["Nothing to claim today", "X has no coins to claim now. Check the Faucet again.", true]);
+    assert.deepEqual(app.state().claims.tokens, { github: "first" }, "the token is kept");
+  } finally { await app.close(); }
+});
+
+test("a claim naming a sign-in with a token redeems that sign-in's", async () => {
+  const app = await claimableGitHub();
+  try {
+    await app.ask({ claim: true, provider: "github" });
+    await app.settle();
+    assert.deepEqual(redeems(app), ["github-0"]);
+    const ask = app.state().ask;
+    assert.deepEqual([ask.state, ask.provider, ask.claim, ask.amount], ["queued", "github", true, 800]);
+  } finally { await app.close(); }
+});
+
+test("a claim naming no sign-in takes the default one's token", async () => {
+  const app = await claimableGitHub();
+  try {
+    await app.ask({ claim: true });
+    await app.settle();
+    assert.deepEqual(redeems(app), ["github-0"]);
+    assert.equal(app.state().ask.provider, "github");
   } finally { await app.close(); }
 });
 
@@ -2569,7 +2624,7 @@ test("a sign-in that returns to no ask of this tab's has its tokens fetched to c
     await app.settle();
     assert.equal(app.state().ask, null);
     assert.equal(app.state().notice.title, "Signed in");
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/redeem")), [], "nothing is claimed without an ask");
   } finally { await app.close(); }
 });
@@ -2585,7 +2640,7 @@ test("a wallet opened after the page loads then fetches the tokens it has on rec
     await app.activate();
     await app.settle();
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")).map((call) => call.body.tokens), ["ask:github:3", "ask:x:3"]);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
   } finally { await app.close(); }
 });
 
@@ -2633,7 +2688,7 @@ test("a sign-in that returns before the faucet's status is known still has its t
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")), []);
     await app.offers(withTokens);
     await app.settle();
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
   } finally { await app.close(); }
 });
 

@@ -7,6 +7,7 @@ import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, same
 export { STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
 import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./get-coins.js";
+import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { pendingFaucetLogin } from "./faucet-tab.js";
 
 // What an ask is for: the welcome, a kept token's claim (the first of a
@@ -118,7 +119,8 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     onPaid: () => noteAsk(bound, entry.attempt, { state: "queued", note: "", step: null }),
     onResult: async (result) => {
       if (result?.error) {
-        await noteAsk(bound, entry.attempt, { state: "failed", note: result.description || result.title, step: null });
+        // The faucet could not pay this claim: not a sign-in's refusal.
+        await noteAsk(bound, entry.attempt, { state: "failed", note: result.description || result.title, step: null, refused: false });
         if (current(bound)) forgetFaucetAttempt(sessionStorage, entry.attempt);
       } else if (result?.step) {
         await noteAsk(bound, entry.attempt, { step: result.step });
@@ -302,7 +304,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     const operation = {};
     submitting.current = operation;
     setBusy(true);
-    const failed = (note) => noteAsk(bound, entry.attempt, { state: "failed", step: null, note }).catch(() => {});
+    const failed = (note) => noteAsk(bound, entry.attempt, { state: "failed", step: null, note, refused: false }).catch(() => {});
     try {
       const acquired = await withFaucetSubmission(globalThis.navigator?.locks, async () => {
         requireCurrent(bound);
@@ -336,12 +338,21 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     if (auto && (provider || claim || !offers.welcome || stalled?.state !== "queued" || stalled.auto)) return;
     if (!wallet.FAUCET || (first && !CAPTCHA) || submitting.current) return;
     // A claim is the ask of the sign-in its token came from, again.
-    if (claim) provider = claimsNow.current?.provider ?? null;
+    // The pane names the sign-in when several have coins to claim, and a
+    // named sign-in is used as named: a button for one that has nothing
+    // left (claimed in another tab, say) is refused, never answered with
+    // another sign-in's token. Only a claim naming none takes the default.
+    if (claim && provider && claimsNow.current && !claimsNow.current.tokens?.[provider]) {
+      setNotice({ title: "Nothing to claim today",
+        description: `${FAUCET_PROVIDERS[provider] ?? provider} has no coins to claim now. Check the Faucet again.`, error: true });
+      return;
+    }
+    if (claim && !provider) provider = claimsNow.current?.provider ?? null;
     if (claim && !provider) {
       setNotice({ title: "Nothing to claim today", description: "Choose a sign-in from the Faucet.", error: true });
       return;
     }
-    const firstClaim = !claim || Boolean(claimsNow.current?.first);
+    const firstClaim = !claim || (claimsNow.current?.tokens?.[provider] ? claimsNow.current.tokens[provider] === "first" : Boolean(claimsNow.current?.first));
     if (!provider && !first && !offers.welcome && requests.some((entry) => entry.faucet && entry.unavailable)) {
       report(new Error("Welcome submission is unavailable. Recheck the faucet connection or configuration before retrying."));
       return;

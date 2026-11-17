@@ -55,7 +55,7 @@ function FaucetPage() {
       {status && <p role="status" className="text-center text-[13px]">{status}</p>}
       {state && <FaucetPane {...state} busy={state.busy || busy} askedAgo={timeAgo}
         welcomedAgo={state.welcomed ? timeAgo(state.welcomed) : null}
-        onWelcome={() => ask("welcome")} onSignIn={(provider) => ask("signin", provider)} onClaim={() => ask("claim")} />}
+        onWelcome={() => ask("welcome")} onSignIn={(provider) => ask("signin", provider)} onClaim={(provider) => ask("claim", provider)} />}
       <p className="text-center text-[11px]">Experimental, unaudited software. Demo coins have no BTC backing. Use test funds only.</p>
     </main>
   );

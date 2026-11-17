@@ -64,6 +64,12 @@ test("only the opened faucet tab can ask; opening, discovery and forged messages
     await app.emit("ask", { action: "welcome" });
     assert.equal(app.asks.length, 1);
     assert.equal(app.asks[0].claim, false);
+    // A claim may name the sign-in it is for; a welcome never does.
+    await app.emit("ask", { action: "claim", provider: "x" });
+    await app.emit("ask", { action: "claim", provider: "attacker" });
+    await app.emit("ask", { action: "welcome", provider: "x" });
+    assert.deepEqual(app.asks.slice(1).map(({ provider, claim }) => [provider, claim]), [["x", true], [null, true], [null, false]]);
+    app.asks.length = 1;
     app.controller.open(); assert.equal(app.page.focused, 1);
     app.controller.dispose();
     await app.emit("ask", { action: "welcome" });
@@ -73,9 +79,13 @@ test("only the opened faucet tab can ask; opening, discovery and forged messages
 
 test("presentation snapshots exclude wallet identities, requests, tokens and payment baselines", () => {
   const snapshot = faucetPageState({ ...state(), secret: "seed", claims: { claimable: true, token: "bearer" },
-    asks: [{ provider: "github", state: "queued", request: "receiving-request", address: "address", before: ["coin"], attempt: "attempt", scope: "identity", token: "bearer" }] });
+    asks: [{ provider: "github", state: "queued", request: "receiving-request", address: "address", before: ["coin"], attempt: "attempt", scope: "identity", token: "bearer" },
+      { provider: "x", state: "failed", note: "Sign-in cancelled", refused: true, request: "receiving-request", attempt: "attempt", scope: "identity" }] });
   assert.doesNotMatch(JSON.stringify(snapshot), /seed|bearer|receiving-request|identity|coin|attempt|address/);
   assert.equal(snapshot.asks[0].state, "queued");
+  // Whether a failure was a sign-in's refusal decides if the pane shows it.
+  assert.equal(snapshot.asks[0].refused, undefined);
+  assert.equal(snapshot.asks[1].refused, true);
   assert.equal(snapshot.claims.claimable, true);
 });
 

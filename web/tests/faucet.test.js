@@ -80,7 +80,9 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
   await act(async () => { root.render(React.createElement(React.StrictMode, null, React.createElement(App))); await tick(); });
   return {
     text: () => host.textContent,
-    button: label => [...host.querySelectorAll("button")].find(b => b.textContent === label), navigations,
+    // A button that can be pressed; `greyed` finds one that is shown but cannot.
+    button: label => [...host.querySelectorAll("button")].find(b => b.textContent === label && !b.disabled),
+    greyed: label => [...host.querySelectorAll("button")].find(b => b.textContent === label && b.disabled), navigations,
     async click(label) { const b = this.button(label); assert.ok(b, `button ${label}`); await act(async () => { b.click(); await tick(); }); },
     async online() { await act(async () => { window.dispatchEvent(new window.Event("online")); await tick(); }); },
     async unavailable(reason) { await act(async () => { currentOffers.onUnavailable(reason); await tick(); }); },
@@ -228,17 +230,17 @@ test("real React: temporary welcome failures do not suppress the supported actio
 
 test("real React: with today's token kept the pane offers a claim, and only the sign-ins not yet used", async () => {
   const fetch = async url => response(url.endsWith("/status") ? { providers: ["github", "x"], amount: 100, ...TOKENS } : { enabled: false });
-  const ready = await harness({ fetch, claims: { claimable: true, signable: ["github"] } });
+  const ready = await harness({ fetch, claims: { claimable: true, provider: "x", signable: ["github"] } });
   try {
     assert.match(ready.text(), /Today's coins are ready/);
-    assert.ok(ready.button("Claim today's coins"));
+    assert.ok(ready.button("Claim today's X coins"));
     assert.ok(ready.button("Ask with GitHub"));
     assert.equal(ready.button("Ask with X"), undefined);
   } finally { await ready.close(); }
   const done = await harness({ fetch, claims: { claimable: false, enrolled: true, signable: [] } });
   try {
     assert.match(done.text(), /Today's coins are claimed\. Come back tomorrow/);
-    assert.equal(done.button("Claim today's coins"), undefined);
+    assert.doesNotMatch(done.text(), /Claim today's/);
     assert.equal(done.button("Ask with GitHub"), undefined);
   } finally { await done.close(); }
   // No sign-in for this campaign and none on offer: the faucet is closed.
