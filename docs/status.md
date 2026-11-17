@@ -169,7 +169,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   relies on is still one that single key signed, whether the wallet fetched
   the signature or the serving node relayed it. A signature says the root
   was in the validator's history, not that it is current; freshness rests on
-  the publisher's anchor check at submit. Consistency proofs establish extension; they do
+  the publisher's anchor check at submit. Nor does a signed root or a receipt
+  name its network: the validator-sequenced deploys start a new network under
+  the same keys after a consensus version change
+  ([consensus](consensus.md#sequencer-recovery-indexing-and-service-limits)),
+  and the old network's roots and receipts still verify under the pinned key. Consistency proofs establish extension; they do
   not establish honest consensus execution or prevent validator equivocation.
 - **Coin proofs expose more than the spec's statement.** The spec's account
   coin proof exposes the coin, the sent-coin root and length, and the

@@ -14,6 +14,10 @@ import json, os, pathlib, sys
 p=pathlib.Path(os.environ['HOST_STATE'])
 s=json.loads(p.read_text()); name=pathlib.Path(sys.argv[0]).name; args=sys.argv[1:]
 s['calls'].append([name,*args]); out=''; code=0
+# EXIT_STATUS lists what the node exits with on each run, the first before
+# any `systemctl start`; it runs once the list is spent.
+statuses=os.environ.get('EXIT_STATUS','0').split(','); starts=s.get('starts',0)
+status=int(statuses[starts]) if starts<len(statuses) else 0
 if name=='date':
     if args[-1]=='+%s':
         s['clock']+=int(os.environ.get('CLOCK_STEP','1')); out=str(s['clock'])
@@ -25,7 +29,7 @@ elif name=='curl':
         pathlib.Path(args[args.index('-o')+1]).write_text('artifact')
     elif any('127.0.0.1:3000/network.json' in arg for arg in args):
         code=1 if os.environ.get('FAIL_APP_HTTP') else 0
-    else: code=0 if s.get('recovered') or (int(os.environ.get('EXIT_STATUS','0'))==0 and s['curls']>int(os.environ.get('READY_AFTER','0'))) else 1
+    else: code=0 if status==0 and (starts>0 or s['curls']>int(os.environ.get('READY_AFTER','0'))) else 1
 elif name=='sync':
     manifest=pathlib.Path(os.environ.get('CADDY_ROLLBACK_DIR','/nonexistent'))/'manifest'
     phase=manifest.read_text().splitlines()[2] if manifest.exists() else 'prepared'
@@ -35,11 +39,11 @@ elif name=='systemctl':
     elif args[0]=='show':
         if 'ActiveState' in args: out='active' if s.get('caddy_active',True) else 'inactive'
         if 'CanReload' in args: out='yes'
-        if 'ExecMainStatus' in args: out='0' if s.get('recovered') else os.environ.get('EXIT_STATUS','0')
+        if 'ExecMainStatus' in args: out=str(status)
         if 'NRestarts' in args:
             if os.environ.get('RESTART_LOOP'): s['restarts']+=1
             out=str(s['restarts'])
-    elif args[0]=='is-failed': code=1
+    elif args[0]=='is-failed': code=0 if status in (65,66) else 1
     elif args[0]=='is-active':
         if args[-1]=='caddy':
             config=pathlib.Path(os.environ.get('CADDY_CONFIG','/nonexistent'))
@@ -60,7 +64,7 @@ elif name=='systemctl':
         else:
             code=1 if args[-1]=='glasscoins-app' and os.environ.get('FAIL_APP_START') else 0
             if code==0: s['running']=True
-            if args[0]=='start': s['recovered']=True
+            if args[0]=='start': s['starts']=starts+1
     elif args[0]=='reload':
         site=pathlib.Path(os.environ.get('MOCK_CADDY_DIR','/nonexistent'))/'sites/l2.caddy'
         config=pathlib.Path(os.environ.get('CADDY_CONFIG','/nonexistent'))

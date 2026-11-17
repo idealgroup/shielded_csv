@@ -22,7 +22,9 @@ RestartSec=2
 # 65: the data directory cannot be resumed; restarting will not fix it, so
 # stop and leave it to the deploy job, which rebuilds the ledger while
 # keeping the signed-block log, the pending queue and the courier's data.
-RestartPreventExitStatus=65
+# 66: the signed-block log is of another consensus version; the deploy job
+# sets it aside with the ledger and starts a new network.
+RestartPreventExitStatus=65 66
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

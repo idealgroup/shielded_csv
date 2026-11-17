@@ -13,10 +13,11 @@ Restart=always
 # Every service's connections are descriptors; systemd's default limit is 1024.
 LimitNOFILE=65536
 RestartSec=2
-# 65: the data directory cannot be resumed; restarting will not fix it, so
-# stop and leave it to the deploy job, which starts over from fresh ledger
-# data and keeps the courier's mailboxes and backups.
-RestartPreventExitStatus=65
+# 65: the data directory cannot be resumed; 66: the publisher log is of
+# another consensus version. Restarting will not fix either, so stop and
+# leave it to the deploy job, which starts over from fresh ledger data and
+# keeps the courier's mailboxes and backups.
+RestartPreventExitStatus=65 66
 
 [Install]
 WantedBy=multi-user.target

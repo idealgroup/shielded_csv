@@ -623,7 +623,33 @@ companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
 `queue.bin` and the audit log throughout; the cache cannot replace either.
 An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
-refuses startup. Keep the audit log and queue during any reset.
+refuses startup. Keep the audit log and queue during any reset, with the one
+exception below.
+
+The log's first line names the consensus version it is written under
+(`{"event":"version","consensus":12}`). The publisher writes it when it
+first opens its data directory, before it admits anything, so a queue never
+stands beside a log that cannot say which version wrote it. A log
+records one network, and a binary of another consensus version cannot
+continue that network: its blocks and bundles are signed under other rules,
+so no replay of them can succeed. A publisher that finds another version in
+that line, or one of the events a log could start with before the line
+existed, whole and with every field of its type, refuses the log as such
+before it reads the queue or the index, so nothing is changed, and
+`glass node` exits with status 66. That status takes that evidence and
+nothing less, and it takes an empty ledger beside the log. A real change of
+version refuses the ledger first (status 65), and the ledger is rebuilt
+empty before the log is read; a ledger of the node's own version that holds
+blocks beside a log naming another version is no version change but damage
+to one of the two, as one flipped digit in the version line would be. A
+version line without a readable version, an old event with
+a field missing or malformed, an unknown event or anything else in the
+first line is damage too: like any damaged or unreadable log it exits 1 and is left for
+repair, because acting on 66 ends a network and a damaged header must not. So a supervisor that keeps the log through
+a status-65 ledger rebuild can act on 66 alone, by setting the log and the
+queue aside with the ledger and starting a new network. The ledger is opened
+before the log, so a consensus change usually shows as 65 first and 66 on
+the next start.
 
 Startup then brings the ledger, the log and the queue back in step. The modes
 differ only in what the ledger already holds. Under validator sequencing a
@@ -703,10 +729,36 @@ retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
 truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
 older data. Version 12 changed the batch format to carry each block as a signed
-bundle with its root, under a validator signature over the whole block, and publisher logs written before it cannot be
-replayed. The publisher index is format 5, which indexes L1 bundles as well
-and no longer keeps a table of sequenced sigils; the log format is unchanged,
-so the node empties an older index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+bundle with its root, under a validator signature over the whole block, and
+publisher logs written before it cannot be replayed. Such a log is recognised by its first line
+before anything is replayed, as above, and the node exits 66. A log of the
+node's own version that still holds a block or batch it cannot read, or a
+block its ledger refuses, stops the node with an error (status 1) rather than
+have signed history skipped, and changes nothing. That log should replay, so
+it is damaged and is restored from a backup; a refusal by the ledger has one
+more cause, which the error names first: a pinned publisher or validator key
+other than the one the log was signed with, corrected in the configuration.
+The validator-sequenced deploys
+keep `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
+rebuild; on status 66, and only then, they move both to the dated backup
+with the ledger and start the node again. That is a new network under the
+same keys, marker and scan start height: every coin of the old one is gone.
+The old network's batches are still on the DA layer in the new one's scan
+range. The validator signs each block over the consensus version
+([protocol](protocol.md#batches)), so none of them verifies under the new
+version whatever else the version changed, and the rescan rejects and skips
+them: the new ledger cannot take up the old history. Keeping the
+keys has a cost: a receipt and a signed root name no network, so the old
+network's still verify under the key the new one pins. A payment of the old
+network can therefore look preconfirmed to a wallet of the new one. It can
+get no further, because its sigil is not on the new ledger and no
+consistency proof joins an old root to a new one. A network that must rule
+this out starts under new keys, which is an operator's step and not the
+deploy's. The L1-sequenced demo, which starts its whole data directory over
+for status 65 or 66 under the same publisher key, has the same property for
+receipts. The publisher index is format 5, which indexes L1 bundles as well
+and no longer keeps a table of sequenced sigils; the node empties an older
+index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.
@@ -756,7 +808,9 @@ checkpointed DA cursor are cleared, and a reset with no cursor clears every
 old landing. The original signed blocks and batches remain available and lost
 carriers are reposted byte-for-byte. This covers a crash after landing events
 were synced but before the ledger scan checkpoint, as well as exit-65 resets.
-An incompatible signed log refuses startup instead of being discarded.
+A damaged or unreadable signed log refuses startup instead of being
+discarded; only a log of another consensus version (status 66, above) is set
+aside by a deploy.
 The publisher replays its log into the rebuilt ledger and checkpoints it
 before the scan starts, so the scan resumes rather than seeding at the tip:
 from `scan_start_height` when one is set, as the L2 deployment's is, and

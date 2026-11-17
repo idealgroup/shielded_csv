@@ -38,6 +38,9 @@ const INDEX_FORMAT: u32 = 5;
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
 pub(super) struct Index(Connection, Sequencing, std::cell::Cell<i64>);
+/// A sequenced block or batch in the log does not decode.
+const UNREADABLE_LOG: &str = "the publisher log holds a block or batch this version cannot read";
+
 fn io<T>(result: rusqlite::Result<T>) -> io::Result<T> {
     result.map_err(|e| io::Error::other(format!("publisher index: {e}")))
 }
@@ -137,6 +140,8 @@ impl Index {
         // A savepoint is a transaction of its own outside `begin`.
         let tx = io(self.0.savepoint())?;
         match event {
+            // Checked when the log is opened; nothing to index.
+            Event::Version { .. } => {}
             Event::Sequenced { block } => {
                 if self.1 == Sequencing::L1 {
                     return Err(io::Error::new(
@@ -146,8 +151,7 @@ impl Index {
                 }
                 let bytes =
                     hex::decode(block).map_err(|_| io::Error::other("bad logged block hex"))?;
-                let block =
-                    L2Block::decode(&bytes).ok_or_else(|| io::Error::other("bad logged block"))?;
+                let block = L2Block::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
                 let held: Option<Vec<u8>> = io(tx
                     .query_row(
                         "SELECT body FROM blocks WHERE ordinal=?",
@@ -172,8 +176,8 @@ impl Index {
                 let bid = hex::encode(hash_bytes(&bytes));
                 // A batch posts sequenced blocks; an L1 bundle stands alone.
                 if self.1 == Sequencing::Validator {
-                    let batch = Batch::decode(&bytes)
-                        .ok_or_else(|| io::Error::other("bad logged batch"))?;
+                    let batch =
+                        Batch::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
                     for block in batch.blocks {
                         let held: Option<Vec<u8>> = io(tx
                             .query_row(
@@ -659,6 +663,26 @@ mod tests {
                 assert!(watched.len() <= MAX_WATCHED);
             }
         }
+    }
+
+    /// A logged block or batch that does not decode stops startup with the
+    /// operator's next step: the log is signed history, never skipped.
+    #[test]
+    fn an_unreadable_logged_block_or_batch_names_the_recovery() {
+        let mut index = Index::open(None, Sequencing::Validator).unwrap();
+        for event in [
+            Event::<String>::Sequenced { block: "00".into() },
+            Event::<String>::Published { bytes: "00".into() },
+        ] {
+            let error = index.apply(event, 0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error.to_string().contains("restore it from a backup"),
+                "{error}"
+            );
+        }
+        assert_eq!(index.count(), 0);
+        assert!(index.watched::<String>().is_empty());
     }
 
     /// The index is derived from the log: one of another format is emptied

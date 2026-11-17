@@ -983,6 +983,77 @@ async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
     );
 }
 
+/// A node started over a publisher log of another consensus version, here
+/// one from before logs named a version, exits with status 66 and leaves
+/// the log as found.
+#[test]
+fn startup_over_a_publisher_log_of_another_version_exits_66() {
+    const CHILD: &str = "GLASS_TEST_STARTUP_OTHER_VERSION_LOG";
+    let line = b"{\"event\":\"reconciled\",\"through\":null}\n";
+    if let Ok(dir) = std::env::var(CHILD) {
+        let mut settings = settings(0, Some(PathBuf::from(dir)));
+        settings.publisher = Some(PublisherSettings {
+            addr: String::new(),
+            bundle: 8,
+            max_queue: 8,
+            interval: 1,
+            data_dir: None,
+            key: test_publisher(),
+            sequencing: None,
+        });
+        let _ = build_services(&settings, MemoryDa::default());
+        panic!("a log of another version must exit");
+    }
+    let dir = std::env::temp_dir().join(format!("glass-exit-66-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bundles.jsonl"), line).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cli::bootstrap_tests::startup_over_a_publisher_log_of_another_version_exits_66",
+            "--nocapture",
+        ])
+        .env(CHILD, &dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_LOG_OF_ANOTHER_VERSION),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("names no consensus version"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("bundles.jsonl")).unwrap(), line);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Only a publisher log of another consensus version exits with status 66;
+/// a damaged one is an ordinary failure.
+#[test]
+fn a_publisher_log_of_another_version_has_its_own_exit_status() {
+    use crate::publisher::LogOfAnotherVersion;
+    let invalid = |inner: Box<dyn std::error::Error + Send + Sync>| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, inner)
+    };
+    for logged in [Some(11), None] {
+        let refusal = LogOfAnotherVersion {
+            logged,
+            running: 12,
+        };
+        assert_eq!(
+            publisher_open_exit_status(&invalid(Box::new(refusal))),
+            Some(66)
+        );
+    }
+    assert_eq!(
+        publisher_open_exit_status(&invalid("undecodable publisher queue".into())),
+        None
+    );
+}
+
 #[tokio::test]
 async fn too_late_follower_origin_reports_the_missing_first_block() {
     use glass_core::ledger::batch::Batch;

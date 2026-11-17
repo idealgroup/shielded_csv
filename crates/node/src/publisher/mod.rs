@@ -192,6 +192,10 @@ pub struct SequencedBlock<H> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event<H> {
+    /// The consensus version the log is written under: the first line of
+    /// every log, written when its directory is first opened. See
+    /// [`LogOfAnotherVersion`].
+    Version { consensus: u32 },
     /// Under validator sequencing, a block was sequenced and signed: logged
     /// before the ledger checkpoints it.
     Sequenced { block: String },
@@ -226,6 +230,8 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     /// absent until [`Self::sequencing_with`], and nothing is admitted or
     /// persisted without it.
     validator_key: Option<ValidatorKey>,
+    /// The consensus version of the ledger, which the log is written under.
+    consensus_version: u32,
     /// The data directory, once [`Self::persist`] has loaded it.
     directory: Option<PathBuf>,
     /// Every bundle published and block sequenced, as the log records them:
@@ -299,12 +305,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             config.max_bundle_size > 0,
             "bundles must hold at least one sigil"
         );
-        let sequencing = validator.lock().unwrap().config().consensus.sequencing;
+        let consensus = validator.lock().unwrap().config().consensus;
+        let sequencing = consensus.sequencing;
         Self {
             config,
             da,
             key,
             validator_key: None,
+            consensus_version: consensus.version,
             directory: None,
             index: index::Index::open(None, sequencing).expect("an in-memory index opens"),
             queue: Vec::new(),
@@ -343,6 +351,16 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     pub fn persist(&mut self, dir: &Path) -> io::Result<()> {
         self.require_configured()?;
         std::fs::create_dir_all(dir)?;
+        let log = dir.join(LOG_FILE);
+        // Before anything else is read: the queue and the index of a log of
+        // another consensus version may not decode under this one, and that
+        // must not hide what the log is.
+        match std::fs::File::open(&log) {
+            Ok(mut file) => check_version(&mut file, self.consensus_version)
+                .map_err(|error| self.corroborated(error))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         match std::fs::read(dir.join(QUEUE_FILE)) {
             Ok(bytes) => {
                 self.queue = glass_core::wire::decode_exact(&bytes).ok_or_else(|| {
@@ -353,7 +371,6 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Err(e) => return Err(e),
         }
         let mut index = index::Index::open(Some(dir), self.sequencing())?;
-        let log = dir.join(LOG_FILE);
         let offset = index.offset()?;
         match std::fs::OpenOptions::new()
             .read(true)
@@ -401,9 +418,58 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Err(e) if e.kind() == io::ErrorKind::NotFound && offset == 0 => {}
             Err(e) => return Err(e),
         }
+        // The log names its version from the first time the directory is
+        // opened, before anything is admitted: a queue never stands beside a
+        // log that cannot say which version wrote it.
+        if std::fs::metadata(&log).map_or(true, |log| log.len() == 0) {
+            let mut line = serde_json::to_string(&Event::<D::Handle>::Version {
+                consensus: self.consensus_version,
+            })
+            .expect("log events serialise");
+            line.push('\n');
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)?;
+            file.write_all(line.as_bytes())?;
+            file.sync_all()?;
+            sync_dir(dir)?;
+        }
         self.index = index;
         self.directory = Some(dir.to_path_buf());
         self.recover()
+    }
+
+    /// A log of another consensus version ends its network once a deploy
+    /// acts on it, so the claim is checked against the ledger. A real change
+    /// of version refuses the ledger first, and the ledger is rebuilt empty
+    /// before the log is read. A ledger of this node's version that holds
+    /// blocks beside a log naming another version is no version change: one
+    /// of the two is damaged, a flipped digit in the version line being
+    /// enough, and that is an ordinary error.
+    fn corroborated(&self, error: io::Error) -> io::Error {
+        let Some(refusal) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<LogOfAnotherVersion>())
+        else {
+            return error;
+        };
+        let blocks = self.validator.lock().unwrap().history_leaf_count() - 1;
+        if blocks == 0 {
+            return error;
+        }
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} beside a ledger of version {} that holds {blocks} blocks, so one of the two \
+                 is damaged; nothing was changed; restore {LOG_FILE} from a backup",
+                match refusal.logged {
+                    Some(logged) => format!("{LOG_FILE} names consensus version {logged}"),
+                    None => format!("{LOG_FILE} names no consensus version"),
+                },
+                refusal.running,
+            ),
+        )
     }
 
     /// After a restart, bring the ledger, the log and the queue back in step.
@@ -439,7 +505,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                         .ok_or_else(|| invalid("publisher log has a gap before a signed block"))?;
                     ledger
                         .apply_block(&CarriedBlock::from(&block))
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        .map_err(|e| {
+                            unreplayable(format_args!(
+                                "the ledger refuses a block in the publisher log ({e}); if this \
+                                 node's pinned publisher or validator key is not the one the \
+                                 log was signed with, correct the configuration"
+                            ))
+                        })?;
                     applied = true;
                 }
                 if applied {
@@ -513,10 +585,21 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     fn record(&mut self, event: Event<D::Handle>) {
         let mut offset = 0;
         if let Some(directory) = &self.directory {
-            let mut line = serde_json::to_string(&event).expect("log events serialise");
-            line.push('\n');
             let path = directory.join(LOG_FILE);
+            // Opening the directory wrote the version line. A log emptied
+            // since, as by a crash before its first line was whole, gets it
+            // again here, in the same write as the event.
             let created = !path.exists();
+            let mut line = String::new();
+            if std::fs::metadata(&path).map_or(true, |log| log.len() == 0) {
+                line = serde_json::to_string(&Event::<D::Handle>::Version {
+                    consensus: self.consensus_version,
+                })
+                .expect("log events serialise");
+                line.push('\n');
+            }
+            line += &serde_json::to_string(&event).expect("log events serialise");
+            line.push('\n');
             let written = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -951,6 +1034,176 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             }
         }
     }
+}
+
+/// The publisher log in the data directory was written under another
+/// consensus version, so it records a network this binary cannot continue:
+/// its blocks and bundles are signed under other rules, and no replay of them
+/// can succeed. Unlike a ledger that cannot be resumed, which is rebuilt from
+/// the log, the remedy is a new network: a data directory without this log
+/// and its queue. The node exits with a status of its own for it
+/// (`EXIT_LOG_OF_ANOTHER_VERSION` in `cli`), so a deploy can tell this from a
+/// damaged log, which it must never discard.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LogOfAnotherVersion {
+    /// The version the log names, or `None` for a log from before logs
+    /// named one.
+    pub logged: Option<u32>,
+    /// The version of the ledger the publisher runs over.
+    pub running: u32,
+}
+
+impl std::fmt::Display for LogOfAnotherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.logged {
+            Some(logged) => write!(f, "the publisher log is of consensus version {logged}")?,
+            None => f.write_str("the publisher log names no consensus version, so it is older")?,
+        }
+        write!(
+            f,
+            "; this node runs version {} and cannot continue that network: start a new one \
+             in a data directory without {LOG_FILE} and {QUEUE_FILE}",
+            self.running
+        )
+    }
+}
+
+impl std::error::Error for LogOfAnotherVersion {}
+
+/// A line a log could start with before logs named their version: every
+/// event there was then, with the fields it had. The set is closed; an event
+/// added since can only follow a version line. The DA handle is left as it
+/// reads, since its shape is the backend's and may be an older one's, and a
+/// field beyond these is let pass: an older build may have written one, and
+/// it is no sign of damage.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Unversioned {
+    Sequenced {
+        block: String,
+    },
+    Published {
+        bytes: String,
+    },
+    Broadcast {
+        bid: String,
+        handle: serde_json::Value,
+    },
+    Landed {
+        bid: String,
+        #[allow(dead_code)]
+        height: u32,
+    },
+    Ingested {
+        bid: String,
+    },
+    Reorg {
+        #[allow(dead_code)]
+        fork: u32,
+    },
+    Reconciled {
+        // Required, though it may be null: the event always wrote it.
+        #[serde(deserialize_with = "present")]
+        #[allow(dead_code)]
+        through: Option<u32>,
+    },
+}
+
+/// An optional field that must be written, as `null` if nothing else.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+impl Unversioned {
+    /// Whether the fields hold what the event wrote in them: hex for a
+    /// block or payload, a 32-byte hex id for a payload's hash, and a
+    /// handle that is there.
+    fn well_formed(&self) -> bool {
+        let hex = |text: &str| !text.is_empty() && hex::decode(text).is_ok();
+        let id = |text: &str| hex::decode(text).is_ok_and(|bytes| bytes.len() == 32);
+        match self {
+            Self::Sequenced { block } => hex(block),
+            Self::Published { bytes } => hex(bytes),
+            Self::Broadcast { bid, handle } => id(bid) && !handle.is_null(),
+            Self::Landed { bid, .. } | Self::Ingested { bid } => id(bid),
+            Self::Reorg { .. } | Self::Reconciled { .. } => true,
+        }
+    }
+}
+
+/// Check that the log's first line names the consensus version `running`.
+/// An empty log, or one whose only line was cut short by a crash, has no
+/// version yet and passes: [`Publisher::persist`] writes the line once the
+/// rest has opened.
+///
+/// [`LogOfAnotherVersion`] has a deploy set the log aside, so it takes
+/// evidence: a whole version line naming another version, or a first line
+/// that is a whole [`Unversioned`] event, every field there and of its
+/// type, which only a log from before the version line starts with.
+/// Anything else in that place is damage, a version line without a readable
+/// version or an old event with a field missing or malformed included, and
+/// is an ordinary error that leaves the log for repair.
+fn check_version(log: &mut std::fs::File, running: u32) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Line {
+        event: String,
+    }
+    /// The fields of [`Event::Version`], whatever the DA handle type.
+    #[derive(Deserialize)]
+    struct Version {
+        consensus: u32,
+    }
+    let damaged = |what: &dyn std::fmt::Display| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the first line of {LOG_FILE} is damaged ({what}); nothing was changed; \
+                 restore the log from a backup"
+            ),
+        )
+    };
+    let mut first = Vec::new();
+    io::BufReader::new(log).read_until(b'\n', &mut first)?;
+    if !first.ends_with(b"\n") {
+        return Ok(());
+    }
+    let line: Line = serde_json::from_slice(&first).map_err(|e| damaged(&e))?;
+    let logged = if line.event == "version" {
+        let version: Version = serde_json::from_slice(&first).map_err(|e| damaged(&e))?;
+        Some(version.consensus)
+    } else {
+        let event: Unversioned = serde_json::from_slice(&first).map_err(|e| damaged(&e))?;
+        if !event.well_formed() {
+            return Err(damaged(&format_args!("a malformed {:?} event", line.event)));
+        }
+        None
+    };
+    if logged == Some(running) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            LogOfAnotherVersion { logged, running },
+        ))
+    }
+}
+
+/// The publisher log holds a block or batch that cannot be replayed: it does
+/// not decode, or the ledger refuses it. The log is this network's signed
+/// history, so the node stops rather than skip it. A log of another
+/// consensus version never gets this far ([`LogOfAnotherVersion`]), so this
+/// one should replay, and what is left is damage. A refusal by the ledger has
+/// one more cause, keys pinned other than the log's, which the caller puts
+/// in `what`.
+fn unreplayable(what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{what}; nothing was changed; the log is of this node's consensus version and \
+             should replay, so otherwise it is damaged: restore it from a backup, and keep \
+             {LOG_FILE} and {QUEUE_FILE} as they are meanwhile"
+        ),
+    )
 }
 
 /// The most bytes an ephemeral validator's index takes for `sigils` sigils
@@ -2377,9 +2630,281 @@ mod tests {
             );
         }
         let rebuilt = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
-        assert_eq!(rebuilt.replayed_log_events, 10);
+        // The version line and the ten blocks.
+        assert_eq!(rebuilt.replayed_log_events, 11);
         assert_eq!(root(&rebuilt), expected);
         drop(rebuilt);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A log names the consensus version it is written under from the
+    /// first time its directory is opened, in either sequencing mode. A
+    /// publisher over an empty ledger refuses a log of another version as
+    /// [`LogOfAnotherVersion`], and so one from before the line existed; a
+    /// first line that is damaged is not that error, and neither is a log
+    /// of another version beside a ledger that holds blocks. Each refusal
+    /// leaves the log and the queue as found.
+    #[tokio::test]
+    async fn a_log_of_another_consensus_version_is_refused_as_such() {
+        let base = std::env::temp_dir().join(format!("glass-log-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let dir = base.join("l1");
+        let ledger = base.join("l1-ledger");
+        // The ledger a deploy leaves after status 65: rebuilt, at genesis.
+        let rebuilt = base.join("l1-rebuilt");
+        let mut publisher = l1_publisher(&da, &ledger, &dir).unwrap();
+        let running = publisher.consensus_version;
+        let version = format!("{{\"event\":\"version\",\"consensus\":{running}}}\n");
+        let other = format!("{{\"event\":\"version\",\"consensus\":{}}}\n", running - 1);
+        let log = dir.join(LOG_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            version,
+            "the version is there before any event"
+        );
+        // So a queue never stands beside a log that names no version: with
+        // one sigil admitted and no event yet, another version is told.
+        publisher.submit(sigil(1)).unwrap();
+        drop(publisher);
+        assert!(dir.join(QUEUE_FILE).exists());
+        std::fs::write(&log, &other).unwrap();
+        let error = l1_publisher(&da, &ledger, &dir).err().unwrap();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<LogOfAnotherVersion>()),
+            "{error}"
+        );
+        std::fs::write(&log, &version).unwrap();
+        let mut publisher = l1_publisher(&da, &ledger, &dir).unwrap();
+        publish_and_commit(&mut publisher).await;
+        publisher.submit(sigil(2)).unwrap();
+        drop(publisher);
+        let written = std::fs::read_to_string(&log).unwrap();
+        assert!(written.starts_with(&version), "{written}");
+        assert_eq!(written.matches("\"version\"").count(), 1);
+        drop(l1_publisher(&da, &ledger, &dir).unwrap());
+        let queue = std::fs::read(dir.join(QUEUE_FILE)).unwrap();
+        assert!(!queue.is_empty());
+
+        let events = written.strip_prefix(&version).unwrap();
+        // Only a whole version line naming another version, or a first line
+        // that is an event from before the version line, is a log of
+        // another version. A version line with no readable version, an
+        // unknown event and a line that is not JSON are damage.
+        let bid = "ab".repeat(32);
+        for (contents, logged) in [
+            (format!("{other}{events}"), Some(Some(running - 1))),
+            (events.to_string(), Some(None)),
+            (format!("not a log line\n{events}"), None),
+            (format!("{{\"event\":\"version\"}}\n{events}"), None),
+            (
+                format!("{{\"event\":\"version\",\"consensus\":null}}\n{events}"),
+                None,
+            ),
+            (
+                format!("{{\"event\":\"version\",\"consensus\":\"12\"}}\n{events}"),
+                None,
+            ),
+            (
+                format!("{{\"event\":\"version\",\"consensus\":-1}}\n{events}"),
+                None,
+            ),
+            (
+                format!("{{\"event\":\"versoin\",\"consensus\":11}}\n{events}"),
+                None,
+            ),
+            (format!("{{\"consensus\":11}}\n{events}"), None),
+            // Each event from before the version line, whole: an older log.
+            (
+                "{\"event\":\"sequenced\",\"block\":\"00\"}\n".into(),
+                Some(None),
+            ),
+            (
+                "{\"event\":\"published\",\"bytes\":\"00\"}\n".into(),
+                Some(None),
+            ),
+            (
+                format!(
+                    "{{\"event\":\"broadcast\",\"bid\":\"{bid}\",\"handle\":{{\"txid\":\"00\"}}}}\n"
+                ),
+                Some(None),
+            ),
+            (
+                format!("{{\"event\":\"landed\",\"bid\":\"{bid}\",\"height\":3}}\n"),
+                Some(None),
+            ),
+            (
+                format!("{{\"event\":\"ingested\",\"bid\":\"{bid}\"}}\n"),
+                Some(None),
+            ),
+            ("{\"event\":\"reorg\",\"fork\":3}\n".into(), Some(None)),
+            (
+                "{\"event\":\"reconciled\",\"through\":null}\n".into(),
+                Some(None),
+            ),
+            (
+                "{\"event\":\"reconciled\",\"through\":3}\n".into(),
+                Some(None),
+            ),
+            // A field beyond the event's own does not make it damage.
+            (
+                "{\"event\":\"reorg\",\"fork\":3,\"at\":\"2026-11-13\"}\n".into(),
+                Some(None),
+            ),
+            // The same events with a field missing, of another type, or not
+            // what the event wrote there: damage.
+            ("{\"event\":\"published\"}\n".into(), None),
+            ("{\"event\":\"published\",\"bytes\":7}\n".into(), None),
+            (
+                "{\"event\":\"published\",\"bytes\":\"not hex\"}\n".into(),
+                None,
+            ),
+            ("{\"event\":\"published\",\"bytes\":\"\"}\n".into(), None),
+            ("{\"event\":\"sequenced\",\"block\":null}\n".into(), None),
+            ("{\"event\":\"reorg\"}\n".into(), None),
+            ("{\"event\":\"reorg\",\"fork\":-1}\n".into(), None),
+            ("{\"event\":\"reorg\",\"fork\":\"3\"}\n".into(), None),
+            ("{\"event\":\"reorg\",\"fork\":4294967296}\n".into(), None),
+            ("{\"event\":\"reconciled\"}\n".into(), None),
+            (
+                "{\"event\":\"reconciled\",\"through\":\"3\"}\n".into(),
+                None,
+            ),
+            (
+                format!("{{\"event\":\"landed\",\"bid\":\"{bid}\"}}\n"),
+                None,
+            ),
+            (
+                "{\"event\":\"landed\",\"bid\":\"abcd\",\"height\":3}\n".into(),
+                None,
+            ),
+            ("{\"event\":\"ingested\",\"bid\":\"zz\"}\n".into(), None),
+            (
+                format!("{{\"event\":\"broadcast\",\"bid\":\"{bid}\"}}\n"),
+                None,
+            ),
+            (
+                format!("{{\"event\":\"broadcast\",\"bid\":\"{bid}\",\"handle\":null}}\n"),
+                None,
+            ),
+        ] {
+            std::fs::write(&log, &contents).unwrap();
+            let Err(error) = l1_publisher(&da, &rebuilt, &dir) else {
+                panic!("the log was accepted: {contents}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let refusal = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<LogOfAnotherVersion>());
+            assert_eq!(
+                refusal,
+                logged
+                    .map(|logged| LogOfAnotherVersion { logged, running })
+                    .as_ref(),
+                "{error}"
+            );
+            if logged.is_none() {
+                assert!(error.to_string().contains("is damaged"), "{error}");
+            }
+            // Beside the ledger that holds the network's block, even a log
+            // that reads as another version's is damage: a version change
+            // would have refused that ledger first. One flipped digit in
+            // the version line must not end a network.
+            let error = l1_publisher(&da, &ledger, &dir).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                !error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<LogOfAnotherVersion>()),
+                "{error}"
+            );
+            assert!(error.to_string().contains("damaged"), "{error}");
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), contents);
+            assert_eq!(std::fs::read(dir.join(QUEUE_FILE)).unwrap(), queue);
+        }
+        // The log is judged before the queue is read: a queue this version
+        // cannot decode does not hide a log of another version, and the
+        // index is not touched either.
+        std::fs::write(&log, format!("{other}{events}")).unwrap();
+        std::fs::write(dir.join(QUEUE_FILE), b"a queue of another wire format").unwrap();
+        let index = std::fs::read(dir.join("publisher-index.sqlite")).unwrap();
+        let error = l1_publisher(&da, &rebuilt, &dir).err().unwrap();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<LogOfAnotherVersion>()),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("publisher-index.sqlite")).unwrap(),
+            index
+        );
+
+        // A validator-sequenced log starts the same way.
+        let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("l2"));
+        publisher.submit(sigil(3)).unwrap();
+        publisher.sequence().unwrap();
+        drop(publisher);
+        let written = std::fs::read_to_string(base.join("l2").join(LOG_FILE)).unwrap();
+        assert!(written.starts_with(&version), "{written}");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A logged block the ledger refuses, as one whose validator signature
+    /// does not cover what it holds, stops startup with both possible causes
+    /// named, the pinned keys and damage, and the log left as found.
+    #[tokio::test]
+    async fn a_logged_block_the_ledger_refuses_names_both_causes() {
+        use glass_core::ledger::LedgerConfig;
+        use glass_core::parameters::Consensus;
+        use glass_core::testing::{test_publisher, test_validator};
+        let base = std::env::temp_dir().join(format!("glass-refused-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
+        publisher.submit(sigil(1)).unwrap();
+        let mut block = publisher.sequence().unwrap();
+        drop(publisher);
+        // A block whose validator signature does not cover what it holds.
+        block.root = glass_core::ledger::StateRoot([7; 32]);
+        let log = base.join("log").join(LOG_FILE);
+        let line = format!(
+            "{{\"event\":\"version\",\"consensus\":{}}}\n\
+             {{\"event\":\"sequenced\",\"block\":\"{}\"}}\n",
+            glass_core::parameters::CONSENSUS_VERSION,
+            hex::encode(block.encode())
+        );
+        std::fs::write(&log, &line).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(
+                base.join("log")
+                    .join(format!("publisher-index.sqlite{suffix}")),
+            );
+        }
+        let ledger = Ledger::<Pruned>::open(
+            LedgerConfig {
+                consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
+                    .with_sequencing(Sequencing::Validator),
+                publisher: Some(test_publisher().public()),
+                validator: Some(test_validator().public()),
+                ..LedgerConfig::new(200)
+            },
+            base.join("rebuilt"),
+        )
+        .unwrap();
+        let mut publisher =
+            Publisher::with_ledger(da.clone(), config(8), test_publisher(), share(ledger))
+                .sequencing_with(test_validator());
+        let error = publisher.persist(&base.join("log")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let message = error.to_string();
+        assert!(message.contains("the ledger refuses a block"), "{message}");
+        assert!(message.contains("correct the configuration"), "{message}");
+        assert!(message.contains("restore it from a backup"), "{message}");
+        assert!(!message.contains("new data directory"), "{message}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), line);
         std::fs::remove_dir_all(base).unwrap();
     }
 

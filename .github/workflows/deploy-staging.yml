@@ -23,8 +23,17 @@
 # resumed, say an older on-disk format), the job moves the ledger files to a
 # dated backup, keeping the signed-block log, the pending queue, the
 # courier's data and the bridge's claim log in place, and starts the node
-# again to replay the network from its first height. Any other failure fails
-# the job and leaves the data alone.
+# again to replay the network from its first height. If it exits with status
+# 66 (the signed-block log is of another consensus version, so main changed
+# the consensus rules and no replay of that log can succeed), the log and
+# the queue go to the dated backup too and the node starts a new network
+# from the same first height: every coin of the old one is gone, and the
+# faucet, which starts over on each deploy anyway, pays from the new one.
+# The courier's data and the bridge's claim log stay in both cases. A
+# consensus change shows as 65 and then 66, so each is handled at most once.
+# Any other failure, a damaged log among them, fails the job and leaves the
+# data alone. A new network is reported as a warning on the job page
+# (deploy/staging/restart-node.sh).
 #
 # Settings, all on the `staging` Environment so that this job can reach no
 # other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY
@@ -133,7 +142,7 @@ jobs:
             deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
-            deploy/rebuild-l2-ledger.sh \
+            deploy/rebuild-l2-ledger.sh deploy/staging/restart-node.sh \
             "deploy:$stage/"
 
       # Remote shell payloads travel over literal stdin, so nothing in them
@@ -159,38 +168,9 @@ jobs:
             systemctl daemon-reload
             systemctl reset-failed "$unit" 2>/dev/null || true
             systemctl enable "$unit"
-            # Ready when the vRPC, the validator and the bridge answer. A
-            # rebuilt ledger replays the network first, hence the long wait;
-            # a unit that has stopped for good ends it early.
-            ready() {
-              deadline=$(( $(date +%s) + 1800 ))
-              restarts=$(systemctl show -p NRestarts --value "$unit")
-              while [ "$(date +%s)" -lt "$deadline" ]; do
-                if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9490/health \
-                  && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9520/health \
-                  && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9560/status; then
-                  return 0
-                fi
-                systemctl is-failed --quiet "$unit" && break
-                [ "$(systemctl show -p ActiveState --value "$unit")" = inactive ] && break
-                # Restart=always would keep a node that cannot start in a loop.
-                [ "$(systemctl show -p NRestarts --value "$unit")" -gt "$((restarts + 2))" ] && break
-                sleep 1
-              done
-              journalctl -u "$unit" -n 20 --no-pager
-              return 1
-            }
-            systemctl restart "$unit"
-            if ! ready; then
-              [ "$(systemctl show -p ExecMainStatus --value "$unit")" = 65 ] || exit 1
-              systemctl stop "$unit"
-              backup=/var/lib/glass-faucet-test/node-ledger.bak-$(date -u +%Y%m%dT%H%M%SZ)
-              echo "the node cannot resume its data; rebuilding the ledger, old files in $backup"
-              bash "$stage/rebuild-l2-ledger.sh" /var/lib/glass-faucet-test/node/archive "$backup"
-              systemctl reset-failed "$unit" 2>/dev/null || true
-              systemctl start "$unit"
-              ready
-            fi
+            # Restart it and wait until it serves; statuses 65 and 66 are
+            # handled there, as the comment at the top of this file says.
+            bash "$stage/restart-node.sh" "$stage"
           REMOTE
 
       # Restarting the faucet is what frees the accounts that signed in
