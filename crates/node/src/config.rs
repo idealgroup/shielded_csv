@@ -650,13 +650,18 @@ mod tests {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_none(), "from faucet.env");
         }
-        assert!(
-            config
-                .faucet
-                .url
-                .as_deref()
-                .is_some_and(|url| url == "https://DEPLOY_HOST/faucet"),
-            "the deploy puts the host name in"
+        assert_eq!(
+            config.faucet.url.as_deref(),
+            Some("https://dev-faucet.ideal.group/faucet")
+        );
+        assert_eq!(
+            config.faucet.app.as_deref(),
+            Some("https://dev-faucet.ideal.group/")
+        );
+        assert_eq!(
+            config.faucet.issuer.as_deref(),
+            Some("https://DEPLOY_HOST/faucet"),
+            "the token issuer remains stable across the HTTP origin move"
         );
 
         assert_eq!(config.bridge.enable, Some(true));

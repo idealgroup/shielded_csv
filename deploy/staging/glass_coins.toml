@@ -109,11 +109,14 @@ courier = "https://DEPLOY_HOST/courier"
 
 # The faucet campaign (docs/wallet.md, Faucet). The OAuth apps behind the
 # client ids below allow the callback
-# https://DEPLOY_HOST/faucet/callback/<provider>.
+# https://dev-faucet.ideal.group/faucet/callback/<provider>.
 [faucet]
 addr = "127.0.0.1:9540"
-url = "https://DEPLOY_HOST/faucet"
-app = "https://DEPLOY_HOST/"
+url = "https://dev-faucet.ideal.group/faucet"
+app = "https://dev-faucet.ideal.group/"
+# Preserve the token identity when moving its HTTP/OAuth origin. Existing
+# seed-derived requests and token challenges continue to use the same name.
+issuer = "https://DEPLOY_HOST/faucet"
 data_dir = "/run/glass-faucet-test-faucet"
 courier = "https://DEPLOY_HOST/courier"
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL

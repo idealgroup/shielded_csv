@@ -1,10 +1,13 @@
-# Roll every push to main out to the staging site as well: the same binary
-# and web wallet the Deploy workflow builds for the demo host, on a network
+# Called by deploy.yml after main succeeds: deploy the dev staging site with
+# the same binary and web wallet built for the demo host, on a network
 # of its own whose configuration differs in three ways, all of them in
 # deploy/staging/glass_coins.toml. The validator sequences it; the faucet
 # runs a campaign with GitHub and X sign-ins; and a bridge pays withdrawals
 # behind a post gate. Nothing else is staging's own, so staging shows what
 # main's wallet does with those three switched on.
+# A manual dispatch deploys the dispatched ref, whichever it is, so a change
+# can be tried on staging before it merges; the next merge to main puts
+# main's revision back.
 #
 # The job installs the binary, the config, the units, the app and the Caddy
 # site from deploy/staging, then restarts the node, the faucet, the stand-in
@@ -34,8 +37,7 @@
 name: Deploy staging
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -44,6 +46,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, chat-demo]
     environment: staging
     steps:
@@ -273,7 +276,8 @@ jobs:
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/vrpc/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
-          curl -fsS -o /dev/null "https://$DEPLOY_HOST/faucet/status"
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://dev-faucet.ideal.group/
+          curl -fsS -o /dev/null https://dev-faucet.ideal.group/faucet/status
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/bridge/status"
 
       # Whatever happened above, the host keeps no staged copy of the files ...

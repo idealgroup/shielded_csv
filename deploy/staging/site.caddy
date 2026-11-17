@@ -1,7 +1,7 @@
 # The staging site (.github/workflows/deploy-staging.yml), a file of its own
 # that the host's Caddyfile imports from /etc/caddy/conf.d: the app, the six
-# node services, the faucet and the bridge from one origin, the paths the
-# app's network.json names. The workflow puts the host name in place of
+# node services and bridge on the wallet origin, and the faucet UI/OAuth on
+# dev-faucet.ideal.group. The workflow puts the wallet's host name in place of
 # DEPLOY_HOST.
 DEPLOY_HOST {
 	handle_path /publisher/* {
@@ -37,5 +37,28 @@ DEPLOY_HOST {
 	# The wallet app's own server: the pages, the captcha and the welcome.
 	handle {
 		reverse_proxy 127.0.0.1:9550
+	}
+}
+
+# This host belongs to staging's server and its own faucet instance. Only
+# the faucet page and static assets are served here; wallet state remains
+# under the wallet's separate origin.
+dev-faucet.ideal.group {
+	header X-Robots-Tag noindex
+	handle_path /faucet/* {
+		reverse_proxy 127.0.0.1:9540
+	}
+	@page path / /faucet-page
+	handle @page {
+		rewrite * /faucet-page
+		reverse_proxy 127.0.0.1:9550
+	}
+	@assets path /assets/* /fonts/* /images/*
+	handle @assets {
+		reverse_proxy 127.0.0.1:9550
+	}
+	header X-Robots-Tag noindex
+	handle {
+		respond "Not found" 404
 	}
 }

@@ -1,3 +1,5 @@
+# A merge to main deploys the main wallet/faucet, then dev-wallet/dev-faucet
+# from the same commit, each with its own configuration and Environment.
 # Build the glass binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
@@ -68,6 +70,8 @@ env:
 
 jobs:
   deploy:
+    name: Deploy main wallet and faucet
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -310,7 +314,7 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
-          curl -fsS -o /dev/null https://faucet.ideal.group/
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://faucet.ideal.group/
           curl -fsS -o /dev/null https://faucet.ideal.group/faucet/status
 
       # Whatever happened above, the host keeps no staged copy of the files
@@ -323,3 +327,9 @@ jobs:
       - name: Remove the ssh key and config
         if: always()
         run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+
+  deploy-dev:
+    name: Deploy dev wallet and faucet
+    needs: deploy
+    uses: ./.github/workflows/deploy-staging.yml
+    secrets: inherit

@@ -305,6 +305,54 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 ## Deploy
 
+A merge to `main` automatically deploys both wallets and faucets. The main
+`Deploy` workflow installs main-wallet and `faucet.ideal.group`, verifies their
+HTTPS endpoints, then calls the reusable staging workflow for dev-wallet and
+`dev-faucet.ideal.group` from the same commit. Main failure skips dev. Each
+network keeps its own configuration, keys, data and GitHub Environment; a
+shared source revision does not share ledger state. The parent concurrency
+lock serializes complete main-then-dev deployment pairs without cancelling a
+running deployment. Manual main-ref dispatch remains available for recovery.
+
+To try a change on staging before it merges, dispatch `Deploy staging` by hand
+from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. The run
+builds and deploys that ref to dev-wallet and `dev-faucet.ideal.group` under
+the `staging` Environment and its deployment lock, and does not touch the main
+site. Staging then runs that branch until the next merge to `main` deploys
+main's revision again. The `Deploy` workflow itself deploys only from `main`,
+so dispatching it from another branch deploys nothing.
+
+Previews and main's own staging deploy share one concurrency group, so two
+deploys never overlap on the staging host. GitHub keeps a single waiting run
+per group and cancels an older waiting one, so a preview dispatched while a
+merge's staging deploy is waiting cancels it: check Actions for a running
+`Deploy` before dispatching, and re-run the cancelled job if it happens.
+
+Main uses the demo host's existing server; dev uses the server selected by the
+`staging` Environment's `DEPLOY_HOST` (`dev-wallet.ideal.group` for the current
+installation). Each faucet DNS record must point at its corresponding wallet
+server. The legacy `validator-demo` / `deploy-l2.yml` network is separate and
+is not the dev-wallet deployment. No branch copying or manual second deploy
+is required for main and dev.
+
+Dev's existing independent faucet service remains in use; its network config
+sets `faucet` to `https://dev-faucet.ideal.group/faucet` and `faucet_page` to
+`https://dev-faucet.ideal.group/`. Only its public API and callback/page URLs
+move. Its token issuer keeps the old wallet-origin name, and its ledger,
+courier, bridge, campaign settings and server-side secrets stay in the staging
+configuration. The `L2_FAUCET_*` settings belong to the older L2 network and
+are not read by staging. GitHub and X must allow the dev callback URLs:
+
+- `https://dev-faucet.ideal.group/faucet/callback/github`
+- `https://dev-faucet.ideal.group/faucet/callback/x`
+
+The dev page and assets reach the existing app on loopback port 9550, and its
+API reaches the existing faucet on 9540. The welcome listener on 9541 stays
+private. Caddy obtains certificates after DNS is ready; HTTPS checks retry to
+allow first issuance. These changes do not change signing or persistence
+encodings, and do not establish protocol security.
+
+
 Before deploying, point the DNS A/AAAA records for `faucet.ideal.group` at the
 demo server and allow HTTPS certificate issuance. Caddy serves the page,
 static assets and faucet API on that host, while the wallet remains on
@@ -429,7 +477,7 @@ installers must hold the same host lock and refuse changes while a recovery
 snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
-**Staging.** [A third workflow](../.github/workflows/deploy-staging.yml) rolls every push to `main` out to a staging site as well, so staging always runs main's binary and main's wallet. It is a network of its own (marker `d3a7`) whose configuration differs from the demo network's in three ways, all in [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml): the validator sequences it, the faucet runs a campaign with GitHub and X sign-ins, and a bridge pays [withdrawals](../docs/wallet.md#withdrawals) on Mutinynet behind a post gate. The gate looks posts up at a stand-in for X the site serves under `/x-standin/` ([`x-standin.mjs`](../deploy/staging/x-standin.mjs)), which answers for posts made on its own page and asks X for any other, so a withdrawal can be tried without posting anywhere. [`network-json.py`](../deploy/staging/network-json.py) writes the app's `network.json` from that config: the staging origin, the sequencing mode, and the validator, publisher and bridge keys the node runs with. The job runs on the runner labelled `chat-demo`, in the `staging` GitHub Environment, which holds `DEPLOY_HOST` (the site's host name), `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` and nothing else. The keys stay on the host, in `/etc/glass-faucet-test/node.env` (`GLASS_DA_SECRET`, `GLASS_VALIDATOR_SECRET`, `GLASS_BRIDGE_PAYOUT_SECRET`) and `/etc/glass-faucet-test/faucet.env` (the two OAuth client secrets), made there by hand; the job neither reads nor writes them, and fails before installing anything on a host without them, without the `glass-faucet-test` user, or whose Caddyfile does not import `/etc/caddy/conf.d/*.caddy`, where the site ([`site.caddy`](../deploy/staging/site.caddy)) is installed as a file of its own and put back as it was if Caddy refuses it. The ledger, the courier's data and the bridge's claim log are kept across deploys in `/var/lib/glass-faucet-test`; if the node exits with status 65 the job moves the ledger files to a dated backup there, keeping the signed-block log and the pending queue, and the node replays the network from `scan_start_height`. The faucet keeps its wallet and enrolment records under `/run`, so each deploy starts it with none: an account that signed in before a deploy can enrol again after it, from a new wallet, since a browser wallet that enrolled earlier still holds the old enrolment. Changing the campaign's dates or amounts, the gate's epoch or a client id is a change to the config file, deployed like any other.
+**Staging.** [The reusable dev workflow](../.github/workflows/deploy-staging.yml) is called automatically by the main deployment after it succeeds, so staging runs main's binary and main's wallet from the same source commit, with its own configuration. Only the main site is restricted to `main`: the `Deploy` workflow deploys from no other ref. `Deploy staging` runs for `main` when called that way, and can also be dispatched by hand from any ref to try a change before it merges, in which case staging runs that ref until the next merge to `main`. It is a network of its own (marker `d3a7`) whose configuration differs from the demo network's in three ways, all in [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml): the validator sequences it, the faucet runs a campaign with GitHub and X sign-ins, and a bridge pays [withdrawals](../docs/wallet.md#withdrawals) on Mutinynet behind a post gate. The gate looks posts up at a stand-in for X the site serves under `/x-standin/` ([`x-standin.mjs`](../deploy/staging/x-standin.mjs)), which answers for posts made on its own page and asks X for any other, so a withdrawal can be tried without posting anywhere. [`network-json.py`](../deploy/staging/network-json.py) writes the app's `network.json` from that config: the staging origin, the sequencing mode, and the validator, publisher and bridge keys the node runs with. The job runs on the runner labelled `chat-demo`, in the `staging` GitHub Environment, which holds `DEPLOY_HOST` (the site's host name), `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` and nothing else. The keys stay on the host, in `/etc/glass-faucet-test/node.env` (`GLASS_DA_SECRET`, `GLASS_VALIDATOR_SECRET`, `GLASS_BRIDGE_PAYOUT_SECRET`) and `/etc/glass-faucet-test/faucet.env` (the two OAuth client secrets), made there by hand; the job neither reads nor writes them, and fails before installing anything on a host without them, without the `glass-faucet-test` user, or whose Caddyfile does not import `/etc/caddy/conf.d/*.caddy`, where the site ([`site.caddy`](../deploy/staging/site.caddy)) is installed as a file of its own and put back as it was if Caddy refuses it. The ledger, the courier's data and the bridge's claim log are kept across deploys in `/var/lib/glass-faucet-test`; if the node exits with status 65 the job moves the ledger files to a dated backup there, keeping the signed-block log and the pending queue, and the node replays the network from `scan_start_height`. The faucet keeps its wallet and enrolment records under `/run`, so each deploy starts it with none: an account that signed in before a deploy can enrol again after it, from a new wallet, since a browser wallet that enrolled earlier still holds the old enrolment. Changing the campaign's dates or amounts, the gate's epoch or a client id is a change to the config file, deployed like any other.
 
 **The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
 

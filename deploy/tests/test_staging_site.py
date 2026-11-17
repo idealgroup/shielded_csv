@@ -30,9 +30,11 @@ class StagingSite(unittest.TestCase):
         config = (STAGING / 'glass_coins.toml').read_text()
         for key, path in [('publisher', 'publisher'), ('vrpc', 'vrpc'), ('archive', 'archive'),
                           ('courier', 'courier'), ('validator_url', 'validator'),
-                          ('explorer_api', 'explorer-api'), ('faucet', 'faucet'),
+                          ('explorer_api', 'explorer-api'),
                           ('bridge', 'bridge'), ('captcha', 'create'), ('metrics', 'metrics')]:
             self.assertEqual(network[key], f'https://staging.example.org/{path}')
+        self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
+        self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
         self.assertEqual(network['chain'], 'test')
         self.assertEqual(network['sequencing'], 'validator')
         # Each pinned key is the one its section of the config sets.
@@ -42,6 +44,43 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(len({network['validator'], network['publisher_key'], network['bridge_key']}), 3)
         # No address of the checked-in local file survives.
         self.assertNotIn('127.0.0.1', json.dumps(network))
+
+    def test_dev_faucet_page_and_api_keep_the_staging_wallet_and_courier(self):
+        result, network = self.build('dev-wallet.ideal.group')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = (STAGING / 'glass_coins.toml').read_text()
+        faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('url = "https://dev-faucet.ideal.group/faucet"', faucet)
+        self.assertIn('app = "https://dev-faucet.ideal.group/"', faucet)
+        self.assertIn('issuer = "https://DEPLOY_HOST/faucet"', faucet,
+                      'moving the HTTP host must not change seed-derived requests or token challenges')
+        self.assertIn('courier = "https://DEPLOY_HOST/courier"', faucet)
+        self.assertEqual(network['courier'], 'https://dev-wallet.ideal.group/courier')
+        self.assertEqual(network['validator_url'], 'https://dev-wallet.ideal.group/validator')
+        self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
+        self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
+
+    def test_dev_faucet_origin_serves_only_its_page_assets_and_faucet_api(self):
+        site = (STAGING / 'site.caddy').read_text()
+        found = re.search(r'(?m)^(?:https://)?dev-faucet\.ideal\.group\s*\{', site)
+        self.assertIsNotNone(found, 'the dev faucet needs its own HTTPS host on the staging server')
+        body = site[found.end():]
+        depth, end = 1, 0
+        for end, character in enumerate(body):
+            depth += (character == '{') - (character == '}')
+            if depth == 0:
+                break
+        self.assertEqual(depth, 0, 'the faucet host block must be closed')
+        body = body[:end]
+        self.assertRegex(body, r'handle_path /faucet/\*\s*\{\s*reverse_proxy 127\.0\.0\.1:9540')
+        self.assertIn('rewrite * /faucet-page', body)
+        self.assertIn('reverse_proxy 127.0.0.1:9550', body)
+        for prefix in ['/assets/*', '/fonts/*', '/images/*']:
+            self.assertIn(prefix, body)
+        self.assertRegex(body, r'respond "Not found" 404')
+        self.assertNotIn(':9541', body, 'the unchallenged welcome listener must stay private')
+        for service in ['publisher', 'vrpc', 'archive', 'validator', 'courier', 'bridge']:
+            self.assertNotIn('handle_path /' + service + '/', body)
 
     def test_network_json_refuses_a_host_that_is_not_a_bare_name(self):
         for host in ['staging.example.org/x', 'https://staging.example.org', 'a b', '']:

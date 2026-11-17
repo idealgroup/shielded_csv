@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Write the staging app's network.json: `network-json.py <host> <config> <file>`.
 
-Rewrites <file> (web/client/network.json) to name the services under
-https://<host>, with the sequencing mode, the validator key and the bridge
-key read from <config> (deploy/staging/glass_coins.toml), so the app pins
-exactly what the node it is deployed with runs.
+Rewrites <file> (web/client/network.json) to name the node services under
+https://<host> and the separate faucet URLs from <config>. The sequencing
+mode, validator key and bridge key also come from <config>
+(deploy/staging/glass_coins.toml), so the app pins the node it deploys with.
 """
 import json
 import re
@@ -42,10 +42,13 @@ def main(host, config_path, network_path):
         ("explorer_api", "explorer-api"),
         ("metrics", "metrics"),
         ("captcha", "create"),
-        ("faucet", "faucet"),
         ("bridge", "bridge"),
     ]:
         network[key] = f"{origin}/{path}"
+    # Faucet UI and OAuth have their own origin; keep this tied to the
+    # deployed faucet configuration rather than the wallet's origin.
+    network["faucet"] = setting(config, "faucet", "url").replace("DEPLOY_HOST", host)
+    network["faucet_page"] = setting(config, "faucet", "app").replace("DEPLOY_HOST", host)
     network["chain"] = "test"
     network["sequencing"] = setting(config, "", "sequencing")
     network["validator"] = setting(config, "validator", "pubkey")
