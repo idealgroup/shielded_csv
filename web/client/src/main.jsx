@@ -1399,7 +1399,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // The view owns a link only before handoff, or after an established
   // no-payment rejection returns it for retry. Reattaching to the same
   // promise also handles a request that arrived during that handoff.
-  const watchLink = (arriving, read, fail) => {
+  const watchLink = (arriving, read, fail, linkSource) => {
     pending.current = arriving;
     arriving.then(async (invoice) => {
       if (read !== reads.current || pending.current !== arriving) return;
@@ -1407,7 +1407,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         const request = await wallet.parseRequest(invoice);
         if (read !== reads.current || pending.current !== arriving) return;
         setAddress(invoice);
-        setRecipient({ ...request, link: true });
+        setRecipient({ ...request, link: true, linkSource });
         if (request.amount) {
           setRequested(Number(request.amount));
           amount.set(Number(request.amount));
@@ -1428,7 +1428,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // Read what was typed, pasted or scanned: a payment link or a request.
   // One that reads moves on to the pad (true); one that does not stays on
   // the first step with the reason (false).
-  const resolve = async (value, { preserve = false, singleLink = false, read = ++reads.current } = {}) => {
+  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current } = {}) => {
     dropPending();
     setReading(true);
     setRecipientError("");
@@ -1452,12 +1452,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
     const link = payLinkRoom(value);
     if (link) {
-      setAddress(String(value).trim());
-      setRecipient({ link: true, waiting: true });
+      const source = String(value).trim();
+      setAddress(source);
+      setRecipient({ link: true, waiting: true, linkSource: source });
       setReading(false);
       move("pad");
       const arriving = awaitPaymentLink(link);
-      watchLink(arriving, read, (message) => failRead(message, read, { clear: true }));
+      watchLink(arriving, read, (message) => failRead(message, read, { clear: true }), source);
       return true;
     }
     const card = contactFromLink(value);
@@ -1507,7 +1508,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         amount.set(fixed);
       }
       setRecipientError("");
-      setRecipient(singleLink ? { ...request, link: true } : request);
+      setRecipient(singleLink ? { ...request, link: true, linkSource } : request);
       setReading(false);
       move("pad");
       return true;
@@ -1535,7 +1536,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   };
 
   useEffect(() => {
-    if (start.address) resolve(start.address, { preserve: true });
+    if (start.address) resolve(start.address, { preserve: true, singleLink: !!start.link, linkSource: start.link ?? undefined });
     else if (restored) show(restored.at, restored.list);
     // Opened to unlock a waiting withdrawal: the post step at once, for the
     // wallet that answers.
@@ -1687,7 +1688,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setAddress(list[i].address);
     amount.set(list[i].amount);
     move(list[i].address ? "pad" : "to");
-    if (list[i].address) resolve(list[i].address, { preserve: true, singleLink: !!list[i].recipient?.link });
+    if (list[i].address) resolve(list[i].address, { preserve: true, singleLink: !!list[i].recipient?.link, linkSource: list[i].recipient?.linkSource });
     else setReading(false);
   };
 
@@ -1785,7 +1786,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         handoff.stop();
       } else if (handoff) {
         const read = ++reads.current;
-        watchLink(handoff, read, (message) => failRead(message, read, { clear: true }));
+        watchLink(handoff, read, (message) => failRead(message, read, { clear: true }), recipient.linkSource);
       }
       setSubmitting(false);
       setSendError(reason || "Could not send payment");
@@ -1824,7 +1825,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.waiting ? pending.current : address;
-      return dispatch({ address: to, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
+      return dispatch({ address: to, retryAddress: recipient.linkSource || address, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
@@ -4267,12 +4268,12 @@ export function App() {
   // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
   // `unlock`: straight to the post that unlocks withdrawals, for a claim
   // waiting on a token.
-  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false) => {
+  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false, link = null) => {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
-    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, link, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -4515,7 +4516,14 @@ export function App() {
             if (!current()) return;
             setFailure(null);
             const payment = items[0];
-            openSend(payment.address, payment.amount, payment.queued);
+            // A rejected link wait is still a promise here: retry the
+            // original link rather than sending it to the string parser.
+            // A link whose request arrived is retried from that request,
+            // still as a link (`link`), without waiting on the courier
+            // for an answer already in hand.
+            const source = typeof payment.retryAddress === "string" ? payment.retryAddress : "";
+            const arrived = typeof payment.address === "string";
+            openSend(arrived ? payment.address : source, payment.amount, payment.queued, null, false, false, arrived && source !== payment.address ? source : null);
           },
         }, outcome);
       }

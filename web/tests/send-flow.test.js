@@ -148,6 +148,7 @@ test("Send: confirming during restoration leaves its request read running", asyn
     await app.click("Slide to send");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].address, "alice");
+    assert.equal(app.sent[0].retryAddress, "alice", "an ordinary request supplies a string retry fallback");
     assert.equal(app.sent[0].amount, 5);
   } finally { await app.close(); }
 });
@@ -239,11 +240,28 @@ test("Send: a restored withdrawal keeps its address and amount when the bridge c
   } finally { await app.close(); }
 });
 
+test("Send: handing off a waiting payment link retains its URL separately from the request promise", async () => {
+  const retryAddress = "https://wallet.test/?pay-link#original-link%2Fsecret";
+  const app = await harness();
+  try {
+    await app.type(retryAddress); await app.click("5"); await app.click("Slide to send");
+    assert.equal(app.sent.length, 1);
+    const payment = app.sent[0];
+    assert.equal(typeof payment.address?.then, "function", "the sender owns the request promise rather than a stringified placeholder");
+    assert.equal(payment.retryAddress, retryAddress, "a failed wait can be reopened from the original typed link");
+    assert.equal(payment.amount, 5);
+    await app.deliverRequest("alice");
+    assert.equal(await payment.address, "alice");
+    assert.equal(payment.retryAddress, retryAddress, "request arrival does not replace the link's retry source");
+  } finally { await app.close(); }
+});
+
 test("Send: a resolved payment link remains single-only after its draft is restored", async () => {
+  const retryAddress = "https://wallet.test/?pay-link#resolved";
   const draft = { current: null };
   const first = await harness({ draft });
   try {
-    await first.type("https://wallet.test/?pay-link#resolved");
+    await first.type(retryAddress);
     await first.deliverRequest("alice");
     await first.click("5");
   } finally { await first.close(); }
@@ -256,6 +274,7 @@ test("Send: a resolved payment link remains single-only after its draft is resto
     await app.click("Slide to send");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].address, "alice", "the resolved request survives restoration without a new rendezvous promise");
+    assert.equal(app.sent[0].retryAddress, retryAddress, "restoring and reparsing the request preserves its originating link");
     assert.equal(app.sent[0].amount, 5);
     assert.equal(app.sent[0].batch, undefined);
   } finally { await app.close(); }

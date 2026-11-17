@@ -35,7 +35,7 @@ const paymentFailure = (message, outcome = "not-made") => Object.assign(new Erro
 const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[aria-label="Queued payment"]')]
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, onPaymentLinkWatch = null } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, controlPaymentLinkTimeout = false, onPaymentLinkWatch = null } = {}) {
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
@@ -90,14 +90,20 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   // Hold only the short Send-to-Activity transition. A pending wallet call
   // or payment-link timeout must not determine whether this timer exists.
   const sendTransitions = new Map();
+  const paymentLinkTimeouts = new Map();
   const appSetTimeout = (callback, delay, ...args) => {
+    if (controlPaymentLinkTimeout && delay === 10 * 60 * 1000) {
+      const id = Symbol("Payment link timeout");
+      paymentLinkTimeouts.set(id, () => callback(...args));
+      return id;
+    }
     if (!controlSendTransition || delay !== 450) return setTimeout(callback, delay, ...args);
     const id = Symbol("Send transition");
     sendTransitions.set(id, () => callback(...args));
     return id;
   };
   const appClearTimeout = id => {
-    if (!sendTransitions.delete(id)) clearTimeout(id);
+    if (!sendTransitions.delete(id) && !paymentLinkTimeouts.delete(id)) clearTimeout(id);
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
@@ -259,6 +265,15 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       await act(async () => {
         for (const [id, callback] of [...sendTransitions]) {
           sendTransitions.delete(id);
+          callback();
+        }
+        await tick();
+      });
+    },
+    async expirePaymentLinks() {
+      await act(async () => {
+        for (const [id, callback] of [...paymentLinkTimeouts]) {
+          paymentLinkTimeouts.delete(id);
           callback();
         }
         await tick();
@@ -631,6 +646,69 @@ for (const kind of ["single payment", "batch", "withdrawal", "payment link"]) {
     }
   });
 }
+
+test("real App: retrying a payment link whose request had arrived pays that request without another wait", async () => {
+  const source = "https://wallet.test/?pay-link#answered";
+  const watches = [], paid = [];
+  let refusing = true;
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, onPaymentLinkWatch: watch => watches.push(watch) });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  app.wallet.pay = async (to, amount) => {
+    if (refusing) throw paymentFailure("The publisher refused this payment");
+    paid.push({ to, amount });
+  };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo(source); await app.click("5");
+    await app.settle(() => watches[0].receive({ type: "request", request: "arrived-invoice" }));
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.match(app.host.textContent, /The publisher refused this payment/);
+    refusing = false;
+    await app.click("Retry");
+    assert.equal(watches.length, 1, "the request already read is not waited for again");
+    assert.match(app.host.textContent, /₿ 5/, "Retry keeps the amount");
+    await app.click("Add another payment");
+    assert.match(app.host.textContent, /A payment link is paid on its own/, "the retried request is still a payment link's");
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.deepEqual(paid, [{ to: "arrived-invoice", amount: 5 }]);
+  } finally { await app.close(); }
+});
+
+test("real App: retrying a payment link that expired after handoff starts a fresh wait and pays once", async () => {
+  const source = "https://wallet.test/?pay-link#late%2Frequest%20secret";
+  const watches = [], parsed = [], paid = [];
+  const app = await harness({
+    initiallyActive: "wallet-a", controlSendTransition: true, controlPaymentLinkTimeout: true,
+    onPaymentLinkWatch: watch => watches.push(watch),
+  });
+  app.wallet.parseRequest = async value => {
+    parsed.push(value);
+    assert.equal(typeof value, "string");
+    assert.notEqual(value, "[object Promise]");
+    return { address: value, courier: "https://courier.test" };
+  };
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo(source); await app.click("5");
+    assert.equal(watches.length, 1);
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to send")), false, "Activity opens before the payee answers");
+    assert.deepEqual(paid, []);
+    await app.expirePaymentLinks();
+    assert.match(app.host.textContent, /The payee has not answered this payment link/);
+    assert.equal(watches[0].signal.aborted, true);
+    await app.click("Retry");
+    assert.equal(watches.length, 2, "Retry reads the original link rather than its expired promise");
+    assert.deepEqual(watches.map(watch => watch.secret), ["late/request secret", "late/request secret"], "the encoded original URL identifies the same rendezvous on retry");
+    assert.equal(watches[1].signal.aborted, false);
+    assert.match(app.host.textContent, /₿ 5/, "Retry preserves the amount confirmed before handoff");
+    assert.equal(parsed.includes("[object Promise]"), false);
+    await app.settle(() => watches[1].receive({ type: "request", request: "arrived-invoice" }));
+    await app.click("Slide to send"); await app.finishSendTransition();
+    assert.deepEqual(paid, [{ to: "arrived-invoice", amount: 5 }]);
+    assert.equal(Boolean(app.button("Queued payment")), false);
+    assert.doesNotMatch(app.host.textContent, /\[object Promise\]/);
+  } finally { await app.expirePaymentLinks(); await app.close(); }
+});
 
 for (const kind of ["single payment", "batch", "withdrawal"]) {
   test(`real App: an early ${kind} failure keeps its reason on the pad without confirming Sent`, async () => {
