@@ -39,11 +39,12 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{OCTET_STREAM, parse_nullifier};
+use crate::rpc::parse_nullifier;
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::vrpc::MAX_CONSISTENCY_LEAVES;
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
@@ -234,17 +235,11 @@ async fn consistency_roots<A: ArchiveApi + Send + 'static>(
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    match state
-        .archive
-        .lock()
-        .await
-        .root_consistency_between(&from, &to)
-    {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            "one of the roots is not in this ledger's history, or the second precedes the first",
-        )
-            .into_response(),
-    }
+    let proof =
+        state
+            .archive
+            .lock()
+            .await
+            .root_consistency_within(&from, &to, MAX_CONSISTENCY_LEAVES);
+    crate::rpc::consistency(proof, "")
 }

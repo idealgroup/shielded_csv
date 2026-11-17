@@ -498,7 +498,7 @@ blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguou
 tree of old states. The server pins tiles to a **fixed B-grid** (ordinals ≡ B−1
 mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
 tiles cover any anchor, and every client's range then addresses the *same*
-snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
+snapshots. Serving tiers (`tile_source`): the live SMT (tip tile), a small
 in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
 **disk store** (`<dir>/snapshots/<ordinal>.smt`, saved as each grid block is
 appended, when the live SMT *is* the grid snapshot — serialization only, no
@@ -517,6 +517,21 @@ and stays B'-bounded. The original implementation notes reported rebuilds of
 roughly 0.2 ms/nullifier with SMT work dominating, but did not record the machine
 or revision. Measure with `crates/core/examples/snapshot_bench.rs` before making
 a performance claim; disk reloads avoid rebuilding the tree.
+
+A range from an old root has a tile for every `B` blocks since, and a
+consistency proof a hash for every block, so both are as long as the history
+they span, and the node's publisher, validator, vRPC and archive share one
+ledger behind one lock. Proofs are therefore made through
+`ledger/serving.rs`, which holds the ledger only to read: once to settle a
+range's roots and tiles, then once per tile for its history path and either a
+cached snapshot or what materializing one takes (its file's place, or its
+window's nullifiers copied out). Loading or rebuilding the snapshot, proving
+from it, and hashing a consistency proof's leaves happen with the ledger let
+go, so a block can land between any two tiles. This is sound because an open
+ledger's history only grows: every tile's path is generated under the range's
+end root, and a snapshot is a function of its ordinal. A range that ends at
+the tip takes the tip's tile when it begins, before another block can turn
+that window into one to rebuild.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
 BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in

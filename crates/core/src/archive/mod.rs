@@ -20,6 +20,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::claim::sigil::Nullifier;
+use crate::ledger::serving::ConsistencyRefusal;
 use crate::ledger::{Archival, BlockOutcome, Cursor, Ledger, LedgerConfig, StateRoot};
 use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse};
 
@@ -124,7 +125,7 @@ impl Archive {
         nullifier: Nullifier,
         anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
-        self.range_non_inclusion_as_of(nullifier, anchor, &self.ledger.root())
+        crate::vrpc::range_non_inclusion(&self.ledger, nullifier, anchor, None)
     }
 
     /// [`Self::range_non_inclusion`] ending at, and verifying under, the
@@ -136,12 +137,7 @@ impl Archive {
         anchor: &StateRoot,
         end: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
-        Some(RangeNonInclusionResponse {
-            nullifier,
-            range: self.ledger.range_non_inclusion(&nullifier, anchor, end)?,
-            root: *end,
-            tip_height: self.ledger.last_height(),
-        })
+        crate::vrpc::range_non_inclusion(&self.ledger, nullifier, anchor, Some(end))
     }
 
     /// A history consistency proof between two roots this archive has had
@@ -152,11 +148,19 @@ impl Archive {
         from: &StateRoot,
         to: &StateRoot,
     ) -> Option<RootConsistencyResponse> {
-        Some(RootConsistencyResponse {
-            proof: self
-                .ledger
-                .history_consistency_between_roots(&from.digest(), &to.digest())?,
-        })
+        self.root_consistency_within(from, to, u64::MAX).ok()
+    }
+
+    /// [`Self::root_consistency_between`] over at most `max_leaves` blocks,
+    /// saying why not when there is no proof (see
+    /// [`FullVrpc::root_consistency_within`](crate::vrpc::FullVrpc::root_consistency_within)).
+    pub fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<RootConsistencyResponse, ConsistencyRefusal> {
+        crate::vrpc::root_consistency(&self.ledger, from, to, max_leaves)
     }
 
     /// A complete inclusion response for `nullifier` against
@@ -211,6 +215,15 @@ pub trait ArchiveApi {
         to: &StateRoot,
     ) -> Option<RootConsistencyResponse>;
 
+    /// A root-consistency proof over at most `max_leaves` blocks, or why
+    /// there is none (see [`Archive::root_consistency_within`]).
+    fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<RootConsistencyResponse, ConsistencyRefusal>;
+
     /// The height of the last ingested DA block, or `None`.
     fn tip_height(&self) -> Option<u32>;
 
@@ -247,6 +260,15 @@ impl ArchiveApi for Archive {
         to: &StateRoot,
     ) -> Option<RootConsistencyResponse> {
         Archive::root_consistency_between(self, from, to)
+    }
+
+    fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<RootConsistencyResponse, ConsistencyRefusal> {
+        Archive::root_consistency_within(self, from, to, max_leaves)
     }
 
     fn tip_height(&self) -> Option<u32> {

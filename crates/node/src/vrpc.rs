@@ -44,11 +44,11 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{OCTET_STREAM, parse_nullifier};
+use crate::rpc::parse_nullifier;
 use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SigilStore, StateRoot};
-use glass_core::vrpc::VrpcService;
+use glass_core::vrpc::{MAX_CONSISTENCY_LEAVES, VrpcService};
 
 #[derive(Serialize)]
 struct StatusResponse {
@@ -277,13 +277,10 @@ where
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    match state.vrpc.lock().await.root_consistency_between(&from, &to) {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            "one of the roots is not in this ledger's history, or the second precedes the first \
-             (try an archive)",
-        )
-            .into_response(),
-    }
+    let proof = state
+        .vrpc
+        .lock()
+        .await
+        .root_consistency_within(&from, &to, MAX_CONSISTENCY_LEAVES);
+    crate::rpc::consistency(proof, " (try an archive)")
 }

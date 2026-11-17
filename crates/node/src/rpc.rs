@@ -12,6 +12,8 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use glass_core::ledger::serving::ConsistencyRefusal;
+use glass_core::vrpc::RootConsistencyResponse;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service as _, service_fn};
@@ -56,6 +58,28 @@ pub fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
             )
                 .into_response()
         })
+}
+
+/// The body of `GET /consistency-roots/{from}/{to}` on the vRPC and the
+/// archive: the proof, `404` when the roots do not name a range of this
+/// history, and `422` when they are further apart than one proof spans, a
+/// status of its own so a client can tell a gap no service will prove from
+/// roots another service may have. Nothing is that far apart today:
+/// [`MAX_CONSISTENCY_LEAVES`](glass_core::vrpc::MAX_CONSISTENCY_LEAVES) sets
+/// no bound, for the reason given there.
+pub fn consistency(
+    proof: Result<RootConsistencyResponse, ConsistencyRefusal>,
+    elsewhere: &str,
+) -> Response {
+    match proof {
+        Ok(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        Err(refusal @ ConsistencyRefusal::NoSuchRoots) => {
+            (StatusCode::NOT_FOUND, format!("{refusal}{elsewhere}")).into_response()
+        }
+        Err(refusal @ ConsistencyRefusal::TooLong { .. }) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string()).into_response()
+        }
+    }
 }
 
 /// Browser wallets call the services directly from another origin, so every
@@ -282,6 +306,30 @@ mod tests {
             seen.ends_with(&format!("{:?}", at("198.51.100.7"))),
             "{seen}"
         );
+    }
+
+    /// A gap too long for one proof is `422` with both lengths in the text;
+    /// roots the history lacks stay `404`.
+    #[tokio::test]
+    async fn a_consistency_proof_too_long_has_its_own_status() {
+        let text = |response: Response| async move {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let too_long = ConsistencyRefusal::TooLong { leaves: 9, max: 4 };
+        let (status, body) = text(consistency(Err(too_long), " (try an archive)")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("9 blocks apart") && body.contains("at most 4"));
+        let (status, body) = text(consistency(
+            Err(ConsistencyRefusal::NoSuchRoots),
+            " (try an archive)",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.ends_with("(try an archive)"), "{body}");
     }
 
     #[tokio::test]
