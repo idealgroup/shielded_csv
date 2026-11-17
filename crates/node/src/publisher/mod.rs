@@ -831,6 +831,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// bytes, handles): the bundle in flight, and every bundle a DA
     /// reorganisation disconnected until a copy of it lands again. Any of them
     /// the backend no longer knows is published again.
+    /// Each call lists at most [`index::MAX_WATCHED`]: the newest, the one
+    /// in flight among them, and the next page of the older ones, which
+    /// successive calls work through.
     pub fn watched(&self) -> Vec<(Digest, Vec<u8>, Vec<D::Handle>)> {
         self.index.watched()
     }

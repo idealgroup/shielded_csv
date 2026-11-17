@@ -662,7 +662,17 @@ A persisted publisher's historical bodies and publication metadata stay on
 disk, in either mode. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
 most the requested count, releasing the publisher mutex between requests.
-Constructing and resending an active batch still reads its complete bytes.
+Constructing and resending an active batch still reads its complete bytes;
+the flush loop's check for a payload in flight reads no body. Each flush round
+looks on the DA layer for at most 32 payloads: the 16 newest that are not
+ingested or are disconnected, the one in flight among them, and a page of 16
+older ones. The next round takes the next page, and the round after the last
+starts over. A startup reconciliation over a rebuilt ledger disconnects every
+payload ever landed, and one that landed below the new scan start never lands
+again, so that set can stay large. A payload the DA layer really loses is a
+recent one, in flight or dropped by a reorganisation, so it is among the
+newest and noticed in the next round, while paging bounds each round's bodies
+and DA lookups and still checks every older payload in turn.
 Under validator sequencing, `/pending` reads only the first 100 queued
 nullifiers and the queue count. It does not load active or orphaned historical
 batch bodies, including after a ledger rebuild.

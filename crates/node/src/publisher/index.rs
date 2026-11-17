@@ -7,19 +7,37 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 
-const WATCHED_QUERY: &str =
-    "SELECT bid,body,handles FROM batches WHERE ingested=0 OR on_chain=0 ORDER BY id";
+/// The most payloads one [`Index::watched`] call returns: the newest
+/// [`WATCHED_RECENT`], and a page of the older ones. A startup
+/// reconciliation over a rebuilt ledger disconnects every payload ever
+/// landed, and one that landed below the new scan start never lands again,
+/// so the set can stay large for good. A payload the DA layer really loses
+/// is a recent one, in flight or dropped by a reorganisation, so the newest
+/// are looked for every round; the older ones are paged through in id order,
+/// starting over after the last page, so each round's bodies and DA lookups
+/// are bounded and none is left unchecked.
+pub(super) const MAX_WATCHED: usize = 32;
+const WATCHED_RECENT: usize = MAX_WATCHED / 2;
+
+const WATCHED_RECENT_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE ingested=0 OR on_chain=0 ORDER BY id DESC LIMIT ?";
+const WATCHED_PAGE_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE (ingested=0 OR on_chain=0) AND id>? AND id<? ORDER BY id LIMIT ?";
 const CARRIED_QUERY: &str =
     "SELECT body FROM batches JOIN carriers ON carriers.batch=batches.id WHERE carriers.handle=?";
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?)";
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const IN_FLIGHT_QUERY: &str = "SELECT bid,body,handles FROM (SELECT * FROM batches ORDER BY id DESC LIMIT 1) WHERE ingested=0";
+const IN_FLIGHT_QUERY: &str =
+    "SELECT bid,body,handles FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0";
+// The same row without its body, for the check every flush round makes.
+const IS_IN_FLIGHT_QUERY: &str =
+    "SELECT EXISTS(SELECT 1 FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0)";
 
 const INDEX_FORMAT: u32 = 5;
 
-pub(super) struct Index(Connection, Sequencing);
+/// The connection, the sequencing mode, and the id [`Index::watched`] last
+/// paged to.
+pub(super) struct Index(Connection, Sequencing, std::cell::Cell<i64>);
 fn io<T>(result: rusqlite::Result<T>) -> io::Result<T> {
     result.map_err(|e| io::Error::other(format!("publisher index: {e}")))
 }
@@ -93,7 +111,7 @@ impl Index {
             io(tx.pragma_update(None, "user_version", INDEX_FORMAT))?;
             io(tx.commit())?;
         }
-        Ok(Self(db, sequencing))
+        Ok(Self(db, sequencing, std::cell::Cell::new(0)))
     }
     pub fn sequencing(&self) -> Sequencing {
         self.1
@@ -319,10 +337,8 @@ impl Index {
     /// can be.
     pub fn in_flight(&self) -> bool {
         self.0
-            .query_row(IN_FLIGHT_QUERY, [], |r| r.get::<_, String>(0))
-            .optional()
+            .query_row(IS_IN_FLIGHT_QUERY, [], |r| r.get(0))
             .expect("publisher flight lookup")
-            .is_some()
     }
     /// The bundle in flight, as its bytes and handles.
     pub fn in_flight_bundle<H: DeserializeOwned>(&self) -> Option<(Vec<u8>, Vec<H>)> {
@@ -420,28 +436,49 @@ impl Index {
         }
         page
     }
+    /// The payloads to look for on the DA layer, oldest first: the newest
+    /// [`WATCHED_RECENT`] of those not ingested or disconnected, the one in
+    /// flight among them, and the next page of the older ones. Successive
+    /// calls page through all the older ones and start over. At most
+    /// [`MAX_WATCHED`] in all.
     pub fn watched<H: DeserializeOwned>(&self) -> Vec<(Digest, Vec<u8>, Vec<H>)> {
-        let mut stmt = self
-            .0
-            .prepare(WATCHED_QUERY)
-            .expect("publisher watched query");
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .expect("watched rows")
-        .map(|row| {
-            let (bid, body, handles) = row.expect("watched row");
-            (
-                hex::decode(bid).expect("bid").try_into().expect("digest"),
-                body,
-                serde_json::from_str(&handles).expect("handles"),
-            )
-        })
-        .collect()
+        type Row = (i64, String, Vec<u8>, String);
+        let row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        };
+        let rows = |query: &str, parameters: &[i64]| -> Vec<Row> {
+            let mut stmt = self.0.prepare(query).expect("publisher watched query");
+            stmt.query_map(rusqlite::params_from_iter(parameters), row)
+                .expect("watched rows")
+                .map(|row| row.expect("watched row"))
+                .collect()
+        };
+        let mut recent = rows(WATCHED_RECENT_QUERY, &[WATCHED_RECENT as i64]);
+        recent.reverse();
+        let mut watched = Vec::new();
+        if recent.len() == WATCHED_RECENT {
+            let page = MAX_WATCHED - WATCHED_RECENT;
+            watched = rows(
+                WATCHED_PAGE_QUERY,
+                &[self.2.get(), recent[0].0, page as i64],
+            );
+            // A short page is the last one: start over next time.
+            self.2.set(match watched.last() {
+                Some(last) if watched.len() == page => last.0,
+                _ => 0,
+            });
+        }
+        watched.extend(recent);
+        watched
+            .into_iter()
+            .map(|(_, bid, body, handles)| {
+                (
+                    hex::decode(bid).expect("bid").try_into().expect("digest"),
+                    body,
+                    serde_json::from_str(&handles).expect("handles"),
+                )
+            })
+            .collect()
     }
     pub fn ingested(&self, bid: Digest) -> Option<bool> {
         self.0
@@ -513,6 +550,115 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    /// A reconciliation with no scan cursor disconnects every landed payload
+    /// at once, and those below the new scan start never land again. Each
+    /// round watches the newest, the one in flight among them, and one page
+    /// of the older ones; successive rounds reach every older payload.
+    #[test]
+    fn a_full_reconciliation_is_watched_a_bounded_page_at_a_time() {
+        let mut index = Index::open(None, Sequencing::L1).unwrap();
+        let page = MAX_WATCHED - WATCHED_RECENT;
+        let total = 2 * page + 5 + WATCHED_RECENT;
+        let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+        for i in 0..total {
+            let published = Event::<String>::Published {
+                bytes: hex::encode([i as u8]),
+            };
+            index.apply(published, 0).unwrap();
+            let landed = Event::<String>::Landed {
+                bid: bid(i),
+                height: i as u32,
+            };
+            index.apply(landed, 0).unwrap();
+            if i + 1 < total {
+                index
+                    .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                    .unwrap();
+            }
+        }
+        assert!(index.in_flight());
+        let bodies = |index: &Index| -> Vec<usize> {
+            index
+                .watched::<String>()
+                .into_iter()
+                .map(|(_, body, _)| body[0] as usize)
+                .collect()
+        };
+        assert_eq!(bodies(&index), [total - 1], "the one in flight");
+        assert_eq!(bodies(&index), [total - 1], "every round");
+        index
+            .apply(Event::<String>::Reconciled { through: None }, 0)
+            .unwrap();
+        let recent: Vec<usize> = (total - WATCHED_RECENT..total).collect();
+        let with_recent = |older: std::ops::Range<usize>| -> Vec<usize> {
+            older.chain(recent.iter().copied()).collect()
+        };
+        // Nothing lands again, and every older payload is still reached in
+        // turn, the newest beside each page.
+        for _ in 0..2 {
+            assert_eq!(bodies(&index), with_recent(0..page));
+            assert_eq!(bodies(&index), with_recent(page..2 * page));
+            assert_eq!(bodies(&index), with_recent(2 * page..2 * page + 5));
+        }
+        // The newest are looked for whichever page the older ones are on.
+        assert_eq!(bodies(&index), with_recent(0..page));
+        assert_eq!(bodies(&index), with_recent(page..2 * page));
+        // A payload that lands again leaves the pages.
+        let relanded = Event::<String>::Landed {
+            bid: bid(2 * page),
+            height: 0,
+        };
+        index.apply(relanded, 0).unwrap();
+        assert_eq!(bodies(&index), with_recent(2 * page + 1..2 * page + 5));
+    }
+
+    /// At an exact page boundary, wrapping must still watch the in-flight
+    /// payload even when no historical row remains after the cursor.
+    #[test]
+    fn in_flight_remains_watched_when_a_full_page_wraps() {
+        for total in [MAX_WATCHED, 2 * MAX_WATCHED] {
+            let mut index = Index::open(None, Sequencing::L1).unwrap();
+            let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+            for i in 0..total {
+                index
+                    .apply(
+                        Event::<String>::Published {
+                            bytes: hex::encode([i as u8]),
+                        },
+                        0,
+                    )
+                    .unwrap();
+                index
+                    .apply(
+                        Event::<String>::Landed {
+                            bid: bid(i),
+                            height: i as u32,
+                        },
+                        0,
+                    )
+                    .unwrap();
+                if i + 1 < total {
+                    index
+                        .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                        .unwrap();
+                }
+            }
+            index
+                .apply(Event::<String>::Reconciled { through: None }, 0)
+                .unwrap();
+            let newest = hash_bytes(&[(total - 1) as u8]);
+            for round in 0..6 {
+                let watched = index.watched::<String>();
+                assert_eq!(
+                    watched.iter().filter(|(bid, ..)| *bid == newest).count(),
+                    1,
+                    "round {round} with {total} active payloads must watch the in-flight payload once"
+                );
+                assert!(watched.len() <= MAX_WATCHED);
+            }
+        }
     }
 
     /// The index is derived from the log: one of another format is emptied
@@ -682,17 +828,21 @@ mod tests {
             "{carried:?}"
         );
         assert!(!carried.iter().any(|p| p.contains("SCAN")), "{carried:?}");
-        let watched = plan(&index.0, WATCHED_QUERY, []);
-        assert!(
-            watched
-                .iter()
-                .any(|p| p.contains("USING INDEX watched_active")),
-            "{watched:?}"
-        );
-        assert!(
-            !watched.iter().any(|p| p.contains("TEMP B-TREE")),
-            "{watched:?}"
-        );
+        for watched in [
+            plan(&index.0, WATCHED_RECENT_QUERY, [WATCHED_RECENT as i64]),
+            plan(&index.0, WATCHED_PAGE_QUERY, [0, i64::MAX, 16]),
+        ] {
+            assert!(
+                watched
+                    .iter()
+                    .any(|p| p.contains("USING INDEX watched_active")),
+                "{watched:?}"
+            );
+            assert!(
+                !watched.iter().any(|p| p.contains("TEMP B-TREE")),
+                "{watched:?}"
+            );
+        }
         let above = plan(&index.0, RECONCILE_ABOVE_QUERY, [10]);
         assert!(
             above
