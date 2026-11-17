@@ -4397,23 +4397,69 @@ export function App() {
   const queuePayments = (items, { holder, current }) => {
     const created = new Date().toISOString();
     const ids = items.map((p) => p.queued ? null : randomToken(8));
-    return () => {
+    let edits, owners;
+    return function queue() {
       if (!current()) return;
-      const drafted = holder.current?.list ?? [];
-      const payments = items.map((item) => {
-        const entry = item.intent && drafted.find((p) => p.intent === item.intent);
-        return entry?.amount > 0 ? { ...item, amount: entry.amount } : item;
-      });
-      const additions = payments.flatMap((p, i) => p.queued ? [] : [{ id: ids[i], address: p.address, amount: p.amount, created }]);
+      if (!edits) {
+        const drafted = holder.current?.list ?? [];
+        const payments = items.map((item) => {
+          const entry = item.intent && drafted.find((p) => p.intent === item.intent);
+          return entry ? { ...item, amount: entry.amount } : item;
+        });
+        if (payments.some((p) => !(p.amount > 0))) {
+          setFailure({
+            key: Date.now(), title: "Choose an amount before queueing", actionLabel: "Review payments",
+            action: () => { if (current()) { setFailure(null); openSend(); } },
+          });
+          return;
+        }
+        let durable;
+        try {
+          durable = JSON.parse(metadata.getItem(QUEUED_KEY) ?? "[]");
+          if (!Array.isArray(durable)) throw new Error("Saved queued payments could not be read");
+        } catch (error) {
+          setFailure({
+            key: Date.now(), title: "Could not read queued payments", detail: uiError(error, "Browser storage unavailable"),
+            actionLabel: "Retry queueing", action: queue,
+          });
+          return;
+        }
+        owners = holder.queueEdits ??= new Map();
+        edits = payments.map((payment, i) => {
+          const id = payment.queued ?? ids[i];
+          const expected = durable.find((p) => p.id === id) ?? null;
+          const previous = owners.get(id);
+          const edit = {
+            id, expected,
+            // A newer edit of an unsaved local creation must be able to
+            // save that same ID; its older retained creation no longer can.
+            create: !payment.queued || (!expected && previous?.create === true),
+            value: { ...(expected ?? previous?.value), id, address: payment.address, amount: payment.amount, created: expected?.created ?? previous?.value.created ?? created, edit: randomToken(8) },
+          };
+          return edit;
+        });
+        for (const edit of edits) owners.set(edit.id, edit);
+      }
       holder.current = filterSendDraft(holder.current, (p) => !items.some((item) => item.intent && p.intent === item.intent));
       setFailure(null);
-      updateQueued(`add:${additions.map((p) => p.id).join(":")}`, (list) => [
-        ...list.map((saved) => {
-          const payment = payments.find((p) => p.queued === saved.id);
-          return payment ? { ...saved, address: payment.address, amount: payment.amount } : saved;
-        }),
-        ...additions.filter((p) => !list.some((saved) => saved.id === p.id)),
-      ]);
+      // Both the optimistic overlay and a durable retry use this guard.
+      // A newer local Queue owns its ID. Durable terms and the edit token
+      // must still match, including when another edit restored old terms.
+      const owns = (edit) => owners.get(edit.id) === edit;
+      updateQueued(`add:${edits.map((edit) => edit.id).join(":")}`, (list) => {
+        const updated = list.map((saved) => {
+          const edit = edits.find((p) => p.id === saved.id);
+          return edit && owns(edit) && edit.expected && edit.expected.address === saved.address && edit.expected.amount === saved.amount && (edit.expected.edit ?? null) === (saved.edit ?? null)
+            ? { ...saved, address: edit.value.address, amount: edit.value.amount, edit: edit.value.edit }
+            : saved;
+        });
+        return [...updated, ...edits.filter((edit) => owns(edit) && edit.create && !list.some((p) => p.id === edit.id)).map((edit) => edit.value)];
+      }, () => {
+        // Once saved, the durable row is the only record of these terms.
+        // A row another tab then pays or removes is not created again by a
+        // later Queue that still carries its ID.
+        for (const edit of edits) if (owns(edit)) owners.delete(edit.id);
+      });
     };
   };
 
