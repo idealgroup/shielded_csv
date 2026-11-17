@@ -55,6 +55,21 @@ impl<const N: usize> FileStore<N> {
         Ok(Some(buf))
     }
 
+    /// The records from index `start` on, `count` of them or as many as the
+    /// file holds, in one read: what a pass over many records costs one
+    /// system call for, where [`Self::read_at`] costs several for each.
+    pub(super) fn read_range(&self, start: u64, count: usize) -> io::Result<Vec<[u8; N]>> {
+        let mut file = self.file.borrow_mut();
+        let stored = file.metadata()?.len() / N as u64;
+        let count = usize::try_from(stored.saturating_sub(start)).map_or(count, |n| n.min(count));
+        let mut bytes = vec![0u8; count * N];
+        if count > 0 {
+            file.seek(SeekFrom::Start(start * N as u64))?;
+            file.read_exact(&mut bytes)?;
+        }
+        Ok(bytes.as_chunks::<N>().0.to_vec())
+    }
+
     pub(super) fn write_at(&self, index: u64, records: &[[u8; N]]) -> io::Result<()> {
         let mut file = self.file.borrow_mut();
         file.seek(SeekFrom::Start(index * N as u64))?;

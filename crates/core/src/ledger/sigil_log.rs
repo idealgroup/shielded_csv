@@ -13,7 +13,15 @@
 //! it at the crash-consistency checkpoint (see
 //! [`SigilStore::restore`](super::SigilStore::restore)), so the two can never
 //! disagree about which blocks were accepted.
+//!
+//! Beside the records the log keeps, in memory, where each nullifier first
+//! landed, so [`SigilLog::find`] reads one record however long the log is.
+//! The index is derived from the records alone: built when the log is opened
+//! and kept in step by every append and truncation, never written to disk.
+//! It holds one entry per distinct nullifier, about 40 bytes and the map's
+//! overhead each.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
@@ -156,12 +164,23 @@ enum Backing {
     },
 }
 
+/// Records read at a time when a pass is made over the whole log.
+const SCAN_CHUNK: usize = 4096;
+
 /// See the module docs.
-pub struct SigilLog(Backing);
+pub struct SigilLog {
+    backing: Backing,
+    /// The flat record index of each nullifier's first accepted sigil.
+    first: HashMap<Nullifier, u64>,
+    /// Records read one at a time, counted so a test can hold a lookup to
+    /// its cost.
+    #[cfg(test)]
+    reads: std::cell::Cell<u64>,
+}
 
 impl Default for SigilLog {
     fn default() -> Self {
-        Self(Backing::Mem {
+        Self::over(Backing::Mem {
             records: Vec::new(),
             blocks: Vec::new(),
         })
@@ -174,18 +193,49 @@ impl SigilLog {
         FileStore::<BLOCK_LEN>::check_file_prefix(&dir.join(BLOCKS_FILE), blocks)
     }
 
-    /// Open (creating if absent) the disk-backed log under `dir`.
+    fn over(backing: Backing) -> Self {
+        Self {
+            backing,
+            first: HashMap::new(),
+            #[cfg(test)]
+            reads: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Open (creating if absent) the disk-backed log under `dir`, indexing
+    /// the records it holds: one pass over the file, here and not on the
+    /// first lookup, which a node serves under its ledger's lock.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        Ok(Self(Backing::File {
-            records: FileStore::open(&dir.join(SIGILS_FILE))?,
-            blocks: FileStore::open(&dir.join(BLOCKS_FILE))?,
-        }))
+        let records = FileStore::open(&dir.join(SIGILS_FILE))?;
+        let mut first = HashMap::new();
+        let mut next = 0u64;
+        loop {
+            let chunk = records.read_range(next, SCAN_CHUNK)?;
+            for (flat, bytes) in (next..).zip(&chunk) {
+                // A record that does not parse is no sigil's: `get` gives
+                // nothing for it either.
+                if let Some(record) = SigilRecord::from_bytes(bytes) {
+                    first.entry(record.nullifier).or_insert(flat);
+                }
+            }
+            next += chunk.len() as u64;
+            if chunk.len() < SCAN_CHUNK {
+                break;
+            }
+        }
+        Ok(Self {
+            first,
+            ..Self::over(Backing::File {
+                records,
+                blocks: FileStore::open(&dir.join(BLOCKS_FILE))?,
+            })
+        })
     }
 
     /// Number of sigils recorded, across all blocks.
     pub fn len(&self) -> u64 {
-        match &self.0 {
+        match &self.backing {
             Backing::Mem { records, .. } => records.len() as u64,
             Backing::File { records, .. } => records.count(),
         }
@@ -193,7 +243,7 @@ impl SigilLog {
 
     /// Number of blocks recorded — equal to the history MMR's leaf count.
     pub fn blocks(&self) -> u64 {
-        match &self.0 {
+        match &self.backing {
             Backing::Mem { blocks, .. } => blocks.len() as u64,
             Backing::File { blocks, .. } => blocks.count(),
         }
@@ -205,7 +255,9 @@ impl SigilLog {
 
     /// The sigil at flat record index `index`.
     pub fn get(&self, index: u64) -> Option<SigilRecord> {
-        match &self.0 {
+        #[cfg(test)]
+        self.reads.set(self.reads.get() + 1);
+        match &self.backing {
             Backing::Mem { records, .. } => records.get(usize::try_from(index).ok()?).copied(),
             Backing::File { records, .. } => {
                 SigilRecord::from_bytes(&records.read_at(index).ok().flatten()?)
@@ -214,7 +266,7 @@ impl SigilLog {
     }
 
     fn meta(&self, ordinal: u64) -> Option<BlockMeta> {
-        match &self.0 {
+        match &self.backing {
             Backing::Mem { blocks, .. } => blocks.get(usize::try_from(ordinal).ok()?).copied(),
             Backing::File { blocks, .. } => Some(BlockMeta::from_bytes(
                 &blocks.read_at(ordinal).ok().flatten()?,
@@ -244,32 +296,57 @@ impl SigilLog {
         self.block_range(ordinal)?.map(|i| self.get(i)).collect()
     }
 
+    /// The block holding flat record index `flat`: the first whose records
+    /// end past it, by bisection over the blocks' cumulative ends. `None`
+    /// for a record no block accounts for.
+    fn block_of(&self, flat: u64) -> Option<u64> {
+        let (mut low, mut high) = (0, self.blocks());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.meta(middle)?.end <= flat {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        (low < self.blocks()).then_some(low)
+    }
+
     /// The *first* accepted sigil spending `nullifier`, with its block ordinal
-    /// and its leaf index within that block. Linear scan — demo grade; a real
-    /// node would index it. A nullifier can legitimately recur once it has
-    /// aged out of the uniqueness window `B`, so the earliest occurrence is
-    /// the one that answers "when did this first land?".
+    /// and its leaf index within that block. A nullifier can legitimately
+    /// recur once it has aged out of the uniqueness window `B`, so the
+    /// earliest occurrence is the one that answers "when did this first
+    /// land?".
+    ///
+    /// Answered from the index of first landings: a nullifier never accepted
+    /// reads nothing from the log, and one that was reads its record and the
+    /// logarithm of the block count in block boundaries. A wallet waiting for
+    /// its sigil asks for one that has not landed, over and over, so a miss
+    /// must not cost a pass over the log.
     pub fn find(&self, nullifier: &Nullifier) -> Option<(u64, u32, SigilRecord)> {
-        (0..self.blocks()).find_map(|ordinal| {
-            self.block_range(ordinal)?
-                .enumerate()
-                .find_map(|(index, record_index)| {
-                    self.get(record_index)
-                        .filter(|record| &record.nullifier == nullifier)
-                        .map(|record| (ordinal, index as u32, record))
-                })
-        })
+        let flat = *self.first.get(nullifier)?;
+        let record = self
+            .get(flat)
+            .filter(|record| &record.nullifier == nullifier)?;
+        let ordinal = self.block_of(flat)?;
+        let start = self.block_range(ordinal)?.start;
+        let index = u32::try_from(flat.checked_sub(start)?).ok()?;
+        Some((ordinal, index, record))
     }
 
     /// Append one nullifier-bearing block's accepted sigils, with the height
     /// and post-block SMT root its history leaf binds.
     pub fn push_block(&mut self, height: u32, smt_root: &Digest, records: &[SigilRecord]) {
+        let start = self.len();
         let meta = BlockMeta {
             height,
             smt_root: *smt_root,
-            end: self.len() + records.len() as u64,
+            end: start + records.len() as u64,
         };
-        match &mut self.0 {
+        for (flat, record) in (start..).zip(records) {
+            self.first.entry(record.nullifier).or_insert(flat);
+        }
+        match &mut self.backing {
             Backing::Mem { records: r, blocks } => {
                 r.extend_from_slice(records);
                 blocks.push(meta);
@@ -294,7 +371,7 @@ impl SigilLog {
                  this data directory cannot be resumed — re-sync into a fresh directory",
             ));
         }
-        match &mut self.0 {
+        match &mut self.backing {
             Backing::Mem {
                 records: r,
                 blocks: b,
@@ -313,6 +390,9 @@ impl SigilLog {
                 b.truncate(blocks)?;
             }
         }
+        // A first landing among the records cut is no landing any more, and
+        // it was the first: no earlier record carries its nullifier.
+        self.first.retain(|_, flat| *flat < records);
         Ok(())
     }
 
@@ -411,6 +491,93 @@ mod tests {
         assert_eq!((log.len(), log.blocks()), (2, 1));
         assert!(log.is_consistent());
         assert_eq!(log.find(&sigil(3).nullifier()), None);
+    }
+
+    /// The record reads `lookup` makes.
+    fn reads_of(log: &SigilLog, lookup: impl FnOnce(&SigilLog)) -> u64 {
+        let before = log.reads.get();
+        lookup(log);
+        log.reads.get() - before
+    }
+
+    /// A lookup costs the same however long the log is: a nullifier never
+    /// accepted reads no record at all, and one that was reads its own. A
+    /// pass over the log here would be a pass under the ledger's lock, for
+    /// every wallet asking whether its sigil has landed yet.
+    #[test]
+    fn a_lookup_reads_one_record_however_long_the_log() {
+        let mut log = SigilLog::default();
+        let blocks = 300u128;
+        for block in 0..blocks {
+            let records: Vec<_> = (0..3).map(|i| record(block * 3 + i + 1)).collect();
+            log.push_block(block as u32, &smt(1), &records);
+        }
+        assert_eq!(
+            reads_of(&log, |log| assert_eq!(
+                log.find(&sigil(5_000).nullifier()),
+                None
+            )),
+            0
+        );
+        for (i, at) in [(1, (0, 0)), (449, (149, 1)), (900, (299, 2))] {
+            let found = (at.0, at.1, record(i));
+            assert_eq!(
+                reads_of(&log, |log| assert_eq!(
+                    log.find(&sigil(i).nullifier()),
+                    Some(found)
+                )),
+                1
+            );
+        }
+    }
+
+    /// The index answers as the scan did: the first landing of a nullifier
+    /// that recurs, blocks without records passed over, and nothing for
+    /// records a truncation cut, while an earlier landing of the same
+    /// nullifier is still found.
+    #[test]
+    fn the_index_follows_appends_truncation_and_reopening() {
+        let dir = std::env::temp_dir().join(format!("sigil-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fill = |log: &mut SigilLog| {
+            log.push_block(0, &smt(0), &[]);
+            log.push_block(1, &smt(1), &[record(1), record(2)]);
+            log.push_block(2, &smt(2), &[]);
+            log.push_block(3, &smt(3), &[record(3), record(1), record(4)]);
+        };
+        let check = |log: &SigilLog| {
+            assert_eq!(log.find(&sigil(1).nullifier()), Some((1, 0, record(1))));
+            assert_eq!(log.find(&sigil(2).nullifier()), Some((1, 1, record(2))));
+            assert_eq!(log.find(&sigil(3).nullifier()), Some((3, 0, record(3))));
+            assert_eq!(log.find(&sigil(4).nullifier()), Some((3, 2, record(4))));
+            assert_eq!(log.find(&sigil(5).nullifier()), None);
+        };
+        let mut mem = SigilLog::default();
+        fill(&mut mem);
+        check(&mem);
+        let mut disk = SigilLog::open(&dir).unwrap();
+        fill(&mut disk);
+        check(&disk);
+        // A reopened log indexes what its files hold.
+        drop(disk);
+        let mut disk = SigilLog::open(&dir).unwrap();
+        check(&disk);
+        for log in [&mut mem, &mut disk] {
+            // Cut the last block: its first landings go, the recurrence of
+            // sigil 1 with them, and sigil 1's first landing stays.
+            log.truncate(2, 3).unwrap();
+            assert_eq!(log.find(&sigil(1).nullifier()), Some((1, 0, record(1))));
+            assert_eq!(log.find(&sigil(3).nullifier()), None);
+            assert_eq!(log.find(&sigil(4).nullifier()), None);
+            // What lands after the cut is found where it lands now.
+            log.push_block(7, &smt(7), &[record(4)]);
+            assert_eq!(log.find(&sigil(4).nullifier()), Some((3, 0, record(4))));
+        }
+        drop(disk);
+        let disk = SigilLog::open(&dir).unwrap();
+        assert_eq!(disk.find(&sigil(4).nullifier()), Some((3, 0, record(4))));
+        assert_eq!(disk.find(&sigil(3).nullifier()), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

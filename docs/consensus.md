@@ -81,6 +81,16 @@ records; `Archival` keeps the block-structured **sigil log**
 (`ledger/sigil_log.rs`, fixed-width records plus block boundaries so per-block
 trees are rebuildable) and so gains `Ledger::prove_nullifier_inclusion`. Asking a
 pruned ledger for an inclusion proof is a compile error, not a runtime `None`.
+The log keeps an in-memory index of where each nullifier first landed, built
+from the records when the log is opened and never written to disk, so the
+lookup behind an inclusion proof reads one record: a wallet asking for a sigil
+that has not landed, the usual case while it waits, reads none. The index
+costs about 40 bytes and the map's overhead per distinct nullifier.
+Every shape likewise keeps an in-memory index from each root its history has
+had to the leaf count it had it at, which is how a client addresses history
+by root. `Ledger::open` builds it as the last step of restoring the history,
+one root computed per leaf, so a restart pays that pass before the node
+serves anything and no request does.
 The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
 or an incompatible version. `glass node` exits with status 65 when it refuses
