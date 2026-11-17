@@ -180,6 +180,20 @@ impl LeafStore {
         }
     }
 
+    /// The leaves at `from..to`, in one read; `None` unless the store holds
+    /// them all.
+    fn range(&self, from: u64, to: u64) -> Option<Vec<Digest>> {
+        let count = usize::try_from(to.checked_sub(from)?).ok()?;
+        let leaves = match self {
+            LeafStore::Mem(v) => {
+                let from = usize::try_from(from).ok()?;
+                v.get(from..from.checked_add(count)?)?.to_vec()
+            }
+            LeafStore::File(s) => s.read_range(from, count).ok()?,
+        };
+        (leaves.len() == count).then_some(leaves)
+    }
+
     fn extend(&mut self, items: &[Digest]) {
         match self {
             LeafStore::Mem(v) => v.extend_from_slice(items),
@@ -585,6 +599,42 @@ impl MmrConsistencyProof {
     }
 }
 
+/// Everything a consistency proof takes from an MMR's stores
+/// ([`MmrAccumulator::consistency_parts`]), with the hashing still to do
+/// ([`Self::into_proof`]). The two are apart so that a node serving the
+/// proof from a ledger other services are using reads under the ledger's
+/// lock and hashes after letting it go: the proof carries one hash per
+/// appended leaf, so the hashing is as long as the history proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsistencyParts {
+    mmr_size: u64,
+    items: Vec<Digest>,
+    /// The leaves appended over the range, as appended, oldest first.
+    leaves: Vec<Digest>,
+}
+
+impl ConsistencyParts {
+    /// The parts of the proof that a root extends itself
+    /// ([`MmrConsistencyProof::identity`]).
+    pub fn identity() -> Self {
+        Self {
+            mmr_size: 0,
+            items: Vec::new(),
+            leaves: Vec::new(),
+        }
+    }
+
+    /// The proof: each appended leaf hashed to the node value the MMR
+    /// stores for it.
+    pub fn into_proof(self) -> MmrConsistencyProof {
+        MmrConsistencyProof {
+            mmr_size: self.mmr_size,
+            items: self.items,
+            incremental: self.leaves.iter().map(|leaf| hash_bytes(leaf)).collect(),
+        }
+    }
+}
+
 impl MmrAccumulator {
     /// Prove the MMR at `to_leaves` leaves is an append-only extension of its
     /// state at `from_leaves` leaves. Proving to a *specific* (possibly
@@ -598,22 +648,28 @@ impl MmrAccumulator {
         from_leaves: u64,
         to_leaves: u64,
     ) -> Option<MmrConsistencyProof> {
+        self.consistency_parts(from_leaves, to_leaves)
+            .map(ConsistencyParts::into_proof)
+    }
+
+    /// What [`Self::consistency_proof_between`] reads from the stores, with
+    /// no hashing done: the appended leaves in one read, and the paths that
+    /// place them. `None` as there.
+    pub fn consistency_parts(&self, from_leaves: u64, to_leaves: u64) -> Option<ConsistencyParts> {
         if from_leaves >= to_leaves || to_leaves > self.leaf_count() {
             return None;
         }
+        let leaves = self.leaves.range(from_leaves, to_leaves)?;
         let positions: Vec<u64> = (from_leaves..to_leaves).map(leaf_index_to_pos).collect();
-        let incremental: Vec<Digest> = (from_leaves..to_leaves)
-            .map(|index| hash_bytes(&self.retrieve(&index).expect("retained leaf")))
-            .collect();
         // A view of the MMR at the historical `to_leaves` size: the store
         // holds every node, so a smaller size simply ignores later ones.
         let to_size = leaf_index_to_mmr_size(to_leaves - 1);
         let view: MMR<Digest, KeccakMerge, &NodeStore> = MMR::new(to_size, &self.store);
         let proof = view.gen_proof(positions).expect("valid positions");
-        Some(MmrConsistencyProof {
+        Some(ConsistencyParts {
             mmr_size: proof.mmr_size(),
             items: proof.proof_items().to_vec(),
-            incremental,
+            leaves,
         })
     }
 

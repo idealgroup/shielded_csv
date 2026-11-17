@@ -81,6 +81,16 @@ records; `Archival` keeps the block-structured **sigil log**
 (`ledger/sigil_log.rs`, fixed-width records plus block boundaries so per-block
 trees are rebuildable) and so gains `Ledger::prove_nullifier_inclusion`. Asking a
 pruned ledger for an inclusion proof is a compile error, not a runtime `None`.
+The log keeps an in-memory index of where each nullifier first landed, built
+from the records when the log is opened and never written to disk, so the
+lookup behind an inclusion proof reads one record: a wallet asking for a sigil
+that has not landed, the usual case while it waits, reads none. The index
+costs about 40 bytes and the map's overhead per distinct nullifier.
+Every shape likewise keeps an in-memory index from each root its history has
+had to the leaf count it had it at, which is how a client addresses history
+by root. `Ledger::open` builds it as the last step of restoring the history,
+one root computed per leaf, so a restart pays that pass before the node
+serves anything and no request does.
 The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
 or an incompatible version. `glass node` exits with status 65 when it refuses
@@ -488,7 +498,7 @@ blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguou
 tree of old states. The server pins tiles to a **fixed B-grid** (ordinals ≡ B−1
 mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
 tiles cover any anchor, and every client's range then addresses the *same*
-snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
+snapshots. Serving tiers (`tile_source`): the live SMT (tip tile), a small
 in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
 **disk store** (`<dir>/snapshots/<ordinal>.smt`, saved as each grid block is
 appended, when the live SMT *is* the grid snapshot — serialization only, no
@@ -507,6 +517,29 @@ and stays B'-bounded. The original implementation notes reported rebuilds of
 roughly 0.2 ms/nullifier with SMT work dominating, but did not record the machine
 or revision. Measure with `crates/core/examples/snapshot_bench.rs` before making
 a performance claim; disk reloads avoid rebuilding the tree.
+
+A range from an old root has a tile for every `B` blocks since, and a
+consistency proof a hash for every block, so both are as long as the history
+they span, and the node's publisher, validator, vRPC and archive share one
+ledger behind one lock. Proofs are therefore made through
+`ledger/serving.rs`, which holds the ledger only to read: once to settle a
+range's roots and tiles, then once per tile for its history path and either a
+cached snapshot or what materializing one takes (its file's place, or its
+window's nullifiers copied out). Loading or rebuilding the snapshot, proving
+from it, and hashing a consistency proof's leaves happen with the ledger let
+go, so a block can land between any two tiles. This is sound because an open
+ledger's history only grows: every tile's path is generated under the range's
+end root, and a snapshot is a function of its ordinal. A range that ends at
+the tip takes the tip's tile when it begins, before another block can turn
+that window into one to rebuild. The node makes these proofs on its
+blocking pool, at most four at once (`rpc::proving`), and inclusion proofs
+there too without taking a turn (`rpc::reading`), so neither the wait for the
+ledger nor the hashing stops a thread its services' connections share. A standalone archive owns its ledger, and its proofs take
+it the same way through the archive's own lock. Two paths remain as long as
+what they read: an inclusion lookup on the vRPC scans the retained blocks in
+memory, measured at about 5 ns a record, which on a node sharing a full
+ledger is all of them; and the root index and the sigil log's index each
+hold an entry per leaf or nullifier in memory.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
 BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in

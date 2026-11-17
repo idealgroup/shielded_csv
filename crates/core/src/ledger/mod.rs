@@ -45,6 +45,7 @@ mod block_log;
 pub mod block_tree;
 mod compact_store;
 pub mod mmr;
+pub mod serving;
 pub mod sigil_log;
 pub mod smt;
 mod snapshots;
@@ -68,7 +69,7 @@ use crate::ledger::block_tree::BlockTreeProof;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
-use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
+use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore};
 use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, Sequencing};
 use crate::resource::id::PublicKey;
 use crate::validator::ValidatorKey;
@@ -2060,24 +2061,7 @@ impl<I: SigilStore> Ledger<I> {
         anchor: &StateRoot,
         end: &StateRoot,
     ) -> Option<RangeNonInclusion> {
-        let anchor_leaves = self.history_leaf_count_of(&anchor.digest())?;
-        let end_leaves = self.history_leaf_count_of(&end.digest())?;
-        if end_leaves < anchor_leaves {
-            return None;
-        }
-        let start = anchor_leaves.checked_sub(1)?;
-        let anchor_block = self.retained_block_commitment(start)?;
-        let tiles = prove_range(
-            &self.proof_context(),
-            &mut self.snapshots.lock().unwrap(),
-            nullifier,
-            start,
-            end_leaves,
-        )?;
-        Some(RangeNonInclusion {
-            anchor_block,
-            tiles,
-        })
+        serving::range_non_inclusion(self, nullifier, anchor, Some(end)).map(|served| served.range)
     }
 
     /// The number of leaves in the history MMR: the genesis leaf plus one per
@@ -2127,7 +2111,7 @@ impl<I: SigilStore> Ledger<I> {
         self.history_consistency_proof(from_leaves, to_leaves)
     }
 
-    /// The prover inputs for [`prove_range`] and its tile serving.
+    /// The prover inputs for a range's tiles ([`serving::range_non_inclusion`]).
     fn proof_context(&self) -> ProofContext<'_> {
         ProofContext {
             blocks: &self.blocks,
