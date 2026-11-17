@@ -378,7 +378,6 @@ test("an unrelated payment between wallet turns cannot make a rejected gift look
     ensureReady: async () => {}, DEFAULT_COURIER: "https://courier.example",
     GlassWallet: { gift_secret: () => SECRET_A }, serialized,
     requireWallet: () => w,
-    transferCount: () => serialized(() => history.filter((t) => t.direction === "sent").length),
   });
   await assert.rejects(giftGiver(context)(4, () => {}), /previous payment still pending/);
   assert.equal(turns, 1, "baseline, payment and failure check must share one wallet lock");

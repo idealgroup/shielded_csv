@@ -794,13 +794,6 @@ async function parseRequest(request) {
   return GlassWallet.parse_request(network, String(request || "").trim());
 }
 
-// How many payments the wallet has sent: more after a failed send than
-// before it means the payment was made and only its publication is
-// unconfirmed (a coin received meanwhile does not count).
-async function transferCount() {
-  return serialized(() => requireWallet().history().filter((t) => t.direction === "sent").length);
-}
-
 function subscribeEvents(listener) {
   if (typeof listener !== "function") return () => {};
   eventSubscribers.add(listener);
@@ -843,7 +836,6 @@ export {
   setCourier,
   withCourier,
   payMany,
-  transferCount,
   createWallet,
   faucetRequest,
   faucetTokens,
