@@ -609,6 +609,58 @@ mod tests {
         assert!(config.faucet.addr.is_none(), "no faucet on this network");
     }
 
+    /// The staging site's config (`deploy/staging/glass_coins.toml`), which
+    /// every push to main is deployed with: it parses, so an option main
+    /// renames or removes fails here and not at the deploy, and it carries
+    /// the three things staging has beyond the demo network (validator
+    /// sequencing, a faucet campaign with both sign-ins, a gated bridge)
+    /// without any key.
+    #[test]
+    fn the_staging_config_parses_with_its_three_differences_and_no_keys() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/glass_coins.toml");
+        let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.da.as_deref(), Some("mutinynet"));
+        let demo: Config = toml::from_str(
+            &fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(config.marker, demo.marker, "a network of its own");
+        assert!(config.scan_start_height.is_some());
+
+        assert_eq!(config.sequencing.as_deref(), Some("validator"));
+        assert!(config.validator.block_time_ms.is_some());
+
+        assert!(config.faucet.campaign_start.is_some());
+        assert!(config.faucet.campaign_days.is_some());
+        for provider in [&config.faucet.github, &config.faucet.x] {
+            assert!(provider.client_id.is_some());
+            assert!(provider.client_secret.is_none(), "from faucet.env");
+        }
+        assert!(
+            config
+                .faucet
+                .url
+                .as_deref()
+                .is_some_and(|url| url == "https://DEPLOY_HOST/faucet"),
+            "the deploy puts the host name in"
+        );
+
+        assert_eq!(config.bridge.enable, Some(true));
+        assert!(config.bridge.data_dir.is_some(), "payouts need a claim log");
+        assert!(config.bridge.gate.issuer.is_some());
+        assert!(config.bridge.gate.oembed.is_some());
+
+        assert!(config.secret.is_none(), "the DA key comes from node.env");
+        assert!(config.publisher.secret.is_none());
+        assert!(config.validator.secret.is_none());
+        assert!(config.bridge.secret.is_none());
+        assert!(config.bridge.payout_secret.is_none());
+    }
+
     /// situational options commented (`#option = ...`; prose comments use
     /// `# `). Two guarantees: as shipped it parses to a sensible offline
     /// setup, and with every commented option uncommented it parses with the

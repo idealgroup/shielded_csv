@@ -849,6 +849,130 @@ test("real App: Show QR tapped before initial activation saves once through the 
   } finally { await app.close(); }
 });
 
+test("real App: a request is named only by the address it pays, never by its signer", async () => {
+  const bea = "b".repeat(64), other = "c".repeat(64);
+  const own = { ...request("from-bea", "OWN ADDRESS"), address: bea, paid: false };
+  const forged = { ...request("forged", "FORGED"), address: other, signer: "bea-key", paid: false };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored, metadata }) {
+    stored.set("glass_contacts", JSON.stringify({ [bea]: { name: "Bea", request: "bea-request", key: "bea-key" } }));
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requested", JSON.stringify([own, forged]));
+  } });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Bea requests ₿[^]*OWN ADDRESS/);
+    assert.match(app.host.textContent, new RegExp(`${other.slice(0, 10)}…${other.slice(-10)} requests`));
+    assert.equal(app.host.textContent.match(/Bea requests/g).length, 1);
+  } finally { await app.close(); }
+});
+
+test("real App: naming a payee in Activity refuses a name another contact has", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.getHistory = async () => ({ transfers: [{
+    id: "to-mallory", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "mallory",
+    status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  }], requested: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    await app.click("Sent");
+    await app.fill("Name", " alice "); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory, undefined);
+    await app.fill("Name", "Mallory"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts")).mallory.name, "Mallory");
+  } finally { await app.close(); }
+});
+
+for (const faucet of [null, {}]) {
+  test(`real App: Activity ignores retired Faucet names ${faucet ? "after its faucet address loads" : "without a configured faucet"}`, async () => {
+    const app = await harness({ faucet, initiallyActive: "wallet-a", seed({ stored }) {
+      stored.set("glass_contacts", JSON.stringify({
+        retired: { name: "Alice", faucet: true },
+        "faucet-wallet-a": { name: "Wallet faucet", faucet: true },
+        bob: { name: "Bob", request: "bob-card" },
+      }));
+    } });
+    app.wallet.getHistory = async () => ({ transfers: [{
+      id: "to-alice", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "alice-current",
+      status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+    }], requested: [], publicationFailure: null });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      if (faucet) assert.equal(app.faucetState().address, "faucet-wallet-a");
+      await app.click("Sent");
+      for (const name of [" bOB ", ...(faucet ? [" wallet faucet "] : [])]) {
+        await app.fill("Name", name); await app.click("Save");
+        assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined,
+          "ordinary contacts and the current Faucet still reserve their names");
+      }
+      await app.fill("Name", "Alice"); await app.click("Save");
+      const contacts = JSON.parse(app.stored.get("glass_contacts"));
+      assert.equal(contacts["alice-current"]?.name, "Alice");
+      assert.deepEqual(contacts.retired, { name: "Alice", faucet: true }, "the retired history label stays stored");
+      assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
+    } finally { await app.close(); }
+  });
+}
+
+test("real App: Activity keeps the name of a retired Faucet label it shows", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ retired: { name: "Alice", faucet: true } }));
+  } });
+  const row = (id, direction, counterparty) => ({
+    id, coin: id[0].repeat(64), direction, counterparty, status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  });
+  app.wallet.getHistory = async () => ({
+    transfers: [row("d-to-alice", "OUTGOING", "alice-current"), row("e-from-retired", "INCOMING", "retired")],
+    requested: [], publicationFailure: null,
+  });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Sent"); await app.fill("Name", "Alice"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined);
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'));
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Activity protects stored names until its faucet address loads", async () => {
+  const app = await harness({ faucet: {}, initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ retired: { name: "Alice", faucet: true } }));
+  } });
+  let finishAddress;
+  app.wallet.faucetRequest = () => new Promise(resolve => { finishAddress = resolve; });
+  app.wallet.getHistory = async () => ({ transfers: [{
+    id: "to-alice", coin: "d".repeat(64), direction: "OUTGOING", counterparty: "alice-current",
+    status: "COMPLETED", amount: 5, created: "2026-11-15T00:00:00.000Z",
+  }], requested: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(app.faucetState().address, null);
+    await app.click("Sent"); await app.fill("Name", "Alice"); await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"], undefined);
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'));
+    await app.settle(() => finishAddress("faucet-wallet-a"));
+    assert.equal(app.faucetState().address, "faucet-wallet-a");
+    await app.click("Save");
+    assert.equal(JSON.parse(app.stored.get("glass_contacts"))["alice-current"]?.name, "Alice");
+  } finally { await app.close(); }
+});
+
+test("real App: paying another request for a contact's address keeps the contact's saved request", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ stored }) {
+    stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-card" } }));
+  } });
+  app.wallet.parseRequest = async request => ({ address: request === "forged" ? "alice" : request, courier: "https://courier.test" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.payTo("forged"); await app.click("5"); await app.click("Slide to send");
+    await app.click("Send"); await app.payTo("carol"); await app.click("5"); await app.click("Slide to send");
+    const contacts = JSON.parse(app.stored.get("glass_contacts"));
+    assert.equal(contacts.alice.request, "alice-card");
+    assert.equal(contacts.carol.request, "carol");
+  } finally { await app.close(); }
+});
+
 test("real App: Ask tapped before initial activation records and sends the request once", async () => {
   const app = await harness({ seed({ stored }) {
     stored.set("glass_contacts", JSON.stringify({ alice: { name: "Alice", request: "alice-request" } }));

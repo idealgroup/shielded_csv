@@ -1,0 +1,48 @@
+{
+  description = "Glass Coins: native, browser wallet and web app toolchain";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { nixpkgs, rust-overlay, ... }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
+        f (import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; }));
+    in
+    {
+      devShells = forAllSystems (pkgs:
+        let
+          rust = pkgs.rust-bin.stable.latest.default.override {
+            targets = [ "wasm32-unknown-unknown" ];
+          };
+          # The C dependencies (secp256k1-sys, blake2b) need a clang that
+          # targets wasm32 and libc headers.
+          clang = pkgs.llvmPackages.clang-unwrapped;
+          wasiHeaders = pkgs.pkgsCross.wasi32.wasilibc.dev;
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              rust
+              clang
+              pkgs.binaryen
+              # Must match the wasm-bindgen version in Cargo.lock;
+              # scripts/build-wasm.sh installs the right one when it does not.
+              pkgs.wasm-bindgen-cli_0_2_127
+              pkgs.nodejs_22
+              pkgs.python3
+            ];
+            CC_wasm32_unknown_unknown = "${clang}/bin/clang";
+            CFLAGS_wasm32_unknown_unknown = "-isystem ${wasiHeaders}/include/wasm32-wasip1";
+            # Tells scripts/build-wasm.sh the toolchain is already here.
+            GLASS_WASM_ENV = "1";
+          };
+        });
+    };
+}

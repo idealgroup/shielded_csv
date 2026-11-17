@@ -64,7 +64,13 @@ pub fn cors() -> CorsLayer {
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn timeout() -> TimeoutLayer {
-    TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT)
+    timeout_after(REQUEST_TIMEOUT)
+}
+
+/// [`timeout`] with a limit of its own, for a route whose work is known to
+/// take longer than [`REQUEST_TIMEOUT`].
+pub fn timeout_after(limit: Duration) -> TimeoutLayer {
+    TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, limit)
 }
 
 /// The longest a connection may take to send the head of a request, an idle
