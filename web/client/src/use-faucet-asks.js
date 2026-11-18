@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as wallet from "./client-wallet.js";
 import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha.js";
-import { clearFaucetOutcome, faucetOutcome, readFaucetOutcome } from "./faucet.jsx";
+import { readFaucetOutcome } from "./faucet.jsx";
 import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
 
 export { STALLED };
@@ -47,11 +47,10 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     ? savedWelcome.created : null;
   const coordinationAvailable = faucetCoordinationAvailable(globalThis.navigator?.locks);
   const submitting = useRef(null);
-  const pendingOutcome = useRef(null);
-  if (pendingOutcome.current === null) {
-    const marker = readFaucetAttempt(sessionStorage);
-    pendingOutcome.current = { outcome: faucetOutcome, scope: marker?.scope ?? null, attempt: marker?.attempt ?? null };
-  }
+  // A sign-in's outcome the faucet page returned (`onReturn`), held until
+  // its ask is saved: one whose save failed is applied again before the
+  // next ask.
+  const pendingOutcome = useRef({ outcome: null, scope: null, attempt: null });
   const [submittingBusy, setBusy] = useState(false);
   const [sharedBusy, setSharedBusy] = useState(() => Boolean(globalThis.navigator?.locks));
   const busy = submittingBusy || sharedBusy;
@@ -232,7 +231,6 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     if (!active() || !current(bound)) return;
     if (outcome && pending.scope && pending.scope !== bound.token) {
       pending.outcome = null;
-      clearFaucetOutcome();
       return;
     }
     if (outcome) pending.scope = bound.token;
@@ -240,10 +238,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     // Never apply wallet A's OAuth result to wallet B, including when
     // B has no row. The marker contains only public routing metadata.
     if (marker && (marker.scope !== bound.token || (outcome && pending.attempt && marker.attempt !== pending.attempt))) {
-      if (outcome) {
-        pending.outcome = null;
-        clearFaucetOutcome();
-      }
+      if (outcome) pending.outcome = null;
       return;
     }
     // A sign-in still pending in the faucet page's tab has not been left by
@@ -287,10 +282,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       description: outcome.note || "The payment shows in Activity when it arrives.", error: outcome.state === "failed",
     });
     if (resume && !handled) restoreTokens.current(bound);
-    if (outcome) {
-      clearFaucetOutcome();
-      pending.outcome = null;
-    }
+    if (outcome) pending.outcome = null;
     if (marker && (handled || (!persisted && navigationType === "navigate"))) forgetFaucetAttempt(sessionStorage, marker.attempt);
     // The sign-in went through: its ask goes on.
     return resume && handled ? { entry: handled, resume } : null;
@@ -329,7 +321,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const autoTried = useRef(new Set());
   const autoKey = (entry) => JSON.stringify([context.token, entry.attempt, entry.request, entry.created]);
 
-  const onAsk = async ({ provider = null, first = false, claim = false, auto = false, navigate = (url) => location.assign(url) } = {}) => {
+  // A sign-in opens in the faucet page's tab (`navigate`, from its bridge):
+  // the wallet's own tab never leaves for a provider.
+  const onAsk = async ({ provider = null, first = false, claim = false, auto = false, navigate = null } = {}) => {
     // Asking again by itself needs the retry route, and says nothing when
     // there is none: the ask stays as it is.
     // Only a welcome is asked again this way. A sign-in's ask has its own
@@ -365,6 +359,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     const ready = openContext;
     let bound, entry, saved = false, completed = false;
     try {
+      if (provider && !claim && !navigate) throw new Error("Open Faucet to sign in.");
       const acquired = await withFaucetSubmission(globalThis.navigator?.locks, async () => {
         if (auto) autoTried.current.add(autoKey(stalled));
         bound = await ready();
@@ -468,8 +463,8 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     } catch (error) {
       if (!error?.noted && (!bound || sameContext(bound))) report(error);
     } finally {
-      // A sign-in leaves the page with its marker; a welcome or a claim
-      // ends here.
+      // A sign-in keeps its marker until its return through the faucet
+      // page; a welcome or a claim ends here.
       if (entry && (!saved || (completed && (!provider || claim)))) forgetFaucetAttempt(sessionStorage, entry.attempt);
       if (submitting.current === operation) { submitting.current = null; setBusy(false); }
     }
@@ -570,6 +565,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       }
     };
     returned();
+    // The wallet's tab can still leave and come back by its own links (the
+    // explorer, say). Restored from the back-forward cache, it runs none of
+    // the startup above, so the same marker rules are applied here.
     const restored = (event) => { if (event.persisted) returned({ persisted: true }); };
     window.addEventListener("pageshow", restored);
     return () => { active = false; window.removeEventListener("pageshow", restored); };

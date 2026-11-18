@@ -179,8 +179,6 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "./login.jsx" && newWallet) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
         useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
-        faucetOutcome: faucet?.outcome ?? null,
-        clearFaucetOutcome() {},
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
@@ -239,7 +237,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     },
   };
   if (faucet) {
-    const hookContext = { ...context, location: { assign: url => faucetNavigations.push(url) }, module: { exports: {} } };
+    const hookContext = { ...context, module: { exports: {} } };
     vm.runInNewContext(faucetHookCode, hookContext);
     realFaucetHook = hookContext.module.exports.useFaucetAsks;
   }
@@ -250,7 +248,9 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   await act(async () => { root.render(React.createElement(React.Profiler, { id: "wallet", onRender: () => { commits++; } }, React.createElement(context.module.exports.App))); await tick(); });
   const app = {
     host, metadata, stored, wallet, commits: () => commits, sentRequests, issued: () => issued,
-    faucetSubmissions, faucetRequests, faucetNavigations, faucetPages, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
+    faucetSubmissions, faucetRequests, faucetNavigations, faucetPages,
+    // The faucet page's bridge: where a sign-in it is handed would open.
+    faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
@@ -2216,7 +2216,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     await app.activate("wallet-a");
     await act(async () => { await app.faucetState().onAsk(); await tick(); });
     const welcome = app.faucetState().ask;
-    await act(async () => { await app.faucetState().onAsk({ provider: "github" }); await tick(); });
+    await act(async () => { await app.faucetState().onAsk({ provider: "github", navigate: app.faucetNavigate }); await tick(); });
     const claim = app.faucetState().ask;
     assert.notEqual(claim.address, welcome.address, "the sign-in cannot reuse a welcome address with a payout still in flight");
     assert.equal(app.faucetState().address, welcome.address, "the contact book and welcome provenance keep the canonical address");
@@ -2592,7 +2592,7 @@ test("real App faucet: a successful retry restores the address, contact label an
 
 test("real App faucet: cancelled retries reuse one unfinished receiver per provider and keep the welcome separate", async () => {
   const app = await harness({ faucet: {} });
-  const ask = async provider => act(async () => { await app.faucetState().onAsk(provider ? { provider } : undefined); await tick(); });
+  const ask = async provider => act(async () => { await app.faucetState().onAsk(provider ? { provider, navigate: app.faucetNavigate } : undefined); await tick(); });
   const cancel = async () => act(async () => { window.dispatchEvent(new window.PageTransitionEvent("pageshow", { persisted: true })); await tick(); });
   try {
     await app.activate("wallet-a");

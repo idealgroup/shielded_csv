@@ -256,10 +256,6 @@ const OUTCOMES = {
   failed: "The sign-in failed",
 };
 
-// The parts of the address a sign-in's return carries.
-const CALLBACK = ["faucet", "provider", "before"];
-const callbackParams = new URLSearchParams(location.search);
-
 // The cutoff the faucet turned an account away by, as a day in words.
 export function tooNew(before) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(before ?? "") ? new Date(`${before}T00:00:00Z`) : null;
@@ -280,17 +276,4 @@ export function readFaucetOutcome(search) {
   // before its cutoff.
   if (outcome === "young") return { state: "failed", note: tooNew(params.get("before")), refused: true };
   return { state: "failed", note: OUTCOMES[outcome] ?? OUTCOMES.failed, refused: true };
-}
-
-// Keep the public callback in the URL until the ask update succeeds, so a
-// failed browser-storage write can be retried by reloading the page.
-export const faucetOutcome = readFaucetOutcome(location.search);
-
-export function clearFaucetOutcome() {
-  if (!faucetOutcome) return;
-  const params = new URLSearchParams(location.search);
-  if (CALLBACK.some((name) => params.get(name) !== callbackParams.get(name))) return;
-  for (const name of CALLBACK) params.delete(name);
-  const query = params.toString();
-  history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
 }
