@@ -32,14 +32,19 @@ import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createLightning } from "./lightning.js";
+import { namesOrigin, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
 import { createAppData, ownedBy } from "./app-data.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { removalGuard } from "./previous-network.js";
-import { makeView, sameView } from "./wallet-view.js";
+import { isView, makeView, requireView, sameView } from "./wallet-view.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// The origin of the names service this page is configured with
+// (`namesOrigin`): what a code or secret kept for later is bound to, and
+// sent only while it is this.
+const NAMES_ORIGIN = namesOrigin(network.names);
 // Browser-only UI metadata belongs to the public wallet identity and the
 // protocol network identity (`activateMetadata`), so it survives a rotated
 // L1 validator key and never crosses to another network. Keyfiles and signed
@@ -87,12 +92,78 @@ try {
   if (chosen && "courier" in chosen) network.courier = chosen.courier;
 } catch {}
 
-function couriersUsed() {
+// The couriers chosen in this browser (`setCourier`), with the network's
+// own and the one new requests name now: the same for every wallet opened
+// here, as a courier chosen by hand is a choice of this browser's.
+function couriersChosen() {
   let used = [];
   try {
     used = JSON.parse(localStorage.getItem(COURIERS_KEY)) ?? [];
   } catch {}
-  return [...new Set([network.courier, DEFAULT_COURIER, ...used].filter(Boolean))];
+  return [...new Set([network.courier, DEFAULT_COURIER, ...(Array.isArray(used) ? used : [])].filter(Boolean))];
+}
+
+// The couriers a recovery found one wallet's own uploads named
+// (`names.recover`): tips paid to those uploads' addresses were delivered
+// there. They are that wallet's alone, never this browser's: pulling from
+// them for another wallet would show them every address it issued, and its
+// settings would show where the first one's tips went. So they are kept in
+// the wallet's own metadata (`RECOVERED_COURIERS_KEY`), at most
+// RECOVERED_COURIERS_KEPT, newest first, and, for a recovery whose couriers
+// could not be saved, in memory for that copy of the wallet alone (its
+// identity and keyfile instance, wallet-view.js), dropped once another is
+// open.
+const RECOVERED_COURIERS_KEY = "glass_x_couriers";
+const RECOVERED_COURIERS_KEPT = 16;
+let recoveredHeld = { identity: null, instance: null, couriers: [] };
+const courierUrl = (c) => typeof c === "string" && /^https?:\/\//.test(c);
+const heldBy = (held, identity, instance) => held.identity === identity && held.instance === instance;
+function recoveredCouriers(owner, instance) {
+  if (!owner || owner !== metadata.identity) return [];
+  if (!heldBy(recoveredHeld, owner, instance)) recoveredHeld = { identity: null, instance: null, couriers: [] };
+  let saved = [];
+  try {
+    saved = JSON.parse(metadata.getItem(RECOVERED_COURIERS_KEY)) ?? [];
+  } catch {}
+  return [...(Array.isArray(saved) ? saved.filter(courierUrl) : []), ...recoveredHeld.couriers];
+}
+
+// Every courier a sync of the wallet `w` (the one open, by default) pulls
+// from: the ones chosen here and the ones its own recovery found.
+function couriersUsed(w = wallet) {
+  let owner = null, instance = null;
+  try {
+    owner = w?.identity?.() ?? null;
+    instance = w?.instance?.() ?? null;
+  } catch {}
+  return [...new Set([...couriersChosen(), ...recoveredCouriers(owner, instance)])];
+}
+
+// Keep `couriers` (`recover_issued`: the couriers a restored wallet's
+// uploads named, each from a bundle its own key signed) among the couriers
+// the wallet `view` names (wallet-view.js) pulls from: held for that copy
+// of the wallet at once, then added to those saved with that wallet in its
+// next turn, refused (`walletChanged`) if another is open by then. Rejects
+// when they cannot be saved there, or those saved cannot be read, so the
+// recovery that found them is not counted done and runs again; they are
+// pulled from for this copy meanwhile.
+function rememberCouriers(view, couriers) {
+  const found = (Array.isArray(couriers) ? couriers : []).filter(courierUrl);
+  if (!heldBy(recoveredHeld, view.identity, view.instance)) recoveredHeld = { identity: view.identity, instance: view.instance, couriers: [] };
+  recoveredHeld.couriers = [...new Set([...recoveredHeld.couriers, ...found])];
+  return metadata.bind(view.identity).transact((tx) => {
+    // A read that fails rejects, writing nothing: never taken for no
+    // couriers saved, which the write would then replace. Only a value
+    // that reads but is not a list (nothing in it can be kept) is.
+    const text = tx.getItem(RECOVERED_COURIERS_KEY);
+    let saved = [];
+    try {
+      saved = JSON.parse(text) ?? [];
+    } catch {}
+    if (!Array.isArray(saved)) saved = [];
+    if (found.every((c) => saved.includes(c))) return;
+    tx.setItem(RECOVERED_COURIERS_KEY, JSON.stringify([...new Set([...found, ...saved.filter(courierUrl)])].slice(0, RECOVERED_COURIERS_KEPT)));
+  }, view);
 }
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
@@ -125,7 +196,7 @@ const publicationRetries = createPublicationRetries({
 function viewOf(w) {
   return makeView(w.identity(), w.instance(), metadata.generation);
 }
-const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
+const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(), viewOf,
@@ -765,6 +836,7 @@ function locked(fn) {
         const priorWallet = wallet;
         attach(restored);
         priorWallet?.free();
+        restore.asking = askHandle();
         serialized(() => wallet === restored && issueAhead(restored)).catch(() => {});
         syncAppData();
       } else {
@@ -1220,20 +1292,49 @@ function refusal(e) {
   return /holds a wallet already/.test(e.message) ? new Error("This browser holds a wallet already: reload to open it") : e;
 }
 
+// A wallet restored here, where the network has a names service, is asked
+// once which X handle it linked, if any (main.jsx, `RestoreHandle`): its
+// backup may predate uploads that gave senders addresses it no longer
+// counts. The question (tips.js, `RESTORE_KEY`) is saved in the restored
+// wallet's metadata as the restore opened it, in the lock's turn, so
+// another wallet installed before the write is not asked, and a reload
+// before it is answered asks again. It is awaited once the restore's own
+// turn is over. A save that fails is not dropped: the question is held here
+// for that copy of the wallet (`heldAsk`, by its view: wallet-view.js),
+// which main.jsx shows as asked, saying it is not saved, and writes once
+// storage takes it. The question names the restored keyfile's instance
+// (tips.js, `restoreAsked`), which every restore makes afresh, so an answer
+// saved by an earlier restore of the same wallet does not settle it.
+let heldAsk = null;
+function askHandle() {
+  if (!network.names) return Promise.resolve();
+  const view = viewOf(wallet);
+  const question = restoreAsked(view.instance);
+  return metadata.bind().transact((tx) => tx.setItem(RESTORE_KEY, restoreSaved(question))).then(
+    () => { heldAsk = null; },
+    () => { heldAsk = { identity: view.identity, instance: view.instance, question }; },
+  );
+}
+const heldFor = (view) => !!heldAsk && isView(view) && heldBy(heldAsk, view.identity, view.instance);
+
 // Restore the wallet `words` backed up at the courier, replacing the one in
 // this browser — on the login screen, the unused wallet made in the
 // background — once the backup is found.
 async function restoreWords(words) {
   await ensureReady();
-  return serialized(async () => {
+  let staged = null;
+  await serialized(async () => {
     const replace = await storedUnused();
     // Fetched and checked, not stored: the lock commits it (`restoring`).
     const hex = await GlassWallet.restored_keyfile(network, words, replace).catch((e) => {
       throw /no backup/.test(e.message) ? new Error("No backup found for these words") : refusal(e);
     });
-    restoring = { hex, replace };
+    restoring = staged = { hex, replace };
   });
   milestone("backup_restored");
+  // The restored wallet's question for its X handle, asked as the lock
+  // opened it (`askHandle`).
+  await staged?.asking;
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
@@ -1242,6 +1343,7 @@ async function restoreWords(words) {
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
+  let staged = null;
   await serialized(async () => {
     const replace = await storedUnused();
     // Checked, not stored: the lock commits it (`restoring`).
@@ -1251,8 +1353,9 @@ async function restoreKeyfile(file) {
     } catch (e) {
       throw refusal(e);
     }
-    restoring = { hex, replace };
+    restoring = staged = { hex, replace };
   });
+  await staged?.asking;
   backups = true;
 }
 
@@ -1843,8 +1946,126 @@ const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWalle
 // the wallet view it was begun for, as withdrawals are.
 const lightning = createLightning({ endpoint: network.lightning, serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
 
+// Tips to X handles through the network's names service (tips.js; docs/
+// wallet.md, Names and tips), where `network.json` names one (`names`):
+// without it `available` is false and nothing here is called. Every call
+// takes the wallet's turn; failures carry `namesCode` (crates/wallet-wasm).
+// Signed calls are dated by the clock `load` sets.
+//
+// Every call is bound to the wallet it was begun for, as every
+// wallet-scoped call is (wallet-driver.js, `bound`): a turn can wait behind
+// a restore in this tab or another, and a call begun for one wallet must not
+// register, claim, collect, top up, tip, take back or cache a handle's
+// bundle with another's keys. The calls are made through `names.as(view)`,
+// `view` the token of the wallet the screen read (wallet-view.js), so a
+// call begun before a replacement, such as a claim's retry or a sign-in's
+// return, still names the wallet it was begun for. In its turn the call is
+// refused (`walletChanged`), before the wallet is asked anything and so with
+// no request to the service, unless the wallet open is the one the view
+// names: the same identity and keyfile instance, which a restore or an
+// import of the same seed, here or in another tab, makes afresh; another
+// revision of the same keyfile is still that wallet. A missing or malformed
+// view is a TypeError.
+function namesBoundTo(view) {
+  view = requireView(view);
+  const call = (fn) => (...args) => bound(view, (w) => fn(w, ...args));
+  // A call that hands the service, or a sweep, addresses of this wallet's
+  // (a top-up's bundles, a claim's request, a take-back's refund), as a
+  // request handed out from the app is (`handOutRequest`): only for a wallet
+  // taken as the user's, which no restore may replace, and only from a
+  // keyfile in the copy shared between tabs, before the call and again after
+  // it, with the addresses it issued. A share that fails fails the call
+  // ("Could not save the wallet. Try again.", `WalletUnreconciled`); the
+  // wallet's own records of what it handed out (a top-up's pending batch, a
+  // claim's address, a take-back's refund) make the retry hand out the same.
+  const handing = (fn) =>
+    call(async (w, ...args) => {
+      if (await storedUnused()) throw Object.assign(new Error("This wallet is not in use here yet. Try again."), { code: "WalletUnreconciled" });
+      await requireShared();
+      const result = await fn(w, ...args);
+      await requireShared();
+      return result;
+    });
+  return {
+    // `{ courier, escrow_days, max_bundles, login }`.
+    status: call((w) => w.names_status()),
+    // Who `handle` names, keeping a registered one's bundle (`GlassWallet.resolve_handle`).
+    resolve: call((w, handle) => w.resolve_handle(String(handle))),
+    // Drop the bundle kept for a handle whose wallet changed.
+    forget: call((w, handle) => w.forget_handle(String(handle))),
+    // Pay a tip, classified as any payment (wallet-driver.js `tip`), in
+    // the turn of the wallet `view` names.
+    tip: (handle, sats, options = {}) => tip(view, handle, sats, options),
+    // The escrowed tips, with their escrows' state: `{ tips }`. Every tip's
+    // handle is also in its payment's history (`tip`).
+    list: call((w) => ({ tips: w.tips() })),
+    // Final tips handed over, claims seen, take-backs finished and expired
+    // tips taken back.
+    refresh: handing((w) => w.refresh_tips(0)),
+    // Takes back the one tip in `escrow` (hex, as `list` gives it), or with
+    // none every tip to the handle still in escrow.
+    takeBack: handing((w, handle, escrow = null) => w.take_back(String(handle), escrow == null ? undefined : String(escrow), 0)),
+    // Where the X sign-in starts; it comes back with `#names=…`.
+    loginUrl: call((w) => w.name_login_url()),
+    // Every call below signed by a name key names the X account (`id`, its
+    // numeric id) whose key signs it: one key per account.
+    register: call((w, code, id, replace = false) => w.register_name(String(code), String(id), !!replace)),
+    account: call((w, handle, id) => w.name_account(String(handle), String(id))),
+    // The account (its id) `handle` names when a key of this wallet's holds
+    // it, else null: how a restore's typed handles are resolved.
+    ownAccount: call((w, handle) => w.own_account(String(handle))),
+    // The X accounts (ids) this wallet's keyfile records handing the
+    // service addresses for: what a restore recovers by (`recover`,
+    // `collectOwed`), whoever holds their handles now.
+    savedAccounts: call((w) => w.named_accounts()),
+    topUp: handing((w, handle, id, low) => w.top_up_bundles(String(handle), String(id), Number(low))),
+    // Takes up the addresses the account `id`'s uploads named, under any
+    // handle, from the hint the service keeps for its name key, and keeps
+    // the couriers those uploads named among the ones pulled from
+    // (`rememberCouriers`, with this wallet alone): whether it moved.
+    // Rejects, for the caller to try again, when the couriers cannot be
+    // kept.
+    recover: async (id) => {
+      const recovered = await bound(view, (w) => w.recover_issued(String(id)));
+      await rememberCouriers(view, recovered?.couriers);
+      return !!recovered?.moved;
+    },
+    waitingTips: call((w, handle, id) => w.waiting_tips(String(handle), String(id))),
+    // Claims every waiting tip, after collecting earlier claims' payouts.
+    claimTips: handing((w, handle, id) => w.claim_tips(String(handle), String(id))),
+    // The payouts the service keeps for this wallet's claims under a handle,
+    // linked to it or not any more, credited here and acknowledged a page at a
+    // time: `[{ escrow, address, coin, amount, state }]`.
+    collect: call((w, handle, id) => w.collect_payouts(String(handle), String(id))),
+    // The same under every handle, asked by the account `id`'s name key
+    // alone: `[{ escrow, handle, address, coin, amount, state }]`, `handle`
+    // the one each tip was claimed under.
+    collectOwed: call((w, id) => w.collect_owed(String(id))),
+    // Which of `coins` (payout coins, hex) this wallet holds, from its saved
+    // state as of this call: the latest keyfile any tab saved, so a payout
+    // another tab credited counts here too.
+    received: call((w, coins) => w.received_coins((Array.isArray(coins) ? coins : []).map(String))),
+  };
+}
+
+const names = {
+  available: !!network.names,
+  origin: NAMES_ORIGIN,
+  // The calls of the wallet `view` names (`namesBoundTo`).
+  as: (view) => namesBoundTo(view),
+  // The restore's question this page holds unsaved (`askHandle`) for the
+  // wallet `view` names: the question (tips.js, `restoreAsked`), else null;
+  // and forgetting it once that wallet's question is saved or answered.
+  heldAsk: (view) => (heldFor(view) ? heldAsk.question : null),
+  forgetAsk: (view) => { if (heldFor(view)) heldAsk = null; },
+  // The keyfile instance of the wallet `view` names (wallet-view.js): what
+  // a saved restore question must name to stand (tips.js, `restoreShown`).
+  install: (view) => (isView(view) ? view.instance : null),
+};
+
 // The courier new requests name (`null`: none), the network's own, and
-// every courier chosen in this browser.
+// every courier the wallet open pulls from: those chosen in this browser
+// and those its own recovery found (`recoveredCouriers`).
 function courier() {
   return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
@@ -1894,7 +2115,7 @@ function setCourier(view, url) {
       throw e;
     }
     localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
-    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersChosen()));
   }));
 }
 
@@ -2122,6 +2343,7 @@ export {
   storedIsOtherNetwork,
   importProof,
   initialize,
+  names,
   parseRequest,
   claimGift,
   deliverPending,

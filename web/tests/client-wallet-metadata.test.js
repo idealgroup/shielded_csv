@@ -21,18 +21,27 @@ const scope = ["local", "fixture-network-id"];
 const HANDOFF_FILE_LIMIT = 512;
 const fixtureWalletStates = new WeakMap();
 
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB } = {}) {
-  let tail = Promise.resolve();
-  let holding = false;
+// The names service's calls a fixture wallet answers, each recorded with
+// the identity of the wallet asked (`nameCalls`).
+const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "refresh_tips", "take_back", "name_login_url", "register_name", "name_account", "top_up_bundles", "recover_issued", "waiting_tips", "claim_tips", "collect_payouts", "collect_owed", "tip"];
+
+// `driver`: "real" runs the app's own wallet driver (wallet-driver.js), as
+// tips need, over the fixture's lock; otherwise a stand-in runs each call.
+// Another tab of the same browser is a harness given the first one's
+// `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
+// where the test has one, `sharedDb` (the keyfile store shared between
+// tabs; none: the browser has no IndexedDB).
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {} } = {}) {
+  const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
   const runLocked = (body) => {
-    const pending = tail.then(async () => {
-      holding = true;
+    const pending = lock.tail.then(async () => {
+      lock.holding = true;
       try { return await body(); }
-      finally { holding = false; }
+      finally { lock.holding = false; }
     });
-    tail = pending.catch(() => {});
+    lock.tail = pending.catch(() => {});
     return pending;
   };
   const metadataWrites = [];
@@ -50,10 +59,16 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let failKeyfileReadAt = null;
   let persistRequests = false;
   let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null, sessionFull = false;
+  let restoreWritesBlocked = false, couriersWritesBlocked = false, couriersReadsBlocked = false;
+  // The identities the next restores give, in turn (else `restoredOwner`);
+  // whether the next names call also saves a revision of the keyfile.
+  const imports = [];
+  let reviseNext = false;
   const locks = [];
   const courierCalls = [], contactCouriers = [], fetched = [];
+  const nameCalls = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
-  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map(), appData: new Map(), walletCalls: [] });
+  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map(), keyfileCopies: new Map(), appData: new Map(), walletCalls: [] });
   const fixture = fixtureWalletStates.get(values);
   // Whose wallet each keyfile text is; one not named is the wallet stored
   // when it is first asked about.
@@ -77,6 +92,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       }
       if (registryReadsBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new Error("Registry reads blocked");
       if (claimReadsBlocked && key.startsWith("glass_faucet_claim_request:")) throw new Error("Claim cache reads blocked");
+      if (couriersReadsBlocked && key.includes("glass_x_couriers")) throw new Error("Courier reads blocked");
       return values.get(key) ?? null;
     },
     setItem(key, value) {
@@ -87,7 +103,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       }
       if (registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new DOMException("Wallet registry is full", "QuotaExceededError");
       if (claimWritesBlocked && key.startsWith("glass_faucet_claim_request:")) throw new DOMException("Claim cache is full", "QuotaExceededError");
-      if (key.startsWith("glass_wallet_metadata:v1:")) metadataWrites.push({ key, holding });
+      if (restoreWritesBlocked && key.includes("glass_x_restore")) throw new DOMException("Metadata is full", "QuotaExceededError");
+      if (couriersWritesBlocked && (key === "glass_couriers" || key.includes("glass_x_couriers"))) throw new DOMException("Couriers are full", "QuotaExceededError");
+      if (key.startsWith("glass_wallet_metadata:v1:")) metadataWrites.push({ key, holding: lock.holding });
       values.set(key, String(value));
     },
     removeItem: key => values.delete(key),
@@ -101,8 +119,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const storedOwner = () => keyfileOwners.get(values.get(KEYFILE)) ?? current;
   // Which copy of its wallet each keyfile is (`knowKeyfile`'s `copy`):
   // another tab's restore of the same words, or an import of its file, is
-  // another copy, of the same identity.
-  const keyfileCopies = new Map();
+  // another copy, of the same identity. Shared by the tabs of a browser, as
+  // the keyfile is.
+  const keyfileCopies = fixture.keyfileCopies;
   const storedCopy = () => keyfileCopies.get(values.get(KEYFILE)) ?? "copy-1";
   const instance = (identity, copy = storedCopy()) => ({
     identity: () => identity,
@@ -113,7 +132,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     },
     subscribe() {}, free() {}, back_up: async () => {}, balance: () => 5,
     new_request: async () => {
-      assert.ok(holding, "receiving addresses are issued under the wallet lock");
+      assert.ok(lock.holding, "receiving addresses are issued under the wallet lock");
       if (requestFailure) { const error = requestFailure; requestFailure = null; throw error; }
       const value = `fixture-request-${++fixture.nextRequest}`;
       requestOwners.set(value, identity);
@@ -151,12 +170,39 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
     receive: async (text) => {
-      assert.ok(holding, "handoffs are received under the wallet lock");
+      assert.ok(lock.holding, "handoffs are received under the wallet lock");
       receivedHandoffs.push(text);
       return { received: [] };
     },
     reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
+    ...Object.fromEntries(NAME_CALLS.map(call => [call, async (...args) => {
+      assert.ok(lock.holding, "names calls run under the wallet lock");
+      nameCalls.push([identity, call, ...args]);
+      // An ordinary save of the same wallet's next revision.
+      if (reviseNext) {
+        reviseNext = false;
+        const hex = `${values.get(KEYFILE)}'`;
+        keyfileOwners.set(hex, identity);
+        storage.setItem(KEYFILE, hex);
+      }
+      if (call in nameAnswers) return nameAnswers[call];
+      return call === "tips" ? [] : call === "tip" ? { ids: [1] } : { ok: true };
+    }])),
   });
+  // A restore's keyfile: the next identity `imports` names, as its own
+  // keyfile, else `restoredOwner`'s. An Error there is a file the wasm
+  // refuses. An entry `{ identity, copy }` is a restore of that wallet as
+  // another copy of it: a keyfile of its own, under a new instance.
+  const restoredKeyfile = () => {
+    const next = imports.shift();
+    if (next instanceof Error) throw next;
+    const identity = typeof next === "object" && next ? next.identity : next;
+    const copy = typeof next === "object" && next ? next.copy : null;
+    const hex = identity ? `fixture-keyfile-${identity[0]}${copy ? `-${copy}` : ""}` : "fixture-restored-keyfile";
+    keyfileOwners.set(hex, identity ?? restoredOwner);
+    if (copy) keyfileCopies.set(hex, copy);
+    return hex;
+  };
   // Whether the wasm is in: nothing of it can be called before.
   let wasmIn = false;
   // The page's own listeners, by event type.
@@ -219,13 +265,11 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (refuseHeld && values.has(KEYFILE) && !replace) throw new Error("this browser holds a wallet already");
       failKeyfileReads = failReadsAfterCheck;
       failReadsAfterCheck = 0;
-      keyfileOwners.set("fixture-restored-keyfile", restoredOwner);
-      return "fixture-restored-keyfile";
+      return restoredKeyfile();
     },
     restored_keyfile: async (_network, _words, replace) => {
       if (refuseHeld && values.has(KEYFILE) && !replace) throw new Error("this browser holds a wallet already");
-      keyfileOwners.set("fixture-restored-keyfile", restoredOwner);
-      return "fixture-restored-keyfile";
+      return restoredKeyfile();
     },
     parse_request: (network, value) => ({ address: value }),
     gift_address: (network, secret) => `addr-${secret}`,
@@ -233,9 +277,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   const context = {
     fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
-    module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
+    module: { exports: {} }, URL, crypto: globalThis.crypto, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
-    document: { visibilityState: "hidden", createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
+    document: { visibilityState: "hidden", createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
@@ -321,6 +365,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
+      if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
@@ -328,6 +373,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./given-gifts.js") return require("../client/src/given-gifts.js");
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
       if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./wallet-driver.js" && driver === "real") return require("../client/src/wallet-driver.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet, viewOf }) {
         // `bound` as the driver's: the turn runs only while the wallet open
@@ -360,9 +407,18 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   vm.runInContext(code, context);
   return {
     downloads,
-    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers, nameCalls, lock, sharedDb,
     receivedHandoffs,
-    isLocked: () => holding,
+    isLocked: () => lock.holding,
+    blockRestoreWrites(blocked) { restoreWritesBlocked = blocked; },
+    blockCouriersWrites(blocked) { couriersWritesBlocked = blocked; },
+    blockCouriersReads(blocked) { couriersReadsBlocked = blocked; },
+    // Restore `identity` from a keyfile through this tab's adapter; with
+    // `copy`, as another copy of that wallet (a new keyfile instance).
+    restoreAs(identity, copy = null) { imports.push(copy && !(identity instanceof Error) ? { identity, copy } : identity); return context.module.exports.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(0) }); },
+    reviseOnNextCall() { reviseNext = true; },
+    // The wallet another tab installed, as this tab's next reopen finds it.
+    follow(identity) { current = identity; },
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
     blockClaimReads(blocked) { claimReadsBlocked = blocked; },
@@ -388,10 +444,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     preconfirm(request) { fixture.incoming.set(current, [...(fixture.incoming.get(current) ?? []), { address: request }]); },
     // Another tab replaced the wallet, as every tab saves: in localStorage,
     // which this tab has heard, and in the copy shared between tabs.
-    replaceInAnotherTab(identity) {
+    // `copy`: another copy of that wallet (a restore of its words, an
+    // import of its file), the same identity under a new keyfile instance.
+    replaceInAnotherTab(identity, { copy = null } = {}) {
       current = identity;
-      const hex = `fixture-keyfile-${identity[0]}`;
+      const hex = `fixture-keyfile-${identity[0]}${copy ? `-${copy}` : ""}`;
       keyfileOwners.set(hex, identity);
+      if (copy) keyfileCopies.set(hex, copy);
       storage.setItem(KEYFILE, hex);
       if (sharedDb?.has("latest")) sharedDb.set("latest", { hex, seq: sharedDb.get("latest").seq + 1 });
     },
@@ -2856,3 +2915,488 @@ test("which gifts the wallet paid is read from its whole history, sent payments 
   await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
   await assert.rejects(adapter.giftsFunded(view, ["addr-gift-old"]), (e) => e.walletChanged === true);
 });
+// Hold the wallet's lock while `start` begins a call, then install wallet
+// `identity` in another tab before the call's turn comes.
+async function switchedBeforeTurn(app, identity, start) {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const replacing = app.runLocked(async () => {
+    await waiting;
+    app.replaceInAnotherTab(identity);
+  });
+  const call = start();
+  release();
+  await replacing;
+  return call;
+}
+
+// The one refusal of a call whose view is no longer the wallet's
+// (wallet-view.js, `walletChanged`).
+const refused = error => error?.walletChanged === true && /wallet changed/i.test(error.message);
+
+// The names calls of the wallet `app` has open now, bound to its view.
+const namesNow = async app => app.adapter.names.as(await viewOf(app.adapter));
+
+// A registration begun in wallet A, queued behind another tab's switch to
+// wallet B, never registers the sign-in's code under B's name key.
+test("a registration queued behind a wallet switch is refused before it reaches the new wallet", async () => {
+  const app = harness({ driver: "real" });
+  await app.adapter.unlockStored();
+  const names = await namesNow(app);
+  const registering = switchedBeforeTurn(app, ownerB, () => names.register("AbCdEfGh12345", false));
+  await assert.rejects(registering, refused);
+  assert.equal(app.adapter.metadata.identity, ownerB, "the switch was taken up under the lock");
+  assert.deepEqual(app.nameCalls, [], "no wallet was asked to register");
+});
+
+// Every names call acts with, or changes, the wallet it is bound to: none
+// queued behind a switch reaches the wallet installed meanwhile.
+const NAMES_CALLS = {
+  status: names => names.status(),
+  resolve: names => names.resolve("max"),
+  forget: names => names.forget("max"),
+  tip: names => names.tip("max", 5, { route: "escrow" }),
+  list: names => names.list(),
+  refresh: names => names.refresh(),
+  takeBack: names => names.takeBack("max", "e".repeat(64)),
+  loginUrl: names => names.loginUrl(),
+  register: names => names.register("AbCdEfGh12345", true),
+  account: names => names.account("max"),
+  topUp: names => names.topUp("max", 1),
+  recover: names => names.recover(),
+  waitingTips: names => names.waitingTips("max"),
+  claimTips: names => names.claimTips("max"),
+  collect: names => names.collect("max"),
+  collectOwed: names => names.collectOwed(),
+};
+for (const [name, start] of Object.entries(NAMES_CALLS)) {
+  test(`names.${name} queued behind a wallet switch is refused without asking the new wallet`, async () => {
+    const app = harness({ driver: "real" });
+    await app.adapter.unlockStored();
+    const names = await namesNow(app);
+    // A tip is refused by the payments' own check (wallet-driver.js), the
+    // same refusal.
+    await assert.rejects(switchedBeforeTurn(app, ownerB, () => start(names)), refused);
+    assert.deepEqual(app.nameCalls, []);
+    // The next call, made for the wallet now open, goes through.
+    await start(await namesNow(app));
+    assert.equal(app.nameCalls.length, 1);
+    assert.equal(app.nameCalls[0][0], ownerB);
+  });
+}
+
+// Work begun under a view (a claim's retry, a tip pad's route) is refused
+// once another wallet was installed, even after the first one came back:
+// the registry recorded the switches, and the metadata generation the view
+// names is not the wallet's any more.
+test("names bound to an earlier generation of the same wallet are refused", async () => {
+  const app = harness({ driver: "real" });
+  await app.adapter.unlockStored();
+  const bound = await namesNow(app);
+  await bound.collect("max");
+  assert.equal(app.nameCalls.length, 1, "the view's own wallet goes through");
+  app.replaceInAnotherTab(ownerB);
+  await app.adapter.getBalance();
+  app.replaceInAnotherTab(ownerA);
+  await app.adapter.getBalance();
+  assert.equal(app.adapter.metadata.identity, ownerA);
+  for (const start of Object.values(NAMES_CALLS)) await assert.rejects(start(bound), refused);
+  assert.equal(app.nameCalls.length, 1, "nothing more was asked of the wallet");
+  await (await namesNow(app)).collect("max");
+  assert.equal(app.nameCalls.length, 2, "a view of the wallet open now goes through");
+});
+
+// No view names a wallet before one is open: the calls cannot be bound to
+// anything else, and an unbound call is a mistake in the caller.
+test("names cannot be bound before a wallet opens", async () => {
+  const app = harness({ driver: "real" });
+  assert.throws(() => app.adapter.names.as(app.adapter.metadata.bind()), TypeError);
+  assert.throws(() => app.adapter.names.as(null), TypeError);
+  await app.adapter.unlockStored();
+  assert.deepEqual(app.nameCalls, []);
+});
+
+// Where the registry cannot be saved, the generation of the wallet open is
+// unknown, and no view can show it is the one a screen read (wallet-view.js,
+// `bound`): names calls are refused, as every wallet-scoped call is, until
+// the registry records the wallet, and a view read then goes through.
+test("names calls wait for the wallet registry to be saved", async () => {
+  const app = harness({ driver: "real" });
+  app.blockRegistryWrites(true);
+  await app.adapter.unlockStored();
+  assert.equal(app.adapter.metadata.generation, null);
+  const unknown = await namesNow(app);
+  await assert.rejects(unknown.register("AbCdEfGh12345", false), refused);
+  await assert.rejects(unknown.tip("max", 5, { route: "escrow" }), refused);
+  assert.deepEqual(app.nameCalls, []);
+  app.blockRegistryWrites(false);
+  await app.adapter.getBalance();
+  assert.equal(app.adapter.metadata.generation, 1);
+  await assert.rejects(unknown.register("AbCdEfGh12345", false), refused, "a view read while it was unknown names no generation");
+  const names = await namesNow(app);
+  await names.register("AbCdEfGh12345", false);
+  await names.tip("max", 5, { route: "escrow" });
+  assert.deepEqual(app.nameCalls.map(([owner, call]) => [owner, call]), [[ownerA, "register_name"], [ownerA, "tip"]]);
+});
+
+// Begin `start` in wallet A with the lock held, then let this tab take a
+// turn in wallet B (another tab installed it) and another tab bring A back,
+// all before the call's turn: the call is queued behind both.
+async function switchedAwayAndBack(app, start) {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const away = app.runLocked(async () => { await waiting; app.replaceInAnotherTab(ownerB); });
+  const inB = app.adapter.getBalance();
+  const back = app.runLocked(async () => app.replaceInAnotherTab(ownerA));
+  const call = start();
+  release();
+  await Promise.all([away, inB, back]);
+  return call;
+}
+
+// A registration queued in wallet A does not survive a switch to B and back
+// to A: A's identity and instance match again, but the registry recorded
+// both switches, and the view names A's metadata generation before them.
+test("a call queued in wallet A is refused after a switch to B and back to A", async () => {
+  const app = harness();
+  await app.adapter.unlockStored();
+  const names = await namesNow(app);
+  const registering = switchedAwayAndBack(app, () => names.register("AbCdEfGh12345", false));
+  await assert.rejects(registering, refused);
+  assert.ok(app.observed.includes(ownerB), "this tab took a turn in wallet B");
+  assert.equal(app.adapter.metadata.identity, ownerA);
+  assert.deepEqual(app.nameCalls, [], "no wallet was asked to register");
+  // A call begun for the wallet open now goes through.
+  await (await namesNow(app)).register("AbCdEfGh12345", false);
+  assert.deepEqual(app.nameCalls.map(([owner, call]) => [owner, call]), [[ownerA, "register_name"]]);
+});
+
+// Another tab installs B and then A again, recording both, while this tab
+// sees neither: its keyfile is A's throughout its turns, and the registry's
+// generation of A, recorded again, tells it another wallet was installed in
+// between.
+test("a call queued while another tab replaces the wallet and brings it back is refused", async () => {
+  const app = harness({ driver: "real" });
+  await app.adapter.unlockStored();
+  const names = await namesNow(app);
+  const otherTab = createWalletMetadata({ storage: app.storage, scope });
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const replacing = app.runLocked(async () => {
+    await waiting;
+    app.replaceInAnotherTab(ownerB); otherTab.activate(ownerB);
+    app.replaceInAnotherTab(ownerA); otherTab.activate(ownerA);
+  });
+  const claiming = names.claimTips("max");
+  release();
+  await replacing;
+  await assert.rejects(claiming, refused);
+  assert.ok(!app.observed.includes(ownerB), "this tab never opened wallet B");
+  assert.deepEqual(app.nameCalls, []);
+  await (await namesNow(app)).claimTips("max");
+  assert.deepEqual(app.nameCalls.map(([owner, call]) => [owner, call]), [[ownerA, "claim_tips"]]);
+});
+
+// Restoring a wallet over itself makes another copy of it, under a new
+// keyfile instance: work begun before the restore is refused even though
+// the identity is the same.
+test("names bound before the same wallet is restored again are refused", async () => {
+  const app = harness({ currentOwner: ownerB, driver: "real" });
+  await app.adapter.unlockStored();
+  const bound = await namesNow(app);
+  await app.restoreAs(ownerB, "copy-2");
+  assert.equal(app.adapter.metadata.identity, ownerB);
+  await assert.rejects(bound.collect("max"), refused);
+  assert.deepEqual(app.nameCalls, []);
+});
+
+// Two tabs of one browser, both open on wallet A: `tab1` and `tab2` share
+// localStorage, the Web Lock and, with `idb`, the keyfile store shared
+// between tabs (IndexedDB).
+async function twoTabs({ idb = null } = {}) {
+  const tab1 = harness({ sharedDb: idb });
+  await tab1.adapter.unlockStored();
+  const tab2 = harness({ sharedValues: tab1.values, lock: tab1.lock, sharedDb: idb });
+  await tab2.adapter.unlockStored();
+  return { tab1, tab2 };
+}
+
+// Hold the lock while `tab2` queues the calls `steps` start, each before the
+// next, and then `tab1` queues `start()`'s, so tab 1's call takes its turn
+// after all of tab 2's. Settles tab 2's calls; returns tab 1's.
+async function queuedBehind(tab1, tab2, steps, start) {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const held = tab1.runLocked(() => gate);
+  const done = [];
+  for (const step of steps) {
+    const before = tab2.locks.length;
+    done.push(step());
+    for (let spin = 0; tab2.locks.length === before; spin++) {
+      assert.ok(spin < 1000, "tab 2's call never asked for the lock");
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+  const call = start();
+  release();
+  await held;
+  await Promise.all(done);
+  return call;
+}
+
+// Tab 2 switches A → B → A (a restore of A: another copy of it), and tab 1,
+// which never opens wallet B, does not run a registration queued in A on the
+// copy it finds: the keyfile instance it reads in its turn is not the one
+// its view names.
+test("tab 1's queued registration is refused after tab 2 switches A → B → A", async () => {
+  const { tab1, tab2 } = await twoTabs();
+  const names = await namesNow(tab1);
+  const registering = queuedBehind(tab1, tab2, [() => tab2.restoreAs(ownerB), () => tab2.restoreAs(ownerA, "copy-2")],
+    () => names.register("AbCdEfGh12345", false));
+  await assert.rejects(registering, refused);
+  assert.ok(!tab1.observed.includes(ownerB), "tab 1 never opened wallet B");
+  const now = await viewOf(tab1.adapter);
+  assert.equal(now.identity, ownerA);
+  assert.equal(now.instance, "copy-2", "another copy of A");
+  assert.deepEqual(tab1.nameCalls, [], "no wallet was asked to register");
+  // A call begun for the copy open now goes through.
+  await tab1.adapter.names.as(now).register("AbCdEfGh12345", false);
+  assert.deepEqual(tab1.nameCalls.map(([owner, call]) => [owner, call]), [[ownerA, "register_name"]]);
+});
+
+// Restoring A over A in another tab makes another copy too, whatever the
+// registry records.
+for (const blocked of [false, true]) {
+  test(`tab 1's queued call is refused after tab 2 restores the same wallet over itself${blocked ? " with registry writes blocked" : ""}`, async () => {
+    const { tab1, tab2 } = await twoTabs();
+    const names = await namesNow(tab1);
+    tab1.blockRegistryWrites(blocked); tab2.blockRegistryWrites(blocked);
+    const claiming = queuedBehind(tab1, tab2, [() => tab2.restoreAs(ownerA, "copy-2")], () => names.claimTips("max"));
+    await assert.rejects(claiming, refused);
+    await assert.rejects(names.collect("max"), refused, "a view taken before the restore is over too");
+    assert.deepEqual(tab1.nameCalls, []);
+  });
+}
+
+// An ordinary save of the same wallet's next revision keeps its instance:
+// tab 1 reopens the revision and its queued call goes through.
+test("tab 2 saving the same wallet's next revision does not refuse tab 1's queued call", async () => {
+  const { tab1, tab2 } = await twoTabs();
+  const view = await viewOf(tab1.adapter);
+  const before = tab1.values.get(KEYFILE);
+  tab2.reviseOnNextCall();
+  const tab2Names = await namesNow(tab2);
+  const registering = queuedBehind(tab1, tab2, [() => tab2Names.status()], () => tab1.adapter.names.as(view).register("AbCdEfGh12345", false));
+  await registering;
+  assert.notEqual(tab1.values.get(KEYFILE), before, "tab 2 saved a revision");
+  assert.ok(sameView(await viewOf(tab1.adapter), view), "the same wallet, the same view");
+  assert.deepEqual(tab1.nameCalls.map(([owner, call]) => [owner, call]), [[ownerA, "register_name"]]);
+});
+
+// The keyfile store shared between tabs carries the instance in the
+// keyfile: a tab whose localStorage never heard of another tab's restore
+// still finds the other copy, and refuses a view of the copy before.
+test("another copy reaches a tab through IndexedDB with its keyfile", async () => {
+  const { tab1, tab2 } = await twoTabs({ idb: new Map() });
+  const stale = [KEYFILE, "glass_keyfile_seq"].map(key => [key, tab1.values.get(key)]);
+  const bound = await namesNow(tab1);
+  await tab2.restoreAs(ownerB);
+  await tab2.restoreAs(ownerA, "copy-2");
+  // Tab 2's localStorage writes never reached tab 1: only IndexedDB has them.
+  for (const [key, value] of stale) value === undefined ? tab1.values.delete(key) : tab1.values.set(key, value);
+  await assert.rejects(bound.collect("max"), refused);
+  assert.equal(tab1.values.get(KEYFILE), "fixture-keyfile-a-copy-2", "the copy came in from the shared store");
+  assert.deepEqual(tab1.nameCalls, []);
+});
+
+// A wallet restored where the network has a names service is asked once
+// which X handle it linked (main.jsx): the question is saved in the
+// restored wallet's own metadata as the restore finishes, so a reload
+// before it is answered asks again. A wallet made here is never asked, nor
+// is any where the network has no names service.
+const RESTORE = "glass_x_restore";
+for (const [label, restore] of [["words", app => app.adapter.initialize("other words")], ["a wallet file", app => app.restoreAs(ownerB)]]) {
+  test(`a wallet restored from ${label} is asked about its X handle`, async () => {
+    const app = harness({ names: "https://names.test" });
+    await app.adapter.unlockStored();
+    await restore(app);
+    assert.equal(app.adapter.metadata.identity, ownerB);
+    const view = await viewOf(app.adapter);
+    const question = JSON.parse(app.adapter.metadata.getItem(RESTORE));
+    assert.deepEqual(question, { state: "ask", install: view.instance }, "asked under the restored keyfile's instance");
+    assert.equal(app.adapter.names.install(view), question.install, "the instance open now, which the saved question must name to stand");
+    assert.equal(app.adapter.names.install({ owner: ownerB, epoch: 1 }), null, "for nothing that is no view");
+    assert.deepEqual(app.nameCalls, [], "nothing is asked of the names service");
+  });
+  test(`a wallet restored from ${label} with no names service is not asked`, async () => {
+    const app = harness();
+    await app.adapter.unlockStored();
+    await restore(app);
+    assert.equal(app.adapter.metadata.getItem(RESTORE), null);
+  });
+}
+
+// A question the restore cannot save is not dropped: the page holds it for
+// that copy of the wallet (`names.heldAsk`, by its view), which main.jsx
+// shows and writes once storage takes it, and forgets once written.
+test("a restore whose question cannot be saved holds it for the wallet restored", async () => {
+  const app = harness({ names: "https://names.test" });
+  await app.adapter.unlockStored();
+  app.blockRestoreWrites(true);
+  await app.adapter.initialize("other words");
+  const view = await viewOf(app.adapter);
+  assert.equal(app.adapter.metadata.getItem(RESTORE), null, "not saved");
+  assert.deepEqual(app.adapter.names.heldAsk(view), { state: "ask", install: view.instance }, "held for the restored wallet, under its instance");
+  assert.equal(app.adapter.names.heldAsk({ ...view, identity: ownerA }), null, "for no other wallet");
+  assert.equal(app.adapter.names.heldAsk({ ...view, instance: "copy-2" }), null, "nor another copy of it");
+  app.adapter.names.forgetAsk(view);
+  assert.equal(app.adapter.names.heldAsk(view), null);
+});
+
+// The couriers a recovery names (bundles its own key signed) are pulled
+// from, kept with the wallet that recovered them (its metadata); a recovery
+// whose couriers cannot be kept is not counted done.
+test("a recovery keeps the couriers its uploads named among those pulled from", async () => {
+  const own = "https://own-courier.test";
+  const app = harness({ names: "https://names.test", nameAnswers: { recover_issued: { moved: true, couriers: [own, "javascript:alert(1)"] } } });
+  await app.adapter.unlockStored();
+  const names = await namesNow(app);
+  app.blockCouriersWrites(true);
+  await assert.rejects(names.recover());
+  assert.ok(app.adapter.courier().known.includes(own), "pulled from for this page");
+  app.blockCouriersWrites(false);
+  assert.equal(await names.recover(), true);
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [own]);
+  assert.equal(app.values.get("glass_couriers"), undefined, "not among the couriers chosen in this browser");
+  assert.ok(!app.adapter.courier().known.some((c) => c.startsWith("javascript:")));
+});
+
+// The couriers saved are read before the new ones are added: a read that
+// fails writes nothing over them, and the recovery, not counted done, adds
+// its couriers to the saved ones when it runs again.
+test("a recovery whose saved couriers cannot be read keeps them", async () => {
+  const earlier = "https://earlier-courier.test";
+  const found = "https://found-courier.test";
+  const app = harness({ names: "https://names.test", nameAnswers: { recover_issued: { moved: true, couriers: [found] } } });
+  await app.adapter.unlockStored();
+  const names = await namesNow(app);
+  await app.adapter.metadata.bind().transact((tx) => tx.setItem("glass_x_couriers", JSON.stringify([earlier])));
+  app.blockCouriersReads(true);
+  await assert.rejects(names.recover());
+  app.blockCouriersReads(false);
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [earlier], "nothing written over them");
+  assert.ok(app.adapter.courier().known.includes(found), "pulled from for this page meanwhile");
+  assert.equal(await names.recover(), true);
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [found, earlier]);
+});
+
+// A recovered courier is the recovering wallet's alone: another wallet
+// installed here neither pulls from it (which would show that courier the
+// other wallet's addresses) nor lists it in its settings, whether it was
+// saved or held for the page. The wallet that recovered it, once replaced,
+// is restored again as another copy, its metadata gone with it, and
+// recovers them afresh.
+for (const saved of [true, false]) {
+  test(`a courier wallet A recovered${saved ? "" : ", held unsaved,"} is not wallet B's`, async () => {
+    const theirs = "https://a-courier.test";
+    const app = harness({ names: "https://names.test", nameAnswers: { recover_issued: { moved: true, couriers: [theirs] } } });
+    await app.adapter.unlockStored();
+    app.blockCouriersWrites(!saved);
+    if (saved) assert.equal(await (await namesNow(app)).recover(), true);
+    else await assert.rejects((await namesNow(app)).recover());
+    app.blockCouriersWrites(false);
+    assert.ok(app.adapter.courier().known.includes(theirs), "wallet A pulls from it");
+    await app.restoreAs(ownerB);
+    assert.equal(app.adapter.metadata.identity, ownerB);
+    assert.ok(!app.adapter.courier().known.includes(theirs), "wallet B does not");
+    // Choosing a courier by hand keeps only the couriers chosen by hand.
+    await app.adapter.setCourier(await viewOf(app.adapter), "https://chosen.test");
+    assert.ok(!JSON.parse(app.values.get("glass_couriers")).includes(theirs));
+    await app.restoreAs(ownerA, "copy-2");
+    assert.equal(app.adapter.metadata.identity, ownerA);
+    assert.ok(!app.adapter.courier().known.includes(theirs), "another copy of wallet A, its metadata retired when B replaced it");
+    assert.equal(await (await namesNow(app)).recover(), true);
+    assert.ok(app.adapter.courier().known.includes(theirs), "until it recovers them again");
+  });
+}
+
+test("a wallet made here is not asked about an X handle", async () => {
+  const app = harness({ stored: false, names: "https://names.test" });
+  await app.adapter.createWallet({ mint: false });
+  assert.equal(app.adapter.metadata.identity, ownerA);
+  assert.equal(app.adapter.metadata.getItem(RESTORE), null);
+});
+
+// A refused restore replaced nothing: the other tab's work goes through.
+test("a refused restore in another tab leaves tab 1's work alone", async () => {
+  const { tab1, tab2 } = await twoTabs();
+  const names = await namesNow(tab1);
+  let refusedRestore = null;
+  const registering = queuedBehind(tab1, tab2, [() => tab2.restoreAs(new Error("keyfile is not a valid wallet")).catch(error => { refusedRestore = error; })],
+    () => names.register("AbCdEfGh12345", false));
+  await registering;
+  assert.match(refusedRestore?.message ?? "", /not a valid wallet/, "tab 2's restore was refused");
+  assert.equal(tab1.nameCalls.length, 1);
+});
+
+// The X sign-in carries the view it was begun under across a page reload,
+// as public values: the same copy of the wallet, as the registry recorded
+// it, is the same after the reload, registry writes or not, and a copy
+// another tab restored since is not.
+for (const [label, installed] of [["with no restore in between", false], ["after another tab restored the same wallet again", true]]) {
+  for (const blocked of [false, true]) {
+    test(`the sign-in's view across a reload ${label}${blocked ? " while the registry cannot be saved" : ""}`, async () => {
+      const { tab1, tab2 } = await twoTabs();
+      tab1.blockRegistryWrites(blocked); tab2.blockRegistryWrites(blocked);
+      const mark = JSON.parse(JSON.stringify(await viewOf(tab1.adapter)));
+      if (installed) await tab2.restoreAs(ownerA, "copy-2");
+      const reloaded = harness({ sharedValues: tab1.values, lock: tab1.lock, driver: "real" });
+      reloaded.blockRegistryWrites(blocked);
+      await reloaded.adapter.unlockStored();
+      assert.equal(reloaded.adapter.metadata.identity, ownerA);
+      const status = reloaded.adapter.names.as(mark).status();
+      if (installed) await assert.rejects(status, refused);
+      else await status;
+      assert.equal(reloaded.nameCalls.length, installed ? 0 : 1);
+    });
+  }
+}
+
+// The names calls that hand the service, or a sweep, this wallet's
+// addresses obey the rules of every address handed out: never for a wallet
+// still marked unused, and never on a keyfile not in the copy shared
+// between tabs.
+for (const [name, start] of [
+  ["topUp", names => names.topUp("max", "1", 1)],
+  ["claimTips", names => names.claimTips("max", "1")],
+  ["takeBack", names => names.takeBack("max")],
+  ["refresh", names => names.refresh()],
+]) {
+  test(`names.${name} hands out nothing for a wallet still marked unused`, async () => {
+    const sharedDb = new Map();
+    const app = harness({ sharedDb });
+    await app.adapter.unlockStored();
+    const names = await namesNow(app);
+    // Another tab made this browser's wallet ahead, and no tab has taken it.
+    sharedDb.set("unused", true);
+    await assert.rejects(start(names), /not in use here yet/);
+    assert.deepEqual(app.nameCalls, [], "the wallet was not asked");
+    sharedDb.delete("unused");
+    await start(names);
+    assert.equal(app.nameCalls.length, 1);
+  });
+
+  test(`names.${name} fails where the keyfile it saved cannot be shared between tabs`, async () => {
+    const sharedDb = new Map();
+    const app = harness({ sharedDb });
+    await app.adapter.unlockStored();
+    const names = await namesNow(app);
+    app.reviseOnNextCall();
+    sharedDb.rejectKeyfile = true;
+    await assert.rejects(start(names), /Could not save the wallet/);
+    assert.equal(app.nameCalls.length, 1);
+    sharedDb.rejectKeyfile = false;
+    await start(names);
+    assert.equal(sharedDb.get("latest").hex, app.values.get(KEYFILE), "the next call shares it");
+  });
+}

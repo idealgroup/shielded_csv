@@ -14,6 +14,7 @@ import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { makeView, requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
+import { FAUCET_AFTER_LINK, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
@@ -45,12 +46,33 @@ const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
-async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {} } = {}) {
-  const faucetOffers = { providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
-  const stored = new Map();
+// The names calls bound to `view`, refused as the adapter's are (main's
+// `bound`, wallet-driver.js) unless `view` is the wallet open (`current`,
+// the harness's view of it): each refusal is recorded in `names.refused`.
+function boundNames(names, view, current) {
+  names.refused ??= [];
+  return Object.fromEntries(Object.entries(names).map(([key, call]) => [key, typeof call !== "function" ? call : async (...args) => {
+    requireView(view);
+    if (!sameView(view, current())) {
+      names.refused.push([key, ...args]);
+      throw walletChanged();
+    }
+    return call(...args);
+  }]));
+}
+
+// The names service origin the harness's adapter is configured with.
+const NAMES_ORIGIN = "https://names.test";
+
+async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null } = {}) {
+  const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
+  // A `stored` map shared with an earlier harness is the same browser
+  // reopened, or another tab of it.
+  const stored = shared ?? new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
   const faucetSubmissions = [], faucetRequests = [], faucetNavigations = [], faucetPages = [];
+  let showOffers = () => {};
   let faucetPage;
   let faucetHook, realFaucetHook, heldFaucetLock = false, storedWallet = !newWallet;
   const faucetWaiters = new Set();
@@ -73,13 +95,15 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   let cardReadsBlocked = blockCardReads;
   let registryWritesBlocked = blockRegistryWrites;
   let queueWritesBlocked = false;
+  let owedWritesBlocked = false;
+  let restoreWritesBlocked = false;
   const storage = {
     getItem(key) {
       if (readsBlocked || (cardReadsBlocked && key.includes("glass_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
       return stored.get(key) ?? null;
     },
     setItem(key, value) {
-      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued"))) {
+      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (owedWritesBlocked && key.includes("glass_x_owed")) || (restoreWritesBlocked && key.includes("glass_x_restore"))) {
         throw new DOMException("Storage write blocked", "QuotaExceededError");
       }
       stored.set(key, value);
@@ -166,6 +190,13 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // No bridge or payout service on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
     lightning: { available: false, quote: async () => 0, list: async () => [], ...lightning },
+    // A names service (tips to X handles) only where a test gives one. Its
+    // calls bound to a wallet (`as`, a view) are refused, as the adapter's
+    // are, unless that view is the wallet open (`currentView`): each refusal
+    // is recorded in `names.refused`.
+    // Its origin, `NAMES_ORIGIN` unless a test gives another, is what a
+    // sign-in's code must have been issued by.
+    ...(names ? { names: { available: true, origin: NAMES_ORIGIN, ...names, as: view => boundNames(names, view, () => currentView()) } } : {}),
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
@@ -354,6 +385,8 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     addEventListener: window.addEventListener.bind(window), removeEventListener: window.removeEventListener.bind(window),
     fetch: async () => ({ json: async () => ({ USD: 100 }) }),
     ResizeObserver: class { observe() {} disconnect() {} },
+    // The app's clock, moved on by a test that gives one.
+    ...(clock ? { Date: class extends Date { static now() { return clock(); } } } : {}),
     require(name) {
       if (name === "react") return React;
       if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
@@ -386,7 +419,9 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./faucet.jsx") return {
         // One object, as the real hook's state is: the faucet hook's
         // effects follow its status and providers.
-        useFaucetOffers: () => faucetOffers,
+        // A status read later (`app.faucetStatus`) replaces it, as a check
+        // of the real hook's does.
+        useFaucetOffers: () => { const [offers, setOffers] = React.useState(faucetOffers); showOffers = setOffers; return offers; },
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
@@ -398,14 +433,17 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
-        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children),
+        // A button by default, as the real control is: inside a form it
+        // submits only where it says so.
+        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { type: props.type ?? "button", onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children),
         usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef, trailing, readOnly, hint }) => React.createElement("label", null,
         React.createElement("input", { "aria-label": label, value, ref: inputRef, readOnly, onChange: event => onChange?.(event.target.value) }), trailing, hint && React.createElement("span", null, hint)) };
       if (name.includes("copy-button")) return { useCopyToClipboard: () => ({ copy(text) { copied.push(text); }, status: "" }) };
-      if (name.endsWith("/modal")) return { Modal: ({ children, title, closeLabel, onClose }) => React.createElement("section", { role: "dialog", "aria-label": title },
-        React.createElement("button", { "aria-label": closeLabel, onClick: onClose }), children) };
+      if (name.endsWith("/modal")) return { Modal: ({ open, children, title, closeLabel, onClose, showClose = true }) => !open ? null : closeLabel !== undefined
+        ? React.createElement("section", { role: "dialog", "aria-label": title }, React.createElement("button", { "aria-label": closeLabel, onClick: onClose }), children)
+        : React.createElement("section", null, children, showClose && onClose && title && React.createElement("button", { onClick: onClose }, `Close ${title}`)) };
       if (name.includes("popover")) return { Popover: ({ open, onOpenChange, trigger, children }) => React.createElement(React.Fragment, null,
         trigger && React.cloneElement(trigger, { onClick: () => onOpenChange(!open) }), open ? React.createElement("section", null, children) : null) };
       if (name.includes("collapsible-banner")) return { CollapsibleBanner: ({ title, description, action, onDismiss, dismissLabel, dismissible = true }) => React.createElement("section", { role: "alert" }, title, description, action,
@@ -436,6 +474,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
+      if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./request-history.js") return require("../client/src/request-history.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
@@ -467,10 +506,14 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // restored its words or imported its file): the identity stays, every
     // view read before names a wallet no longer open.
     replaceCopy() { copy++; },
+    // The view of the wallet open now, as a turn would mint it.
+    view: () => currentView(),
     view: () => currentView(),
     faucetSubmissions, faucetRequests, faucetNavigations, faucetPages,
     // The faucet page's bridge: where a sign-in it is handed would open.
     faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
+    // The faucet's status, read once the page is up.
+    async faucetStatus(status) { await act(async () => { showOffers(offers => ({ ...offers, status })); await tick(); }); },
     // A kept payment's row opens its Edit ("Change the payment to …") and
     // Remove ("Remove the payment to …"): until it is opened, the row stands
     // for them, and clicking one opens the row first.
@@ -542,8 +585,11 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         await tick();
       });
     },
-    recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; },
+    recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; owedWritesBlocked = false; restoreWritesBlocked = false; },
     blockQueueWrites() { queueWritesBlocked = true; },
+    blockRegistryWrites() { registryWritesBlocked = true; },
+    blockOwedWrites() { owedWritesBlocked = true; },
+    blockRestoreWrites() { restoreWritesBlocked = true; },
     block() { readsBlocked = true; removalsBlocked = true; },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
     async close() { finishOpen(); await act(async () => { root.unmount(); await tick(); }); host.remove(); },
@@ -1637,6 +1683,93 @@ for (const replacement of ["identity", "generation"]) {
     });
   }
 }
+
+// A direct tip's label is its payment's own (web/README.md, Tips): paying
+// a handle's new wallet, which forgets the bundle kept for its old one,
+// leaves the earlier tip reading "Tip to @dave".
+test("real App: an earlier tip to @dave keeps its label after paying @dave's new wallet", async () => {
+  const { activityHistory } = await import("../client/src/activity.js");
+  const calls = [];
+  let changed = true;
+  const names = {
+    resolve: async handle => {
+      calls.push(["resolve", handle]);
+      if (changed) throw Object.assign(new Error("changed"), { namesCode: "key_changed" });
+      return { registered: true, handle, address: "b".repeat(64) };
+    },
+    forget: async handle => { calls.push(["forget", handle]); changed = false; return true; },
+    tip: async (handle, amount, { route, address }) => { calls.push(["tip", handle, amount, route, address]); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  // The wallet's history, as GlassWallet.history gives it: a tip to @dave's
+  // old wallet, paid before @dave linked another.
+  app.wallet.getHistory = async () => activityHistory({ history: [{
+    id: 0, direction: "sent", amount: 5, counterparty: "a".repeat(64), coin: "c".repeat(64), nullifier: null,
+    status: "confirmed", confirmation: "confirmed", courier: "https://courier.test", timestamp: 1_790_000_000, tip: "dave",
+  }], receipt: false, incoming: [], requests: [] });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Tip to @dave/);
+    await app.click("Send");
+    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    assert.match(app.host.textContent, /@dave's wallet changed since you last tipped them/);
+    await app.amountKey("2");
+    await app.click("Pay @dave's new wallet");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(calls, [["resolve", "dave"], ["forget", "dave"], ["resolve", "dave"], ["tip", "dave", 2, "registered", "b".repeat(64)]], "the new wallet is tipped once read");
+    await app.click("Activity"); await app.emit();
+    assert.match(app.host.textContent, /Tip to @dave/);
+    assert.equal(app.button("Sent"), undefined, "the row does not read Sent");
+    assert.doesNotMatch(app.host.textContent, /(^|[^@\w])Sent(?!\w)/);
+  } finally { await app.close(); }
+});
+
+// A tip goes by the route Tip on X showed (web/README.md, Tips): one
+// confirmed for escrow, refused because @erin linked a wallet in between,
+// sends nothing; Send checks the handle again, amount kept, and shows the
+// wallet it goes to now, which the next Tip tips.
+test("real App: a tip confirmed for escrow is checked again once the handle's route changed", async () => {
+  const calls = [];
+  let linked = false;
+  const names = {
+    resolve: async handle => {
+      calls.push(["resolve", handle]);
+      return linked ? { registered: true, handle, address: "e".repeat(64) } : { registered: false, handle, address: null };
+    },
+    tip: async (handle, amount, { route, address }) => {
+      calls.push(["tip", handle, amount, route, address]);
+      if (route === "registered") return;
+      linked = true;
+      throw Object.assign(new Error("changed"), { namesCode: "route_changed", paymentOutcome: "not-made" });
+    },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.amountKey("4");
+    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
+    assert.match(app.host.textContent, /They can claim this by signing in with X/);
+    assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "with the amount typed on the keypad");
+    assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
+    await app.click("Tip");
+    assert.deepEqual(calls, [["resolve", "erin"], ["tip", "erin", 4, "escrow", null], ["resolve", "erin"]], "the handle is read afresh");
+    assert.equal(app.pendingSendTransitions(), 0, "Send stays open");
+    const alert = app.host.querySelector('[role="alert"]');
+    assert.match(alert?.textContent ?? "", /@erin's tip route changed\. Nothing was sent\./);
+    assert.match(app.host.textContent, /Their wallet · /);
+    assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "the amount typed is kept");
+    assert.equal(calls.length, 3, "the new route is not tipped by itself");
+    await app.click("Tip");
+    assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the second Tip pays the route shown");
+    await app.finishSendTransition();
+    assert.equal(app.host.querySelector("input[aria-label='X handle']"), null, "Send has closed");
+  } finally { await app.close(); }
+});
 
 test("real App: finishing initial wallet loading preserves a typed Request draft", async () => {
   const app = await harness();
@@ -4707,5 +4840,1610 @@ test("real App: no Activity row offers Remove, and a row left with nothing to do
       assert.equal(app.expandable(text), false, `${text}: no aria-expanded`);
     }
     assert.deepEqual(removal(), []);
+  } finally { await app.close(); }
+});
+
+// The X accounts the tests' handles belong to (`{ handle, id }` entries,
+// tips.js): @old is @max's account before it renamed.
+const ACCOUNT = { max: "1", old: "1", bob: "3", bea: "4", newer: "5", olddave: "6", new: "7", maxx: "8" };
+const entries = (...handles) => JSON.stringify(handles.map(handle => ({ handle, id: ACCOUNT[handle] })));
+
+// Payouts are collected for as long as the service owes this wallet any
+// (web/README.md, Tips): a handle bound to another wallet mid-claim is
+// linked here no more, yet its payout, still arriving, is collected on each
+// later sync until the service says nothing is owed to this wallet there.
+test("real App: a payout still arriving is collected after the handle moves to another wallet", async () => {
+  const calls = [];
+  let owed = true;
+  const names = {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      if (!owed) throw Object.assign(new Error("key"), { namesCode: "key" });
+      return [{ escrow: "e".repeat(64), address: "a".repeat(64), amount: 35, state: "arriving" }];
+    },
+    // Another wallet holds @max now.
+    topUp: async handle => { calls.push(["topUp", handle]); throw Object.assign(new Error("key"), { namesCode: "key" }); },
+  };
+  let later = 0;
+  const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  // A sync an hour on: past the tips' and the top-up's intervals.
+  const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.deepEqual(calls, [["collect", "max"], ["topUp", "max"]]);
+    assert.equal(app.metadata.getItem("glass_x_handle"), "[]", "linked no more");
+    assert.equal(app.metadata.getItem("glass_x_owed"), entries("max"));
+    await sync();
+    assert.deepEqual(calls.at(-1), ["collect", "max"], "collected on though no longer linked");
+    // Credited and acknowledged: the service owes this wallet nothing there.
+    owed = false;
+    await sync();
+    assert.equal(app.metadata.getItem("glass_x_owed"), "[]");
+    const before = calls.length;
+    await sync();
+    assert.equal(calls.length, before, "nothing is asked for a handle owed nothing");
+  } finally { await app.close(); }
+});
+
+// A wallet restored here is asked once which X handle it linked
+// (web/README.md, Tips): the restore saves the question in its metadata
+// (client-wallet.js), `seedAsked` here. A handle entered has the sync take
+// up the addresses the wallet's uploads named (`recover`) until that
+// succeeds, across reloads, and then ask the service whether the key holds
+// the handle (`account`); none entered, nothing is asked of the service on
+// its own. `calls` records the service's side.
+// The keyfile instance of the wallet `view` names, as the adapter tells it
+// (`names.install`): in this harness, `install-<identity>`, the instance
+// `seedAsked` saves its questions under.
+function restoringNames(calls, { reachable = () => true, bound = () => true, owed = () => [], saved = () => [] } = {}) {
+  return {
+    install: (view) => (view?.identity ? `install-${view.identity}` : null),
+    // The X accounts the restored keyfile records (`named_accounts`).
+    savedAccounts: async () => saved(),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    collect: async handle => { calls.push(["collect", handle]); return []; },
+    collectOwed: async id => { calls.push(["collectOwed", id]); return owed(); },
+    topUp: async handle => { calls.push(["topUp", handle]); },
+    recover: async id => {
+      calls.push(["recover", id]);
+      if (!reachable()) throw Object.assign(new Error("out of reach"), { namesCode: "unreachable" });
+      return true;
+    },
+    ownAccount: async handle => {
+      calls.push(["ownAccount", handle]);
+      return bound() ? ACCOUNT[handle] ?? "1" : null;
+    },
+  };
+}
+const RESTORE_KEY = "glass_x_restore";
+const seedAsked = (...owners) => ({ stored }) => {
+  for (const owner of owners) stored.set(metadataKey(owner, RESTORE_KEY), restoreSaved(restoreAsked(`install-${owner}`)));
+};
+// The state of the question saved (`"ask"`, `"none"`, `"owed"`), or null.
+const savedState = (text) => restoreQuestion(text)?.state ?? null;
+const askedAboutHandle = app => app.host.textContent.includes("If you linked X handles to this wallet, enter them so tips sent to them are found again.");
+const recovers = calls => calls.filter(([call]) => call === "recover").length;
+// A sync an hour on: past the tips' and the top-up's intervals.
+function syncing(app, clock) { return async () => { clock.later += 60 * 60 * 1000; await app.emit(); }; }
+
+test("real App: a wallet made here is never asked about a handle, nor recovers on its own", async () => {
+  const calls = [];
+  const clock = { later: 0 };
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), clock: () => Date.now() + clock.later });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await syncing(app, clock)(); await syncing(app, clock)();
+    assert.equal(askedAboutHandle(app), false);
+    assert.equal(recovers(calls), 0);
+  } finally { await app.close(); }
+});
+
+test("real App: a restored wallet is asked once, and the question survives a reload unanswered", async () => {
+  const calls = [];
+  const clock = { later: 0 };
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), clock: () => Date.now() + clock.later, seed: seedAsked("wallet-a") });
+  let reloaded = null;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(askedAboutHandle(app));
+    assert.ok(app.button("Find my tips") && app.button("I didn't link one"));
+    await syncing(app, clock)();
+    assert.equal(recovers(calls), 0, "nothing is recovered before an answer");
+    await app.close();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.ok(askedAboutHandle(reloaded), "asked again after the reload");
+    assert.equal(recovers(calls), 0);
+  } finally { await reloaded?.close(); }
+});
+
+test("real App: a handle that is not one is refused in the question, and nothing is saved", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "max-1");
+    await app.click("Find my tips");
+    assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/);
+    assert.ok(askedAboutHandle(app), "still asked");
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
+    assert.equal(recovers(calls), 0);
+  } finally { await app.close(); }
+});
+
+// The question's field shows what was typed and reads it once: a second
+// `@` or a space inside is refused, never read as `max`.
+test("real App: the question refuses a malformed handle as typed", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    for (const value of ["@@max", "@ max"]) {
+      await app.fill("X handles", value);
+      assert.equal(app.host.querySelector('input[aria-label="X handles"]').value, value, "shown as typed");
+      await app.click("Find my tips");
+      assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/, value);
+      assert.ok(askedAboutHandle(app), "still asked");
+      assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
+    }
+    assert.equal(recovers(calls), 0);
+  } finally { await app.close(); }
+});
+
+// The question reads the whole handle pasted: `@` and 15 characters fit,
+// and one too long is refused, never saved as a shorter one.
+test("real App: the question refuses a handle too long rather than recover a shorter one", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    const field = app.host.querySelector('input[aria-label="X handles"]');
+    assert.ok(field.maxLength === -1 || field.maxLength >= 16, "the field does not cut a pasted @handle short");
+    await app.fill("X handles", "abcdefghijklmnop");
+    await app.click("Find my tips");
+    assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/);
+    assert.ok(askedAboutHandle(app), "still asked");
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
+    await app.fill("X handles", "@abcdefghijklmno");
+    await app.click("Find my tips");
+    assert.equal(askedAboutHandle(app), false);
+    await app.emit();
+    assert.deepEqual(calls.filter(([call]) => call === "ownAccount"), [["ownAccount", "abcdefghijklmno"]], "the handle pasted, whole");
+  } finally { await app.close(); }
+});
+
+// The handle the key still holds: recovered first, retried after a failure
+// and after a reload, then linked, collected for and topped up, and no
+// more recovery once it succeeded.
+test("real App: a handle entered after a restore recovers until it succeeds, across a reload, then is linked", async () => {
+  const calls = [];
+  let reachable = false;
+  const clock = { later: 0 };
+  const names = () => restoringNames(calls, { reachable: () => reachable });
+  const app = await harness({ initiallyActive: "wallet-a", names: names(), clock: () => Date.now() + clock.later, seed: seedAsked("wallet-a") });
+  let reloaded = null;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "@Max");
+    await app.click("Find my tips");
+    await app.emit();
+    assert.equal(askedAboutHandle(app), false, "answered");
+    assert.deepEqual(restoreQuestion(app.metadata.getItem(RESTORE_KEY)), { state: "owed", handles: ["max"], install: "install-wallet-a" }, "recovery owed, under the restore that asked");
+    assert.equal(recovers(calls), 1);
+    assert.deepEqual(calls[0], ["ownAccount", "max"], "the handle's account is asked of the service first");
+    await syncing(app, clock)();
+    assert.equal(recovers(calls), 2, "asked again after a failure");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null, "nothing linked yet");
+    await app.close();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: names(), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.equal(recovers(calls), 3, "and again after a reload");
+    assert.equal(askedAboutHandle(reloaded), false, "not asked again");
+    reachable = true;
+    calls.length = 0;
+    await reloaded.close();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: names(), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.deepEqual(calls.slice(0, 3), [["ownAccount", "max"], ["recover", "1"], ["collectOwed", "1"]]);
+    assert.equal(reloaded.metadata.getItem(RESTORE_KEY), null, "done");
+    assert.equal(reloaded.metadata.getItem("glass_x_handle"), entries("max"), "linked: the key holds it");
+    assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "max"), "collected for");
+    assert.ok(calls.some(([call, handle]) => call === "topUp" && handle === "max"), "and topped up");
+    await reloaded.click("Request");
+    await reloaded.click("Request settings");
+    assert.match(reloaded.host.textContent, /@max/, "shown as linked");
+    const before = recovers(calls);
+    await reloaded.emit({ type: "balance_update" }, 310);
+    await reloaded.close();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: names(), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.equal(recovers(calls), before, "not once it succeeded");
+  } finally { await reloaded?.close(); }
+});
+
+test("real App: a handle entered that no key of this wallet's holds is not linked, and nothing is recovered for it", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls, { bound: () => false }), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "maxx");
+    await app.click("Find my tips");
+    await app.emit();
+    assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["ownAccount", "maxx"]], "no key of this wallet's to recover with");
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "not asked again");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null, "no link");
+    assert.equal(calls.some(([call]) => call === "topUp"), false);
+    assert.match(app.host.textContent, /@maxx is not linked to this wallet\. Sign in with X to link it\./);
+    assert.ok(app.button("Link X handle"));
+  } finally { await app.close(); }
+});
+
+// Several handles typed at once: each is asked of the service, those an
+// account of this wallet's holds are recovered and linked, and the rest
+// are named as not this wallet's.
+test("real App: several handles typed after a restore are linked where this wallet holds them, the rest named", async () => {
+  const calls = [];
+  const names = { ...restoringNames(calls), ownAccount: async handle => { calls.push(["ownAccount", handle]); return handle === "eve" ? null : ACCOUNT[handle]; } };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "@max, bob eve");
+    await app.click("Find my tips");
+    await app.emit();
+    assert.deepEqual(calls.filter(([call]) => call === "recover"), [["recover", "1"], ["recover", "3"]], "each account of this wallet's recovered by its own key");
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max", "bob"));
+    assert.match(app.host.textContent, /@eve is not linked to this wallet\. Sign in with X to link it\./);
+    assert.doesNotMatch(app.host.textContent, /@max is not linked|@bob is not linked/);
+  } finally { await app.close(); }
+});
+
+test("real App: the restore's question refuses more handles than a wallet links", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "a b c d e f");
+    await app.click("Find my tips");
+    assert.match(app.host.textContent, /Enter at most 5 X handles\./);
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
+  } finally { await app.close(); }
+});
+
+// Collected by the key alone, a payout owed under a handle this browser
+// never knew is brought in, and one still arriving, or credited without the
+// service confirming its acknowledgement, keeps its handle collected on
+// until the service lets it go.
+test("real App: a restore collects what the key is owed under any handle", async () => {
+  const calls = [];
+  const owed = () => [
+    { escrow: "e".repeat(64), handle: "oldname", address: "a".repeat(64), amount: 45, state: "arriving" },
+    { escrow: "f".repeat(64), handle: "other", address: "b".repeat(64), amount: 5, state: "credited", acknowledged: true },
+    { escrow: "d".repeat(64), handle: "untold", address: "c".repeat(64), amount: 7, state: "credited", acknowledged: false },
+  ];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls, { owed }), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "max");
+    await app.click("Find my tips");
+    await app.emit();
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("glass_x_owed"), JSON.stringify([{ handle: "oldname", id: "1" }, { handle: "untold", id: "1" }]), "the handles of payouts not settled are collected on, under the account");
+    assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "oldname"));
+  } finally { await app.close(); }
+});
+
+test("real App: I didn't link one is saved, and the wallet never recovers on its own", async () => {
+  const calls = [];
+  const clock = { later: 0 };
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), clock: () => Date.now() + clock.later, seed: seedAsked("wallet-a") });
+  let reloaded = null;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("I didn't link one");
+    assert.equal(askedAboutHandle(app), false);
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "none");
+    await syncing(app, clock)(); await syncing(app, clock)();
+    await app.close();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.equal(askedAboutHandle(reloaded), false, "not asked again");
+    assert.equal(recovers(calls), 0);
+    assert.equal(calls.some(([call]) => call === "collectOwed"), false, "nor collects by key");
+  } finally { await reloaded?.close(); }
+});
+
+// The accounts the restored keyfile records are recovered by their own
+// keys whoever holds their handles now: a typed handle another wallet holds
+// is not linked, but the tip paid to an address the account's uploads
+// named, and the payouts its key is owed, are still this wallet's.
+test("real App: a restore recovers the accounts its keyfile saved though no typed handle is this wallet's", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls, { bound: () => false, saved: () => ["7"] }), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "max");
+    await app.click("Find my tips");
+    await app.emit();
+    assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["ownAccount", "max"], ["recover", "7"], ["collectOwed", "7"]], "the saved account recovered by its key");
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null, "nothing linked on the saved account alone");
+    assert.match(app.host.textContent, /@max is not linked to this wallet\. Sign in with X to link it\./);
+  } finally { await app.close(); }
+});
+
+// I didn't link one does not stop the accounts the keyfile saved from
+// being recovered, once, after which nothing is asked of the service.
+test("real App: I didn't link one still recovers the accounts the keyfile saved, once", async () => {
+  const calls = [];
+  const clock = { later: 0 };
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls, { saved: () => ["7", "8"] }), clock: () => Date.now() + clock.later, seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("I didn't link one");
+    await syncing(app, clock)();
+    await syncing(app, clock)();
+    assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["recover", "7"], ["collectOwed", "7"], ["recover", "8"], ["collectOwed", "8"]]);
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+  } finally { await app.close(); }
+});
+
+// An answer the browser cannot save is not swallowed: the question says
+// so and offers Not now, which puts it off for this page while it stays
+// saved as asked, so a reload asks again.
+test("real App: an answer that cannot be saved is shown, and the question can be put off", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  let reloaded = null;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    app.blockRestoreWrites();
+    await app.click("I didn't link one");
+    assert.match(app.host.textContent, /This browser could not save your answer\. Free some browser storage, then try again\./);
+    assert.ok(askedAboutHandle(app), "still asked");
+    await app.click("Not now");
+    assert.equal(askedAboutHandle(app), false, "put off for this page");
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
+    await app.close();
+    app.recover();
+    reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
+    await reloaded.activate("wallet-a"); await reloaded.emit();
+    assert.ok(askedAboutHandle(reloaded), "asked again after a reload");
+  } finally { await reloaded?.close(); }
+});
+
+// A question the restore could not save is held by the page for the
+// wallet it was asked for: shown, saying it is not saved, and written as
+// soon as storage takes it.
+test("real App: a question the restore could not save is shown and saved once storage takes it", async () => {
+  const calls = [];
+  let held = null;
+  const names = {
+    ...restoringNames(calls),
+    heldAsk: (view) => (held && view?.identity === held.identity && view?.instance === held.instance ? restoreAsked(`install-${view.identity}`) : null),
+    forgetAsk: (view) => { if (held && view?.identity === held.identity && view?.instance === held.instance) held = null; },
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a");
+    held = app.view();
+    app.blockRestoreWrites();
+    await app.emit();
+    assert.ok(askedAboutHandle(app), "asked though nothing is saved");
+    assert.match(app.host.textContent, /This browser could not save this question/);
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null);
+    app.recover();
+    await app.emit({ type: "balance_update" }, 310);
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask", "saved once storage takes it");
+    assert.equal(held, null, "held no more");
+    assert.ok(askedAboutHandle(app));
+    assert.doesNotMatch(app.host.textContent, /This browser could not save this question/);
+  } finally { await app.close(); }
+});
+
+// A wallet restored again over an earlier restore of itself is asked
+// afresh: an answer the earlier restore saved ("I didn't link one") settles
+// only that restore's question, so the new one, held unsaved, is shown,
+// kept through every refresh, and saved once storage takes it.
+test("real App: an earlier restore's answer does not settle a later restore's question", async () => {
+  const calls = [];
+  let held = null;
+  const names = {
+    ...restoringNames(calls),
+    heldAsk: (view) => (held && view?.identity === held.identity && view?.instance === held.instance ? restoreAsked(`install-${view.identity}`) : null),
+    forgetAsk: (view) => { if (held && view?.identity === held.identity && view?.instance === held.instance) held = null; },
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed: ({ stored }) => stored.set(metadataKey("wallet-a", RESTORE_KEY), restoreSaved({ state: "none", install: "install-earlier" })) });
+  try {
+    await app.activate("wallet-a");
+    held = app.view();
+    app.blockRestoreWrites();
+    await app.emit();
+    assert.ok(askedAboutHandle(app), "the new restore's question is asked");
+    await app.emit({ type: "balance_update" }, 310);
+    assert.ok(askedAboutHandle(app), "and still asked after a refresh");
+    assert.ok(held, "still held");
+    app.recover();
+    await app.emit({ type: "balance_update" }, 310);
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask", "saved once storage takes it");
+    assert.ok(askedAboutHandle(app));
+  } finally { await app.close(); }
+});
+
+// The sync goes by the same question the page shows: a later restore's
+// question, held unsaved, stands over the recovery an earlier restore of
+// the wallet saved as owed, so nothing is recovered for that earlier
+// handle until the user answers the question shown.
+test("real App: a later restore's question held unsaved stops an earlier restore's recovery", async () => {
+  const calls = [];
+  // Held for the restored wallet's session from the first: the restore
+  // asked before the page's first sync.
+  let held = true;
+  const clock = { later: 0 };
+  const names = {
+    ...restoringNames(calls),
+    heldAsk: (view) => (held && view?.identity === "wallet-a" ? restoreAsked(`install-${view.identity}`) : null),
+    forgetAsk: (view) => { if (view?.identity === "wallet-a") held = false; },
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + clock.later, seed: ({ stored }) => stored.set(metadataKey("wallet-a", RESTORE_KEY), restoreSaved({ state: "owed", handles: ["old"], install: "install-earlier" })) });
+  try {
+    app.blockRestoreWrites();
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.ok(askedAboutHandle(app), "the new restore's question is shown");
+    await syncing(app, clock)(); await syncing(app, clock)();
+    assert.ok(askedAboutHandle(app), "and still asked");
+    assert.deepEqual(calls.filter(([call]) => ["recover", "collectOwed", "ownAccount"].includes(call)), [], "nothing recovered for the earlier handle");
+  } finally { await app.close(); }
+});
+
+// An answer an earlier restore saved stands only under that restore's
+// keyfile instance. Another tab's restore of the same wallet made a new one,
+// and the question it asked is held in that tab alone (it could not be
+// saved): this tab, holding no question, neither shows the earlier answer
+// nor recovers, collects or tops up for its handle.
+test("real App: an earlier restore's saved answer does nothing once the wallet is installed again", async () => {
+  const calls = [];
+  const clock = { later: 0 };
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), clock: () => Date.now() + clock.later, seed: ({ stored }) => {
+    stored.set(metadataKey("wallet-a", RESTORE_KEY), restoreSaved({ state: "owed", handles: ["old"], install: "install-earlier" }));
+  } });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    await syncing(app, clock)(); await syncing(app, clock)();
+    assert.equal(askedAboutHandle(app), false, "no question stands here");
+    assert.deepEqual(calls.filter(([call, handle]) => ["recover", "collectOwed", "ownAccount"].includes(call) || handle === "old"), [], "nothing recovered for the earlier handle");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+  } finally { await app.close(); }
+});
+
+// A recovery that answers after the user linked another handle keeps the
+// newer link: the typed handle is linked beside it.
+test("real App: a recovery answering after another link keeps that link", async () => {
+  const calls = [];
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const names = { ...restoringNames(calls), collectOwed: async () => { calls.push(["collectOwed"]); await gate; return []; } };
+  // (`ownAccount` names @max's account.)
+  const app = await harness({ initiallyActive: "wallet-a", names, seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.fill("X handles", "max");
+    await app.click("Find my tips");
+    await app.settle(() => {
+      app.stored.set(metadataKey(app.metadata.identity, "glass_x_handle"), entries("newer"));
+      release();
+    });
+    await app.emit();
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("newer", "max"), "the newer link stays, the typed one linked beside it");
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+  } finally { await app.close(); }
+});
+
+// The answer is bound to the wallet it was given for: one whose save waits
+// while another wallet is installed is refused, and neither wallet's
+// question is answered by it.
+test("real App: an answer for one wallet is not applied to another installed meanwhile", async () => {
+  const calls = [];
+  let hold = false, release = null;
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-b", "wallet-a"), transact(apply) {
+    if (!hold) return Promise.resolve().then(apply);
+    hold = false;
+    return new Promise((resolve, reject) => { release = () => { try { resolve(apply()); } catch (e) { reject(e); } }; });
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(askedAboutHandle(app));
+    await app.fill("X handles", "max");
+    hold = true;
+    await app.click("Find my tips");
+    assert.ok(release, "the answer's save waits its turn");
+    await app.activate("wallet-b");
+    await app.settle(() => release());
+    await app.emit();
+    assert.equal(savedState(app.stored.get(metadataKey("wallet-b", RESTORE_KEY))), "ask", "wallet B's question is its own");
+    assert.ok(askedAboutHandle(app), "and is asked");
+    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    assert.equal(recovers(calls), 0, "nothing is recovered for either wallet");
+  } finally { await app.close(); }
+});
+
+// The handle a link leaves is saved as owed before the link is cleared,
+// in one transaction: a quota error on the owed list keeps the link, so the
+// next sync still collects there, and its top-up, refused again, unlinks
+// again: never neither record.
+test("real App: a handle that moves stays linked until it is saved as owed", async () => {
+  const calls = [];
+  const names = {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      return [{ escrow: "e".repeat(64), address: "a".repeat(64), amount: 35, state: "arriving" }];
+    },
+    // Another wallet holds @max now.
+    topUp: async handle => { calls.push(["topUp", handle]); throw Object.assign(new Error("key"), { namesCode: "key" }); },
+  };
+  let later = 0;
+  const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
+  try {
+    app.blockOwedWrites();
+    await app.activate("wallet-a"); await app.emit();
+    assert.deepEqual(calls, [["collect", "max"], ["topUp", "max"]]);
+    assert.equal(app.metadata.getItem("glass_x_owed"), null, "the owed list could not be saved");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"), "so the link is kept");
+    // The next sync collects on the handle still linked, and saves the
+    // unlink once its top-up is refused again, now that it can.
+    app.recover();
+    await sync();
+    assert.equal(app.metadata.getItem("glass_x_owed"), entries("max"));
+    assert.equal(app.metadata.getItem("glass_x_handle"), "[]");
+    assert.deepEqual(calls.slice(2), [["collect", "max"], ["topUp", "max"]], "collected on while still linked");
+    await sync();
+    assert.deepEqual(calls.slice(4), [["collect", "max"]], "and as owed, with no more top-ups");
+  } finally { await app.close(); }
+});
+
+// The X sign-in coming back to this tab for @max: the app opens the claim
+// over the wallet and links and claims at once. `names` is the service's
+// side, each call recorded in `calls`.
+// `mark`: the sign-in's mark, by default begun for wallet A as this
+// harness's wallet is (its view, `A_VIEW`: the same identity and keyfile
+// instance), at the names service the harness configures unless it names
+// another (`names`). `service`: the names origin a link from elsewhere names (by
+// default, with no mark, the one the harness configures).
+// Wallet A's view as the harness opens it, in any metadata generation.
+const A_VIEW = makeView("wallet-a", "copy-1", null);
+async function signedInAs(handle, { id = ACCOUNT[handle] ?? "1", names, seed = () => {}, clock, stored, blockRegistryWrites = false, mark = { view: A_VIEW }, service = mark ? null : NAMES_ORIGIN, faucet = null }) {
+  window.history.replaceState(null, "", `/#names=signed_in&code=AbCdEfGh12345&handle=${handle}&id=${id}${service ? `&service=${encodeURIComponent(service)}` : ""}`);
+  return harness({ initiallyActive: "wallet-a", names, clock, stored, blockRegistryWrites, faucet, seed(context) {
+    context.metadata.activate("wallet-a");
+    context.session.setItem("glass_names_sign_in", JSON.stringify(mark && { names: NAMES_ORIGIN, ...mark }));
+    seed(context);
+  } });
+}
+
+// `payout.credited`, read as each collection is made: whether the claim's
+// payout is in the wallet yet.
+function claimingNames(calls, payout = { credited: true }) {
+  const escrow = "e".repeat(64);
+  return {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    register: async () => { calls.push(["register"]); return { account: { handle: "max" } }; },
+    topUp: async handle => { calls.push(["topUp", handle]); },
+    // Waiting for @max until the claim is answered, then listed with its
+    // payout; none for any other handle.
+    waitingTips: async handle => {
+      calls.push(["waitingTips", handle]);
+      if (handle !== "max") return [];
+      return calls.some(c => c[0] === "claimed") ? [{ escrow, amount: 35, state: "claimed", payout: { to: "a".repeat(64), amount: 35, coin: "c".repeat(64) } }] : [{ escrow, amount: 35, state: "waiting" }];
+    },
+    // Answered after the wallet's first sync has collected.
+    claimTips: async handle => {
+      calls.push(["claimTips", handle]);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      calls.push(["claimed", handle]);
+      return { attempts: [{ escrow, amount: 35, claimed: 35, address: "a".repeat(64) }], payouts: [] };
+    },
+    // The wallet credits the claim's handoff as it claims; its collection
+    // is what tells the service so (`received`).
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      const claimed = calls.some(c => c[0] === "claimTips");
+      return claimed ? [{ escrow, address: "a".repeat(64), amount: 35, state: payout.credited ? "credited" : "arriving" }] : [];
+    },
+  };
+}
+
+// A claim's payout is credited as the claim takes its handoff, and the
+// service is told so by the next collection: that runs right after the
+// claim, not a sync interval later, so the payout does not stay listed
+// for as long as the page is open without a reload.
+test("real App: a claim's payout is collected, and so acknowledged, right after the claim", async () => {
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls) });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    const claimed = calls.findIndex(c => c[0] === "claimed");
+    assert.ok(claimed >= 0, "claimed");
+    assert.ok(calls.slice(claimed).some(c => c[0] === "collect" && c[1] === "max"), `collected after the claim: ${JSON.stringify(calls)}`);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A payout still arriving after the claim (its coin pending its sigil) is
+// collected again on a refresh seconds later (`PAYOUT_CHECK_MS`), until it
+// is credited: the wallet event of its landing brings the acknowledgement,
+// not a later sync interval.
+test("real App: a payout arriving after a claim is collected within seconds until credited", async () => {
+  const calls = [];
+  const payout = { credited: false };
+  const names = claimingNames(calls, payout);
+  let later = 0;
+  const app = await signedInAs("max", { names, clock: () => Date.now() + later });
+  const collected = () => calls.filter(c => c[0] === "collect").length;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    let before = collected();
+    later += 6000; await app.emit();
+    assert.equal(collected(), before + 1, "collected again while arriving");
+    before = collected();
+    await app.emit();
+    assert.equal(collected(), before, "at most every few seconds");
+    // It lands: the next refresh credits it and stops asking.
+    payout.credited = true;
+    later += 6000; await app.emit();
+    assert.equal(collected(), before + 1, "credited, and so acknowledged");
+    before = collected();
+    later += 6000; await app.emit();
+    assert.equal(collected(), before, "nothing more until the next sync interval");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// The tip service for @max as the claim and the sync see it: `tips`, the
+// escrows it holds (`{ amount, state }`), each listed waiting until a claim
+// of it is accepted (`answer`, by escrow: by default it is), then with its
+// payout until a collection credits and acknowledges it. A claim waits for
+// `hold`, when a test sets one.
+function heldTipNames(calls, { answer = () => null } = {}) {
+  const tips = new Map();
+  const names = {
+    tips, hold: null,
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    register: async () => { calls.push(["register"]); return { account: { handle: "max" } }; },
+    topUp: async handle => { calls.push(["topUp", handle]); },
+    waitingTips: async handle => {
+      calls.push(["waitingTips", handle]);
+      return [...tips].filter(([, t]) => !t.acknowledged).map(([escrow, t]) => ({
+        escrow, amount: t.amount, state: t.state,
+        payout: t.state === "claimed" ? { to: "a".repeat(64), amount: t.amount, coin: "c".repeat(64) } : null,
+      }));
+    },
+    claimTips: async handle => {
+      calls.push(["claimTips", handle]);
+      if (names.hold) await names.hold;
+      const attempts = [];
+      for (const [escrow, t] of tips) {
+        if (t.state !== "waiting") continue;
+        const refused = answer(escrow);
+        if (!refused) t.state = "claimed";
+        attempts.push({ escrow, amount: t.amount, address: "a".repeat(64), claimed: refused ? null : t.amount, error: refused?.error ?? null, namesCode: refused?.namesCode ?? null });
+      }
+      return { attempts, payouts: [] };
+    },
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      const payouts = [];
+      for (const [escrow, t] of tips) {
+        if (t.state !== "claimed" || t.acknowledged) continue;
+        t.acknowledged = true;
+        payouts.push({ escrow, handle, address: "a".repeat(64), coin: "c".repeat(64), amount: t.amount, state: "credited", acknowledged: true });
+      }
+      return payouts;
+    },
+  };
+  return names;
+}
+const claims = calls => calls.filter(c => c[0] === "claimTips").length;
+
+// Received tips in Activity (web/README.md, Activity): a received payment
+// at an address the wallet handed the tip service for an X account
+// (`tipVia`, from its own history) reads "Tip via @handle" under the handle
+// kept for that account, "Claimed" below for a claim's payout; any other
+// stays "Received". The sender is never shown.
+const receivedRow = (coin, id, tipVia = null) => ({ id: String(id), direction: "INCOMING", amount: 35, status: "COMPLETED", counterparty: "a".repeat(64), coin, type: "TRANSFER", tipVia });
+const rowOf = (app, pattern) => [...app.host.querySelectorAll("li")].find(li => pattern.test(li.textContent));
+
+test("real App: a claimed tip's payment reads Tip via @handle, an ordinary one Received", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+  const app = await signedInAs("max", { names });
+  app.wallet.getHistory = async () => ({ transfers: [receivedRow("c".repeat(64), 2, { account: "1", claimed: true }), receivedRow("b".repeat(64), 1)], requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    await app.click("Close Claim tips");
+    await app.emit({ type: "balance_update" }, 50);
+    const tip = rowOf(app, /Tip via @max/);
+    assert.ok(tip, `a tip row: ${app.host.textContent}`);
+    assert.match(tip.textContent, /Claimed/);
+    const plain = [...app.host.querySelectorAll("li")].filter(li => /^Received/.test(li.textContent));
+    assert.equal(plain.length, 1, "the other payment stays Received");
+    assert.doesNotMatch(plain[0].textContent, /Tip via|Claimed/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: a payout collected under an owed handle is labelled with that handle", async () => {
+  const calls = [];
+  const names = {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    topUp: async handle => { calls.push(["topUp", handle]); },
+    waitingTips: async handle => { calls.push(["waitingTips", handle]); return []; },
+    claimTips: async () => ({ attempts: [], payouts: [] }),
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      return handle === "olddave" ? [{ escrow: "e".repeat(64), handle, address: "a".repeat(64), coin: "d".repeat(64), amount: 35, state: "credited", acknowledged: true }] : [];
+    },
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("glass_x_owed", entries("olddave"));
+  } });
+  app.wallet.getHistory = async () => ({ transfers: [receivedRow("d".repeat(64), 1, { account: "6", claimed: true })], requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.ok(calls.some(c => c[0] === "collect" && c[1] === "olddave"), "collected for the owed handle");
+    assert.match(app.host.textContent, /Tip via @olddave/);
+    assert.doesNotMatch(app.host.textContent, /Tip via @max/);
+  } finally { await app.close(); }
+});
+
+// The labels come from the wallet's history and the handles saved with it,
+// not from anything this page saw: a fresh page labels a direct tip to a
+// linked handle (no "Claimed"), and one for an account this browser keeps
+// no handle for "Tip via X".
+test("real App: received tips are labelled after a reload, a direct one unclaimed, an unknown account Tip via X", async () => {
+  const names = { refresh: async () => [], list: async () => ({ tips: [] }), status: async () => ({ max_bundles: 4 }), collect: async () => [], topUp: async () => {}, waitingTips: async () => [], claimTips: async () => ({ attempts: [], payouts: [] }) };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  app.wallet.getHistory = async () => ({ transfers: [receivedRow("d".repeat(64), 2, { account: "1", claimed: false }), receivedRow("e".repeat(64), 1, { account: "99", claimed: true })], requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    const direct = rowOf(app, /Tip via @max/);
+    assert.ok(direct, app.host.textContent);
+    assert.doesNotMatch(direct.textContent, /Claimed/);
+    const unknown = rowOf(app, /Tip via X/);
+    assert.ok(unknown, app.host.textContent);
+    assert.match(unknown.textContent, /Claimed/);
+  } finally { await app.close(); }
+});
+
+// Settings lists every linked handle, each opening its own claim, and
+// offers another link only until the cap.
+test("real App: Settings lists each linked handle and offers another until the cap", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  const five = ["max", "bob", "bea", "newer", "new"];
+  for (const [count, offered] of [[2, true], [5, false]]) {
+    const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_x_handle", entries(...five.slice(0, count)));
+    } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      await app.click("Request");
+      await app.click("Request settings");
+      assert.match(app.host.textContent, /X handles/);
+      for (const handle of five.slice(0, count)) assert.match(app.host.textContent, new RegExp(`Tips to @${handle} arrive here`));
+      assert.equal(!!app.button("Link another handle"), offered, `${count} linked`);
+      if (count === 2) {
+        calls.length = 0;
+        await app.click("@bob");
+        await app.emit();
+        assert.ok(calls.some(c => c[0] === "waitingTips" && c[1] === "bob"), "the row opens that handle's claim");
+      }
+    } finally { await app.close(); }
+  }
+});
+
+// Linking pays nothing by itself (web/README.md, Claim): the outcome of a
+// link points to the faucet while its campaign takes X sign-ins, for a
+// wallet with no faucet claim of its own, with Get coins doing what
+// Activity's does.
+const CAMPAIGN = { issuer: "https://faucet.test", today: 20771, campaign: { start: 20771, days: 14 }, places: 3, token_keys: [{ day: 0, key: "k0" }, { day: 20772, key: "k1" }] };
+const campaignFaucet = (status = CAMPAIGN) => ({ status, providers: ["github", "x"] });
+const faucetPrompt = app => [...app.host.querySelectorAll("section")].find(section => section.textContent.includes(FAUCET_AFTER_LINK));
+
+test("real App: a link's outcome offers the faucet while a campaign runs, and its Get coins opens the faucet page", async () => {
+  for (const waiting of [false, true]) {
+    const calls = [];
+    const names = heldTipNames(calls);
+    if (waiting) names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+    // The faucet's status is read once the wallet shows, as on a page
+    // just loaded: what its claim tokens leave is read for that wallet.
+    const app = await signedInAs("max", { names, faucet: campaignFaucet(null) });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      await app.faucetStatus(CAMPAIGN); await app.emit();
+      assert.ok(calls.some(c => c[0] === "register"), "the sign-in was registered");
+      assert.match(app.host.textContent, waiting ? /1 tip, ₿ 35, arriv/ : /No tips are waiting for @max\./);
+      const prompt = faucetPrompt(app);
+      assert.ok(prompt, `the prompt shows: ${app.host.textContent}`);
+      assert.equal(app.faucetPages.length, 0);
+      await app.click([...prompt.querySelectorAll("button")].find(button => button.textContent === "Get coins"));
+      assert.equal(app.faucetPages.length, 1, "Get coins opens the faucet page, as Activity's does");
+      assert.match(app.host.textContent, /Faucet opened in a new tab/);
+      assert.equal(app.button("Close Claim tips"), undefined, "and closes the dialog");
+      assert.deepEqual(app.faucetSubmissions, [], "it pays nothing by itself");
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  }
+});
+
+test("real App: no faucet prompt without a faucet, a campaign or its status, after a failed link, or for a wallet that claimed", async () => {
+  // `status`: the faucet's, read once the wallet shows (none: never read).
+  const cases = [
+    ["no faucet", false, CAMPAIGN, {}],
+    ["no campaign", true, { ...CAMPAIGN, campaign: null }, {}],
+    ["no sign-in claims", true, { ...CAMPAIGN, token_keys: [] }, {}],
+    ["its status not read", true, null, {}],
+    ["a failed link", true, CAMPAIGN, { fail: true }],
+    ["a wallet that signed in for the campaign", true, CAMPAIGN, { enrolled: true }],
+  ];
+  for (const [why, hasFaucet, status, { fail = false, enrolled = false }] of cases) {
+    const calls = [];
+    const names = heldTipNames(calls);
+    if (fail) names.register = async () => { calls.push(["register"]); throw Object.assign(new Error("down"), { namesCode: "server" }); };
+    const app = await signedInAs("max", { names, faucet: hasFaucet ? campaignFaucet(null) : null, seed({ stored }) {
+      if (enrolled) stored.set("glass_faucet_tokens", JSON.stringify({ owner: "wallet", issuer: CAMPAIGN.issuer, held: { x: { campaign: CAMPAIGN.campaign.start, tokens: [] } } }));
+    } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      if (status) { await app.faucetStatus(status); await app.emit(); }
+      assert.ok(app.button("Close Claim tips"), `${why}: the dialog is open`);
+      assert.match(app.host.textContent, fail ? /Retry/ : /No tips are waiting for @max\./, why);
+      if (enrolled) assert.equal(app.faucetState().claims?.enrolled, true, "the tokens kept say so");
+      assert.equal(faucetPrompt(app), undefined, `${why}: ${app.host.textContent}`);
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  }
+});
+
+// A Settings row's claim checks a handle linked before: no link was made.
+test("real App: a linked handle's Settings check does not offer the faucet", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: heldTipNames(calls), faucet: campaignFaucet(null), seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.faucetStatus(CAMPAIGN); await app.emit();
+    assert.equal(app.faucetState().claims?.enrolled, false, "a wallet with no claim");
+    await app.click("Request");
+    await app.click("Request settings");
+    await app.click("@max");
+    await app.emit();
+    assert.match(app.host.textContent, /No tips are waiting for @max\./);
+    assert.equal(faucetPrompt(app), undefined, app.host.textContent);
+  } finally { await app.close(); }
+});
+
+test("real App: the linked handle's settings row and the settled claim point to Activity", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  const app = await signedInAs("max", { names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /No tips are waiting for @max\..*Received tips show in Activity\./);
+    await app.click("Close Claim tips");
+    await app.click("Request");
+    await app.click("Request settings");
+    assert.match(app.host.textContent, /Tips to @max arrive here/);
+    assert.doesNotMatch(app.host.textContent, /check for waiting ones/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A tip sent to @max before it was linked, that the tip service did not
+// hold yet when the claim looked (the sender's row still "On its way to
+// the tip service"): the claim says none is waiting, and that one just sent
+// comes by itself. Once the service holds it, the next tips' sync of the
+// wallet, with no dialog opened, claims it, collects its payout and says
+// "Your tips arrived"; nothing is claimed twice.
+test("real App: a tip held for the linked handle after its claim is claimed by the sync", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  let later = 0;
+  const app = await signedInAs("max", { names, clock: () => Date.now() + later });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /No tips are waiting for @max\. A tip just sent can take a minute to show up; it will arrive here by itself\./);
+    assert.equal(claims(calls), 0, "nothing to claim yet");
+    await app.click("Close Claim tips");
+    // The tip service takes the tip into its custody.
+    names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+    later += 25 * 1000; await app.emit();
+    assert.equal(claims(calls), 1, "claimed by the sync");
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /Your tips arrived/);
+    assert.doesNotMatch(app.host.textContent, /1 tip, /, "no dialog opens by itself");
+    for (let i = 0; i < 3; i++) { later += 25 * 1000; await app.emit(); }
+    assert.equal(claims(calls), 1, "and never claimed again");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// One claim at a time per wallet: a sync due while the dialog's claim is
+// still waiting for its answer does not claim the same tips beside it.
+test("real App: the sync does not claim while the dialog's claim is in flight", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  let release;
+  names.hold = new Promise(resolve => { release = resolve; });
+  names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+  let later = 0;
+  const app = await signedInAs("max", { names, clock: () => Date.now() + later });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(claims(calls), 1, "the dialog claims");
+    later += 25 * 1000; await app.emit();
+    assert.equal(claims(calls), 1, "the sync leaves the claim in flight alone");
+    names.hold = null; release();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /1 tip, .*arrived/);
+    later += 25 * 1000; await app.emit();
+    assert.equal(claims(calls), 1, "nothing claimed twice");
+  } finally { release(); await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A tip whose claim fails is not claimed again on every sync: one the
+// service refused for good (`expired`) is left alone at once, and one whose
+// outcome is unknown (each such claim takes a fresh address) is tried a
+// bounded number of times, further apart each time.
+test("real App: the sync's claims of a failing tip are bounded", async () => {
+  for (const [refusal, most] of [[{ namesCode: "expired", error: "expired" }, 1], [{ namesCode: "refused", error: "The tip service failed" }, 5]]) {
+    const calls = [];
+    const names = heldTipNames(calls, { answer: () => refusal });
+    let later = 0;
+    const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_x_handle", entries("max"));
+    } });
+    try {
+      names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+      await app.activate("wallet-a"); await app.emit();
+      assert.equal(claims(calls), 1, `${refusal.namesCode}: claimed once`);
+      later += 25 * 1000; await app.emit();
+      assert.equal(claims(calls), 1, "not again on the very next sync");
+      const syncs = most > 1 ? 25 : 5;
+      for (let i = 0; i < syncs; i++) { later += 60 * 1000; await app.emit(); }
+      assert.equal(claims(calls), most, `${refusal.namesCode}: claimed at most ${most} times`);
+      assert.equal(calls.filter(c => c[0] === "waitingTips").length, syncs + 2, "listed once on every sync");
+    } finally { await app.close(); }
+  }
+});
+
+// Nothing is listed for claiming while no handle is linked.
+test("real App: no handle linked, the sync lists no waiting tips", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  let later = 0;
+  const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    for (let i = 0; i < 3; i++) { later += 25 * 1000; await app.emit(); }
+    assert.deepEqual(calls.filter(c => c[0] === "waitingTips" || c[0] === "claimTips"), []);
+  } finally { await app.close(); }
+});
+
+// A sign-in whose login expired comes back to the wallet as
+// `#names=expired`: the claim opens saying so, with Try again, which starts
+// the sign-in afresh, and nothing is registered or claimed.
+test("real App: an expired X sign-in opens the claim with Try again", async () => {
+  const calls = [];
+  window.history.replaceState(null, "", "/#names=expired");
+  const names = { ...claimingNames(calls), loginUrl: async () => { calls.push(["loginUrl"]); return "https://names.test/login"; } };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /That sign-in expired or was used already\. Sign in again\./);
+    assert.ok(app.button("Try again"), "the sign-in is offered again");
+    assert.equal(window.location.hash, "", "the outcome is taken out of the address bar");
+    assert.deepEqual(calls.filter(([call]) => call === "register" || call === "claimTips"), [], "nothing registered or claimed");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claim's tips are confirmed by the wallet's collection of their payouts,
+// not from Activity's page of the newest payments: 21 tips, each credited,
+// with a newer payment besides, all arrive, though Activity shows only 20.
+test("real App: every tip of a claim arrives, however few of its payments Activity shows", async () => {
+  const calls = [];
+  const tips = Array.from({ length: 21 }, (_, i) => ({ escrow: String(i).padStart(64, "e"), address: String(i).padStart(64, "a") }));
+  const names = {
+    ...claimingNames(calls),
+    waitingTips: async handle => { calls.push(["waitingTips", handle]); return tips.map(({ escrow }) => ({ escrow, amount: 1, state: "waiting" })); },
+    claimTips: async handle => { calls.push(["claimTips", handle]); return { attempts: tips.map(({ escrow, address }) => ({ escrow, amount: 1, claimed: 1, address })), payouts: [] }; },
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      return calls.some(c => c[0] === "claimTips") ? tips.map(({ escrow, address }) => ({ escrow, handle, address, amount: 1, state: "credited", acknowledged: true })) : [];
+    },
+  };
+  const app = await signedInAs("max", { names });
+  const received = (counterparty, id) => ({ id: String(id), direction: "INCOMING", amount: 1, status: "COMPLETED", counterparty, type: "TRANSFER" });
+  // Newest first: an unrelated payment, then the tips' sweeps.
+  const history = [received("b".repeat(64), 100), ...tips.map(({ address }, i) => received(address, i))];
+  app.wallet.getHistory = async (limit = 20) => ({ transfers: history.slice(0, limit), requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(calls.some(c => c[0] === "claimTips"), "claimed");
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /21 tips, .*arrived/);
+    assert.doesNotMatch(app.host.textContent, /arriving/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Another copy of the wallet may issue the same next address and be paid
+// there: a completed payment to a claim's address is no sign of its tip.
+// Only the wallet crediting the tip's own payout (by its coin) is.
+test("real App: an unrelated payment to a claim's address does not mark its tip arrived", async () => {
+  const calls = [];
+  const escrow = "e".repeat(64);
+  const address = "a".repeat(64);
+  const names = {
+    ...claimingNames(calls, { credited: false }),
+    waitingTips: async handle => { calls.push(["waitingTips", handle]); return [{ escrow, amount: 4, state: "waiting" }]; },
+    claimTips: async handle => { calls.push(["claimTips", handle]); return { attempts: [{ escrow, amount: 4, claimed: 4, address }], payouts: [] }; },
+  };
+  const app = await signedInAs("max", { names });
+  app.wallet.getHistory = async () => ({ transfers: [{ id: "1", direction: "INCOMING", amount: 1, status: "COMPLETED", counterparty: address, type: "TRANSFER" }], requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /1 tip, .*arriving/);
+    assert.doesNotMatch(app.host.textContent, /arrived/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// The claim reads a fresh listing of its own: a tip arriving between the
+// app's listing and the claim is claimed too, and counted.
+test("real App: a tip listed only by the claim's own read is counted in its total", async () => {
+  const calls = [];
+  const first = "1".repeat(64);
+  const second = "2".repeat(64);
+  const names = {
+    ...claimingNames(calls, { credited: false }),
+    waitingTips: async handle => { calls.push(["waitingTips", handle]); return [{ escrow: first, amount: 4, state: "waiting" }]; },
+    claimTips: async handle => {
+      calls.push(["claimTips", handle]);
+      return { attempts: [{ escrow: first, amount: 4, claimed: 4, address: "a".repeat(64) }, { escrow: second, amount: 5, claimed: 5, address: "b".repeat(64) }], payouts: [] };
+    },
+  };
+  const app = await signedInAs("max", { names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /2 tips, .*arriving/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Once every payout of a claim is credited the claim screen asks nothing
+// more of the wallet: later balance updates read no whole history.
+test("real App: a settled claim reads no whole history on later updates", async () => {
+  const calls = [];
+  const tips = Array.from({ length: 3 }, (_, i) => ({ escrow: String(i).padStart(64, "e"), address: String(i).padStart(64, "a") }));
+  const names = {
+    ...claimingNames(calls),
+    waitingTips: async handle => { calls.push(["waitingTips", handle]); return tips.map(({ escrow }) => ({ escrow, amount: 1, state: "waiting" })); },
+    claimTips: async handle => { calls.push(["claimTips", handle]); return { attempts: tips.map(({ escrow, address }) => ({ escrow, amount: 1, claimed: 1, address })), payouts: [] }; },
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      return calls.some(c => c[0] === "claimTips") ? tips.map(({ escrow, address }) => ({ escrow, handle, address, amount: 1, state: "credited", acknowledged: true })) : [];
+    },
+  };
+  const app = await signedInAs("max", { names });
+  const received = (counterparty, id) => ({ id: String(id), direction: "INCOMING", amount: 1, status: "COMPLETED", counterparty, type: "TRANSFER" });
+  const history = tips.map(({ address }, i) => received(address, i));
+  let whole = 0;
+  app.wallet.getHistory = async (limit = 20) => {
+    if (limit > 1000) whole += 1;
+    return { transfers: history.slice(0, limit), requested: [], contacts: [], introductions: [], publicationFailure: null };
+  };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /3 tips, .*arrived/);
+    const settled = whole;
+    await app.emit({ type: "balance_update" });
+    await app.emit({ type: "balance_update" });
+    assert.equal(whole, settled, "no whole-history read once every payout is in");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claim whose answer was lost is shown not claimed, but the service may
+// have taken it: once a collection finds its payout credited in the wallet,
+// the tip is confirmed, and the headline counts it, whatever the claim said.
+test("real App: a tip whose claim answer was lost is confirmed once the wallet credits its payout", async () => {
+  const calls = [];
+  const escrow = "e".repeat(64);
+  const names = {
+    ...claimingNames(calls),
+    claimTips: async handle => {
+      calls.push(["claimTips", handle]);
+      return { attempts: [{ escrow, amount: 35, claimed: null, error: "The tip service did not answer", namesCode: null, address: "a".repeat(64) }], payouts: [] };
+    },
+  };
+  const app = await signedInAs("max", { names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(calls.some(c => c[0] === "claimTips"), "claimed");
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /1 tip, .*arrived/);
+    assert.match(app.host.textContent, /Confirmed/);
+    assert.doesNotMatch(app.host.textContent, /Not claimed/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Another tab (or this wallet's collection elsewhere in the browser)
+// credits a claim's payout and tells the service, which then lists it no
+// more: this tab still sees the tip in, by asking the wallet, whose saved
+// state the other tab's credit is in, about the payout's coin. Once every
+// row is settled, nothing more is asked.
+test("real App: a payout credited in another tab is confirmed here, and asking stops once settled", async () => {
+  const calls = [];
+  const escrow = "e".repeat(64);
+  const coin = "c".repeat(64);
+  const elsewhere = new Set();
+  const names = {
+    ...claimingNames(calls),
+    claimTips: async handle => {
+      calls.push(["claimTips", handle]);
+      return { attempts: [{ escrow, amount: 35, claimed: 35, coin, address: "a".repeat(64) }], payouts: [] };
+    },
+    // The other tab acknowledged it: this one's collections find nothing.
+    collect: async handle => { calls.push(["collect", handle]); return []; },
+    received: async coins => { calls.push(["received", ...coins]); return coins.filter(c => elsewhere.has(c)); },
+  };
+  const app = await signedInAs("max", { names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.match(app.host.textContent, /1 tip, .*arriving/);
+    elsewhere.add(coin);
+    await app.emit({ type: "wallet_changed" });
+    assert.match(app.host.textContent, /1 tip, .*arrived/);
+    const asked = calls.filter(c => c[0] === "received").length;
+    await app.emit({ type: "wallet_changed" });
+    await app.emit({ type: "balance_update" });
+    assert.equal(calls.filter(c => c[0] === "received").length, asked, "nothing asked once settled");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Linking another handle saves the one it replaces as owed in the same
+// transaction, before anything is claimed for it: when that save fails,
+// nothing is saved or claimed and the claim says so; its retry, once
+// storage allows, saves both and claims, and both handles are collected
+// from then on, so neither's payouts are left behind.
+test("real App: a handle linked in place of another is saved, with the other owed, before its claim", async () => {
+  const calls = [];
+  let later = 0;
+  const app = await signedInAs("max", { names: claimingNames(calls), clock: () => Date.now() + later, seed({ metadata }) {
+    metadata.setItem("glass_x_handle", entries("old"));
+  } });
+  const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
+  try {
+    app.blockOwedWrites();
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(calls.some(c => c[0] === "register"), "registered");
+    assert.ok(!calls.some(c => c[0] === "claimTips"), "nothing claimed while the link cannot be saved");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("old"), "unchanged while the owed list cannot be saved");
+    const before = calls.length;
+    await sync();
+    const collects = handles => calls.filter(c => c[0] === "collect").map(c => c[1]).slice(-handles);
+    // Still linked, it is listed, and collected once the listing shows a
+    // payout for it.
+    assert.ok(calls.some((c, i) => i >= before && c[0] === "waitingTips" && c[1] === "old"), "the handle linked before is looked at meanwhile");
+    app.recover();
+    await app.click("Retry");
+    await app.emit();
+    assert.equal(calls.filter(c => c[0] === "register").length, 1, "the retry does not register again");
+    assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed once saved");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("glass_x_owed"), entries("old"));
+    await sync();
+    assert.deepEqual(collects(2), ["max", "old"]);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Where wallet `owner`'s metadata `key` is kept in the harness's storage.
+const metadataKey = (owner, key) => "glass_wallet_metadata:v1:" + JSON.stringify([["app-test"], owner, key]);
+
+// A claim is made only once its handle is saved with the wallet, linked or
+// owed: a claim made while the handle lived only in this tab's memory would
+// leave its payout uncollected after a reload. When the save fails nothing
+// is claimed, the claim says so, and a browser reopened later still
+// collects the handle linked before.
+test("real App: a handle is saved before its claim, so a reload still collects what it claimed", async () => {
+  const stored = new Map();
+  const calls = [];
+  const names = claimingNames(calls);
+  const saved = (handle) => {
+    const link = JSON.parse(stored.get(metadataKey("wallet-a", "glass_x_handle")) ?? "null");
+    const owed = JSON.parse(stored.get(metadataKey("wallet-a", "glass_x_owed")) ?? "[]");
+    return link === handle || owed.includes(handle);
+  };
+  const claimedUnsaved = [];
+  const claimTips = names.claimTips;
+  names.claimTips = async (handle) => { if (!saved(handle)) claimedUnsaved.push(handle); return claimTips(handle); };
+  const first = await signedInAs("max", { names, stored, seed({ metadata }) {
+    metadata.setItem("glass_x_handle", entries("old"));
+  } });
+  try {
+    first.blockOwedWrites();
+    await first.activate("wallet-a"); await first.emit();
+    assert.deepEqual(claimedUnsaved, [], "nothing is claimed for a handle no record holds");
+    assert.ok(!calls.some(c => c[0] === "claimTips"), "the claim waits for the save");
+    assert.match(first.host.textContent, /could not save @max/i, "the claim says why");
+  } finally { await first.close(); window.history.replaceState(null, "", "/"); }
+  // The browser reopened: every handle a claim was made for is collected.
+  const claimed = new Set(calls.filter(c => c[0] === "claimTips").map(c => c[1]));
+  calls.length = 0;
+  const reopened = await harness({ initiallyActive: "wallet-a", names, stored, clock: () => Date.now() + 60 * 60 * 1000 });
+  try {
+    await reopened.activate("wallet-a"); await reopened.emit();
+    // Collected, or, for the handle linked, listed (and collected once the
+    // listing shows a payout for it).
+    const collected = new Set(calls.filter(c => c[0] === "collect" || c[0] === "waitingTips").map(c => c[1]));
+    for (const handle of claimed) assert.ok(collected.has(handle), `@${handle} collected after the reload`);
+    assert.ok(collected.has("old"), "the handle linked before is still collected");
+  } finally { await reopened.close(); }
+});
+
+// A link change that could not be saved belongs to the wallet it was made
+// in: another wallet installed in this tab afterwards keeps its own link,
+// and its bundles go on being topped up.
+test("real App: an unlink that could not be saved never reaches the next wallet", async () => {
+  const stored = new Map();
+  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bob"));
+  const calls = [];
+  const names = {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    collect: async handle => { calls.push(["collect", handle]); return []; },
+    // Another wallet holds @max now; @bob is wallet B's.
+    topUp: async handle => {
+      calls.push(["topUp", handle]);
+      if (handle === "max") throw Object.assign(new Error("key"), { namesCode: "key" });
+    },
+  };
+  let later = 0;
+  const app = await harness({ initiallyActive: "wallet-a", names, stored, clock: () => Date.now() + later, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  try {
+    app.blockOwedWrites();
+    await app.activate("wallet-a"); await app.emit();
+    assert.deepEqual(calls.at(-1), ["topUp", "max"]);
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"), "the unlink could not be saved");
+    app.recover();
+    await app.activate("wallet-b");
+    later += 60 * 60 * 1000; await app.emit();
+    later += 60 * 60 * 1000; await app.emit();
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("bob"), "wallet B's link is its own");
+    assert.equal(app.metadata.getItem("glass_x_owed"), null);
+    assert.deepEqual(calls.filter(c => c[0] === "topUp").at(-1), ["topUp", "bob"], "and its bundles are topped up");
+  } finally { await app.close(); }
+});
+
+// Settling one owed handle removes only that handle from the list as saved
+// when the write is made: a handle another tab saved as owed meanwhile, its
+// payout still to come, stays collected.
+test("real App: settling an owed handle keeps one another tab saved meanwhile", async () => {
+  const stored = new Map();
+  let otherTab = false;
+  // Another tab takes the wallet's lock first and saves @new as owed.
+  const transact = async (apply) => {
+    if (otherTab) {
+      otherTab = false;
+      const key = metadataKey("wallet-a", "glass_x_owed");
+      stored.set(key, JSON.stringify([...JSON.parse(stored.get(key) ?? "[]"), { handle: "new", id: ACCOUNT.new }]));
+    }
+    return apply();
+  };
+  const calls = [];
+  const names = {
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    status: async () => ({ max_bundles: 4 }),
+    collect: async handle => {
+      calls.push(["collect", handle]);
+      if (handle !== "old") return [];
+      // The service owes this wallet nothing more under @old.
+      otherTab = true;
+      throw Object.assign(new Error("key"), { namesCode: "key" });
+    },
+    topUp: async () => {},
+  };
+  let later = 0;
+  const app = await harness({ initiallyActive: "wallet-a", names, stored, transact, clock: () => Date.now() + later, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_owed", entries("old"));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.deepEqual(calls, [["collect", "old"]]);
+    assert.equal(app.metadata.getItem("glass_x_owed"), entries("new"), "only @old is settled");
+    later += 60 * 60 * 1000; await app.emit();
+    assert.deepEqual(calls.at(-1), ["collect", "new"], "@new is collected on");
+  } finally { await app.close(); }
+});
+
+// A claim's Retry, offered in wallet A after A could not save @max, is not
+// offered once wallet B (linked to @bea) is installed, and never saves @max
+// as B's link with @bea moved to owed, which would stop @bea's bundles
+// being topped up. The claim and all it offers belong to A: the switch
+// closes it, and B's handles stay.
+test("real App: a claim's Retry from wallet A is dismissed by a switch and never saves @max in wallet B", async () => {
+  const stored = new Map();
+  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bea"));
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls), stored, seed({ metadata }) {
+    metadata.setItem("glass_x_handle", entries("old"));
+  } });
+  try {
+    app.blockOwedWrites();
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /could not save @max/);
+    assert.ok(app.button("Retry"), "wallet A's claim offers Retry");
+    app.recover();
+    await app.activate("wallet-b"); await app.emit();
+    assert.ok(!app.button("Retry"), "the switch closed wallet A's claim");
+    assert.doesNotMatch(app.host.textContent, /@max/);
+    await app.emit();
+    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_handle")), entries("bea"), "wallet B's link is its own");
+    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_owed")), undefined, "and @bea is not moved to owed");
+    assert.deepEqual(calls.filter(c => c[1] === "max" || c[0] === "register"), [["register"]], "nothing more is asked for @max");
+assert.deepEqual(calls.filter(c => c[0] === "topUp").at(-1), ["topUp", "bea"], "@bea's bundles are still topped up");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claim still running when another wallet is installed goes no further:
+// its next steps are refused (they are bound to wallet A), nothing is saved
+// in wallet B, and B is shown nothing of it, least of all a storage error.
+test("real App: a claim running when the wallet switches makes no further call and shows nothing on the new wallet", async () => {
+  const stored = new Map();
+  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bea"));
+  const calls = [];
+  const names = claimingNames(calls);
+  let registered;
+  const registering = new Promise(resolve => { registered = resolve; });
+  names.register = async () => { calls.push(["register"]); await registering; return { account: { handle: "max" } }; };
+  const app = await signedInAs("max", { names, stored });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Linking @max/);
+    await app.activate("wallet-b");
+    await app.settle(() => registered());
+    await app.emit();
+    assert.doesNotMatch(app.host.textContent, /@max|could not save|storage/i, "wallet B is shown nothing of A's claim");
+    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_handle")), entries("bea"));
+    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_owed")), undefined);
+    assert.deepEqual(calls.filter(c => c[1] === "max"), [], "nothing is topped up, listed or claimed for @max");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A sign-in this tab did not start (the faucet's opt-in, a link from
+// elsewhere) is linked only on the user's word, which the claim asks with
+// what linking tells the tip service; it is not asked at all for an account
+// linked here already, nor past the cap; and an account bound to another
+// wallet goes on to the question whether to link it here instead.
+test("real App: a sign-in from elsewhere asks before linking, with what the tip service learns", async () => {
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls), mark: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Link @max to this wallet and claim its tips\?/);
+    assert.match(app.host.textContent, /The tip service will know this wallet belongs to @max\./);
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [], "nothing registered before Yes");
+    await app.click("Link to this wallet");
+    await app.emit();
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: a sign-in from elsewhere for a linked account, or past the cap, links nothing", async () => {
+  for (const [linked, handle, words] of [[["max"], "max", /Tips to @max already arrive in this wallet\. Nothing was changed\./], [["max", "bob", "bea", "newer", "new"], "maxx", /already receives tips for 5 X handles, the most it can\. Nothing was linked\./]]) {
+    const calls = [];
+    const app = await signedInAs(handle, { names: claimingNames(calls), mark: null, seed({ metadata }) { metadata.setItem("glass_x_handle", entries(...linked)); } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      assert.match(app.host.textContent, words);
+      assert.ok(!app.button("Link to this wallet"), "not asked");
+      assert.deepEqual(calls.filter(c => c[0] === "register"), []);
+      assert.equal(app.metadata.getItem("glass_x_handle"), entries(...linked));
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  }
+});
+
+test("real App: a sign-in from elsewhere for an account bound to another wallet asks whether to link it here", async () => {
+  const calls = [];
+  const names = claimingNames(calls);
+  names.register = async (code, id, replace) => {
+    calls.push(["register", id, replace]);
+    if (!replace) throw Object.assign(new Error("bound"), { namesCode: "bound" });
+    return { account: { handle: "max", user_id: id } };
+  };
+  const app = await signedInAs("max", { names, mark: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Link to this wallet");
+    await app.emit();
+    assert.match(app.host.textContent, /@max is linked to another wallet\. Link it to this one instead\?/);
+    await app.click("Link it here");
+    await app.emit();
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register", "1", false], ["register", "1", true]], "the account's id each time");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// The X sign-in leaves the page and comes back to it: a sign-in this tab
+// began for one wallet is linked straight away only to that wallet (its
+// view: identity and keyfile instance). Come back to another, or to another
+// copy of the same seed installed in between, nothing is registered and the
+// claim says to sign in again.
+for (const [label, mark] of [
+  ["another wallet", { view: makeView("wallet-b", "copy-1", null), names: NAMES_ORIGIN }],
+  ["another copy of this wallet, installed since", { view: makeView("wallet-a", "copy-0", null), names: NAMES_ORIGIN }],
+]) {
+  test(`real App: an X sign-in begun for ${label} is not linked to the wallet open on its return`, async () => {
+    const calls = [];
+    window.history.replaceState(null, "", "/#names=signed_in&code=AbCdEfGh12345&handle=max&id=1");
+    const app = await harness({ initiallyActive: "wallet-a", names: claimingNames(calls), seed(context) {
+      context.metadata.activate("wallet-a");
+      context.session.setItem("glass_names_sign_in", JSON.stringify(mark));
+    } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      assert.deepEqual(calls.filter(c => c[0] === "register" || c[1] === "max"), [], "nothing registered or claimed");
+      assert.match(app.host.textContent, /started from another wallet, so nothing was linked/);
+      assert.ok(app.button("Try again"), "the claim offers a sign-in for this wallet");
+      assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  });
+}
+
+// A sign-in's one-time code goes only to the names service that issued it.
+// One this tab began at another names service than the app is configured
+// with now (the deployment's names URL changed while the user was at X),
+// one a faucet opt-in's link says another issued, and one whose link names
+// no service at all: none is sent anywhere, and the claim says to sign in
+// again.
+for (const [label, options, says] of [
+  ["begun in this tab at another names service", { mark: { view: A_VIEW, names: "https://old-names.test" } }, /made with another tip service than this app uses now, so nothing was sent or linked\. Sign in again/],
+  ["a faucet opt-in link from another names service", { mark: null, service: "https://old-names.test" }, /made with another tip service than this app uses now, so nothing was sent or linked\. Sign in again/],
+  ["a link naming no names service", { mark: null, service: null }, /wasn't started from this wallet site in this browser, so nothing was sent or linked\. Sign in again/],
+  ["begun in this tab by a build that recorded no names service", { mark: { view: A_VIEW, names: undefined } }, /wasn't started from this wallet site in this browser, so nothing was sent or linked\. Sign in again/],
+  // A mark with no view (an earlier build's) names no wallet: not this tab's sign-in.
+  ["begun in this tab by a build that marked no wallet view", { mark: { owner: "wallet-a", install: null, names: NAMES_ORIGIN } }, /wasn't started from this wallet site in this browser, so nothing was sent or linked\. Sign in again/],
+]) {
+  test(`real App: an X sign-in ${label} sends its code nowhere`, async () => {
+    const calls = [];
+    const names = claimingNames(calls);
+    const app = await signedInAs("max", { names, ...options });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      assert.deepEqual(calls.filter(c => c[0] === "register" || c[1] === "max"), [], "nothing registered or claimed");
+      assert.ok(!app.button("Link to this wallet"), "not offered");
+      assert.match(app.host.textContent, says);
+      assert.ok(app.button("Try again"), "the claim offers a sign-in at this service");
+      assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  });
+}
+
+// The registration succeeds while the wallet registry cannot be saved, so
+// the handle cannot be saved and nothing is claimed; once storage recovers,
+// the registry's generation goes from unknown to 1, but the same wallet has
+// stayed open throughout and its session is unchanged: Retry saves the
+// handle and claims, without registering again.
+test("real App: a claim's Retry saves the handle and claims once storage recovers in the same wallet", async () => {
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls), blockRegistryWrites: true, mark: { view: A_VIEW } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(app.metadata.generation, null, "the registry could not be saved");
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]], "the sign-in's return registered");
+    assert.ok(!calls.some(c => c[0] === "claimTips"), "nothing claimed while the handle cannot be saved");
+    assert.match(app.host.textContent, /could not save @max/);
+    app.recover();
+    await app.emit();
+    assert.equal(app.metadata.generation, 1, "the registry recorded the wallet once it could");
+    await app.click("Retry");
+    await app.emit();
+    assert.equal(calls.filter(c => c[0] === "register").length, 1, "the retry does not register again");
+    assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed once saved");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claim's Retry offered in wallet A is closed by a switch to B and back
+// to A even when the registry recorded neither switch.
+test("real App: a claim's Retry is dismissed by a switch away and back while the registry cannot be saved", async () => {
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls), seed({ metadata }) {
+    metadata.setItem("glass_x_handle", entries("old"));
+  } });
+  try {
+    app.blockOwedWrites();
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(app.button("Retry"), "wallet A's claim offers Retry");
+    app.blockRegistryWrites();
+    const generation = app.metadata.generation;
+    await app.activate("wallet-b");
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(app.metadata.generation, generation, "neither switch was recorded");
+    assert.ok(!app.button("Retry"), "the switch closed the claim begun before it");
+    assert.doesNotMatch(app.host.textContent, /@max/);
+    assert.deepEqual(calls.filter(c => c[1] === "max" || c[0] === "register"), [["register"]], "nothing more is asked for @max");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A sign-in begun while the registry could not be saved carries no record;
+// come back to that wallet, recorded first since, it is linked at once.
+test("real App: an X sign-in begun while the registry could not be saved is linked to that wallet on its return", async () => {
+  const calls = [];
+  const app = await signedInAs("max", { names: claimingNames(calls), mark: { view: A_VIEW } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
+    assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed");
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// The escrowed tips' states Activity marks its rows with are the wallet's
+// own: a row of the wallet installed next, even with the same payment id,
+// is never shown as the wallet before's tip, with its Take back.
+test("real App: Activity drops the tip states of the wallet before a switch", async () => {
+  const { activityHistory } = await import("../client/src/activity.js");
+  let app;
+  const names = {
+    refresh: async () => [], status: async () => ({ max_bundles: 4 }), collect: async () => [], topUp: async () => {},
+    // Wallet B's listing has not come back yet.
+    list: () => app.metadata.identity === "wallet-a"
+      ? Promise.resolve({ tips: [{ payment: "0", handle: "max", status: "waiting", escrow: "e".repeat(64), expires_at: 1_800_000_000 }] })
+      : new Promise(() => {}),
+  };
+  app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getHistory = async () => activityHistory({ history: [{
+    id: 0, direction: "sent", amount: 5, counterparty: "a".repeat(64), coin: "c".repeat(64), nullifier: null,
+    status: "confirmed", confirmation: "confirmed", courier: "https://courier.test", timestamp: 1_790_000_000,
+  }], receipt: false, incoming: [], requests: [] });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Waiting for @max to claim/);
+    // Take back is in the row's action bar, as every row's actions are.
+    await app.expand("@max");
+    assert.ok(app.button("Take back the tip to @max"), "wallet A's tip can be taken back");
+    await app.activate("wallet-b"); await app.emit();
+    assert.doesNotMatch(app.host.textContent, /@max/, "wallet B's payment is not A's tip");
+    assert.ok(!app.button("Take back the tip to @max"), "nor offers its Take back");
   } finally { await app.close(); }
 });

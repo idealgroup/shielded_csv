@@ -167,7 +167,7 @@ export function createWalletDriver({
     }
     // The courier the contacts' cards name too: a restored browser has not
     // chosen it, and its mailboxes are collected there.
-    const couriers = [...new Set([...couriersUsed(), await step(() => w.contacts_courier())].filter(Boolean))];
+    const couriers = [...new Set([...couriersUsed(w), await step(() => w.contacts_courier())].filter(Boolean))];
     if (couriers.length) {
       // Payments pending for this wallet, requests sent to it (the newest
       // too, since the wallet keeps only so many), introductions, and the
@@ -234,6 +234,27 @@ export function createWalletDriver({
     return payment.ids.map(String);
   }
 
+  // A tip to an X handle (`GlassWallet.tip`), in the wallet `view` names:
+  // its kept bundle, or escrow, by the `route` the user confirmed
+  // (`"escrow"`, or `"registered"` with the `address` shown); the wallet
+  // refuses it (`route_changed`) if the handle resolves elsewhere now.
+  // Classified as any payment (`attempt`), in the same wallet turn.
+  async function tip(view, handle, sats, { beforePay, route, address = null } = {}) {
+    let amount;
+    try {
+      requireView(view);
+      amount = Number(sats || 0);
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+      if (route !== "escrow" && !(route === "registered" && typeof address === "string")) {
+        throw new Error("a tip is paid by the route confirmed for it");
+      }
+    } catch (error) {
+      throw paymentFailure(error, "not-made");
+    }
+    return attempt(view, (wallet) =>
+      wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined), beforePay);
+  }
+
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
   async function giveGift(view, sats, onSecret) {
@@ -286,5 +307,5 @@ export function createWalletDriver({
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure, view: snapshot.view };
   }
 
-  return { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory };
+  return { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory };
 }

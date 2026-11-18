@@ -10,8 +10,13 @@ const matches = (data, session) => data?.protocol === PROTOCOL && data.session =
 // State snapshots carry only presentation metadata. The ready faucet tab
 // can separately ask for the chosen receiving address, never its full
 // payment request, bearer token, wallet identity, keyfile or SDK methods.
-export function faucetPageState({ offers, asks = [], welcomed, busy, coordinationAvailable, claims, notice }) {
+// `tipsFull` says only whether the wallet links as many X handles as it
+// can, so the page offers no link it would refuse; which accounts it
+// links is never sent, since the faucet's operator also runs the tip
+// service and would learn that two accounts are one wallet's.
+export function faucetPageState({ offers, asks = [], welcomed, busy, coordinationAvailable, claims, notice, tipsFull = false }) {
   return {
+    tipsFull: tipsFull === true,
     offers: { providers: offers.providers, welcome: offers.welcome, amounts: offers.amounts },
     asks: asks.map(({ provider, state, step, note, created, amount, recovery, auto, claim, refused }) =>
       ({ provider, state, step, note, created, amount, recovery, auto, claim, refused })),
@@ -165,7 +170,9 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
 // The faucet page has no wallet of its own. An OAuth tab returns through a
 // same-origin BroadcastChannel so provider opener isolation cannot break the
 // wallet connection. Its result is retained until the wallet saves it.
-export function connectFaucetPage({ host = window, faucet = "/faucet", walletOrigin = host.location.origin, onState, onError, onDisconnected, onBusy = () => {} }) {
+// `onNames` hears a names sign-in a sign-in tab's return carried (the
+// fragment, `relayFaucetCallback`), for the page's opt-in.
+export function connectFaucetPage({ host = window, faucet = "/faucet", walletOrigin = host.location.origin, onState, onError, onDisconnected, onBusy = () => {}, onNames = () => {} }) {
   const params = new URLSearchParams(host.location.hash.slice(1));
   const session = params.get("session");
   const wallet = params.get("wallet");
@@ -192,6 +199,7 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
     channel = new host.BroadcastChannel(callbackChannel(session));
     channel.onmessage = ({ data }) => {
       if (data?.type !== "result" || data.id !== auth?.id || typeof data.search !== "string") return;
+      if (typeof data.names === "string") onNames(data.names);
       lastReturn = { id: data.id, search: data.search };
       send("return", lastReturn);
     };
@@ -298,12 +306,18 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
   };
 }
 
+// The sign-in tab's return goes to the faucet page, the result in `search`
+// for the wallet. A names sign-in the faucet issued with it (`#names=…`,
+// the faucet's opt-in) goes to the page alone as `names`, the fragment,
+// for it to offer: never on to the wallet tab, which links an account only
+// from its own app's address, once its user says so.
 export function relayFaucetCallback({ host = window, onSaved }) {
   let marker;
   try { marker = JSON.parse(host.sessionStorage.getItem(CALLBACK_KEY)); } catch {}
   if (!marker?.session || !marker?.id || !new URLSearchParams(host.location.search).has("faucet") || !host.BroadcastChannel) return null;
   const channel = new host.BroadcastChannel(callbackChannel(marker.session));
-  const send = () => channel.postMessage({ type: "result", id: marker.id, search: host.location.search });
+  const names = /^#names=signed_in&/.test(host.location.hash) && host.location.hash.length <= 512 ? host.location.hash : null;
+  const send = () => channel.postMessage({ type: "result", id: marker.id, search: host.location.search, ...(names ? { names } : {}) });
   const timer = host.setInterval(send, 1000);
   channel.onmessage = ({ data }) => {
     if (data?.type !== "saved" || data.id !== marker.id) return;
@@ -311,6 +325,7 @@ export function relayFaucetCallback({ host = window, onSaved }) {
     try { host.sessionStorage.removeItem(CALLBACK_KEY); } catch {}
     const url = new URL(host.location.href);
     for (const name of ["faucet", "provider", "before"]) url.searchParams.delete(name);
+    url.hash = "";
     host.history.replaceState(null, "", url.href);
     onSaved({ provider: marker.provider });
   };
