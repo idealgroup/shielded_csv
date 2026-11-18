@@ -695,11 +695,11 @@ mod tests {
     /// The staging site's config (`deploy/staging/glass_coins.toml`), which
     /// every push to main is deployed with: it parses, so an option main
     /// renames or removes fails here and not at the deploy, and it carries
-    /// the three things staging has beyond the demo network (validator
-    /// sequencing, a faucet campaign with both sign-ins, a gated bridge)
-    /// without any key.
+    /// the four things staging has beyond the demo network (validator
+    /// sequencing, a faucet campaign with both sign-ins, a gated bridge,
+    /// the names service) without any key.
     #[test]
-    fn the_staging_config_parses_with_its_three_differences_and_no_keys() {
+    fn the_staging_config_parses_with_its_four_differences_and_no_keys() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/glass_coins.toml");
         let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -739,6 +739,20 @@ mod tests {
         assert!(config.bridge.data_dir.is_some(), "payouts need a claim log");
         assert!(config.bridge.gate.issuer.is_some());
         assert!(config.bridge.gate.oembed.is_some());
+
+        // Tips to X handles: the registry and the escrowed tips outlive a
+        // deploy, apart from the faucet's records under /run, and its
+        // sign-ins come back to the wallet's origin.
+        assert_eq!(config.names.enable, Some(true));
+        let names_dir = config.names.data_dir.as_deref().unwrap();
+        assert!(names_dir.starts_with("/var/lib/glass-faucet-test/"));
+        assert!(!names_dir.starts_with(config.faucet.data_dir.as_deref().unwrap()));
+        assert_eq!(config.names.app.as_deref(), Some("https://DEPLOY_HOST/"));
+        assert_eq!(
+            config.wallet_names().as_deref(),
+            Some("http://127.0.0.1:9540/names"),
+            "the faucet's own address, which Caddy proxies"
+        );
 
         assert!(config.secret.is_none(), "the DA key comes from node.env");
         assert!(config.publisher.secret.is_none());

@@ -4,6 +4,7 @@ These checks read workflow control fields; they never dispatch a run or use
 the deployment credentials. The legacy validator-demo network is separate
 from dev-wallet and is deliberately outside this automatic pipeline.
 """
+import importlib.util
 import json
 import os
 import re
@@ -238,12 +239,18 @@ class DeployAutomation(unittest.TestCase):
                 for url in ['https://faucet.ideal.group/', 'https://faucet.ideal.group/faucet/status']:
                     self.assertEqual(url in urls, enabled == 'true')
 
+    # network-json.py reads [names] with a TOML parser: Python 3.11's, or
+    # tomli (found on PYTHONPATH, which is passed through) on an older one.
+    @unittest.skipUnless(importlib.util.find_spec('tomllib') or importlib.util.find_spec('tomli'),
+                         'needs Python 3.11 or tomli, as the staging build does')
     def test_staging_deploy_substitutes_both_hosts_into_caddy_config_and_app(self):
         step = workflow_step('Build the web app', 'deploy-staging.yml')
         build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
         sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
         env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.ideal.group',
                'FAUCET_HOST': faucet_host(self.dev)}
+        if 'PYTHONPATH' in os.environ:
+            env['PYTHONPATH'] = os.environ['PYTHONPATH']
         import sys
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -271,6 +278,11 @@ class DeployAutomation(unittest.TestCase):
         self.assertIn('app = "https://dev-faucet.ideal.group/"', faucet)
         self.assertIn('issuer = "https://dev-wallet.ideal.group/faucet"', faucet,
                       'the token issuer keeps the wallet host name')
+        # Tips: the names service on the faucet's host, its sign-in back on
+        # the wallet's.
+        self.assertEqual(network['names'], 'https://dev-faucet.ideal.group/faucet/names')
+        names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('app = "https://dev-wallet.ideal.group/"', names)
         for text in [caddy, config]:
             self.assertNotIn('FAUCET_HOST', text)
             self.assertNotIn('DEPLOY_HOST', text)
