@@ -1176,25 +1176,26 @@ A post carries the public opening of the address it is posted to, which the cour
 
 #### Courier messages
 
-Everything a wallet sends through a courier is a **courier message**: an introduction, a coin handoff, a payment request, the cancellation of a request, or a contact update. Each message is encrypted to the key $Q_R$ of the recipient’s address $\mathsf{addr}_R$ and posted to that address’s mailbox as
+Everything a wallet sends through a courier is a **courier message**: an introduction, a coin handoff, a payment request, the cancellation of a request, or a contact update. Each message is encrypted with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) to the key $Q_R$ of the recipient’s address $\mathsf{addr}_R$, and posted to that address’s mailbox as
 
 $$
-E\,\|\,c\,\|\,\mathsf{ct}.
+\mathsf{enc}\,\|\,\mathsf{ct},
 $$
 
-The message’s kind, sender and contents are inside $\mathsf{ct}$; the courier sees only its size, which can reveal its kind. The construction follows HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)), which defines no secp256k1 KEM, so it is specified here:
+the HPKE encapsulated key and ciphertext of a single-shot seal. The message’s kind, sender and contents are inside $\mathsf{ct}$; the courier sees only its size, which can reveal its kind. The cipher suite is the one Bitcoin applications already use, for instance BIP 77’s asynchronous Payjoin, and that the `bitcoin-hpke` library implements:
 
-* The sender draws a fresh secret $e$, and $E$ is the 32-byte x-only key of $e\cdot G$. A recipient refuses an $E$ that is not on the curve.
-* $\mathsf{dh}_1=x(e\cdot Q_R)=x(q_R\cdot E)$, and in authenticated mode $\mathsf{dh}_2=x(q_S\cdot Q_R)=x(q_R\cdot Q_S)$, where $x(\cdot)$ is the $x$-coordinate, so neither side tracks which point an x-only key stands for.
-* With the context $\mathsf{ctx}=\mathsf{mode}\,\|\,\mathsf{hrp}\,\|\,\mathsf{version}\,\|\,\mathsf{addr}_R\,\|\,E\,\|\,Q_R\,\|\,Q_S$, each field length-prefixed and $Q_S$ and $\mathsf{dh}_2$ empty in anonymous mode, the AEAD key is $k=\mathsf{H}_{\mathsf{key}}(\mathsf{ctx}\,\|\,\mathsf{dh}_1\,\|\,\mathsf{dh}_2)$ and the key commitment is $c=\mathsf{H}_{\mathsf{commit}}(\mathsf{ctx}\,\|\,\mathsf{dh}_1\,\|\,\mathsf{dh}_2)$, under distinct domains. $\mathsf{hrp}$ is the network’s request prefix.
-* $\mathsf{ct}$ is XChaCha20-Poly1305 under $k$ with an all-zero nonce, sound because each $k$ encrypts one message. A recipient checks $c$ before decrypting, so no ciphertext opens under two keys.
+* KEM: DHKEM(secp256k1, HKDF-SHA256), as specified in [draft-wahby-cfrg-hpke-kem-secp256k1](https://datatracker.ietf.org/doc/draft-wahby-cfrg-hpke-kem-secp256k1/); KDF: HKDF-SHA256; AEAD: ChaCha20-Poly1305.
+* An x-only key such as $Q_R$ or $Q_S$ stands for the point with even $y$, as in BIP340, and its secret is negated where needed to match.
+* $\mathsf{info}=\mathsf{H}_{\mathsf{env}}(\mathsf{hrp}\,\|\,\mathsf{version}\,\|\,\mathsf{addr}_R)$, each field length-prefixed, where $\mathsf{hrp}$ is the network’s request prefix; the associated data is empty. HPKE itself binds the mode, $\mathsf{enc}$, and the recipient’s and, in authenticated mode, the sender’s public keys.
+
+The suite is not key-committing, and need not be: a recipient opens each mailbox’s messages under one key only (see below).
 
 There are two modes:
 
-* **Anonymous** (base mode), for introductions, coin handoffs and the courier’s list responses. Only the recipient can decrypt, and the envelope names no sender. A wallet refuses any other kind of message in this mode.
-* **Authenticated** (auth mode), between contacts, where $Q_S$ is the key of the sender’s current card for the recipient. A recipient accepts a contact’s authenticated messages only on the mailbox of a card it gave that contact, and decrypts them only with that contact’s current card key; it never tries one contact’s key on another mailbox, so a contact cannot test whether some other address is the wallet’s. The envelope gives the recipient no transferable proof of who sent it, though a signed request or card inside remains provable as its signer’s. The courier cannot identify the sender’s key, but a mailbox kept for one contact, a message’s size and the poster’s network origin may identify the relationship.
+* **Anonymous** (HPKE base mode), for introductions, coin handoffs and the courier’s list responses. Only the recipient can decrypt, and the envelope names no sender. A wallet refuses any other kind of message in this mode.
+* **Authenticated** (HPKE auth mode), between contacts, where $Q_S$ is the key of the sender’s current card for the recipient. A recipient accepts a contact’s authenticated messages only on the mailbox of a card it gave that contact, and decrypts them only with that contact’s current card key; it never tries one contact’s key on another mailbox, so a contact cannot test whether some other address is the wallet’s. The envelope gives the recipient no transferable proof of who sent it, though a signed request or card inside remains provable as its signer’s. The courier cannot identify the sender’s key, but a mailbox kept for one contact, a message’s size and the poster’s network origin may identify the relationship.
 
-Leaking a sender’s key reveals none of the messages it sent, since $e$ is discarded. A card key is also the key its owner receives under, so its leak reveals what the contact sent to that card, and lets its holder forge messages to that card and move the relationship to a card of its own with a contact update; the owner then has to introduce itself again. Every key derives from the seed, so a leaked seed reveals every message the wallet received.
+Leaking a sender’s key reveals none of the messages it sent, since the ephemeral key behind each $\mathsf{enc}$ is discarded. A card key is also the key its owner receives under, so its leak reveals what the contact sent to that card, and lets its holder forge messages to that card and move the relationship to a card of its own with a contact update; the owner then has to introduce itself again. Every key derives from the seed, so a leaked seed reveals every message the wallet received.
 
 The messages are:
 
