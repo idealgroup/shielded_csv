@@ -360,6 +360,57 @@ Use a dedicated test node with funded channels and retain its payment history:
 the claim log pins that node's identity for payment recovery. This is still
 unbacked demo issuance with stub recursive proofs, for test funds only.
 
+The bridge needs a reachable LND REST endpoint. LND and its Bitcoin Core
+backend may run on a server or VPS; neither requires a Mac instance. Keep
+their state persistent independently of the browser wallet.
+
+The Rust TLS client requires an end-entity server certificate (`CA:FALSE`)
+whose subject alternative names cover the endpoint hostname or IP. LND's
+default generated certificate is marked `CA:TRUE` and is rejected with
+`CaUsedAsEndEntity`. Install a server certificate and matching private key
+in LND, signed by a private CA, and point the bridge's `tls_cert` at that
+CA's PEM certificate. Keep the CA private key outside the service account,
+preserve the wallet and channel state when replacing TLS files, and renew
+the server certificate before it expires. Do not disable TLS verification.
+
+For stock LND v0.21.8-beta using `bitcoin.node=bitcoind` on Mutinynet, set
+`bitcoin.signet=1` in LND and omit its `bitcoin.signetchallenge` and
+`bitcoin.signetseednode` settings. The custom challenge and
+`signetblocktime=30` belong in the compatible Bitcoin Core configuration.
+The pinned btcwallet backend [detects its network from the genesis hash](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L378),
+which all signets share, and [requires its generic Signet magic to match LND's](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L159).
+Setting the custom challenge in LND instead makes that startup check fail.
+Core still validates Mutinynet's actual chain, and the bridge independently
+compares a block with its DA backend before enabling payouts.
+
+LND's [default Signet Lightning DNS seed](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/chainreg/chainregistry.go#L903)
+is also indexed by that shared genesis. Disable automatic peer discovery and
+specify a Mutinynet bootstrap peer explicitly, such as the one currently
+published by the [Mutinynet faucet](https://faucet.mutinynet.com/):
+
+```ini
+[Application Options]
+nobootstrap=1
+addpeer=02465ed5be53d04fde66c9418ff14a5f2267723810176c9212b722e542dc1afb1b@45.79.52.207:9735
+
+[Bitcoin]
+bitcoin.signet=1
+bitcoin.node=bitcoind
+```
+
+These settings accompany the operator's Core RPC/ZMQ connection settings.
+The [configured peer is retried at startup](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/server.go#L2620)
+and supplies graph discovery; connecting creates no channel or payment.
+It does not hardcode an outbound channel for withdrawals, whose routes use
+the LND node's available Mutinynet channels.
+
+Keep the full Core block history available for this stock-LND custom-signet
+setup. Its [pruned-block fallback inherits LND's chain parameters](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L177)
+and [uses them for P2P connections](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/pruned_block_dispatcher.go#L461).
+With generic Signet magic, those connections cannot retrieve Mutinynet blocks
+that Core has already pruned. Normal RPC/ZMQ operation does not establish
+that historical recovery will work.
+
 `GET /status` additionally returns optional `lightning` capability
 `{ network, fee_limit_sats, fees_paid_by: "bridge" }`; absent or null means
 Lightning is disabled. The coin's value is exactly what the invoice recipient
