@@ -16,6 +16,11 @@ ExecStart=/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/gl
 # the same accounts can enrol again.
 RuntimeDirectory=glass-faucet-test-faucet
 RuntimeDirectoryMode=0700
+# The names service's registry and the escrowed tips' accounts ([names]
+# data_dir) are kept across restarts and deploys, unlike the records above:
+# /var/lib/glass-faucet-test/names, writable under ProtectSystem=strict.
+StateDirectory=glass-faucet-test/names
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

@@ -1,10 +1,11 @@
 # glass_coins.toml for the staging site, deployed from main by
 # .github/workflows/deploy-staging.yml: main's wallet on a network of its own
-# that differs from the demo network (deploy/glass_coins.toml) in four ways.
+# that differs from the demo network (deploy/glass_coins.toml) in five ways.
 # The validator sequences it (`sequencing`, [validator] block_time_ms); the
 # faucet runs a campaign with GitHub and X sign-ins ([faucet]); a bridge
-# pays withdrawals behind a post gate ([bridge]); and a Lightning payout service pays
-# Lightning for coins ([lightning]). The services bind on
+# pays withdrawals behind a post gate ([bridge]); a Lightning payout service pays
+# Lightning for coins ([lightning]); and the faucet serves the names service,
+# for tips to X handles ([names]). The services bind on
 # loopback, ports 9480-9575, beside whatever else the host runs; Caddy serves
 # them over HTTPS under the paths the app's network.json names
 # (deploy/staging/site.caddy). The workflow puts the site's host name in
@@ -173,3 +174,40 @@ client_id = "Ov23liS3PUk5wdSQwoOT"
 
 [faucet.x]
 client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
+
+# Tips to X handles (docs/wallet.md, Names and tips): the faucet serves the
+# names service under /names on its own address, which Caddy proxies at
+# https://FAUCET_HOST/faucet/names (the app's network.json `names`). Its X
+# sign-in goes through [faucet.x] and the callback the X app already allows,
+# https://FAUCET_HOST/faucet/callback/x, and comes back to the wallet with
+# the one-time code in the fragment. The registry and the escrowed tips'
+# accounts must outlive a deploy, unlike the faucet's own records under
+# /run: the faucet's unit keeps this directory (StateDirectory). A registry
+# in another format than this service's is refused at start, so the
+# faucet does not start until that directory is moved aside. So is a
+# directory that is not whole or not consistent: names.json without
+# used.bin or escrow/, an escrow held without its keyfile, used.bin or
+# escrow keyfiles without names.json, or a used.bin older than names.json
+# (one restored from another backup). Then restore names.json, used.bin and escrow/ together from
+# one backup of this directory, or move the whole directory aside to start
+# afresh (the escrowed tips' senders take them back). Each network's
+# registry is kept in a directory of its own under this one, named by the
+# network's id (hex): a new marker, consensus version or pinned key is
+# another network, as is the new network the node starts when its
+# signed-block log is of another consensus version (restart-node.sh, status
+# 66), and the faucet then starts that network's registry afresh beside
+# the old one by itself, on the reset's deploy or any retry of it; the
+# deploy moves nothing here. The old network's directory stays as it was:
+# its escrowed tips go back to their senders, whose wallets take them back
+# with their own copies, so nothing in it needs serving. Keep it while
+# those tips may still be outstanding (escrow_days), then archive or
+# remove it by hand. A registry found where this network's is kept but
+# written for another network is refused at start, as above. It must stay
+# outside
+# /run and every other service's data directory. The service
+# holds escrowed tips in full custody until they are claimed or taken back;
+# test funds only.
+[names]
+enable = true
+data_dir = "/var/lib/glass-faucet-test/names"
+app = "https://DEPLOY_HOST/"
