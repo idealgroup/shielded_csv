@@ -12,6 +12,7 @@ import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import * as faucetAttempts from "../client/src/faucet-attempts.js";
+import * as faucetTab from "../client/src/faucet-tab.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -39,7 +40,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
-  const faucetSubmissions = [], faucetRequests = [], faucetNavigations = [];
+  const faucetSubmissions = [], faucetRequests = [], faucetNavigations = [], faucetPages = [];
+  let faucetPage;
   let faucetHook, realFaucetHook, heldFaucetLock = false, storedWallet = !newWallet;
   const faucetWaiters = new Set();
   const locks = {
@@ -158,6 +160,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./rendezvous.js") return {
@@ -176,8 +179,6 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "./login.jsx" && newWallet) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
         useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
-        faucetOutcome: faucet?.outcome ?? null,
-        clearFaucetOutcome() {},
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
@@ -185,6 +186,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ask: null, welcomed: null, busy: false, coordinationAvailable: false,
         onAsk: async () => {}, notice: null, dismissNotice() {},
       }) };
+      if (name === "./use-faucet-tab.js") return { useFaucetTab: props => { faucetPage = props; return { open: () => faucetPages.push(props), error: null, dismiss() {} }; } };
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
@@ -219,10 +221,12 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         WalletCorners: () => null, BackupWordsButton: () => null, ExplorerLink: () => null, WithdrawButton: () => null,
       };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./request-history.js") return require("../client/src/request-history.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");
       if (name === "./faucet-attempts.js") return faucetAttempts;
+      if (name === "./faucet-tab.js") return faucetTab;
       if (name === "./get-coins.js") return { createFaucetActions, createTokenStore, inspectFaucetPayment: async request => {
         if (!faucet?.inspect) throw new Error("Faucet status unavailable");
         return faucet.inspect(request);
@@ -233,7 +237,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     },
   };
   if (faucet) {
-    const hookContext = { ...context, location: { assign: url => faucetNavigations.push(url) }, module: { exports: {} } };
+    const hookContext = { ...context, module: { exports: {} } };
     vm.runInNewContext(faucetHookCode, hookContext);
     realFaucetHook = hookContext.module.exports.useFaucetAsks;
   }
@@ -244,7 +248,9 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   await act(async () => { root.render(React.createElement(React.Profiler, { id: "wallet", onRender: () => { commits++; } }, React.createElement(context.module.exports.App))); await tick(); });
   const app = {
     host, metadata, stored, wallet, commits: () => commits, sentRequests, issued: () => issued,
-    faucetSubmissions, faucetRequests, faucetNavigations, session: tabSession, faucetState: () => faucetHook,
+    faucetSubmissions, faucetRequests, faucetNavigations, faucetPages,
+    // The faucet page's bridge: where a sign-in it is handed would open.
+    faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
@@ -2165,6 +2171,9 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     assert.ok(app.button("Remove this ask"));
     assert.equal(app.faucetState().ask.attempt, original.attempt);
     await app.click("Retry");
+    assert.equal(app.faucetPages.length, 1, "Retry opens the separate faucet page");
+    assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
+    await act(async () => { await app.faucetPage().onAsk(); await tick(); });
     assert.deepEqual(app.faucetSubmissions, [original.request]);
     const rows = JSON.parse(app.metadata.getItem("glass_requests"));
     assert.equal(rows.length, 1);
@@ -2176,7 +2185,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
   } finally { await app.close(); }
 });
 
-test("real App faucet: a queued sign-in can return to Request for a later claim without removal", async () => {
+test("real App faucet: a queued sign-in opens the separate faucet page for a later claim without removal", async () => {
   const original = { ...request("faucet-wallet-a", "", 100), faucet: true, provider: "github",
     state: "queued", attempt: "earlier-claim", before: [] };
   const app = await harness({ faucet: {}, seed({ metadata }) {
@@ -2190,8 +2199,8 @@ test("real App faucet: a queued sign-in can return to Request for a later claim 
     assert.match(app.host.textContent, /The payment hasn't arrived yet/);
     assert.ok(app.button("Retry"));
     await app.click("Retry");
-    assert.equal(app.stored.get("glass_request_mode"), '"contacts"');
-    assert.equal(app.button("Remove this ask"), undefined, "Retry opens Request rather than removing the Activity record");
+    assert.equal(app.faucetPages.length, 1);
+    assert.ok(app.button("Remove this ask"), "opening Faucet leaves the wallet on Activity");
     assert.deepEqual(app.faucetSubmissions, [], "a claim still requires choosing its sign-in provider");
     assert.deepEqual(JSON.parse(app.metadata.getItem("glass_requests")), [original]);
   } finally { await app.close(); }
@@ -2207,7 +2216,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     await app.activate("wallet-a");
     await act(async () => { await app.faucetState().onAsk(); await tick(); });
     const welcome = app.faucetState().ask;
-    await act(async () => { await app.faucetState().onAsk({ provider: "github" }); await tick(); });
+    await act(async () => { await app.faucetState().onAsk({ provider: "github", navigate: app.faucetNavigate }); await tick(); });
     const claim = app.faucetState().ask;
     assert.notEqual(claim.address, welcome.address, "the sign-in cannot reuse a welcome address with a payout still in flight");
     assert.equal(app.faucetState().address, welcome.address, "the contact book and welcome provenance keep the canonical address");
@@ -2583,7 +2592,7 @@ test("real App faucet: a successful retry restores the address, contact label an
 
 test("real App faucet: cancelled retries reuse one unfinished receiver per provider and keep the welcome separate", async () => {
   const app = await harness({ faucet: {} });
-  const ask = async provider => act(async () => { await app.faucetState().onAsk(provider ? { provider } : undefined); await tick(); });
+  const ask = async provider => act(async () => { await app.faucetState().onAsk(provider ? { provider, navigate: app.faucetNavigate } : undefined); await tick(); });
   const cancel = async () => act(async () => { window.dispatchEvent(new window.PageTransitionEvent("pageshow", { persisted: true })); await tick(); });
   try {
     await app.activate("wallet-a");

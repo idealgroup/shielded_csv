@@ -303,9 +303,11 @@ validator-batch ingest rule, on top of version 3's counted MMR roots. Both
 sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
-and bridge acknowledgements. Version 12 carries each validator-sequenced block in
-a batch as a signed bundle with its root, the validator signing the block as
-a whole; both modes now report version 12.
+and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
+separate commitment domain for amountless Lightning invoices; account relations
+and L1 commitment hashes are unchanged. Version 13 carries each
+validator-sequenced block in a batch as a signed bundle with its root, the
+validator signing the block as a whole; both modes now report version 13.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -727,8 +729,8 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
-older data. Version 12 changed the batch format to carry each block as a signed
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 13 refuse
+older data. Version 13 changed the batch format to carry each block as a signed
 bundle with its root, under a validator signature over the whole block, and
 publisher logs written before it cannot be replayed. Such a log is recognised by its first line
 before anything is replayed, as above, and the node exits 66. A log of the

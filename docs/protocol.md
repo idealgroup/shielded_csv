@@ -289,7 +289,7 @@ is the ledger root right after the block, and `validator_sig` is the
 validator's signature over the block as a whole:
 
 ```
-H(0x12 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
 ```
 
 (`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
@@ -404,30 +404,58 @@ faucet token key = H(0x11 ‖ seed)
 ## Withdrawals
 
 A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
-uses three more tags (`glass_core::claim::withdrawal`; pinned in tests):
+uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests):
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
+Lightning commitment  = H(0x12 ‖ len(invoice)_le16 ‖ invoice_utf8 ‖ salt)
 withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
 acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
 ```
 
-The commitment is a hiding, binding commitment to a raw `scriptPubKey` (at
-most 10 000 bytes, length-prefixed) under a 32-byte salt, in a domain apart
-from `H(0x04 ‖ identity ‖ blind)`, so no value opens as both. The key hashes
+The onchain commitment is a hiding, binding commitment to a raw `scriptPubKey`
+(at most 10 000 bytes, length-prefixed). The Lightning commitment binds the
+canonical lowercase signed BOLT11 amountless invoice (at most 7 089 bytes,
+UTF-8 with a two-byte little-endian length). Each uses a fresh 32-byte salt
+and a domain apart from addresses and the other withdrawal rail. A Lightning
+invoice specifies no amount: the withdrawal coin's positive satoshi value
+selects it and already binds it in the outgoing leaf and withdrawal key.
+The millisatoshi conversion is checked for overflow before spending.
+An invoice with a fixed amount, invalid signature, or malformed required
+fields is refused. Wallet and bridge admission additionally check expiry
+against an explicit Unix timestamp and the configured Bitcoin network.
+BOLT11 cannot distinguish custom signets such as Mutinynet, or testnet3 from
+testnet4; the configured Lightning node and its routing enforce those chain
+boundaries. Its returned payment preimage must hash with BOLT11's SHA256 to
+the signed invoice's payment hash. That external Lightning check does not
+replace any Glass commitment hash.
+
+The key hashes
 the same bytes as the coin's outgoing leaf under its own tag: a function of
 the leaf alone, it names one coin however many sigils finalise it, and links
 the payout that carries it to nothing on the ledger. The acknowledgement is
 the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
 
-A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening: { script,
-salt } }` (bincode, hex on the command line), and the bridge's answers are
+A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
+`opening` is `Onchain { script, salt }` (bincode variant 0) or
+`Lightning { invoice, salt }` (variant 1). Its bincode form is hex on the
+command line, and the bridge's answers are
 JSON ([API](../API.md#bridge)). The implementation's coin identifier already
 binds the post-debit state, index, recipient and amount
 ([status](status.md)), so keying the bridge's paid set by the leaf rather
 than by the identifier changes nothing here; it is the spec's choice, where
 `coinTag` is the sender's.
+
+Consensus version 12 adds the typed opening and Lightning hash domain. The
+onchain commitment, withdrawal key and acknowledgement preimages are unchanged;
+the opening's wire and persistence encoding changes even for onchain claims.
+All services and wallets must agree on the consensus version (13 since
+[validator batches](#batches) changed), and older node directories are refused
+and re-synced. `Send`, account relations and sigil ingestion rules
+are unchanged: the recipient remains an opaque commitment. Lightning payouts
+still require the bridge's own ledger verification and L1 confirmation depth;
+an invoice does not make a preconfirmation sufficient for an irreversible payout.
 
 ## Hashing
 

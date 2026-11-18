@@ -36,6 +36,9 @@ const deferred = () => {
 const invoice = address => ({ address, courier: "https://courier.test" });
 const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 
+const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
+const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
+
 async function harness({ start = {}, draft = { current: null }, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
@@ -70,6 +73,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
     TestUnlock: () => React.createElement("section", null, "Unlock form"),
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
@@ -93,6 +97,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       return {};
     },
   };
@@ -641,5 +646,98 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     assert.equal(Boolean(app.button("Scan")), false);
     await app.click("Back");
     assert.equal(app.done(), 1);
+  } finally { await app.close(); }
+});
+
+test("Send: amountless Lightning withdrawal uses the chosen amount and existing confirmation handoff", async () => {
+  const app = await harness({
+    start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS" },
+    withdrawals: { available: true, invoice: async value => lightningInvoice(value), status: async () => lightningBridge },
+  });
+  try {
+    assert.match(app.host.textContent, /Lightning ·/);
+    assert.match(app.host.textContent, /Choose how much to receive/);
+    assert.match(app.host.textContent, /routing fee covered/);
+    assert.match(app.host.textContent, /expires before payout/);
+    const digit = new window.KeyboardEvent("keydown", { key: "4", bubbles: true, cancelable: true });
+    await app.settle(() => document.body.dispatchEvent(digit));
+    assert.equal(digit.defaultPrevented, true, "Lightning keeps physical keyboard amount entry");
+    await app.click("5");
+    await app.click("Add another payment");
+    assert.match(app.host.textContent, /A withdrawal is made on its own/);
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].withdraw.to, "lntbs1amountless");
+    assert.equal(app.sent[0].withdraw.amount, 45);
+    assert.equal(app.sent[0].withdraw.owner, "wallet-a");
+    assert.equal(app.draft.current, null, "the accepted withdrawal retires its draft");
+    await app.finishNavigation();
+    assert.equal(app.done(), 1);
+  } finally { await app.close(); }
+});
+
+for (const failure of ["unsupported", "fixed amount", "expired"]) {
+  test(`Send: ${failure} Lightning invoice cannot start a withdrawal`, async () => {
+    const app = await harness({
+      start: { withdraw: true, address: "lntbs1amountless" },
+      withdrawals: {
+        available: true,
+        invoice: async value => {
+          if (failure === "fixed amount") throw new Error("Lightning withdrawal needs an amountless invoice");
+          return { ...lightningInvoice(value), ...(failure === "expired" ? { expires_at: 1 } : {}) };
+        },
+        status: async () => failure === "unsupported" ? bridge : lightningBridge,
+      },
+    });
+    try {
+      if (failure === "expired") {
+        await app.click("1"); await app.click("Slide to withdraw");
+      }
+      assert.equal(app.sent.length, 0);
+      assert.equal(Boolean(app.button("Slide to withdraw")), false, "a refused invoice returns to recipient selection");
+      assert.match(app.host.textContent, failure === "unsupported" ? /does not support Lightning/ : failure === "fixed amount" ? /amountless invoice/ : /invoice has expired/);
+      assert.ok(app.button("Scan"), "a replacement invoice can be selected");
+    } finally { await app.close(); }
+  });
+}
+
+test("Send: choosing Gift discards a late Lightning invoice read", async () => {
+  const parsing = deferred();
+  const app = await harness({
+    clipboard: async () => "lntbs1amountless",
+    withdrawals: { available: true, invoice: () => parsing.promise, status: async () => lightningBridge },
+  });
+  try {
+    await app.click("Paste");
+    await app.click("Gift"); await app.click("5");
+    await app.settle(() => parsing.resolve(lightningInvoice("lntbs1amountless")));
+    assert.ok(app.button("Slide to send a gift"));
+    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    await app.click("Slide to send a gift");
+    assert.deepEqual(app.gifts, [5]);
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: Lightning preview checks the bridge network before confirmation", async () => {
+  const networks = [];
+  const app = await harness({
+    start: { withdraw: true, address: "lnbc1amountless" },
+    withdrawals: {
+      available: true,
+      invoice: async (value, expectedNetwork) => {
+        networks.push(expectedNetwork);
+        if (expectedNetwork === "signet") throw new Error("A Lightning invoice of another network");
+        return lightningInvoice(value);
+      },
+      status: async () => lightningBridge,
+    },
+  });
+  try {
+    assert.deepEqual(networks, [undefined, "signet"]);
+    assert.match(app.host.textContent, /invoice of another network/);
+    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    assert.equal(app.sent.length, 0);
+    assert.ok(app.button("Scan"), "a same-network replacement can be selected");
   } finally { await app.close(); }
 });

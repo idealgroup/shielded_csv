@@ -785,7 +785,7 @@ web app also asks the browser to keep its storage (`navigator.storage.persist()`
 ## Withdrawals
 
 A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
-recipient is not an account: `WalletService::withdraw` pays a coin to a
+recipient is not an account. `WalletService::withdraw` pays an on-chain
 **withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
 L1 `scriptPubKey` and a fresh random salt
 (`glass_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
@@ -910,8 +910,61 @@ use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
 
-Withdrawal protocol compatibility: consensus version 11 adds the three withdrawal
-hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
+### Amountless Lightning withdrawals
+
+`WalletService::withdraw_lightning_with` takes a signed amountless BOLT11
+invoice and the amount chosen in Glass, in whole satoshis. The receiver creates
+an invoice in their Lightning wallet without entering an amount, then pastes
+it into Glass and enters the amount there. The bridge advertises Lightning
+support and its network in `/status`; the wallet checks that capability, the
+pinned bridge identity, invoice signature, network, expiry, positive amount,
+millisatoshi overflow, and the bridge's value bounds before making a coin.
+The invoice must have at least ten minutes of lifetime left
+(`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
+and an invoice that expires during that wait leaves the coin spent and unpaid.
+An invoice containing an amount is refused. A clock is required for expiry
+checks, including in the browser.
+
+The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
+`wallet withdraw --to '<amountless BOLT11 invoice>' --amount 12345`.
+`wallet withdrawals` follows the saved claim, including after a reload or timeout.
+
+The coin amount is the exact amount the Lightning recipient receives. Routing
+fees are sponsored by the bridge, up to its advertised cap. The opening holds
+the canonical invoice and a fresh salt, under the distinct Lightning withdrawal
+hash domain; the coin leaf and acknowledgement also bind the chosen amount.
+The invoice is retained in the keyfile before publication, and retries reuse
+that same withdrawal rather than creating another payment. Each invoice is
+single-use: the wallet rejects a payment hash already in its withdrawal history,
+and asks the bridge's `POST /lightning/check` whether the invoice was claimed or
+paid before spending. The check reserves nothing; concurrent use of one invoice
+can still leave a second claim unpaid, so request a fresh invoice for each
+withdrawal.
+
+The bridge waits for the existing own-ledger verification and DA confirmation
+depth before attempting a Lightning payment. `LightningPending` means the Glass
+coin is final but the Lightning payout is still unpaid; it is kept across
+reloads and continues polling. A reported `Paid` result must match the original
+key, invoice and amount and supply a preimage whose SHA256 equals the invoice's
+payment hash. A timeout is not proof of payment failure. The bridge recovers the
+original attempt by payment hash instead of creating a fresh payout.
+
+Invoice expiry can happen while waiting for finality or routing. After the coin
+is spent, its invoice cannot be changed, and there is no automatic refund or
+replacement-invoice mechanism. The pending status retains the reason for
+operator recovery. Use an invoice with enough lifetime for confirmations and
+routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
+from another Signet, so the Lightning node and receiving wallet must both be
+configured for Mutinynet.
+
+Consensus version 12 adds the typed opening and Lightning claim encoding while
+preserving the on-chain commitment preimage. Wallet keyfile and backup format
+23 store typed openings and Lightning pending state; older formats are refused
+without migration. This remains an unbacked, unaudited test-funds demo with stub
+recursive proofs; Lightning payouts use the bridge's separately funded channels.
+
+Earlier withdrawal compatibility: consensus version 11 introduced the three
+on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
@@ -1010,6 +1063,20 @@ on the eighth `first_amount + 6 × amount`: someone who joins late loses the
 days they missed and nothing else. The first token is what the app claims
 straight after the sign-in; it is not tied to that day so that a claim the
 faucet could not pay then (busy, or out of coins) is not lost.
+
+The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
+url` without trailing slashes. When moving its HTTP service, set `issuer` to
+the original name and change only `url` (the OAuth callback base) and `app`
+(the faucet page receiving the callback). Both `/status` and redemption use
+that stable issuer name. Existing seed-derived requests, recorded enrolments
+and token challenges then remain identical, without changing token bytes or
+persistence formats. Changing the issuer name during a campaign instead
+invalidates that compatibility.
+
+The web UI opens the separate faucet page from its wallet tab. It retains
+keys, claim tokens, receiving requests and durable ask state in the wallet;
+the faucet page relays only selected actions and public login outcomes. See
+[the web faucet](../web/README.md#the-faucet) for tab recovery and deployment.
 
 The tokens are Privacy Pass privately verifiable tokens
 ([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
@@ -1142,7 +1209,11 @@ each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
 others short rather than locking everyone out) and sets the `state` as an
-HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https.
+GitHub is sent `prompt=select_account`, so it shows its account picker and a
+browser signed in to one GitHub account, which GitHub would otherwise pass
+straight through, can choose another. X's authorization page documents no
+such parameter, so switching X accounts means signing out at X first. It
 exchanges the code, reads the account's stable id and creation date from
 the provider's user info (GitHub `id` and `created_at`, X `data.id` and
 `data.created_at`), puts the requests on record under the account's
@@ -1198,10 +1269,10 @@ payout and one for the payment. That limit ends the answer and not the
 claim, which runs on as it does when a client leaves.
 
 A sign-in spends the account's enrolment on the token requests it was started
-with, and a user already signed in
-at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's enrolment on
-its own wallet. The `state` cookie refuses a callback in another browser
+with, and a user already signed in at a provider that remembers their
+consent has little in the way: GitHub stops at its account picker, which one
+click passes, and X may pass the login with no page at all. So two checks
+keep another site from spending a user's enrolment on its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
 their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
@@ -1211,7 +1282,10 @@ sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
 login for requests not its user's: the faucet never shows which wallet a
 login is for, and trusts the app to start one only with the requests of the
-wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+wallet it runs. The separate faucet page therefore accepts its opener only
+at the deployed `faucet_wallet_origin` (its own origin if unset), before any
+state or login message is processed. The fragment's claimed wallet origin
+must match that configuration; it does not establish trust. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
@@ -1572,7 +1646,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 22 keep only the recording time of a paid
+Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
@@ -1581,7 +1656,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags; older formats lack the combined recovery state. All formats
-through 19 are recognised as older from their format prefix and refused without
+through 22 are recognised as older from their format prefix and refused without
 migration. Keyfiles and encrypted backups use the same versioned account record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in

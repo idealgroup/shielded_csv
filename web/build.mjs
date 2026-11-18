@@ -16,6 +16,7 @@ const DIST = "dist";
 const ASSETS = path.join(DIST, "assets");
 const ENTRY = "client/src/main.jsx";
 const EXPLORER_ENTRY = "client/src/explorer.jsx";
+const FAUCET_ENTRY = "client/src/faucet-page.jsx";
 
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
@@ -45,7 +46,7 @@ const CAPTCHA_WORKER_URL = await buildWorker(
 );
 
 const { metafile } = await esbuild.build({
-  entryPoints: [ENTRY, EXPLORER_ENTRY],
+  entryPoints: [ENTRY, EXPLORER_ENTRY, FAUCET_ENTRY],
   bundle: true,
   splitting: true,
   format: "esm",
@@ -156,6 +157,15 @@ fs.writeFileSync(
       .replace("{{network}}", network),
   ),
 );
+
+const faucetPage = entryOf(FAUCET_ENTRY);
+fs.writeFileSync(path.join(DIST, "faucet-page.html"), withCsp(
+  fs.readFileSync("client/faucet-page.html", "utf8")
+    .replace("{{css}}", () => css)
+    .replaceAll("{{js}}", faucetPage.js)
+    .replace("{{modulepreload}}", faucetPage.preload)
+    .replace("{{network}}", network),
+));
 
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));

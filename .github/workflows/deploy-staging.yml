@@ -1,10 +1,13 @@
-# Roll every push to main out to the staging site as well: the same binary
-# and web wallet the Deploy workflow builds for the demo host, on a network
+# Called by deploy.yml after main succeeds: deploy the dev staging site with
+# the same binary and web wallet built for the demo host, on a network
 # of its own whose configuration differs in three ways, all of them in
 # deploy/staging/glass_coins.toml. The validator sequences it; the faucet
 # runs a campaign with GitHub and X sign-ins; and a bridge pays withdrawals
 # behind a post gate. Nothing else is staging's own, so staging shows what
 # main's wallet does with those three switched on.
+# A manual dispatch deploys the dispatched ref, whichever it is, so a change
+# can be tried on staging before it merges; the next merge to main puts
+# main's revision back.
 #
 # The job installs the binary, the config, the units, the app and the Caddy
 # site from deploy/staging, then restarts the node, the faucet, the stand-in
@@ -40,11 +43,15 @@
 # (its ssh-keyscan line) and the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys there). The job runs on the runner labelled
 # `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
+#
+# The faucet has a host of its own, FAUCET_HOST, set once in the job's `env`
+# below (not taken from deploy.yml, whose env does not reach a called
+# workflow). network-json.py writes it into network.json, and the job puts it
+# in place of FAUCET_HOST in deploy/staging, as it does DEPLOY_HOST.
 name: Deploy staging
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -53,8 +60,12 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, chat-demo]
     environment: staging
+    env:
+      # The faucet's page, API and OAuth callbacks, apart from the wallet.
+      FAUCET_HOST: dev-faucet.ideal.group
     steps:
       - name: Check the Environment's settings
         env:
@@ -94,14 +105,15 @@ jobs:
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" deploy/staging/glass_coins.toml web/client/network.json
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
           cat web/client/network.json
           cd web
           npm ci
           npm run build
           npm prune --omit=dev
           tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
-          sed -i "s#DEPLOY_HOST#$DEPLOY_HOST#g" ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
 
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
@@ -155,6 +167,9 @@ jobs:
             unit=glass-faucet-test-node
             id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
             [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
+            for file in bridge.macaroon ca.cert; do
+              runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
+            done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
@@ -253,8 +268,14 @@ jobs:
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/vrpc/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
-          curl -fsS -o /dev/null "https://$DEPLOY_HOST/faucet/status"
-          curl -fsS -o /dev/null "https://$DEPLOY_HOST/bridge/status"
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
+          curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
+          curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          if not status.get("gate") or (status.get("lightning") or {}).get("network") != "signet":
+              sys.exit("staging bridge must advertise the post gate and Signet Lightning")
+          '
 
       # Whatever happened above, the host keeps no staged copy of the files ...
       - name: Remove the staged files from the host

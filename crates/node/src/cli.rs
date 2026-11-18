@@ -46,6 +46,7 @@ use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
+use crate::lightning::{Lnd, LndConfig};
 use crate::payout::Payer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
@@ -153,6 +154,7 @@ struct BridgeSettings {
     policy: glass_core::claim::withdrawal::WithdrawalPolicy,
     /// The funded L1 key payouts are broadcast from; recorded only without.
     payout_key: Option<SecretKey>,
+    lightning: Option<LndConfig>,
     /// The post gate, when new coins need a withdrawal token.
     gate: Option<crate::gate::GateConfig>,
 }
@@ -572,6 +574,28 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 })
                 .transpose()?,
             gate,
+            lightning: match &file.bridge.lightning.endpoint {
+                Some(endpoint) => Some(LndConfig {
+                    endpoint: endpoint.clone(),
+                    macaroon_file: file
+                        .bridge
+                        .lightning
+                        .macaroon_file
+                        .clone()
+                        .context("[bridge.lightning] endpoint needs macaroon_file")?,
+                    tls_cert: file.bridge.lightning.tls_cert.clone(),
+                    fee_limit_sats: file.bridge.lightning.fee_limit_sats.unwrap_or(10),
+                }),
+                None => {
+                    if file.bridge.lightning.macaroon_file.is_some()
+                        || file.bridge.lightning.tls_cert.is_some()
+                        || file.bridge.lightning.fee_limit_sats.is_some()
+                    {
+                        anyhow::bail!("[bridge.lightning] settings require endpoint");
+                    }
+                    None
+                }
+            },
         })
     } else {
         None
@@ -680,6 +704,20 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             .and_then(|hex| SecretKey::from_str(hex).ok());
         if let Some(da_key) = da_key {
             validate_payout_funding_key(da_key, payout_key)?;
+        }
+    }
+    if settings
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.lightning.is_some())
+    {
+        if settings.bridge.as_ref().unwrap().data_dir.is_none() {
+            anyhow::bail!("[bridge.lightning] requires a persistent [bridge] data_dir");
+        }
+        if settings.da == "memory" {
+            anyhow::bail!(
+                "[bridge.lightning] requires a Bitcoin test-chain DA, mutinynet or regtest"
+            );
         }
     }
     if settings.bridge.is_some() && settings.vrpc.is_none() {
@@ -1892,7 +1930,8 @@ fn spawn_servers<D>(
     s: &Settings,
     chain_bundles: Option<explorer::BundleSource>,
     payer: Option<Payer>,
-) -> std::io::Result<()>
+    lightning: Option<Lnd>,
+) -> anyhow::Result<()>
 where
     D: NullifierDa + Send + 'static,
     D::Handle: Send,
@@ -2007,9 +2046,14 @@ where
             bridge: Bridge<S>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
+            lightning: Option<Lnd>,
         ) -> std::io::Result<Arc<Bridge<S>>> {
             let bridge = match payer {
                 Some(payer) => bridge.with_payer(payer)?,
+                None => bridge,
+            };
+            let bridge = match lightning {
+                Some(lightning) => bridge.with_lightning(lightning)?,
                 None => bridge,
             };
             Ok(Arc::new(match gate {
@@ -2020,18 +2064,26 @@ where
         match handle.clone() {
             WindowHandle::Pruned(v) => {
                 let bridge = paying(
-                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    resume(
+                        Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref()),
+                        "opening bridge claim log",
+                    )?,
                     payer,
                     gate,
+                    lightning,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
             }
             WindowHandle::Full(v) => {
                 let bridge = paying(
-                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    resume(
+                        Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref()),
+                        "opening bridge claim log",
+                    )?,
                     payer,
                     gate,
+                    lightning,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
@@ -2208,6 +2260,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
         &settings,
         Some(explorer::bundles_from_memory(da)),
         None,
+        None,
     )?;
     join_servers(set).await
 }
@@ -2229,6 +2282,18 @@ async fn run_bitcoin(
         .as_ref()
         .and_then(|bridge| bridge.payout_key)
         .map(|key| Payer::new(key, &backend));
+    let lightning = match settings
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.lightning.as_ref())
+    {
+        Some(config) => Some(
+            Lnd::connect(config, &backend)
+                .await
+                .context("connecting bridge Lightning node")?,
+        ),
+        None => None,
+    };
     let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
         secret_key,
         backend,
@@ -2264,6 +2329,7 @@ async fn run_bitcoin(
         &settings,
         Some(explorer::bundles_from_chain(da)),
         payer,
+        lightning,
     )?;
     join_servers(set).await
 }

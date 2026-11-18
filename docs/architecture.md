@@ -132,7 +132,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
-  the opening of its recipient field to an L1 script), checks it as a payee would against the
+  the typed opening of its recipient field to an L1 script or amountless
+  Lightning invoice), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
   acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
@@ -146,6 +147,13 @@ style. The ledger takes the most capable shape any enabled role needs:
   them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
+  Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
+  BOLT11 invoices through a separately funded LND node on the same Bitcoin chain.
+  The coin's value is the amount received, with capped routing fees sponsored by
+  the bridge. Finalised Lightning claims stay pending until LND's success
+  evidence verifies; a durable intent and lookup by payment hash preserve
+  recovery across timeouts and restarts. Invoice expiry leaves an unpaid claim
+  requiring operator recovery; there is no automatic refund or invoice replacement.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
   ([API](../API.md#post-gate)): a publicity gate, not a limit on value.

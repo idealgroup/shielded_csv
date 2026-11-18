@@ -31,7 +31,7 @@
 //! and the publisher runs its side. It admits sigils as above but answers
 //! with the validator's receipt ([`ValidatorKey::receipt`]).
 //! [`Publisher::sequence`], run every minimum block time, orders the queue
-//! into the next ledger block and signs its root, so every co-located
+//! into the next ledger block and signs the block, so every co-located
 //! service serves it at once. The block is logged in full before the ledger
 //! checkpoints it, so a crash in between replays it on restart. Flushing then
 //! posts every block not yet posted in one [`Batch`], with one batch in

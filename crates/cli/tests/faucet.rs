@@ -178,6 +178,7 @@ struct Authorize {
     state: String,
     code_challenge: String,
     code_challenge_method: String,
+    prompt: Option<String>,
     user: String,
 }
 
@@ -194,6 +195,8 @@ fn provider_router(provider: Provider) -> Router {
             "/authorize",
             get(|State(p): State<Provider>, Query(q): Query<Authorize>| async move {
                 assert_eq!(q.code_challenge_method, "S256");
+                // The stand-in is GitHub's: its account picker is asked for.
+                assert_eq!(q.prompt.as_deref(), Some("select_account"));
                 let code = format!("code-{}", q.state);
                 p.codes
                     .lock()
@@ -450,8 +453,12 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The HTTP host can move without changing the seed-derived requests or
+    // challenge of a campaign already enrolled under this issuer name.
+    let original_issuer = "https://original.example/faucet";
     let section = campaign(FaucetSection {
         url: Some(url.clone()),
+        issuer: Some(original_issuer.into()),
         app: Some("https://app.test/".into()),
         data_dir: Some(dir.join("faucet")),
         // Two claims and a half.
@@ -479,7 +486,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     };
     let status = browser.status().await;
     let (issuer, today, days) = browser.keys().await;
-    assert_eq!(issuer, url);
+    assert_eq!(issuer, original_issuer);
     let (_, _, published) = browser.published().await;
     // The campaign began yesterday: the first token's key and one for each
     // of the thirteen days after its first. A sign-in today asks for the

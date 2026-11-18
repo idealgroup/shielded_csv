@@ -149,6 +149,8 @@ struct Defaults {
     /// X takes a confidential client's credentials only in a Basic header;
     /// GitHub only in the body.
     auth_type: AuthType,
+    /// Further query parameters its authorization page is sent.
+    authorize_params: &'static [(&'static str, &'static str)],
 }
 
 const PROVIDERS: [Defaults; 2] = [
@@ -161,6 +163,10 @@ const PROVIDERS: [Defaults; 2] = [
         user_id: "/id",
         created: "/created_at",
         auth_type: AuthType::RequestBody,
+        // GitHub otherwise passes a browser signed in to an account that
+        // already authorised the app straight back with that account, so
+        // signing in with another would mean signing out at GitHub first.
+        authorize_params: &[("prompt", "select_account")],
     },
     Defaults {
         name: "x",
@@ -171,6 +177,8 @@ const PROVIDERS: [Defaults; 2] = [
         user_id: "/data/id",
         created: "/data/created_at",
         auth_type: AuthType::BasicAuth,
+        // X's authorization page documents no account-picker parameter.
+        authorize_params: &[],
     },
 ];
 
@@ -181,8 +189,25 @@ struct Provider {
     client: Client,
     userinfo_url: String,
     scopes: &'static [&'static str],
+    authorize_params: &'static [(&'static str, &'static str)],
     user_id: &'static str,
     created: &'static str,
+}
+
+impl Provider {
+    /// Its authorization page for a login with the PKCE `challenge`, and the
+    /// login's `state`.
+    fn authorize_url(&self, challenge: PkceCodeChallenge) -> (Url, CsrfToken) {
+        let mut request = self
+            .client
+            .authorize_url(CsrfToken::new_random)
+            .add_scopes(self.scopes.iter().map(|s| Scope::new(s.to_string())))
+            .set_pkce_challenge(challenge);
+        for (name, value) in self.authorize_params {
+            request = request.add_extra_param(*name, *value);
+        }
+        request.url()
+    }
 }
 
 /// A signed-in account, as its provider describes it.
@@ -585,7 +610,7 @@ pub struct Faucet {
     redeemer: Redeemer,
     /// How many accounts may enrol, and how fast.
     enrolment: Enrolment,
-    /// The faucet's name as a token issuer: its public URL.
+    /// The faucet's stable name as a token issuer, independent of HTTP routing.
     issuer_name: String,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
@@ -837,6 +862,11 @@ impl Faucet {
             .as_deref()
             .context("[faucet] url is required: the providers send users back to it")?
             .trim_end_matches('/');
+        let issuer_name = section
+            .issuer
+            .as_deref()
+            .unwrap_or(url)
+            .trim_end_matches('/');
         let app = Url::parse(
             section
                 .app
@@ -990,7 +1020,7 @@ impl Faucet {
             None => None,
         };
         let issuer = Issuer::open(FileStorage::open(&token_files[1])?).await?;
-        let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, url).await?;
+        let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, issuer_name).await?;
         // A stop between a claim's coin and the record of its token: the
         // wallet's history says which of the two it was. Before anything
         // is paid, and a record that cannot be settled stops the faucet,
@@ -1054,7 +1084,7 @@ impl Faucet {
                 first_day: section.enrolments_first_day,
                 per_day: section.enrolments_per_day,
             },
-            issuer_name: url.to_owned(),
+            issuer_name: issuer_name.to_owned(),
             logins: Default::default(),
             providers,
             cutoff,
@@ -1909,6 +1939,7 @@ fn provider(
         client,
         userinfo_url: endpoint(&section.userinfo_url, defaults.userinfo_url),
         scopes: defaults.scopes,
+        authorize_params: defaults.authorize_params,
         user_id: defaults.user_id,
         created: defaults.created,
     }))
@@ -2006,12 +2037,7 @@ async fn login(
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, state) = provider
-        .client
-        .authorize_url(CsrfToken::new_random)
-        .add_scopes(provider.scopes.iter().map(|s| Scope::new(s.to_string())))
-        .set_pkce_challenge(challenge)
-        .url();
+    let (url, state) = provider.authorize_url(challenge);
     let login = Login {
         provider: provider.name,
         requests,
@@ -2141,6 +2167,30 @@ mod tests {
         let mp = (5 * doy + 2) / 153;
         let (d, m) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
         format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
+    }
+
+    #[test]
+    fn only_github_is_asked_for_its_account_picker() {
+        let section = ProviderSection {
+            client_id: Some("id".into()),
+            client_secret: Some("shh".into()),
+            ..Default::default()
+        };
+        let prompt = |name: &str| {
+            let defaults = PROVIDERS.iter().find(|d| d.name == name).unwrap();
+            let provider = provider(defaults, &section, "https://faucet.test")
+                .unwrap()
+                .unwrap();
+            let (challenge, _) = PkceCodeChallenge::new_random_sha256();
+            let (url, _) = provider.authorize_url(challenge);
+            assert!(url.as_str().starts_with(defaults.auth_url));
+            url.query_pairs()
+                .filter(|(key, _)| key == "prompt")
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prompt("github"), ["select_account"]);
+        assert!(prompt("x").is_empty());
     }
 
     #[tokio::test]

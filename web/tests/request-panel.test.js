@@ -44,6 +44,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     addEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
       if (name === "react") return React;
+      if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
       if (name === "react-dom") return require("react-dom");
       // The module's entry-point mount is outside this test. Mount the exported
       // panel below with React DOM; there is no test flag in production code.
@@ -69,6 +70,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name === "./motion.jsx") return { Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {} };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};

@@ -219,6 +219,22 @@ data_dir = ".data/bridge"
 # only! GLASS_BRIDGE_PAYOUT_SECRET in the environment may hold it instead.
 #payout_secret = "4444444444444444444444444444444444444444444444444444444444444444"
 
+# Optional real Lightning payouts from a dedicated LND node on the same
+# Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
+# and chooses the exact sats to receive; this bridge sponsors routing fees.
+# Needs persistent data_dir. Keep LND's identity AND payment database: recovery
+# looks up the original payment hash, so deleting payment history is unsafe.
+# LND is checked against the DA backend's current block at startup, including
+# custom signets. HTTPS required except on loopback (e.g. an SSH tunnel).
+# Invoices that expire after a coin is spent remain unpaid claims for operator
+# recovery; there is no automatic refund or destination replacement yet.
+[bridge.lightning]
+#endpoint = "https://127.0.0.1:8081"
+#macaroon_file = "/path/to/lnd/data/chain/bitcoin/signet/bridge.macaroon"
+#tls_cert = "/path/to/lnd/tls.cert"
+# Maximum routing fee per payment, paid by the bridge; default 10 sats.
+#fee_limit_sats = 10
+
 # The post gate: with `issuer` set, a coin the bridge holds no claim for is
 # admitted only with a withdrawal token, and `tokens` of them are issued for
 # one public post on X that carries the wallet's code and every `require`
@@ -264,9 +280,12 @@ addr = "127.0.0.1:8140"
 # Public base URL: each provider sends users back to <url>/callback/<provider>,
 # the redirect URI its OAuth app must allow
 url = "http://127.0.0.1:8140"
-# The wallet app, where a sign-in returns with ?faucet=<outcome>. A login starts
+# The stable token issuer name defaults to url. When moving the public URL,
+# set issuer to the old URL so existing enrolments and tokens keep working.
+#issuer = "http://127.0.0.1:8140"
+# The faucet page, where a sign-in returns with ?faucet=<outcome>. A login starts
 # only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
-app = "http://127.0.0.1:3000/"
+app = "http://127.0.0.1:3000/faucet-page"
 # The faucet's directory: its keyfile, token secret and records of issued and
 # spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock

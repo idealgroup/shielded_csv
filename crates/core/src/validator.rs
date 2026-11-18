@@ -28,7 +28,7 @@ fn signing_message(root: &StateRoot) -> Message {
 /// validator sequencing: the tagged hash
 ///
 /// ```text
-/// H(0x12 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 = 77 bytes
+/// H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 = 77 bytes
 /// ```
 ///
 /// under [`tag::BLOCK_MESSAGE`], where `version` is the consensus version
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash_bytes(&preimage));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "995d3a52c8e1c2b366e8d99af37f1a26506cb5544f1b84a0b54caf7ba88df598"
+            "b207eb830e4fd1ffcb98a576e55c4761b6ea9103489c6e4d2c1095a99b91e865"
         );
     }
 

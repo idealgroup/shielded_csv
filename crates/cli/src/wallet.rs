@@ -281,16 +281,17 @@ enum Commands {
         payment: String,
         destination: Option<String>,
     },
-    /// Withdraw to an L1 address: pay a coin to a commitment to its output
+    /// Withdraw to an L1 address or an amountless BOLT11 Lightning invoice.
+    /// Pay a coin to a commitment to its destination,
     /// script, publish, and hand the bridge the claim — the coin's handoff
     /// and the opening — as soon as the receipt is held. The bridge completes
     /// the proof once the sigil lands and records the payout once the block
-    /// has its depth (this demo broadcasts no L1 transaction). The script
+    /// has its depth, using the configured payout backend. The destination
     /// and amount are checked against the bridge's policy before the coin
     /// is made. `withdrawals` shows where each claim stands.
     Withdraw {
-        /// A Bitcoin address of the DA chain's network, or a `scriptPubKey`
-        /// as hex.
+        /// A Bitcoin address of the DA chain's network, a `scriptPubKey`
+        /// as hex, or an amountless BOLT11 Lightning invoice.
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -911,22 +912,49 @@ async fn withdraw(
     token: Option<Vec<u8>>,
     address_network: Option<L1Network>,
 ) -> anyhow::Result<()> {
-    let script = script_of_address(to, address_network).with_context(|| format!("--to {to}"))?;
-    let withdrawn = wallet
-        .withdraw_with(
-            script,
-            Value(amount),
-            token,
-            Duration::from_secs(timeout),
-            tokio::time::sleep,
-        )
-        .await?;
+    let destination = to.trim();
+    let invoice = if destination
+        .get(..10)
+        .is_some_and(|s| s.eq_ignore_ascii_case("lightning:"))
+    {
+        destination[10..].trim()
+    } else {
+        destination
+    };
+    let withdrawn = if invoice.to_ascii_lowercase().starts_with("ln") {
+        wallet
+            .withdraw_lightning_with(
+                invoice.to_string(),
+                Value(amount),
+                token,
+                Duration::from_secs(timeout),
+                tokio::time::sleep,
+            )
+            .await?
+    } else {
+        let script = script_of_address(destination, address_network).context(
+            "--to must be a Bitcoin address, output script or amountless Lightning invoice",
+        )?;
+        wallet
+            .withdraw_with(
+                script,
+                Value(amount),
+                token,
+                Duration::from_secs(timeout),
+                tokio::time::sleep,
+            )
+            .await?
+    };
     let mut out = std::io::stdout();
     print_published(&mut out, &withdrawn.published)?;
     println!(
         "withdrawal {} of {amount} to {}",
         withdrawn.id,
-        hex::encode(&withdrawn.script)
+        if withdrawn.invoice.is_some() {
+            "Lightning".to_string()
+        } else {
+            hex::encode(&withdrawn.script)
+        }
     );
     println!("  key:       {}", hex::encode(withdrawn.key));
     match &withdrawn.acknowledged {
@@ -972,6 +1000,7 @@ async fn withdraw(
 fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     match state {
         glass_wallet::bridge::ClaimState::Acknowledged => "acknowledged",
+        glass_wallet::bridge::ClaimState::LightningPending { .. } => "lightning_pending",
         glass_wallet::bridge::ClaimState::Paid { .. } => "paid",
         glass_wallet::bridge::ClaimState::Expired => "expired",
         glass_wallet::bridge::ClaimState::Rejected { .. } => "rejected",
@@ -1011,7 +1040,10 @@ async fn withdrawals(
         .filter(|w| {
             !matches!(
                 w.outcome,
-                Some(glass_wallet::WithdrawalOutcome::Paid { .. })
+                Some(
+                    glass_wallet::WithdrawalOutcome::Paid { .. }
+                        | glass_wallet::WithdrawalOutcome::LightningPending { .. }
+                )
             )
         })
         .map(|w| w.payment)
@@ -1060,6 +1092,10 @@ async fn withdrawals(
                     .to_string()
             }
             (Some(WithdrawalOutcome::Rejected(reason)), _) => format!("rejected: {reason}"),
+            (Some(WithdrawalOutcome::LightningPending { reason }), _) => format!(
+                "Lightning unpaid: {}",
+                reason.as_deref().unwrap_or("payment pending")
+            ),
             (None, true) => "claimed, awaiting the sigil's depth".to_string(),
             (None, false) => "unclaimed".to_string(),
         };
@@ -1067,7 +1103,10 @@ async fn withdrawals(
             "{:>3}  {:<8} to {}  {standing}",
             w.payment,
             transfer.amount.0,
-            hex::encode(&w.opening.script)
+            w.opening
+                .onchain_script()
+                .map(hex::encode)
+                .unwrap_or_else(|| "Lightning".to_string())
         );
         if let Some(key) = wallet.wallet().withdrawal_key(w.payment) {
             println!("{:>3}  key {}", "", hex::encode(key));

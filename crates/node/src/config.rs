@@ -234,6 +234,23 @@ pub struct BridgeSection {
     /// and tokens are issued for a public post on X. Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
+    /// Optional LND transport for exact-amount Lightning payouts; disabled
+    /// unless its endpoint is set. Routing fees come from the bridge.
+    #[serde(default)]
+    pub lightning: LightningSection,
+}
+
+/// `[bridge.lightning]`: a dedicated LND node on the same test chain.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightningSection {
+    pub endpoint: Option<String>,
+    /// Binary macaroon file; its bytes are never logged.
+    pub macaroon_file: Option<PathBuf>,
+    /// PEM certificate to trust for LND's HTTPS endpoint.
+    pub tls_cert: Option<PathBuf>,
+    /// Maximum routing fee sponsored for one payment; default 10 sats.
+    pub fee_limit_sats: Option<u64>,
 }
 
 /// `[bridge.gate]`: the bridge's post gate.
@@ -325,7 +342,10 @@ pub struct FaucetSection {
     /// The faucet's public base URL: each login provider sends the user back
     /// to `<url>/callback/<provider>`, which its OAuth app must allow.
     pub url: Option<String>,
-    /// The wallet app's URL, where a sign-in returns with its result.
+    /// Stable token issuer name. Defaults to `url`; keep the original name
+    /// when moving the HTTP service so existing enrolments and tokens work.
+    pub issuer: Option<String>,
+    /// The faucet page's URL, where a sign-in returns with its result.
     pub app: Option<String>,
     /// Directory holding the faucet's keyfile, token secret and records of
     /// issued and spent claim tokens (in `wallet/`), any older wallets it set aside, and its start-up lock.
@@ -647,13 +667,16 @@ mod tests {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_none(), "from faucet.env");
         }
-        assert!(
-            config
-                .faucet
-                .url
-                .as_deref()
-                .is_some_and(|url| url == "https://DEPLOY_HOST/faucet"),
-            "the deploy puts the host name in"
+        // The workflow substitutes FAUCET_HOST (its own env) and DEPLOY_HOST.
+        assert_eq!(
+            config.faucet.url.as_deref(),
+            Some("https://FAUCET_HOST/faucet")
+        );
+        assert_eq!(config.faucet.app.as_deref(), Some("https://FAUCET_HOST/"));
+        assert_eq!(
+            config.faucet.issuer.as_deref(),
+            Some("https://DEPLOY_HOST/faucet"),
+            "the token issuer remains stable across the HTTP origin move"
         );
 
         assert_eq!(config.bridge.enable, Some(true));

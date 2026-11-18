@@ -11,8 +11,6 @@
 // the pane offers Claim today's coins, with no sign-in.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
-import { WELCOME_RETRY } from "./captcha.js";
-import { FAUCET } from "./client-wallet.js";
 import { discoverFaucetActions } from "./get-coins.js";
 import { STALLED, faucetAskStalled } from "./faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
@@ -25,7 +23,7 @@ import { formatBtc } from "./shell.jsx";
 // whole status (`status`), which names its claim tokens' issuer, campaign
 // and keys. Checked in the background, and again when the browser comes
 // back online or to the tab.
-export function useFaucetOffers() {
+export function useFaucetOffers(faucet, retry) {
   const [providers, setProviders] = useState([]);
   const [welcome, setWelcome] = useState(false);
   const [amounts, setAmounts] = useState({ welcome: null, claim: null, first: null });
@@ -37,14 +35,14 @@ export function useFaucetOffers() {
     setWelcome(false);
   }, []);
   useEffect(() => {
-    if (!FAUCET) return;
+    if (!faucet) return;
     let generation = 0, active = true;
     const check = () => {
       const current = ++generation;
       blocked.current = false;
       const fresh = () => active && current === generation;
       discoverFaucetActions({
-        faucet: FAUCET, retry: WELCOME_RETRY,
+        faucet, retry,
         onProviders: value => { if (fresh()) setProviders(value); },
         // Known sign-ins are kept on a transport failure.
         onProvidersError: () => {},
@@ -60,7 +58,7 @@ export function useFaucetOffers() {
     window.addEventListener("online", check);
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
-  }, []);
+  }, [faucet, retry]);
   return { providers, welcome, amounts, status, onUnavailable };
 }
 
@@ -124,6 +122,20 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   const canWelcome = offers.welcome && !welcomed;
   const claimable = Boolean(claims?.claimable);
   const signIns = signable(offers, claims);
+  // Every sign-in keeps its button, greyed out when there is nothing to
+  // press it for: its coins are claimed for today, or the faucet is not
+  // taking sign-ins. One with coins to claim reads Claim instead of Ask.
+  const tokens = claims?.tokens ?? (claimable && claims.provider ? { [claims.provider]: claims.first ? "first" : "day" } : {});
+  const providers = [...new Set([...offers.providers, ...Object.keys(tokens)])].filter((provider) => FAUCET_PROVIDERS[provider]);
+  const signInButtons = providers.map((provider) => {
+    const name = FAUCET_PROVIDERS[provider];
+    if (tokens[provider]) return { provider, label: `Claim today's ${name} coins`, onClick: () => onClaim(provider) };
+    if (signIns.includes(provider)) return { provider, label: `Ask with ${name}`, onClick: () => onSignIn(provider) };
+    return { provider, label: claims?.covered?.includes(provider) ? `${name} coins claimed today` : `Ask with ${name}`, off: true };
+  });
+  // A claim whose sign-in is not known still has its button.
+  const namelessClaim = claimable && !Object.keys(tokens).length;
+  const canAskWelcome = (welcome) => offers.welcome && (canWelcome || welcome?.recovery || welcome?.interrupted || welcome?.entry.state === "queued");
   useFaucetStalled(asks);
   const states = asks.map((entry) => {
     const recovering = entry.state === "recovering";
@@ -156,6 +168,13 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
                 : null;
     return { entry, recovery, interrupted, restart, line, waiting: entry.state === "asked" && !uncertain };
   });
+  // Only a refusal that came back from the faucet's sign-in (`refused`,
+  // set from its callback) is left out: its own tab and Activity say why,
+  // and the buttons below already say what can be asked. Every other
+  // failure, a claim the faucet could not pay or a sign-in that failed
+  // before or without its callback, has no other place, so it stays,
+  // under its sign-in's name, like a welcome's refusal.
+  const listed = states.filter(({ entry, line }) => !(entry.provider && entry.state === "failed" && entry.refused && !line));
   const welcome = states.find(({ entry }) => !entry.provider);
   const waiting = states.some((state) => state.waiting);
   const amount = asks[0]?.amount ?? (canWelcome ? offers.amounts.welcome
@@ -187,32 +206,37 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
             {notice.description && <p>{notice.description}</p>}
           </div>
         )}
-        {coordinationAvailable && states.map(({ entry, line }, index) => (
+        {coordinationAvailable && listed.map(({ entry, line }, index) => (
           <div key={entry.attempt ?? entry.request ?? index} className="text-[13px] leading-snug">
-            {states.length > 1 && <p className="font-semibold">{entry.provider ? FAUCET_PROVIDERS[entry.provider] ?? entry.provider : "Welcome"}</p>}
+            {/* A refusal always says which ask it is about, even alone. */}
+            {(listed.length > 1 || entry.state === "failed") && <p className="font-semibold">{entry.provider ? FAUCET_PROVIDERS[entry.provider] ?? entry.provider : "Welcome"}</p>}
             {entry.state === "failed" && <p className="text-red-600 dark:text-red-400">Not queued: {entry.note || "the faucet did not take the ask"}</p>}
             {line && <p>{line}</p>}
           </div>
         ))}
-        {(!coordinationAvailable || !states.some((state) => state.line)) && <p className="text-[13px] leading-snug">{line}</p>}
+        {(!coordinationAvailable || !listed.some((state) => state.line)) && <p className="text-[13px] leading-snug">{line}</p>}
       </div>
       {coordinationAvailable && !waiting && (
         <div className="flex flex-col gap-2">
-          {claimable && (
-            <PressDepth onClick={onClaim} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
+          {namelessClaim && (
+            <PressDepth onClick={() => onClaim()} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
               Claim today's coins
             </PressDepth>
           )}
-          {signIns.map(provider => (
-            <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              Ask with {FAUCET_PROVIDERS[provider]}
+          {signInButtons.map(({ provider, label, onClick, off }) => (
+            <PressDepth key={provider} onClick={onClick} disabled={busy || Boolean(off)} wrapperClassName="w-full" className="h-10! w-full">
+              {label}
             </PressDepth>
           ))}
-          {offers.welcome && (canWelcome || welcome?.recovery || welcome?.interrupted || welcome?.entry.state === "queued") && (
+          {canAskWelcome(welcome) ? (
             <PressDepth onClick={onWelcome} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
               {welcome?.recovery ? "Retry recovery" : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : "Ask Faucet"}
             </PressDepth>
-          )}
+          ) : (offers.welcome || welcomed || offers.amounts.welcome) ? (
+            <PressDepth disabled wrapperClassName="w-full" className="h-10! w-full">
+              {welcomed ? "Welcome coins claimed" : "Ask Faucet"}
+            </PressDepth>
+          ) : null}
         </div>
       )}
     </div>
@@ -222,7 +246,7 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
 // What a sign-in ended with, for the ask it was made for: the faucet sends
 // the browser back with `?faucet=<outcome>`.
 const OUTCOMES = {
-  claimed: "This account is already claiming in another wallet",
+  claimed: "This account is already claiming in another wallet. Claim from that wallet, or sign in with a different account",
   full: "Every place in the faucet's campaign is taken",
   later: "Today's places are taken. Try again tomorrow",
   closed: "The faucet is not taking sign-ins now",
@@ -232,10 +256,6 @@ const OUTCOMES = {
   failed: "The sign-in failed",
 };
 
-// The parts of the address a sign-in's return carries.
-const CALLBACK = ["faucet", "provider", "before"];
-const callbackParams = new URLSearchParams(location.search);
-
 // The cutoff the faucet turned an account away by, as a day in words.
 export function tooNew(before) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(before ?? "") ? new Date(`${before}T00:00:00Z`) : null;
@@ -244,27 +264,16 @@ export function tooNew(before) {
   return `This account is too new: the faucet pays accounts made before ${day ?? "its cutoff date"}`;
 }
 
-function readOutcome() {
-  const params = callbackParams;
+export function readFaucetOutcome(search) {
+  const params = new URLSearchParams(search);
   const outcome = params.get("faucet");
   if (!outcome) return null;
   // The sign-in went through, and nothing is paid yet: the ask goes on
   // (`resume`: fetch the tokens of this sign-in and claim the first).
   if (outcome === "issued") return { state: "asked", note: "", step: "claiming", resume: params.get("provider") };
-  // The faucet takes only accounts made before its cutoff.
-  if (outcome === "young") return { state: "failed", note: tooNew(params.get("before")) };
-  return { state: "failed", note: OUTCOMES[outcome] ?? OUTCOMES.failed };
-}
-
-// Keep the public callback in the URL until the ask update succeeds, so a
-// failed browser-storage write can be retried by reloading the page.
-export const faucetOutcome = readOutcome();
-
-export function clearFaucetOutcome() {
-  if (!faucetOutcome) return;
-  const params = new URLSearchParams(location.search);
-  if (CALLBACK.some((name) => params.get(name) !== callbackParams.get(name))) return;
-  for (const name of CALLBACK) params.delete(name);
-  const query = params.toString();
-  history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+  // The faucet turned the sign-in away (`refused`: the faucet tab and
+  // Activity say why, so the pane need not). It takes only accounts made
+  // before its cutoff.
+  if (outcome === "young") return { state: "failed", note: tooNew(params.get("before")), refused: true };
+  return { state: "failed", note: OUTCOMES[outcome] ?? OUTCOMES.failed, refused: true };
 }
