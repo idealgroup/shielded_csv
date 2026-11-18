@@ -179,6 +179,7 @@ impl ValidatorNode {
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
+            names: None,
         };
         Self {
             publisher,

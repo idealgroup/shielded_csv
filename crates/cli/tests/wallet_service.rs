@@ -124,6 +124,7 @@ impl Nodes {
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
+            names: None,
         };
         Self {
             da,
@@ -3494,6 +3495,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         explorer: None,
         bridge: None,
         bridge_key: None,
+        names: None,
     };
     let wallet = || async {
         WalletService::create(

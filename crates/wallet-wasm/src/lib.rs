@@ -380,6 +380,9 @@ struct NetworkConfig {
     /// The bridge withdrawal claims go to, and its x-only key.
     bridge: Option<String>,
     bridge_key: Option<String>,
+    /// The names service X handles are tipped through (`<faucet>/names`).
+    #[serde(default)]
+    names: Option<String>,
 }
 
 fn parse_network(config: JsValue) -> Result<Network, JsValue> {
@@ -436,6 +439,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         explorer: config.explorer,
         bridge: config.bridge,
         bridge_key,
+        names: config.names,
     })
 }
 

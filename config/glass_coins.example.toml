@@ -267,6 +267,9 @@ keyfile = ".data/wallet.bin"
 #courier = "http://127.0.0.1:8110"
 #validator = "http://127.0.0.1:8120"
 #bridge = "http://127.0.0.1:8150"
+# The names service X handles are tipped through; unset: <faucet addr>/names
+# when [names] is enabled
+#names = "http://127.0.0.1:8140/names"
 # Block explorer of the DA chain, for links to the transactions carrying
 # the wallet's sigils (`history`, `ratchet`, `receive`)
 #explorer = "https://mutinynet.com"
@@ -349,3 +352,50 @@ data_dir = ".data/faucet"
 #auth_url = "https://x.com/i/oauth2/authorize"
 #token_url = "https://api.x.com/2/oauth2/token"
 #userinfo_url = "https://api.x.com/2/users/me?user.fields=created_at"
+
+# The names service, served by `glass faucet` under /names on its addr: an X
+# account signs in (with [faucet.x], at the same callback URL) to bind its
+# handle to a wallet's name key (the wallet registers the sign-in's one-time
+# code), and that wallet's signed payment requests
+# are handed out one per lookup; a tip to a handle with no wallet is held in
+# an escrow account of its own, which the service takes once credited from
+# the tip's coin proof and sweeps to the handle's wallet once it signs in
+# and claims it, keeping the payout for that wallet to fetch until it is
+# credited. Works with or without a faucet campaign, and takes no campaign
+# enrolment. The service holds escrowed tips in full custody until they are
+# claimed or their senders take them back.
+[names]
+# Serve it: true | false (default false)
+#enable = true
+# The registry, the record of every address handed out (used.bin, kept with
+# the registry) and the escrow accounts' keyfiles: durable and backed up as
+# one, and apart from the faucet's data_dir and every other service's
+# data_dir in this file (compared where each resolves, links and .. taken
+# as the filesystem takes them). Required when enabled. A registry in
+# another format than this service's is refused at start: move it aside.
+# So is a directory that is not whole or not consistent (names.json without
+# used.bin or escrow/, either of those without names.json, or a used.bin
+# older than names.json): restore all three from one backup, or move the
+# whole directory aside to start afresh. Anything in it start-up cannot read
+# is refused too: give the faucet's user access to it. All of this is checked
+# before the faucet creates or moves anything of its own.
+#data_dir = ".data/names"
+# Where a names sign-in returns with #names=signed_in&code=<one-time code>&handle=
+# (or another outcome); unset: [faucet] app
+#app = "http://127.0.0.1:3000/faucet-page"
+# The courier escrow payments' requests name and claims' requests must name
+# (a claim's sweep is delivered there too); unset: the faucet's courier
+#courier = "http://127.0.0.1:8110"
+# Days after the service took it an escrowed tip can be claimed; after them
+# the service refuses to sweep it and its sender's wallet takes it back
+# (default 14). Each tip keeps the deadline quoted when it was taken: a
+# change applies to tips taken after it
+#escrow_days = 14
+# Unused payment requests (bundles) kept for one name (default 20)
+#max_bundles = 20
+# Escrowed tips (one account each) waiting for one handle, and held or
+# claimed with a payout not yet acknowledged in all (defaults 100 and
+# 10000); past either a new one is refused, and its sender keeps the tip,
+# to hand it over later or take it back at its expiry
+#max_escrows_per_handle = 100
+#max_escrows = 10000

@@ -38,6 +38,7 @@ use secp256k1::XOnlyPublicKey;
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::courier::{self, CourierClient, Mail};
+use crate::names;
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -140,6 +141,10 @@ pub struct Network {
     /// The bridge's x-only key, which its acknowledgements are checked
     /// against. Required to withdraw.
     pub bridge_key: Option<XOnlyPublicKey>,
+    /// The names service's base URL (`<faucet url>/names`): where X handles
+    /// are looked up and tipped ([`WalletService::tip`]); `None` tips no
+    /// handle.
+    pub names: Option<String>,
 }
 
 impl Network {
@@ -619,6 +624,38 @@ pub enum Error {
     /// Another copy swept the gift, on validator-attested inclusion evidence:
     /// either this copy never signed, or a different sigil spent its key.
     AlreadySwept,
+    /// The names service failed or refused.
+    Names(names::ClientError),
+    /// Not an X handle.
+    BadHandle,
+    /// The names service answered for a registered handle with a bundle the
+    /// wallet will not pay.
+    BadNameRequest(&'static str),
+    /// No tip of this wallet's waits in escrow for the handle.
+    NoTipWaiting,
+    /// The names service now names another wallet for a handle than the
+    /// one whose bundle this wallet kept for it ([`crate::TipPayee`]):
+    /// another name key or X account, or none. The kept bundle is not
+    /// replaced until the caller forgets it
+    /// ([`WalletService::forget_handle`]).
+    NameKeyChanged {
+        handle: String,
+    },
+    /// The wallet keeps as many escrow records as it can
+    /// ([`crate::ESCROWS_KEPT`]) and none of them can be dropped: each is
+    /// open, being swept, or the latest of its handle.
+    EscrowsFull,
+    /// A take-back of an escrow account whose tip is not credited to it yet:
+    /// not finalised, so neither its kept proof nor the courier credits it.
+    /// Nothing was swept; try again once it lands.
+    TipsLanding {
+        handle: String,
+    },
+    /// Where a tip to the handle would go is not where the caller confirmed
+    /// ([`crate::service::ConfirmedRoute`]): nothing was paid.
+    TipRouteChanged {
+        handle: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -764,6 +801,31 @@ impl std::fmt::Display for Error {
                 "the gift account holds no coin: its proof has not reached the courier yet"
             ),
             Error::AlreadySwept => write!(f, "this gift was already received"),
+            Error::Names(e) => e.fmt(f),
+            Error::BadHandle => write!(f, "not an X handle: 1 to 15 letters, digits or _"),
+            Error::BadNameRequest(why) => write!(f, "the names service's answer: {why}"),
+            Error::NoTipWaiting => write!(f, "no tip of this wallet's waits for that handle"),
+            Error::NameKeyChanged { handle } => write!(
+                f,
+                "@{handle}'s key changed: the names service no longer names the wallet this \
+                 wallet paid before for that handle"
+            ),
+            Error::EscrowsFull => write!(
+                f,
+                "this wallet keeps {} escrowed tips' records already and can drop none: take \
+                 some back, or wait for them to be claimed or expire",
+                crate::ESCROWS_KEPT
+            ),
+            Error::TipsLanding { handle } => write!(
+                f,
+                "the tip to @{handle} has not landed in its escrow account yet: nothing was \
+                 taken back; try again once it has"
+            ),
+            Error::TipRouteChanged { handle } => write!(
+                f,
+                "where a tip to @{handle} goes changed since it was confirmed: nothing was paid; \
+                 check the handle again"
+            ),
             Error::BadHandoff => write!(
                 f,
                 "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
@@ -815,6 +877,11 @@ impl From<bridge::ClientError> for Error {
         Error::Bridge(e)
     }
 }
+impl From<names::ClientError> for Error {
+    fn from(e: names::ClientError) -> Self {
+        Error::Names(e)
+    }
+}
 impl From<RequestError> for Error {
     fn from(e: RequestError) -> Self {
         Error::Request(e)
@@ -835,6 +902,14 @@ impl From<InvalidWindowBounds> for Error {
         Error::WindowBounds(e)
     }
 }
+
+#[path = "tips.rs"]
+mod tips;
+use tips::Tipping;
+pub use tips::{
+    ClaimAttempt, Claims, ConfirmedRoute, Payout, PayoutState, Recovered, Resolved, TakenBack, Tip,
+    TipChange, TipRoute, TipStatus, Tipped,
+};
 
 /// The proof services, and the validator that attests the roots their
 /// proofs verify under.
@@ -857,7 +932,7 @@ pub struct WalletService {
     wallet: Wallet,
     network: Network,
     transport: SharedTransport,
-    storage: Box<dyn Storage>,
+    storage: std::sync::Arc<dyn Storage>,
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
@@ -875,6 +950,13 @@ pub struct WalletService {
     /// Whether the courier refused the backup as too large since the wallet
     /// last changed: it is not sealed and sent again until it changes.
     backup_too_large: bool,
+    /// Whether the wallet may hold a change storage has not been shown to
+    /// hold: a save failed and the change was kept (it consumed something
+    /// outside the wallet, or storage could not be read back to show it
+    /// was not saved). The next save of the wallet clears it; the names and
+    /// tips calls save first ([`Self::save_unsaved`]), so none reports
+    /// success over a change that is not durable.
+    unsaved: bool,
 }
 
 /// A payment handed to this wallet before its sigil landed: a
@@ -1152,7 +1234,7 @@ impl WalletService {
             wallet,
             network,
             transport,
-            storage,
+            storage: storage.into(),
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
@@ -1163,6 +1245,7 @@ impl WalletService {
             // courier, and each session uploads the backup once to keep it.
             backup_due: true,
             backup_too_large: false,
+            unsaved: false,
         }
     }
 
@@ -1407,7 +1490,24 @@ impl WalletService {
         &mut self,
         to: &PaymentRequest,
         timeout: Duration,
+        sleep: S,
+    ) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.sweep_from(to, timeout, sleep, true).await
+    }
+
+    /// [`Self::sweep`], pulling the courier before a first sweep only when
+    /// `pull`: without it, the sweep pays what is credited already
+    /// ([`Self::sweep_credited`]).
+    async fn sweep_from<S, F>(
+        &mut self,
+        to: &PaymentRequest,
+        timeout: Duration,
         mut sleep: S,
+        pull: bool,
     ) -> Result<Swept, Error>
     where
         S: FnMut(Duration) -> F,
@@ -1437,7 +1537,9 @@ impl WalletService {
             {
                 return Err(Error::AlreadySwept);
             }
-            self.receive(Origin::Courier).await?;
+            if pull {
+                self.receive(Origin::Courier).await?;
+            }
             let amount = self.wallet.balance();
             if amount == Value::default() {
                 return Err(Error::NothingToSweep);
@@ -1664,7 +1766,7 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.pay_inner(recipients, timeout, sleep, true).await
+        self.pay_inner(recipients, timeout, sleep, true, None).await
     }
 
     /// The failure `cause` of a payment whose coins are `ids`: named with
@@ -1690,16 +1792,21 @@ impl WalletService {
     /// ([`Error::PaymentAfterSpend`]), and the caller's background work
     /// calls [`Self::publish`].
     pub async fn pay_deferred(&mut self, recipients: Vec<Recipient>) -> Result<Paid, Error> {
-        self.pay_inner(recipients, Duration::ZERO, |_| async {}, false)
+        self.pay_inner(recipients, Duration::ZERO, |_| async {}, false, None)
             .await
     }
 
+    /// [`Self::pay`], or [`Self::pay_deferred`] with no `allow_uploads`;
+    /// `tip`, the X handle every payment made tips ([`Transfer::tip`]) and
+    /// the escrow record a tip opens, recorded with the coins, before they
+    /// are saved: a payment refused or unmade leaves neither.
     async fn pay_inner<S, F>(
         &mut self,
         recipients: Vec<Recipient>,
         timeout: Duration,
         mut sleep: S,
         allow_uploads: bool,
+        tip: Option<Tipping<'_>>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
@@ -1794,6 +1901,13 @@ impl WalletService {
                 self.wallet = snapshot;
                 return Err(e);
             }
+            if let Some(tip) = &tip {
+                self.wallet.tip_last_transfer(tip.handle);
+                if !tip.apply(&mut self.wallet) {
+                    self.wallet = snapshot;
+                    return Err(Error::EscrowsFull);
+                }
+            }
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
         // From the save on the payments are in this wallet, unless they are
@@ -1844,10 +1958,16 @@ impl WalletService {
                         // here too and the failure names them.
                         let unmade = match self.save_snapshot(&keyfile).await {
                             Ok(()) => true,
-                            Err(_) => matches!(
-                                self.storage.load().await,
-                                Ok(Some(stored)) if stored == keyfile
-                            ),
+                            Err(_) => {
+                                let held = matches!(
+                                    self.storage.load().await,
+                                    Ok(Some(stored)) if stored == keyfile
+                                );
+                                if held {
+                                    self.saved_change();
+                                }
+                                held
+                            }
                         };
                         if unmade {
                             self.emit(Event::BalanceUpdate(self.wallet.balance()));
@@ -2151,9 +2271,11 @@ impl WalletService {
         //   reload may find the coin, so it stays, and the failure names
         //   the payment. Publishing is left to a later turn.
         self.wallet.count_revision();
-        if let Err(e) = self.save_snapshot(&self.wallet.to_keyfile()).await {
-            let saved_without_it = match self.storage.load().await {
-                Ok(Some(bytes)) => Wallet::from_keyfile(&bytes)
+        let keyfile = self.wallet.to_keyfile();
+        if let Err(e) = self.save_snapshot(&keyfile).await {
+            let stored = self.storage.load().await;
+            let saved_without_it = match &stored {
+                Ok(Some(bytes)) => Wallet::from_keyfile(bytes)
                     .is_ok_and(|saved| saved.withdrawal_key(id) != Some(key)),
                 // Nothing stored at all: nothing a reload could find.
                 Ok(None) => true,
@@ -2162,6 +2284,12 @@ impl WalletService {
             if saved_without_it {
                 self.wallet = unspent;
                 return Err(e);
+            }
+            // Kept: backed up once storage is shown to hold it, saved again
+            // by the next names or tips call when that cannot be shown.
+            match stored {
+                Ok(Some(bytes)) if bytes == keyfile => self.saved_change(),
+                _ => self.unsaved = true,
             }
             return Err(after_spend(e));
         }
@@ -2743,10 +2871,15 @@ impl WalletService {
     /// backup of this seed in an older format
     /// ([`WalletError::OlderBackup`]); anything else is
     /// [`Error::BackupConflict`].
+    ///
+    /// A change a failed save left unsaved ([`Self::save_unsaved`]) is
+    /// saved first, and the upload fails with that save's error if it
+    /// cannot be: the backup never holds a wallet the keyfile does not.
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
         };
+        self.save_unsaved().await?;
         if self.backup_too_large {
             return Err(Error::BackupTooLarge);
         }
@@ -4086,10 +4219,27 @@ impl WalletService {
         }
     }
 
-    /// Save the wallet, as its next revision, and mark its backup due.
+    /// Save the wallet, as its next revision, and mark its backup due. A
+    /// save that fails leaves the wallet as it is, marked unsaved.
     async fn persist(&mut self) -> Result<(), Error> {
         self.wallet.count_revision();
-        self.save_snapshot(&self.wallet.to_keyfile()).await
+        let saved = self.save_snapshot(&self.wallet.to_keyfile()).await;
+        if saved.is_err() {
+            self.unsaved = true;
+        }
+        saved
+    }
+
+    /// Save the wallet if it holds a change a failed save left unsaved
+    /// ([`Self::persist`], [`Self::persist_or_restore`]): what every names
+    /// and tips call does first, so that a call retried after a failed save
+    /// makes that change durable before it reports anything done, rather
+    /// than find it made in memory and skip it.
+    pub(crate) async fn save_unsaved(&mut self) -> Result<(), Error> {
+        if self.unsaved {
+            self.persist().await?;
+        }
+        Ok(())
     }
 
     /// [`Self::persist`] a change just made to the wallet, which was
@@ -4102,36 +4252,50 @@ impl WalletService {
     /// replaced and the failure come after, from making it durable. So
     /// storage is read back first, and the change is kept when storage holds
     /// it or cannot be read: a reload may then find it, and undoing it here
-    /// would let a retry make it twice.
+    /// would let a retry make it twice. Kept unread, it is marked unsaved,
+    /// so the next names or tips call saves it before anything else
+    /// ([`Self::save_unsaved`]).
     async fn persist_or_restore(&mut self, before: Wallet) -> Result<(), Error> {
         self.wallet.count_revision();
         let keyfile = self.wallet.to_keyfile();
         let Err(e) = self.save_snapshot(&keyfile).await else {
             return Ok(());
         };
-        let unsaved = match self.storage.load().await {
-            Ok(Some(stored)) => stored != keyfile,
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if unsaved {
-            self.wallet = before;
+        match self.storage.load().await {
+            // Storage holds the change after all: it is saved, and backed
+            // up as any saved change.
+            Ok(Some(stored)) if stored == keyfile => self.saved_change(),
+            Ok(_) => self.wallet = before,
+            Err(_) => self.unsaved = true,
         }
         Err(e)
     }
 
     async fn save_snapshot(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         self.storage.save(snapshot).await?;
+        self.saved_change();
+        Ok(())
+    }
+
+    /// Storage now holds the wallet as it is here, a change the backup
+    /// does not hold among it: the backup is due, and nothing is unsaved.
+    fn saved_change(&mut self) {
         self.backup_due = true;
         self.backup_too_large = false;
-        Ok(())
+        self.unsaved = false;
     }
 
     /// Save local display metadata without scheduling a backup upload.
     /// Revision still advances so the next real change can replace an older backup.
+    /// A wallet holding a change a failed save left unsaved
+    /// ([`Self::save_unsaved`]) is saved with it here, and that change is
+    /// backed up as any other.
     async fn persist_metadata(&mut self) -> Result<(), Error> {
         self.wallet.count_revision();
         self.storage.save(&self.wallet.to_keyfile()).await?;
+        if self.unsaved {
+            self.saved_change();
+        }
         Ok(())
     }
 }

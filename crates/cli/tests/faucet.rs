@@ -130,6 +130,7 @@ impl Nodes {
             explorer: None,
             bridge: None,
             bridge_key: None,
+            names: None,
         };
         Self {
             da,

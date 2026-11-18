@@ -100,6 +100,11 @@ pub struct Transfer {
     /// when the payer chose a file instead: the default for a `deliver` that
     /// names no destination. Nothing delivers to it on its own.
     pub request_courier: Option<String>,
+    /// For a sent payment that tipped an X handle, the handle (normalised,
+    /// [`crate::names::normalise_handle`]): recorded as the payment is made,
+    /// so it stays when the handle's kept bundle is forgotten, its key
+    /// changes or its escrow record is dropped.
+    pub tip: Option<String>,
 }
 
 impl Transfer {

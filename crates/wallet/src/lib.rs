@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod courier;
 pub mod faucet_tokens;
 pub mod history;
+pub mod names;
 pub mod publisher;
 pub mod request;
 pub mod rpc;

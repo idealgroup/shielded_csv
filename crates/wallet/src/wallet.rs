@@ -204,6 +204,24 @@ pub struct Wallet {
     /// The sent coins that are withdrawals ([`Self::withdraw`]), with the
     /// openings the bridge pays against, oldest first.
     withdrawals: Vec<Withdrawal>,
+    /// The escrow accounts this wallet tipped unregistered handles through
+    /// ([`Escrow`]), oldest first.
+    escrows: Vec<Escrow>,
+    /// How many escrow accounts this wallet has opened, across all handles:
+    /// the next one's epoch ([`Self::next_escrow_epoch`]). Kept apart from
+    /// the records, which go once closed, so no epoch is used twice.
+    escrows_opened: u32,
+    /// The coins of this wallet's take-back sweeps that lost
+    /// ([`Self::lost_sweeps`]), kept apart from the records for the same
+    /// reason.
+    lost_sweeps: Vec<CoinId>,
+    /// The bundle a names service handed this wallet for each registered
+    /// handle it tipped ([`TipPayee`]): its standing address for the handle.
+    payees: Vec<TipPayee>,
+    /// The addresses a top-up issued for bundles that no upload the names
+    /// service accepted has named yet ([`PendingUpload`]): the next top-up
+    /// uploads them again rather than issue more.
+    upload_pending: Option<PendingUpload>,
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
@@ -228,6 +246,16 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 24 adds the escrow accounts the wallet tipped unregistered X
+// handles through, one per tip, each with its tip's coin proof and, while a
+// take-back runs, the escrow account without its seed ([`Escrow`]); a count
+// of the escrow accounts opened across all handles (the next escrow's
+// epoch) and the coins of its take-back sweeps that lost
+// ([`Wallet::lost_sweeps`]), both kept apart from the records; the bundles
+// it keeps for registered handles ([`TipPayee`]); the handle a sent
+// payment tipped ([`Transfer::tip`]); the bundles a top-up issued that no
+// accepted upload named yet ([`PendingUpload`]); and each escrow's refund
+// address ([`Escrow::refund`]).
 // Format 23 adds typed Lightning withdrawal openings and pending payout state.
 // Format 22 drops the DA height and confirmations from a paid withdrawal's
 // outcome: the bridge no longer tells them. Format 21 adds the withdrawal
@@ -236,7 +264,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 23;
+const KEYFILE_FORMAT: u32 = 24;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -344,6 +372,143 @@ pub enum WithdrawalOutcome {
     Rejected(String),
 }
 
+/// The most escrow records a wallet keeps ([`Wallet::escrows`]), one per
+/// tip into escrow; the oldest closed ones are dropped first, and a new one
+/// is refused when none can be.
+pub const ESCROWS_KEPT: usize = 200;
+/// The most coins of lost take-back sweeps a wallet keeps
+/// ([`Wallet::lost_sweeps`]); the oldest goes first.
+pub const LOST_SWEEPS_KEPT: usize = 200;
+/// The most bytes of an escrow account's saved keyfile kept while a take-back
+/// of it is under way.
+pub const ESCROW_SWEEP_BYTES: usize = 512 * 1024;
+
+/// The most kept bundles a wallet holds ([`Wallet::payees`]); the one kept
+/// longest ago is dropped first.
+pub const PAYEES_KEPT: usize = 500;
+/// The longest kept bundle, encoded.
+pub const PAYEE_REQUEST_BYTES: usize = 1_024;
+/// The longest X user id kept with one.
+pub const PAYEE_USER_ID_BYTES: usize = 32;
+
+/// Whether `id` reads as an X account's numeric id, as a names service
+/// names one: 1 to [`PAYEE_USER_ID_BYTES`] ASCII digits, so it shows as
+/// itself wherever it is printed.
+pub(crate) fn is_x_id(id: &str) -> bool {
+    (1..=PAYEE_USER_ID_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+/// The bundle a names service handed this wallet for a registered X handle:
+/// this sender's standing address for the handle. The design is pairwise:
+/// the first lookup's bundle is kept with the handle, the account's X id and
+/// the name key it was signed by, and every later tip to the handle pays it
+/// again without asking the service for another. A service that later names
+/// another key or account for the handle does not replace it silently
+/// ([`crate::service::Error::NameKeyChanged`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipPayee {
+    /// The handle, normalised ([`crate::names::normalise_handle`]).
+    pub handle: String,
+    /// The account's numeric X id the service named.
+    pub user_id: String,
+    /// The name key, x-only hex, the bundle is signed by.
+    pub key: String,
+    /// The bundle: a payment request, signed by `key`, encoded.
+    pub request: String,
+    /// The service handed out its reusable last-resort bundle, which other
+    /// senders may pay too.
+    pub last_resort: bool,
+}
+
+/// The escrow account one tip of this wallet's went to, for an X handle no
+/// wallet had registered at a names service. The account is the gift account
+/// of [`Wallet::escrow_secret`]`(handle, epoch)`, which the wallet hands the
+/// service with the tip's coin proof and re-derives to take the tip back.
+/// Every tip into escrow opens an account of its own, at the wallet's next
+/// epoch ([`Wallet::next_escrow_epoch`], counted across all handles): no
+/// account is ever paid twice, so its one coin is all a sweep of it moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Escrow {
+    /// The handle, normalised ([`crate::names::normalise_handle`]).
+    pub handle: String,
+    pub epoch: u32,
+    /// The escrow account's address: the tip's counterparty in the history.
+    pub address: Address,
+    /// The courier the tip's request named (the service's), to which its
+    /// payment delivered the coin as any payment does.
+    pub courier: String,
+    /// When the tip was paid (Unix seconds).
+    pub tipped_at: Option<u64>,
+    /// When the wallet takes it back by itself: `escrow_days` after the
+    /// tip, or the service's own expiry for it where that is earlier.
+    pub expires_at: Option<u64>,
+    /// Whether the service acknowledged holding the account credited with
+    /// the tip's coin ([`crate::WalletService::refresh_tips`] hands it over
+    /// once `proof` is kept).
+    pub uploaded: bool,
+    pub state: EscrowState,
+    /// The tip's coin proof, kept from the ratchet that finalised it: what
+    /// the service credits the account from, and what a take-back credits
+    /// its own copy from, neither depending on the courier. Dropped once the
+    /// account is closed.
+    pub proof: Option<CoinProof>,
+    /// The escrow account while a take-back of it is under way, so that a
+    /// take-back cut short finishes the payment it signed: its record
+    /// without its seed ([`Wallet::escrow_record`]), which the wallet derives
+    /// again from its own ([`Wallet::escrow_account`]). Neither the keyfile
+    /// nor the backup holds the escrow account's seed.
+    pub sweep: Option<Vec<u8>>,
+    /// The index of the address of this wallet's that a take-back sweeps
+    /// the tip back to: issued by the first attempt that finds the tip
+    /// credited to the account, and kept, so an attempt that stops before
+    /// signing leaves it for the next rather than issue another.
+    pub refund: Option<u32>,
+}
+
+/// The bundles [`crate::WalletService::top_up_bundles`] issued addresses
+/// for, signed and uploaded, that no upload the names service accepted has
+/// named: an upload refused, or whose answer never came. The next top-up
+/// uploads these addresses again, as far as the key's upload hint shows
+/// none of them was taken since, before it issues any more, so refusals,
+/// however many, cost one batch of addresses at most. An upload refused
+/// `409 used`, which no upload of them can pass, retires them instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingUpload {
+    /// The address indexes, ascending, at most
+    /// [`crate::names::MAX_TOP_UP`] + 1 of them.
+    pub(crate) indexes: Vec<u32>,
+    /// The upload hint's address the batch was built against
+    /// ([`crate::names::Bundles::previous`]), as the service wrote it.
+    pub(crate) previous: Option<String>,
+}
+
+/// The longest upload hint address a [`PendingUpload`] keeps (hex of an
+/// address is 64).
+pub(crate) const PENDING_PREVIOUS_CHARS: usize = 128;
+
+/// Where an [`Escrow`] stands, as the tipping wallet knows it: each closed
+/// state records only what this copy of the wallet has evidence for. The
+/// ledger shows that the escrow account's key is spent, not by whose sweep:
+/// the names service's for the handle's claim and a take-back by another
+/// copy of this wallet look alike, and the service tells a sender nothing
+/// that tells them apart for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscrowState {
+    /// Waiting for the handle's wallet to claim it.
+    Open,
+    /// Its account's key spent by a sweep this wallet did not sign, seen at
+    /// `at` (Unix seconds): the handle's claim, or a take-back by another
+    /// copy of this wallet. Which, this copy cannot tell.
+    Spent { at: Option<u64> },
+    /// The take-back this wallet signed, paying the coin `sweep`, found the
+    /// account's key spent by another sigil (seen at `at`): this sweep can
+    /// never land. Whose sweep won, this copy cannot tell either. The coin
+    /// is also kept in [`Wallet::lost_sweeps`], which outlives the record.
+    TakeBackLost { at: Option<u64>, sweep: CoinId },
+    /// This wallet swept it back to itself, by request or, `expired`, because
+    /// it was past its expiry.
+    TakenBack { at: Option<u64>, expired: bool },
+}
+
 /// The persisted form of a wallet: the seed and the account it resumes.
 /// Also the constructor argument for [`Wallet::build`], so there is one list
 /// of fields rather than two.
@@ -414,6 +579,16 @@ struct AccountRecord {
     sent_coins: Vec<Coin>,
     /// The withdrawals among the sent coins, with their openings.
     withdrawals: Vec<Withdrawal>,
+    /// The escrow accounts tips to unregistered handles went to.
+    escrows: Vec<Escrow>,
+    /// How many escrow accounts the wallet has opened.
+    escrows_opened: u32,
+    /// The coins of this wallet's take-back sweeps that lost.
+    lost_sweeps: Vec<CoinId>,
+    /// The bundles kept for registered handles this wallet tipped.
+    payees: Vec<TipPayee>,
+    /// The bundles a top-up issued that no accepted upload named yet.
+    upload_pending: Option<PendingUpload>,
 }
 
 impl Wallet {
@@ -512,6 +687,11 @@ impl Wallet {
                 received_coins: Vec::new(),
                 sent_coins: Vec::new(),
                 withdrawals: Vec::new(),
+                escrows: Vec::new(),
+                escrows_opened: 0,
+                lost_sweeps: Vec::new(),
+                payees: Vec::new(),
+                upload_pending: None,
             },
         })
         .expect("a freshly generated wallet is consistent")
@@ -572,6 +752,11 @@ impl Wallet {
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
             withdrawals: p.withdrawals,
+            escrows: p.escrows,
+            escrows_opened: p.escrows_opened,
+            lost_sweeps: p.lost_sweeps,
+            payees: p.payees,
+            upload_pending: p.upload_pending,
             revision: p.revision,
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
@@ -643,6 +828,77 @@ impl Wallet {
                         && w.opening.opens(&t.counterparty)
                 })
         }) {
+            return Err(WalletError::BadKeyfile);
+        }
+        // Escrow records are bounded like the incoming queue, name handles
+        // the names service would take, keep their own tip's proof, and
+        // name an epoch among those opened, each once.
+        if wallet.escrows.len() > ESCROWS_KEPT
+            || wallet.lost_sweeps.len() > LOST_SWEEPS_KEPT
+            || wallet.escrows.iter().enumerate().any(|(i, e)| {
+                e.epoch >= wallet.escrows_opened
+                    || wallet.escrows[..i].iter().any(|f| f.epoch == e.epoch)
+                    || e.proof
+                        .as_ref()
+                        .is_some_and(|p| p.coin.recipient != e.address)
+                    || e.sweep
+                        .as_ref()
+                        .is_some_and(|s| s.len() > ESCROW_SWEEP_BYTES)
+                    || e.refund.is_some_and(|i| i >= wallet.addresses_issued)
+                    || crate::names::normalise_handle(&e.handle).as_deref()
+                        != Some(e.handle.as_str())
+            })
+        {
+            return Err(WalletError::BadKeyfile);
+        }
+        // A kept sweep is the escrow account it names, as this wallet's seed
+        // derives it: a record that does not open is refused here, never
+        // read later as no sweep at all, which a take-back would replace.
+        if wallet
+            .escrows
+            .iter()
+            .any(|e| e.sweep.is_some() && wallet.escrow_account(e).is_err())
+        {
+            return Err(WalletError::BadKeyfile);
+        }
+        // A pending upload names addresses this wallet issued, each once,
+        // ascending, no more than one top-up uploads.
+        if let Some(pending) = &wallet.upload_pending
+            && (pending.indexes.is_empty()
+                || pending.indexes.len() > crate::names::MAX_TOP_UP + 1
+                || pending.indexes.windows(2).any(|w| w[0] >= w[1])
+                || pending
+                    .indexes
+                    .last()
+                    .is_some_and(|&i| i >= wallet.addresses_issued)
+                || pending
+                    .previous
+                    .as_ref()
+                    .is_some_and(|p| p.len() > PENDING_PREVIOUS_CHARS))
+        {
+            return Err(WalletError::BadKeyfile);
+        }
+        // A tip's handle labels a sent payment, and is one the names
+        // service would take.
+        if wallet.history.iter().any(|t| {
+            t.tip.as_ref().is_some_and(|handle| {
+                t.direction != Direction::Sent
+                    || crate::names::normalise_handle(handle).as_deref() != Some(handle.as_str())
+            })
+        }) {
+            return Err(WalletError::BadKeyfile);
+        }
+        // Kept bundles too, one per handle, each a key and a request.
+        if wallet.payees.len() > PAYEES_KEPT
+            || wallet.payees.iter().enumerate().any(|(i, p)| {
+                crate::names::normalise_handle(&p.handle).as_deref() != Some(p.handle.as_str())
+                    || wallet.payees[..i].iter().any(|q| q.handle == p.handle)
+                    || crate::names::parse_key(&p.key).is_none()
+                    || p.request.len() > PAYEE_REQUEST_BYTES
+                    || crate::request::PaymentRequest::decode(&p.request).is_err()
+                    || !is_x_id(&p.user_id)
+            })
+        {
             return Err(WalletError::BadKeyfile);
         }
         // The proof's public inputs are the state's own.
@@ -886,6 +1142,7 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            tip: None,
         });
         Ok(())
     }
@@ -1005,6 +1262,15 @@ impl Wallet {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
+        }
+    }
+
+    /// Record that the most recent transfer, a sent payment, tipped the X
+    /// handle `handle` (normalised).
+    pub(crate) fn tip_last_transfer(&mut self, handle: &str) {
+        if let Some(last) = self.history.last_mut() {
+            debug_assert_eq!(last.direction, Direction::Sent);
+            last.tip = Some(handle.to_owned());
         }
     }
 
@@ -1406,6 +1672,7 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            tip: None,
         });
         Ok(coin)
     }
@@ -1726,7 +1993,274 @@ impl Wallet {
                 t.status = Status::Confirmed;
             }
         }
+        self.keep_escrow_proofs(first, uniqueness_window);
         Ok(finalised)
+    }
+
+    /// Keep the proof of every coin from sent position `first` on that went
+    /// to an open escrow account (each account's one tip): only the last
+    /// finalisation proves its coins ([`Self::coin_proof`]), and both the
+    /// hand-over to the names service and a take-back credit the account
+    /// from it, whatever the courier still holds.
+    fn keep_escrow_proofs(&mut self, first: usize, uniqueness_window: u32) {
+        let mut kept = Vec::new();
+        for coin in &self.sent_coins[first..self.state.finalised_index as usize] {
+            let Some(at) = self.escrows.iter().position(|e| {
+                e.state == EscrowState::Open && e.address == coin.recipient && e.proof.is_none()
+            }) else {
+                continue;
+            };
+            if let Ok(proof) = self.coin_proof(&CoinCode::new(coin), uniqueness_window) {
+                kept.push((at, proof));
+            }
+        }
+        for (at, proof) in kept {
+            self.escrows[at].proof = Some(proof);
+        }
+    }
+
+    /// The key a names service binds this wallet's X account to
+    /// ([`IDSeed::name_key`]), apart from [`Self::contact_key`]. Not to be
+    /// logged or shown.
+    pub fn name_key(&self) -> PrivateKey {
+        IDSeed(self.seed).name_key()
+    }
+
+    /// The hint a claim at a names service carries for this wallet's address
+    /// at `index`, 8 hex digits: the index masked
+    /// ([`IDSeed::payout_hint_mask`]), so that the service, which lists it
+    /// back with the claim's payout, learns nothing of it.
+    pub fn payout_hint(&self, index: u32) -> String {
+        let mask = IDSeed(self.seed).payout_hint_mask(&self.address_at(index));
+        let mut hint = index.to_le_bytes();
+        hint.iter_mut().zip(mask).for_each(|(b, m)| *b ^= m);
+        hex::encode(hint)
+    }
+
+    /// The index of `address` as one of this wallet's, from the `hint` a
+    /// claim naming it carried ([`Self::payout_hint`]): `None` unless the
+    /// address is this wallet's at the index the hint gives, issued or not.
+    pub fn hinted_index(&self, address: Address, hint: &str) -> Option<u32> {
+        let hint: [u8; 4] = hex::decode(hint).ok()?.try_into().ok()?;
+        let mask = IDSeed(self.seed).payout_hint_mask(&address);
+        let mut index = hint;
+        index.iter_mut().zip(mask).for_each(|(b, m)| *b ^= m);
+        let index = u32::from_le_bytes(index);
+        (self.address_at(index) == address).then_some(index)
+    }
+
+    /// Count every address up to `index` as issued: a wallet restored from
+    /// a keyfile saved before it issued them takes up a payout to one.
+    pub(crate) fn issue_through(&mut self, index: u32) {
+        self.addresses_issued = self.addresses_issued.max(index.saturating_add(1));
+    }
+
+    /// The bundles a top-up issued that no accepted upload named yet.
+    pub(crate) fn upload_pending(&self) -> Option<&PendingUpload> {
+        self.upload_pending.as_ref()
+    }
+
+    /// Keep `pending` as the bundles no accepted upload named (none: all
+    /// were, or none is left to reuse).
+    pub(crate) fn set_upload_pending(&mut self, pending: Option<PendingUpload>) {
+        self.upload_pending = pending.filter(|p| !p.indexes.is_empty());
+    }
+
+    /// The escrow accounts this wallet tipped unregistered handles through,
+    /// oldest first ([`Escrow`]).
+    pub fn escrows(&self) -> &[Escrow] {
+        &self.escrows
+    }
+
+    pub(crate) fn escrows_mut(&mut self) -> &mut Vec<Escrow> {
+        &mut self.escrows
+    }
+
+    /// The record [`Self::add_escrow`] drops to make room for a new one:
+    /// the oldest closed one, never one being swept. An open record is never
+    /// dropped: its tip waits to be claimed, taken back or refunded. The
+    /// epochs used are counted apart ([`Self::next_escrow_epoch`]), so a
+    /// record of any handle can go.
+    fn droppable_escrow(&self) -> Option<usize> {
+        self.escrows
+            .iter()
+            .position(|e| e.state != EscrowState::Open && e.sweep.is_none())
+    }
+
+    /// Whether [`Self::add_escrow`] would take a new record.
+    pub(crate) fn can_add_escrow(&self) -> bool {
+        self.escrows.len() < ESCROWS_KEPT || self.droppable_escrow().is_some()
+    }
+
+    /// The epoch of the next escrow account this wallet opens: one past
+    /// every epoch it has used, for any handle.
+    pub fn next_escrow_epoch(&self) -> u32 {
+        self.escrows_opened
+    }
+
+    /// Add `escrow`, a new record at [`Self::next_escrow_epoch`] or later,
+    /// counting its epoch used, within [`ESCROWS_KEPT`], dropping what
+    /// [`Self::droppable_escrow`] picks to make room. False, and nothing
+    /// added, when no record can be dropped or the epoch was used.
+    pub(crate) fn add_escrow(&mut self, escrow: Escrow) -> bool {
+        if escrow.epoch < self.escrows_opened || escrow.epoch == u32::MAX {
+            return false;
+        }
+        while self.escrows.len() >= ESCROWS_KEPT {
+            let Some(drop) = self.droppable_escrow() else {
+                return false;
+            };
+            self.escrows.remove(drop);
+        }
+        self.escrows_opened = escrow.epoch + 1;
+        self.escrows.push(escrow);
+        true
+    }
+
+    /// What escrow record keeps of `account`, the escrow account a
+    /// take-back runs ([`Escrow::sweep`]): everything its keyfile holds but
+    /// its seed and words, as a backup holds a wallet before it is sealed.
+    pub(crate) fn escrow_record(&self, account: &Wallet) -> Vec<u8> {
+        account.backup_plaintext()
+    }
+
+    /// The escrow account `escrow`'s record keeps ([`Escrow::sweep`]), its
+    /// seed derived again from this wallet's ([`Self::escrow_secret`]) and
+    /// checked as a keyfile is. Not to be logged: it spends the account.
+    /// The account must be the escrow account at the record's address, and
+    /// one that never tipped: an escrow account holds no records of its own.
+    pub fn escrow_account(&self, escrow: &Escrow) -> Result<Wallet, WalletError> {
+        let record = escrow.sweep.as_deref().ok_or(WalletError::BadKeyfile)?;
+        let entropy = IDSeed(self.seed).escrow_secret(&escrow.handle, escrow.epoch);
+        let backup = glass_core::wire::decode_exact::<Backup>(record)
+            .filter(|b| {
+                b.format == KEYFILE_FORMAT
+                    && b.account.escrows.is_empty()
+                    && b.account.lost_sweeps.is_empty()
+                    && b.account.payees.is_empty()
+            })
+            .ok_or(WalletError::BadKeyfile)?;
+        let account = Self::build(Persisted {
+            format: KEYFILE_FORMAT,
+            seed: seed_of(entropy),
+            entropy: Some(entropy),
+            account: backup.account,
+        })?;
+        if account.address_at(0) != escrow.address {
+            return Err(WalletError::BadKeyfile);
+        }
+        Ok(account)
+    }
+
+    /// Whether every take-back sweep this wallet's escrow records hold
+    /// signed is accounted for in `later`, on evidence `later` itself
+    /// holds: its record there holds the same escrow account, saved as late
+    /// or later; or `later` has credited every coin the sweep paid (the
+    /// refund is in); or `later` recorded this very sweep lost
+    /// ([`Self::lost_sweeps`], or [`EscrowState::TakeBackLost`]: the ledger
+    /// showed another sigil under the account's key), whether or not it
+    /// still keeps the escrow's record. A record closed or gone with none
+    /// of that is not enough: a copy that only saw the key spent cannot
+    /// tell this sweep from another's, and replacing this wallet by it
+    /// would lose the only record of a signed sigil, or of a refund not yet
+    /// credited. A kept sweep that does not open is accounted for only by
+    /// the same bytes.
+    fn sweeps_kept_by(&self, later: &Wallet) -> bool {
+        self.escrows.iter().all(|e| {
+            let Some(record) = &e.sweep else {
+                return true;
+            };
+            let found = later.escrows.iter().find(|l| l.address == e.address);
+            let Ok(account) = self.escrow_account(e) else {
+                return found.is_some_and(|l| l.sweep.as_ref() == Some(record));
+            };
+            if !account.signed_a_sweep() {
+                return true;
+            }
+            if let Some(kept) = found.and_then(|l| later.escrow_account(l).ok())
+                && (kept == account || account.precedes(&kept))
+            {
+                return true;
+            }
+            let coins: Vec<CoinId> = account
+                .history
+                .iter()
+                .filter(|t| t.direction == Direction::Sent)
+                .map(|t| t.coin)
+                .collect();
+            let credited = !coins.is_empty() && coins.iter().all(|c| later.has_received(c));
+            let lost = coins.last().is_some_and(|coin| {
+                later.lost_sweeps.contains(coin)
+                    || found.is_some_and(|l| {
+                        matches!(l.state, EscrowState::TakeBackLost { sweep, .. } if sweep == *coin)
+                    })
+            });
+            credited || lost
+        })
+    }
+
+    /// The coins of this wallet's take-back sweeps that lost to another
+    /// sigil under their escrow account's key ([`EscrowState::TakeBackLost`]),
+    /// oldest first: kept apart from the escrow records, which go to make
+    /// room for new tips, as the evidence that lets this wallet replace a
+    /// backup still holding such a sweep signed ([`Self::precedes`]). At
+    /// most [`LOST_SWEEPS_KEPT`], the oldest dropped first.
+    pub fn lost_sweeps(&self) -> &[CoinId] {
+        &self.lost_sweeps
+    }
+
+    /// Record the take-back sweep paying `coin` lost
+    /// ([`Self::lost_sweeps`]).
+    pub(crate) fn record_lost_sweep(&mut self, coin: CoinId) {
+        if self.lost_sweeps.contains(&coin) {
+            return;
+        }
+        if self.lost_sweeps.len() >= LOST_SWEEPS_KEPT {
+            self.lost_sweeps.remove(0);
+        }
+        self.lost_sweeps.push(coin);
+    }
+
+    /// Whether this account, an escrow or gift account, has signed a sweep
+    /// (or saved one's coin): a take-back of it resumes rather than starts.
+    pub(crate) fn signed_a_sweep(&self) -> bool {
+        self.ratchet_pending() || self.history.iter().any(|t| t.direction == Direction::Sent)
+    }
+
+    /// The bundles kept for registered handles this wallet tipped
+    /// ([`TipPayee`]), kept longest ago first.
+    pub fn payees(&self) -> &[TipPayee] {
+        &self.payees
+    }
+
+    /// The bundle kept for `handle` (normalised), if any.
+    pub fn payee(&self, handle: &str) -> Option<&TipPayee> {
+        self.payees.iter().find(|p| p.handle == handle)
+    }
+
+    /// Keep `payee` as the handle's standing bundle, within
+    /// [`PAYEES_KEPT`]: it replaces any kept for the handle, and the one
+    /// kept longest ago goes when there are too many.
+    pub(crate) fn keep_payee(&mut self, payee: TipPayee) {
+        self.payees.retain(|p| p.handle != payee.handle);
+        self.payees.push(payee);
+        let excess = self.payees.len().saturating_sub(PAYEES_KEPT);
+        self.payees.drain(..excess);
+    }
+
+    /// Drop the bundle kept for `handle`; whether there was one.
+    pub(crate) fn forget_payee(&mut self, handle: &str) -> bool {
+        let before = self.payees.len();
+        self.payees.retain(|p| p.handle != handle);
+        self.payees.len() != before
+    }
+
+    /// The secret of this wallet's `epoch`-th escrow account for `handle`
+    /// (normalised), as 32 hex digits: a gift secret
+    /// ([`IDSeed::escrow_secret`]). It spends the account; not to be logged
+    /// or shown.
+    pub fn escrow_secret(&self, handle: &str, epoch: u32) -> String {
+        hex::encode(IDSeed(self.seed).escrow_secret(handle, epoch))
     }
 
     /// The index in the sent coins of the coin `code` names, if this account
@@ -1931,6 +2465,11 @@ impl Wallet {
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
             withdrawals: self.withdrawals.clone(),
+            escrows: self.escrows.clone(),
+            escrows_opened: self.escrows_opened,
+            lost_sweeps: self.lost_sweeps.clone(),
+            payees: self.payees.clone(),
+            upload_pending: self.upload_pending.clone(),
         }
     }
 
@@ -1997,7 +2536,10 @@ impl Wallet {
     /// one wallet that have each moved on are not, nor is a copy that signed a
     /// sigil under a key a later-saved copy has not signed under: replacing it
     /// would lose the only record of that sigil, without which the account
-    /// can neither ratchet nor sign again.
+    /// can neither ratchet nor sign again. The same holds for the escrow
+    /// accounts its take-backs run: a copy holding a signed sweep is not
+    /// earlier than one that does not account for that sweep on its own
+    /// evidence ([`Self::sweeps_kept_by`]).
     pub fn precedes(&self, later: &Wallet) -> bool {
         self.id_accumulator == later.id_accumulator
             && self.revision < later.revision
@@ -2005,7 +2547,9 @@ impl Wallet {
             && later.received_coins.starts_with(&self.received_coins)
             && later.sent_coins.starts_with(&self.sent_coins)
             && self.addresses_issued <= later.addresses_issued
+            && self.escrows_opened <= later.escrows_opened
             && self.history.len() <= later.history.len()
+            && self.sweeps_kept_by(later)
             && self.pending_sigil().is_none_or(|sigil| {
                 later.ratcheted.contains(&sigil.nullifier())
                     || later
@@ -2604,6 +3148,11 @@ mod tests {
                 received_coins: Vec::new(),
                 sent_coins: Vec::new(),
                 withdrawals: Vec::new(),
+                escrows: Vec::new(),
+                escrows_opened: 0,
+                lost_sweeps: Vec::new(),
+                payees: Vec::new(),
+                upload_pending: None,
             },
         })
         .unwrap()
@@ -2703,6 +3252,8 @@ mod tests {
         w.mint(Value(5)).unwrap();
         w.new_address();
         w.send(wallet(2).address(), Value(2)).unwrap();
+        // A tip's handle is the payment's own, so the backup restores it.
+        w.tip_last_transfer("dave");
         w.sign_on(&archive).unwrap();
         w.count_revision();
         assert_ne!(
@@ -2713,6 +3264,15 @@ mod tests {
         let backup = w.seal_backup(&mut rng);
         assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
         assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), w);
+        assert_eq!(
+            Wallet::from_backup(&words, &backup)
+                .unwrap()
+                .last_transfer()
+                .unwrap()
+                .tip
+                .as_deref(),
+            Some("dave")
+        );
         assert_eq!(w.open_backup(&backup).unwrap(), w);
         // Other words cannot open it, nor can a changed backup be opened.
         let other = Wallet::generate(&mut rng).mnemonic().unwrap();
@@ -5278,5 +5838,481 @@ mod tests {
         w.record_publication_lookup(received, Some(200));
         w.link_last_transfer("ef".repeat(32));
         assert!(!w.publication_retries.contains_key(&received));
+    }
+
+    /// A wallet keeps one bundle per handle, the newest replacing the
+    /// handle's earlier one, and a keyfile holding a malformed or repeated
+    /// one, or a bundle that is not a request, is refused.
+    #[test]
+    fn kept_bundles_are_one_per_handle_and_checked_on_load() {
+        let mut w = wallet(1);
+        let key = hex::encode(IDSeed([4; 32]).name_key().derive_pubkey().to_bytes());
+        let payee_wallet = wallet(2);
+        let request = |index: u32| {
+            crate::request::PaymentRequest::new(
+                crate::request::Chain::Local,
+                payee_wallet.address_at(index),
+            )
+            .encode()
+            .unwrap()
+        };
+        let payee = |handle: &str, request: &str| TipPayee {
+            handle: handle.into(),
+            user_id: "9".into(),
+            key: key.clone(),
+            request: request.into(),
+            last_resort: false,
+        };
+        let (first, second, x, y) = (request(1), request(2), request(3), request(4));
+        w.keep_payee(payee("carol", &first));
+        w.keep_payee(payee("dave", &request(5)));
+        w.keep_payee(payee("carol", &second));
+        assert_eq!(w.payees().len(), 2);
+        assert_eq!(w.payee("carol").unwrap().request, second);
+        let reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reopened.payees(), w.payees());
+        assert!(w.forget_payee("carol") && !w.forget_payee("carol"));
+        // A plain local cache: what bundles a copy keeps has no part in
+        // which of two copies' backups is the later.
+        let mut later = w.clone();
+        later.count_revision();
+        let mut earlier = w.clone();
+        earlier.keep_payee(payee("erin", &x));
+        assert!(earlier.precedes(&later));
+        let refused = |payees: Vec<TipPayee>| {
+            let mut persisted: Persisted =
+                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            persisted.account.payees = payees;
+            let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+                .expect("serialises");
+            Wallet::from_keyfile(&bytes).err() == Some(WalletError::BadKeyfile)
+        };
+        assert!(!refused(vec![payee("carol", &x)]));
+        assert!(refused(vec![payee("carol", &x), payee("carol", &y)]));
+        assert!(refused(vec![payee("@Carol", &x)]));
+        assert!(refused(vec![TipPayee {
+            key: "00".into(),
+            ..payee("carol", &x)
+        }]));
+        assert!(refused(vec![payee("carol", "not a request")]));
+        // An X id is digits: nothing that could reorder what it is shown
+        // beside.
+        for id in ["", "9\u{202e}1", "x9", &"9".repeat(PAYEE_USER_ID_BYTES + 1)] {
+            assert!(
+                refused(vec![TipPayee {
+                    user_id: id.into(),
+                    ..payee("carol", &x)
+                }]),
+                "{id:?}"
+            );
+        }
+        assert!(refused(vec![payee(
+            "carol",
+            &"q".repeat(PAYEE_REQUEST_BYTES + 1)
+        )]));
+    }
+
+    /// A tip's handle is kept with its sent payment through a reload, and a
+    /// keyfile labelling a received coin, or naming no
+    /// handle the names service would take, is refused.
+    #[test]
+    fn a_tips_handle_is_its_payments_own_and_checked_on_load() {
+        let mut w = wallet(1);
+        w.mint(Value(5)).unwrap();
+        w.send(wallet(2).address(), Value(2)).unwrap();
+        w.tip_last_transfer("dave");
+        let reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(
+            reopened.last_transfer().unwrap().tip.as_deref(),
+            Some("dave")
+        );
+        let refused = |change: fn(&mut Transfer)| {
+            let mut persisted: Persisted =
+                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            change(persisted.account.history.last_mut().unwrap());
+            let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+                .expect("serialises");
+            Wallet::from_keyfile(&bytes).err() == Some(WalletError::BadKeyfile)
+        };
+        assert!(!refused(|t| t.tip = None));
+        assert!(refused(|t| t.tip = Some("@Dave".into())));
+        assert!(refused(|t| t.direction = Direction::Received));
+    }
+
+    /// A top-up's pending batch, and a take-back's refund address, are kept
+    /// through a reload; a keyfile whose batch names an address not issued,
+    /// out of order, or more than one top-up uploads, or whose refund
+    /// address is not issued, is refused.
+    #[test]
+    fn a_pending_upload_and_a_refund_address_are_kept_and_checked_on_load() {
+        let mut w = wallet(1);
+        w.issue_through(9);
+        w.set_upload_pending(Some(PendingUpload {
+            indexes: vec![3, 4, 9],
+            previous: Some("ab".repeat(32)),
+        }));
+        let mut record = escrow("erin", 0, wallet(2).address(), EscrowState::Open);
+        record.refund = Some(5);
+        assert!(w.add_escrow(record));
+        let reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reopened, w);
+        assert_eq!(reopened.upload_pending().unwrap().indexes, [3, 4, 9]);
+        let refused = |change: &dyn Fn(&mut AccountRecord)| {
+            let mut persisted: Persisted =
+                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            change(&mut persisted.account);
+            let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+                .expect("serialises");
+            Wallet::from_keyfile(&bytes).err() == Some(WalletError::BadKeyfile)
+        };
+        let batch = |indexes: Vec<u32>| {
+            move |a: &mut AccountRecord| {
+                a.upload_pending = Some(PendingUpload {
+                    indexes: indexes.clone(),
+                    previous: None,
+                })
+            }
+        };
+        assert!(!refused(&|a| a.upload_pending = None));
+        assert!(!refused(&batch(vec![0])));
+        assert!(refused(&batch(vec![10])), "not issued");
+        assert!(refused(&batch(vec![4, 3])), "out of order");
+        assert!(refused(&batch(vec![3, 3])), "twice");
+        assert!(refused(&batch(Vec::new())), "empty");
+        assert!(refused(&|a| {
+            a.addresses_issued = 100;
+            a.upload_pending = Some(PendingUpload {
+                indexes: (0..crate::names::MAX_TOP_UP as u32 + 2).collect(),
+                previous: None,
+            });
+        }));
+        assert!(refused(&|a| {
+            a.upload_pending.as_mut().unwrap().previous =
+                Some("a".repeat(PENDING_PREVIOUS_CHARS + 1))
+        }));
+        assert!(refused(&|a| a.escrows[0].refund = Some(10)), "not issued");
+    }
+
+    fn escrow(handle: &str, epoch: u32, address: Address, state: EscrowState) -> Escrow {
+        Escrow {
+            handle: handle.into(),
+            epoch,
+            address,
+            courier: "http://courier.test".into(),
+            tipped_at: None,
+            expires_at: None,
+            uploaded: false,
+            state,
+            proof: None,
+            sweep: None,
+            refund: None,
+        }
+    }
+
+    /// A wallet holding as many escrow records as it keeps, each open,
+    /// refuses another rather than save a keyfile it would refuse to load;
+    /// a closed one makes room, whatever its handle, and one being swept
+    /// does not.
+    #[test]
+    fn a_new_escrow_past_the_bound_is_refused_unless_a_record_can_go() {
+        let mut w = wallet(1);
+        w.mint(Value(ESCROWS_KEPT as u64)).unwrap();
+        let handle = |i: usize| format!("h{i}");
+        let mut payee = wallet(2);
+        for i in 0..ESCROWS_KEPT {
+            let address = payee.new_address();
+            let epoch = w.next_escrow_epoch();
+            assert!(w.add_escrow(escrow(&handle(i), epoch, address, EscrowState::Open)));
+            w.send(address, Value(1)).unwrap();
+        }
+        let address = wallet(3).new_address();
+        let epoch = w.next_escrow_epoch();
+        assert!(!w.can_add_escrow());
+        assert!(!w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
+        assert_eq!(w.escrows().len(), ESCROWS_KEPT);
+        Wallet::from_keyfile(&w.to_keyfile()).expect("the keyfile still loads");
+        // Closed, but each being swept: nothing can go.
+        for e in w.escrows_mut() {
+            e.state = EscrowState::Spent { at: None };
+            e.sweep = Some(Vec::new());
+        }
+        assert!(!w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
+        // One closed with no sweep goes for a handle of any name.
+        w.escrows_mut()[7].sweep = None;
+        assert!(w.can_add_escrow());
+        assert!(w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
+        assert_eq!(w.escrows().len(), ESCROWS_KEPT);
+        assert!(!w.escrows().iter().any(|e| e.handle == handle(7)));
+        // An epoch used before is never taken again.
+        let reused = escrow("another", epoch, wallet(4).new_address(), EscrowState::Open);
+        w.escrows_mut()[0].sweep = None;
+        assert!(!w.add_escrow(reused));
+        for e in w.escrows_mut() {
+            e.sweep = None;
+        }
+        Wallet::from_keyfile(&w.to_keyfile()).expect("the keyfile still loads");
+    }
+
+    /// The escrow account `parent`'s escrow `at` derives, its tip minted to
+    /// it and a sweep of it signed: what a take-back cut short after
+    /// signing leaves in the record.
+    fn signed_escrow_account(parent: &Wallet, at: usize) -> Wallet {
+        let escrow = &parent.escrows()[at];
+        let entropy = IDSeed(parent.seed).escrow_secret(&escrow.handle, escrow.epoch);
+        let mut rng: StdRng = rand::make_rng();
+        let mut account = Wallet::from_mnemonic(
+            &mut rng,
+            &Mnemonic::from_entropy(&entropy).unwrap(),
+            StateRoot::genesis(),
+        );
+        account.mint(Value(3)).unwrap();
+        account.send(parent.address(), Value(3)).unwrap();
+        account.sign().unwrap();
+        account.count_revision();
+        account
+    }
+
+    /// A parent wallet with one open escrow record for `handle`, at the
+    /// address of the escrow account its seed derives.
+    fn parent_with_escrow(handle: &str) -> Wallet {
+        let mut parent = wallet(41);
+        let entropy = IDSeed(parent.seed).escrow_secret(handle, 0);
+        let mut rng: StdRng = rand::make_rng();
+        let address = Wallet::from_mnemonic(
+            &mut rng,
+            &Mnemonic::from_entropy(&entropy).unwrap(),
+            StateRoot::genesis(),
+        )
+        .address();
+        assert!(parent.add_escrow(escrow(handle, 0, address, EscrowState::Open)));
+        parent
+    }
+
+    /// A take-back's signed sweep, kept in its escrow record, is the only
+    /// copy of a signed but unlanded sigil: a copy saved more often that
+    /// lacks it, its record still open, does not succeed the copy holding
+    /// it, so a backup never replaces it with one that lost the sweep. A
+    /// copy that kept the sweep (as it was, or moved on), or whose record
+    /// says this very sweep lost to another, does; one whose record is only
+    /// closed, or gone, without that evidence (or the refund credited,
+    /// which a test over the ledger checks) does not.
+    #[test]
+    fn a_copy_that_lost_a_signed_escrow_sweep_does_not_succeed_it() {
+        let base = parent_with_escrow("erin");
+        let account = signed_escrow_account(&base, 0);
+        let mut signed = base.clone();
+        signed.escrows[0].sweep = Some(signed.escrow_record(&account));
+        signed.count_revision();
+        assert!(signed.escrow_account(&signed.escrows[0]).unwrap() == account);
+        // Another copy, saved more often, that never signed it.
+        let mut unsigned = base.clone();
+        for _ in 0..3 {
+            unsigned.count_revision();
+        }
+        assert!(!signed.precedes(&unsigned));
+        // A later save of the same sweep, or the account moved on.
+        let mut kept = signed.clone();
+        kept.count_revision();
+        assert!(signed.precedes(&kept));
+        let mut moved = account.clone();
+        moved.count_revision();
+        let mut resaved = signed.clone();
+        resaved.escrows[0].sweep = Some(resaved.escrow_record(&moved));
+        resaved.count_revision();
+        assert!(signed.precedes(&resaved));
+        // The sweep's record let go once it closed: on the record's word
+        // that this very sweep lost, and on nothing less.
+        let coin = account
+            .history()
+            .iter()
+            .rfind(|t| t.direction == Direction::Sent)
+            .unwrap()
+            .coin;
+        for (state, succeeds) in [
+            (
+                EscrowState::TakenBack {
+                    at: None,
+                    expired: false,
+                },
+                false,
+            ),
+            (EscrowState::Spent { at: None }, false),
+            (
+                EscrowState::TakeBackLost {
+                    at: None,
+                    sweep: [9; 32],
+                },
+                false,
+            ),
+            (
+                EscrowState::TakeBackLost {
+                    at: None,
+                    sweep: coin,
+                },
+                true,
+            ),
+        ] {
+            let mut closed = signed.clone();
+            closed.escrows[0].sweep = None;
+            closed.escrows[0].state = state;
+            closed.count_revision();
+            assert_eq!(signed.precedes(&closed), succeeds, "{state:?}");
+        }
+        let mut gone = signed.clone();
+        gone.escrows.clear();
+        gone.count_revision();
+        assert!(!signed.precedes(&gone));
+        // Another account's sweep in its place is not this one's.
+        let mut other = signed.clone();
+        let mut stranger = wallet(43);
+        stranger.count_revision();
+        other.escrows[0].sweep = Some(other.escrow_record(&stranger));
+        other.count_revision();
+        assert!(!signed.precedes(&other));
+    }
+
+    /// The evidence that a signed take-back lost outlives its escrow record:
+    /// once the closed record has gone to make room for newer tips, the
+    /// copy that recorded the loss still succeeds the copy holding the
+    /// sweep signed, through a reload too.
+    #[test]
+    fn a_lost_sweep_still_counts_once_its_record_is_dropped() {
+        let base = parent_with_escrow("erin");
+        let account = signed_escrow_account(&base, 0);
+        let mut signed = base.clone();
+        signed.escrows[0].sweep = Some(signed.escrow_record(&account));
+        signed.count_revision();
+        let coin = account
+            .history()
+            .iter()
+            .rfind(|t| t.direction == Direction::Sent)
+            .unwrap()
+            .coin;
+        let mut closed = signed.clone();
+        closed.escrows[0].sweep = None;
+        closed.escrows[0].state = EscrowState::TakeBackLost {
+            at: None,
+            sweep: coin,
+        };
+        closed.record_lost_sweep(coin);
+        closed.count_revision();
+        assert!(signed.precedes(&closed));
+        let mut payee = wallet(2);
+        for i in 0..ESCROWS_KEPT {
+            let epoch = closed.next_escrow_epoch();
+            let mut record = escrow(
+                &format!("h{i}"),
+                epoch,
+                payee.new_address(),
+                EscrowState::Open,
+            );
+            record.state = EscrowState::Spent { at: None };
+            assert!(closed.add_escrow(record));
+        }
+        assert!(!closed.escrows.iter().any(|e| e.handle == "erin"));
+        closed.count_revision();
+        assert!(signed.precedes(&closed));
+        let reopened = Wallet::from_keyfile(&closed.to_keyfile()).unwrap();
+        assert!(signed.precedes(&reopened));
+    }
+
+    /// A take-back's escrow account is kept in its record without its
+    /// seed: neither the keyfile's record nor the backup holds the escrow
+    /// account's seed or its words, and the account reopens from the
+    /// parent's seed as it was.
+    #[test]
+    fn an_escrow_sweep_record_holds_no_seed() {
+        let mut parent = parent_with_escrow("erin");
+        let account = signed_escrow_account(&parent, 0);
+        let record = parent.escrow_record(&account);
+        parent.escrows[0].sweep = Some(record.clone());
+        let entropy = IDSeed(parent.seed).escrow_secret("erin", 0);
+        let seed = seed_of(entropy);
+        let holds = |bytes: &[u8], secret: &[u8]| bytes.windows(secret.len()).any(|w| w == secret);
+        for bytes in [record.as_slice(), &parent.backup_plaintext()] {
+            assert!(!holds(bytes, &seed) && !holds(bytes, &entropy));
+        }
+        assert!(parent.escrow_account(&parent.escrows[0]).unwrap() == account);
+        let reopened = Wallet::from_keyfile(&parent.to_keyfile()).unwrap();
+        assert!(reopened.escrow_account(&reopened.escrows[0]).unwrap() == account);
+    }
+
+    /// Closed escrow records go to make room whoever they were for: a
+    /// wallet that tipped as many handles as it keeps records, each tip
+    /// closed, can tip another, and the new account's epoch is one no
+    /// earlier record had, so no escrow account is opened twice.
+    #[test]
+    fn closed_escrows_make_room_for_new_handles_without_reusing_an_epoch() {
+        let mut w = wallet(1);
+        let mut payee = wallet(2);
+        for i in 0..ESCROWS_KEPT {
+            let epoch = w.next_escrow_epoch();
+            let mut record = escrow(
+                &format!("h{i}"),
+                epoch,
+                payee.new_address(),
+                EscrowState::Open,
+            );
+            record.state = EscrowState::Spent { at: None };
+            assert!(w.add_escrow(record));
+        }
+        assert!(w.can_add_escrow());
+        let epoch = w.next_escrow_epoch();
+        assert_eq!(epoch, ESCROWS_KEPT as u32);
+        assert!(w.add_escrow(escrow("h0", epoch, payee.new_address(), EscrowState::Open)));
+        assert_eq!(w.escrows().len(), ESCROWS_KEPT);
+        // The record that went was the oldest, h0's own; the next epoch is
+        // still past every one used, through a reload.
+        let reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reopened.next_escrow_epoch(), ESCROWS_KEPT as u32 + 1);
+        // A keyfile naming an epoch at or past its count is refused.
+        let mut persisted: Persisted = glass_core::wire::decode_exact(&w.to_keyfile()).unwrap();
+        persisted.account.escrows_opened = epoch;
+        let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard()).unwrap();
+        assert_eq!(
+            Wallet::from_keyfile(&bytes).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    /// A claim's hint gives back the index of the claim's address, issued
+    /// or not, to this wallet alone, and only for that address; taking it
+    /// up counts the addresses issued through it.
+    #[test]
+    fn a_payout_hint_finds_its_address_however_far_ahead() {
+        let mut w = wallet(31);
+        for index in [0, 5, 300, 1_000_000] {
+            let hint = w.payout_hint(index);
+            assert_eq!(hint.len(), 8);
+            assert_eq!(w.hinted_index(w.address_at(index), &hint), Some(index));
+            assert_eq!(w.hinted_index(w.address_at(index + 1), &hint), None);
+            assert_eq!(wallet(32).hinted_index(w.address_at(index), &hint), None);
+        }
+        // The hint is not the index in the clear.
+        assert_ne!(w.payout_hint(300), hex::encode(300u32.to_le_bytes()));
+        assert_eq!(w.hinted_index(w.address_at(3), "zz"), None);
+        let issued = w.addresses_issued();
+        w.issue_through(300);
+        assert_eq!(w.addresses_issued(), 301.max(issued));
+        w.issue_through(2);
+        assert_eq!(w.addresses_issued(), 301.max(issued));
+    }
+
+    /// A keyfile whose escrow record keeps a sweep that does not open as
+    /// that escrow account (here cut short) is refused, not opened with a
+    /// record a take-back would take for an unsigned one.
+    #[test]
+    fn a_keyfile_with_an_unreadable_escrow_sweep_is_refused() {
+        let mut parent = parent_with_escrow("erin");
+        let account = signed_escrow_account(&parent, 0);
+        let mut record = parent.escrow_record(&account);
+        parent.escrows[0].sweep = Some(record.clone());
+        Wallet::from_keyfile(&parent.to_keyfile()).expect("a whole record opens");
+        record.truncate(record.len() / 2);
+        parent.escrows[0].sweep = Some(record);
+        assert_eq!(
+            Wallet::from_keyfile(&parent.to_keyfile()).err(),
+            Some(WalletError::BadKeyfile)
+        );
     }
 }

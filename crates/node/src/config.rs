@@ -79,6 +79,8 @@ pub struct Config {
     pub bitcoind: BitcoindSection,
     #[serde(default)]
     pub faucet: FaucetSection,
+    #[serde(default)]
+    pub names: NamesSection,
 }
 
 /// The `bitcoind` JSON-RPC interface the node reaches a regtest chain
@@ -322,6 +324,9 @@ pub struct WalletSection {
     pub validator: Option<String>,
     /// Bridge endpoint override; defaults to `[bridge] addr`.
     pub bridge: Option<String>,
+    /// Names service base URL override (`.../names`); defaults to
+    /// `[faucet] addr` + `/names` when `[names]` is enabled.
+    pub names: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -389,6 +394,41 @@ pub struct FaucetSection {
     pub github: ProviderSection,
     #[serde(default)]
     pub x: ProviderSection,
+}
+
+/// The names service: X handles bound to wallets, and tips to handles with
+/// none held in escrow until claimed. It runs inside `glass faucet`, under
+/// `/names` on the faucet's address, and signs accounts in with the
+/// faucet's X login (`[faucet.x]`, the same callback URL), whether or not a
+/// faucet campaign is running. Off unless `enable` is true.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamesSection {
+    /// Whether `glass faucet` serves the names service.
+    pub enable: Option<bool>,
+    /// Directory holding the registry, `used.bin` and the escrow accounts'
+    /// keyfiles, which hold tips until they are claimed: durable, backed up
+    /// as one, and apart from the faucet's `data_dir` and every other
+    /// service's `data_dir` where each resolves. Required. The service
+    /// starts only on one that is new or whole.
+    pub data_dir: Option<PathBuf>,
+    /// Where a names sign-in returns with its outcome and, once signed in,
+    /// the one-time code a wallet registers; defaults to `[faucet] app`.
+    pub app: Option<String>,
+    /// The courier escrow payments' requests name and claims' requests must
+    /// name; defaults to the faucet's.
+    pub courier: Option<String>,
+    /// Days after the service took it an escrowed tip can be claimed
+    /// (default 14).
+    pub escrow_days: Option<u32>,
+    /// Unused bundles kept for one name (default 20).
+    pub max_bundles: Option<u32>,
+    /// Escrowed tips, one account each, waiting for one handle (default
+    /// 100).
+    pub max_escrows_per_handle: Option<u32>,
+    /// Escrowed tips held, or claimed with a payout not yet acknowledged, in
+    /// all (default 10 000).
+    pub max_escrows: Option<u32>,
 }
 
 /// One social login of the faucet. It is offered once `client_id` and
@@ -491,6 +531,22 @@ impl Config {
             self.bridge.enable.unwrap_or(false),
             "127.0.0.1:8150",
         )
+    }
+
+    /// The names service a wallet looks X handles up at: `[wallet] names`,
+    /// else `/names` on the faucet's address when `[names]` is enabled.
+    pub fn wallet_names(&self) -> Option<String> {
+        if let Some(names) = &self.wallet.names {
+            return Some(names.clone());
+        }
+        let enabled = self.names.enable.unwrap_or(false);
+        endpoint(
+            &None,
+            &self.faucet.addr.clone().filter(|_| enabled),
+            enabled,
+            "127.0.0.1:8140",
+        )
+        .map(|base| format!("{base}/names"))
     }
 }
 
@@ -757,6 +813,9 @@ mod tests {
         assert!(shipped.faucet.github.client_id.is_none());
         // L1 sequencing unless a deployment chooses otherwise.
         assert!(shipped.sequencing.is_none());
+        // No names service unless enabled.
+        assert!(shipped.names.enable.is_none());
+        assert!(shipped.wallet_names().is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -836,6 +895,15 @@ mod tests {
         assert!(full.faucet.enrolments_first_day.is_some());
         assert!(full.faucet.enrolments_per_day.is_some());
         assert!(full.faucet.welcome_budget.is_some());
+        assert_eq!(full.names.enable, Some(true));
+        assert!(full.names.data_dir.is_some());
+        assert!(full.names.app.is_some());
+        assert!(full.names.courier.is_some());
+        assert!(full.names.escrow_days.is_some());
+        assert!(full.names.max_bundles.is_some());
+        assert!(full.names.max_escrows_per_handle.is_some());
+        assert!(full.names.max_escrows.is_some());
+        assert!(full.wallet.names.is_some());
         for provider in [&full.faucet.github, &full.faucet.x] {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_some());

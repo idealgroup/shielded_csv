@@ -133,6 +133,11 @@ pub struct NetworkArgs {
     /// bridge's acknowledgement against it. Defaults to `[bridge] pubkey`.
     #[arg(long)]
     bridge_key: Option<String>,
+    /// The names service's base URL, where `tip` looks X handles up.
+    /// Defaults to `[wallet] names`, else `[faucet] url` + `/names` when
+    /// `[names]` is enabled.
+    #[arg(long)]
+    names: Option<String>,
 }
 
 impl NetworkArgs {
@@ -184,6 +189,7 @@ impl NetworkArgs {
                 .or(file.bridge.pubkey.clone())
                 .map(|key| parse_key("--bridge-key", &key))
                 .transpose()?,
+            names: self.names.or(file.wallet_names()),
         })
     }
 }
