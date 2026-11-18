@@ -650,14 +650,12 @@ mod tests {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_none(), "from faucet.env");
         }
+        // The workflow substitutes FAUCET_HOST (its own env) and DEPLOY_HOST.
         assert_eq!(
             config.faucet.url.as_deref(),
-            Some("https://dev-faucet.ideal.group/faucet")
+            Some("https://FAUCET_HOST/faucet")
         );
-        assert_eq!(
-            config.faucet.app.as_deref(),
-            Some("https://dev-faucet.ideal.group/")
-        );
+        assert_eq!(config.faucet.app.as_deref(), Some("https://FAUCET_HOST/"));
         assert_eq!(
             config.faucet.issuer.as_deref(),
             Some("https://DEPLOY_HOST/faucet"),

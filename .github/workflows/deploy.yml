@@ -39,10 +39,14 @@
 # welcome_budget as the campaign needs them). Without it the faucet stays
 # welcomes-only. With it, each sign-in is offered once its variable is set:
 # FAUCET_GITHUB_CLIENT_ID and FAUCET_X_CLIENT_ID (OAuth apps whose callback
-# is https://faucet.ideal.group/faucet/callback/<provider>), with their client secrets in
-# the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
+# is https://FAUCET_HOST/faucet/callback/<provider>), with their client
+# secrets in the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
 # /etc/glasscoins/faucet.env. Providers need a host name: they do not take a
 # bare IP address in a redirect URI.
+#
+# The faucet has a host of its own, FAUCET_HOST, set once in `env` below. Its
+# value goes into network.json, and the job puts it in place of FAUCET_HOST in
+# deploy/Caddyfile and deploy/glass_coins.toml, as it does DEPLOY_HOST.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -67,6 +71,10 @@ env:
   # asset fails the deploy). Change both together.
   CADDY_VERSION: 2.11.4
   CADDY_SHA512: 8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9
+  # The faucet's page, API and OAuth callbacks are served on this host, apart
+  # from the wallet on DEPLOY_HOST. Caller env does not reach the staging
+  # workflow this one calls, which sets its own.
+  FAUCET_HOST: faucet.ideal.group
 
 jobs:
   deploy:
@@ -105,12 +113,13 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://faucet.ideal.group/faucet", "faucet_page": "https://faucet.ideal.group/", "faucet_wallet_origin": "https://${{ vars.DEPLOY_HOST }}"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://${{ env.FAUCET_HOST }}/faucet", "faucet_page": "https://${{ env.FAUCET_HOST }}/", "faucet_wallet_origin": "https://${{ vars.DEPLOY_HOST }}"#' client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
-          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
+          sed -i -e 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' \
+                 -e 's#https://FAUCET_HOST#https://${{ env.FAUCET_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
           # The site's former address, if it had one, sends its visitors on:
           # a link or a bookmark to it would otherwise find an empty page.
           # A wallet saved in the browser under that address does not come
@@ -314,8 +323,8 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
-          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://faucet.ideal.group/
-          curl -fsS -o /dev/null https://faucet.ideal.group/faucet/status
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ env.FAUCET_HOST }}/
+          curl -fsS -o /dev/null https://${{ env.FAUCET_HOST }}/faucet/status
 
       # Whatever happened above, the host keeps no staged copy of the files
       # (the binary, the DA key) ...

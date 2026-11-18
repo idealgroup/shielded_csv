@@ -3,7 +3,8 @@
 # short-lived profile, about six days, renewed automatically; a name takes it
 # too) and serves the app, the six node services and the faucet from one
 # origin, so the HTTPS page can reach them without mixed content. DEPLOY_HOST
-# is substituted by .github/workflows/deploy.yml, which also appends a site
+# and FAUCET_HOST (the faucet's own host, set in the workflow's env) are
+# substituted by .github/workflows/deploy.yml, which also appends a site
 # redirecting the host's former address here, when it has one
 # (DEPLOY_FORMER_HOST).
 #
@@ -22,7 +23,7 @@
 
 # Faucet UI and OAuth live on their own origin. Only this page and its
 # static assets are served here; the wallet entry point stays on DEPLOY_HOST.
-https://faucet.ideal.group {
+https://FAUCET_HOST {
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:8140
 	}

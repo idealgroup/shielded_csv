@@ -13,6 +13,8 @@ import unittest
 
 from deploy_test_support import ROOT, workflow_step
 
+STAGING_DIR = ROOT / 'deploy/staging'
+
 
 def block(source, key, indent=0):
     """Read the workflow mappings below without parsing embedded shell/YAML."""
@@ -37,6 +39,19 @@ def block(source, key, indent=0):
 def value(source, key, indent):
     match = re.search(r'^' + ' ' * indent + re.escape(key) + r':[ \t]*([^\n]*?)[ \t]*$', source, re.MULTILINE)
     return match[1] if match else None
+
+
+def faucet_host(source):
+    """The one FAUCET_HOST a workflow sets in its env."""
+    found = re.findall(r'(?m)^ +FAUCET_HOST: ([A-Za-z0-9.-]+)[ \t]*$', source)
+    assert len(found) == 1, found
+    return found[0]
+
+
+def bsd(command):
+    """BSD sed on macOS needs an explicit empty backup suffix."""
+    import sys
+    return command.replace('sed -i ', "sed -i '' ", 1) if sys.platform == 'darwin' else command
 
 
 def expression(text):
@@ -111,6 +126,7 @@ class DeployAutomation(unittest.TestCase):
     def test_main_build_configures_the_faucet_trusted_wallet_origin(self):
         sed = re.search(r"(?ms)^          sed -i .*?client/network.json$", self.main).group()
         sed = sed.replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        sed = sed.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
         with tempfile.TemporaryDirectory() as temporary:
             client = Path(temporary) / 'client'
             client.mkdir()
@@ -124,7 +140,99 @@ class DeployAutomation(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             config = json.loads(network.read_text())
             self.assertEqual(config['faucet_wallet_origin'], 'https://wallet.ideal.group')
+            self.assertEqual(config['faucet'], 'https://faucet.ideal.group/faucet')
             self.assertEqual(config['faucet_page'], 'https://faucet.ideal.group/')
+
+    def test_each_workflow_names_its_faucet_host_once(self):
+        main_host = re.compile(r'(?<![\w-])faucet\.ideal\.group')
+        dev_host = re.compile(r'dev-faucet\.ideal\.group')
+        self.assertEqual(faucet_host(self.main), 'faucet.ideal.group')
+        self.assertEqual(faucet_host(self.dev), 'dev-faucet.ideal.group')
+        self.assertEqual(len(main_host.findall(self.main)), 1)
+        self.assertEqual(len(dev_host.findall(self.main)), 0)
+        self.assertEqual(len(dev_host.findall(self.dev)), 1)
+        self.assertEqual(len(main_host.findall(self.dev)), 0)
+        # Main sets it for the whole workflow; staging in its own job, so
+        # that it never depends on what a caller's env does or does not pass.
+        self.assertRegex(block(self.main, 'env'), r'(?m)^  FAUCET_HOST: faucet\.ideal\.group$')
+        dev_job = block(block(self.dev, 'jobs'), 'deploy', 2)
+        self.assertRegex(block(dev_job, 'env', 4), r'(?m)^      FAUCET_HOST: dev-faucet\.ideal\.group$')
+        for name in ['deploy/Caddyfile', 'deploy/glass_coins.toml', 'deploy/staging/site.caddy',
+                     'deploy/staging/glass_coins.toml', 'deploy/staging/network-json.py']:
+            with self.subTest(file=name):
+                self.assertNotRegex((ROOT / name).read_text(), r'faucet\.ideal\.group',
+                                    'the host comes from the workflow, in place of FAUCET_HOST')
+        # Neither placeholder is part of the other or of a host, so the
+        # substitutions do not depend on their order.
+        for placeholder, other in [('FAUCET_HOST', 'DEPLOY_HOST'), ('DEPLOY_HOST', 'FAUCET_HOST')]:
+            self.assertNotIn(placeholder, other)
+            for host in ['faucet.ideal.group', 'dev-faucet.ideal.group', 'wallet.ideal.group']:
+                self.assertNotIn(placeholder, host)
+
+    def test_main_deploy_substitutes_both_hosts_into_caddy_and_config(self):
+        step = workflow_step('Build the web app')
+        sed = re.search(r"(?ms)^sed -i -e 's#https://DEPLOY_HOST.*?glass_coins\.toml$", step).group()
+        sed = sed.replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        sed = sed.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
+        self.assertNotIn('${{', sed)
+        with tempfile.TemporaryDirectory() as temporary:
+            deploy = Path(temporary) / 'deploy'
+            deploy.mkdir()
+            (Path(temporary) / 'web').mkdir()
+            for name in ['Caddyfile', 'glass_coins.toml']:
+                (deploy / name).write_text((ROOT / 'deploy' / name).read_text())
+            result = subprocess.run(['bash', '-c', bsd(sed)], cwd=Path(temporary) / 'web',
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            caddy = (deploy / 'Caddyfile').read_text()
+            config = (deploy / 'glass_coins.toml').read_text()
+        self.assertRegex(caddy, r'(?m)^https://faucet\.ideal\.group \{$')
+        self.assertRegex(caddy, r'(?m)^https://wallet\.ideal\.group \{$')
+        faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('url = "https://faucet.ideal.group/faucet"', faucet)
+        self.assertIn('app = "https://faucet.ideal.group/"', faucet)
+        self.assertIn('issuer = "https://wallet.ideal.group/faucet"', faucet,
+                      'the token issuer keeps the wallet host name')
+        for text in [caddy, config]:
+            self.assertNotIn('https://FAUCET_HOST', text)
+            self.assertNotIn('https://DEPLOY_HOST', text)
+
+    def test_staging_deploy_substitutes_both_hosts_into_caddy_config_and_app(self):
+        step = workflow_step('Build the web app', 'deploy-staging.yml')
+        build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
+        sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
+        env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.ideal.group',
+               'FAUCET_HOST': faucet_host(self.dev)}
+        import sys
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'deploy/staging').mkdir(parents=True)
+            (root / 'web/client').mkdir(parents=True)
+            for name in ['glass_coins.toml', 'site.caddy', 'network-json.py']:
+                (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
+            (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
+            result = subprocess.run(['bash', '-c', build.replace('python3 ', f'{sys.executable} ', 1)],
+                                    cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run(['bash', '-c', bsd(sed)], cwd=root / 'web', env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            network = json.loads((root / 'web/client/network.json').read_text())
+            caddy = (root / 'deploy/staging/site.caddy').read_text()
+            config = (root / 'deploy/staging/glass_coins.toml').read_text()
+        self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
+        self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
+        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.ideal.group')
+        self.assertRegex(caddy, r'(?m)^dev-faucet\.ideal\.group \{$')
+        self.assertRegex(caddy, r'(?m)^dev-wallet\.ideal\.group \{$')
+        faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('url = "https://dev-faucet.ideal.group/faucet"', faucet)
+        self.assertIn('app = "https://dev-faucet.ideal.group/"', faucet)
+        self.assertIn('issuer = "https://dev-wallet.ideal.group/faucet"', faucet,
+                      'the token issuer keeps the wallet host name')
+        for text in [caddy, config]:
+            self.assertNotIn('FAUCET_HOST', text)
+            self.assertNotIn('DEPLOY_HOST', text)
 
     def test_last_step_extraction_stops_before_the_reusable_job(self):
         cleanup = workflow_step('Remove the ssh key and config')

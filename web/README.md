@@ -385,7 +385,10 @@ allow first issuance. These changes do not change signing or persistence
 encodings, and do not establish protocol security.
 
 
-Before deploying, point the DNS A/AAAA records for `faucet.ideal.group` at the
+Before deploying, point the DNS A/AAAA records for `faucet.ideal.group` (the
+`FAUCET_HOST` set once in `deploy.yml`'s `env`; dev's `dev-faucet.ideal.group`
+is set in the deploy job's `env` in `deploy-staging.yml`, and each workflow
+puts its host in place of `FAUCET_HOST` in the Caddy and config files) at the
 demo server and allow HTTPS certificate issuance. Caddy serves the page,
 static assets and faucet API on that host, while the wallet remains on
 `DEPLOY_HOST`. Update the existing OAuth clients' callback allowlists:

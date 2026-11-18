@@ -34,6 +34,11 @@
 # (its ssh-keyscan line) and the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys there). The job runs on the runner labelled
 # `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
+#
+# The faucet has a host of its own, FAUCET_HOST, set once in the job's `env`
+# below (not taken from deploy.yml, whose env does not reach a called
+# workflow). network-json.py writes it into network.json, and the job puts it
+# in place of FAUCET_HOST in deploy/staging, as it does DEPLOY_HOST.
 name: Deploy staging
 
 on:
@@ -49,6 +54,9 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, chat-demo]
     environment: staging
+    env:
+      # The faucet's page, API and OAuth callbacks, apart from the wallet.
+      FAUCET_HOST: dev-faucet.ideal.group
     steps:
       - name: Check the Environment's settings
         env:
@@ -88,14 +96,15 @@ jobs:
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" deploy/staging/glass_coins.toml web/client/network.json
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
           cat web/client/network.json
           cd web
           npm ci
           npm run build
           npm prune --omit=dev
           tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
-          sed -i "s#DEPLOY_HOST#$DEPLOY_HOST#g" ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
 
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
@@ -276,8 +285,8 @@ jobs:
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/vrpc/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
-          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://dev-faucet.ideal.group/
-          curl -fsS -o /dev/null https://dev-faucet.ideal.group/faucet/status
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
+          curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/bridge/status"
 
       # Whatever happened above, the host keeps no staged copy of the files ...

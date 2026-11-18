@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Write the staging app's network.json: `network-json.py <host> <config> <file>`.
+"""Write the staging app's network.json:
+`network-json.py <host> <faucet-host> <config> <file>`.
 
 Rewrites <file> (web/client/network.json) to name the node services under
-https://<host> and the separate faucet URLs from <config>. The sequencing
+https://<host> and the faucet URLs `url` and `app` of <config>'s [faucet],
+with <faucet-host> in place of FAUCET_HOST. The sequencing
 mode, validator key and bridge key also come from <config>
 (deploy/staging/glass_coins.toml), so the app pins the node it deploys with.
 """
@@ -25,9 +27,10 @@ def setting(config, section, key):
     raise SystemExit(f"{key} is not set in [{section}]" if section else f"{key} is not set")
 
 
-def main(host, config_path, network_path):
-    if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
-        raise SystemExit("the host must be a bare host name")
+def main(host, faucet_host, config_path, network_path):
+    for name in (host, faucet_host):
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", name):
+            raise SystemExit("each host must be a bare host name")
     with open(config_path, encoding="utf-8") as file:
         config = file.read()
     with open(network_path, encoding="utf-8") as file:
@@ -47,8 +50,8 @@ def main(host, config_path, network_path):
         network[key] = f"{origin}/{path}"
     # Faucet UI and OAuth have their own origin; keep this tied to the
     # deployed faucet configuration rather than the wallet's origin.
-    network["faucet"] = setting(config, "faucet", "url").replace("DEPLOY_HOST", host)
-    network["faucet_page"] = setting(config, "faucet", "app").replace("DEPLOY_HOST", host)
+    network["faucet"] = setting(config, "faucet", "url").replace("FAUCET_HOST", faucet_host)
+    network["faucet_page"] = setting(config, "faucet", "app").replace("FAUCET_HOST", faucet_host)
     network["faucet_wallet_origin"] = origin
     network["chain"] = "test"
     network["sequencing"] = setting(config, "", "sequencing")
@@ -64,6 +67,6 @@ def main(host, config_path, network_path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         raise SystemExit(__doc__)
     main(*sys.argv[1:])

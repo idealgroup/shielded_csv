@@ -61,11 +61,12 @@ addr = "127.0.0.1:8130"
 
 # The faucet (glasscoins-faucet.service, started by the deploy job): it reads
 # this file for its wallet's endpoints. .github/workflows/deploy.yml puts the
-# demo host in place of DEPLOY_HOST, as in the Caddyfile.
+# demo host in place of DEPLOY_HOST and the faucet's own host (FAUCET_HOST in
+# the workflow's env) in place of FAUCET_HOST, as in the Caddyfile.
 [faucet]
 addr = "127.0.0.1:8140"
-url = "https://faucet.ideal.group/faucet"
-app = "https://faucet.ideal.group/"
+url = "https://FAUCET_HOST/faucet"
+app = "https://FAUCET_HOST/"
 # Keep the original token identity across the host move. Existing enrolments,
 # wallet-derived blinded requests and unspent tokens continue to verify.
 issuer = "https://DEPLOY_HOST/faucet"
@@ -83,7 +84,7 @@ welcome_addr = "127.0.0.1:8141"
 # for whichever of the FAUCET_<PROVIDER>_CLIENT_ID variables are set, and
 # writes their secrets to
 # /etc/glasscoins/faucet.env (see .github/workflows/deploy.yml). Providers
-# need a host name in DEPLOY_HOST, not a bare IP address, and the redirect URI
-# https://faucet.ideal.group/faucet/callback/<provider> allowed in the OAuth app.
+# need the redirect URI https://FAUCET_HOST/faucet/callback/<provider>
+# allowed in the OAuth app; FAUCET_HOST is a host name, not an IP address.
 # Keep this the end of the file, with [faucet] the last section: the lines
 # and sections are appended.
