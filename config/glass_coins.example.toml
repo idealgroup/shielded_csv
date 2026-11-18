@@ -219,6 +219,22 @@ data_dir = ".data/bridge"
 # only! GLASS_BRIDGE_PAYOUT_SECRET in the environment may hold it instead.
 #payout_secret = "4444444444444444444444444444444444444444444444444444444444444444"
 
+# Optional real Lightning payouts from a dedicated LND node on the same
+# Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
+# and chooses the exact sats to receive; this bridge sponsors routing fees.
+# Needs persistent data_dir. Keep LND's identity AND payment database: recovery
+# looks up the original payment hash, so deleting payment history is unsafe.
+# LND is checked against the DA backend's current block at startup, including
+# custom signets. HTTPS required except on loopback (e.g. an SSH tunnel).
+# Invoices that expire after a coin is spent remain unpaid claims for operator
+# recovery; there is no automatic refund or destination replacement yet.
+[bridge.lightning]
+#endpoint = "https://127.0.0.1:8081"
+#macaroon_file = "/path/to/lnd/data/chain/bitcoin/signet/bridge.macaroon"
+#tls_cert = "/path/to/lnd/tls.cert"
+# Maximum routing fee per payment, paid by the bridge; default 10 sats.
+#fee_limit_sats = 10
+
 # The post gate: with `issuer` set, a coin the bridge holds no claim for is
 # admitted only with a withdrawal token, and `tokens` of them are issued for
 # one public post on X that carries the wallet's code and every `require`

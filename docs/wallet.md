@@ -785,7 +785,7 @@ web app also asks the browser to keep its storage (`navigator.storage.persist()`
 ## Withdrawals
 
 A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
-recipient is not an account: `WalletService::withdraw` pays a coin to a
+recipient is not an account. `WalletService::withdraw` pays an on-chain
 **withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
 L1 `scriptPubKey` and a fresh random salt
 (`glass_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
@@ -910,8 +910,61 @@ use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
 
-Withdrawal protocol compatibility: consensus version 11 adds the three withdrawal
-hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
+### Amountless Lightning withdrawals
+
+`WalletService::withdraw_lightning_with` takes a signed amountless BOLT11
+invoice and the amount chosen in Glass, in whole satoshis. The receiver creates
+an invoice in their Lightning wallet without entering an amount, then pastes
+it into Glass and enters the amount there. The bridge advertises Lightning
+support and its network in `/status`; the wallet checks that capability, the
+pinned bridge identity, invoice signature, network, expiry, positive amount,
+millisatoshi overflow, and the bridge's value bounds before making a coin.
+The invoice must have at least ten minutes of lifetime left
+(`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
+and an invoice that expires during that wait leaves the coin spent and unpaid.
+An invoice containing an amount is refused. A clock is required for expiry
+checks, including in the browser.
+
+The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
+`wallet withdraw --to '<amountless BOLT11 invoice>' --amount 12345`.
+`wallet withdrawals` follows the saved claim, including after a reload or timeout.
+
+The coin amount is the exact amount the Lightning recipient receives. Routing
+fees are sponsored by the bridge, up to its advertised cap. The opening holds
+the canonical invoice and a fresh salt, under the distinct Lightning withdrawal
+hash domain; the coin leaf and acknowledgement also bind the chosen amount.
+The invoice is retained in the keyfile before publication, and retries reuse
+that same withdrawal rather than creating another payment. Each invoice is
+single-use: the wallet rejects a payment hash already in its withdrawal history,
+and asks the bridge's `POST /lightning/check` whether the invoice was claimed or
+paid before spending. The check reserves nothing; concurrent use of one invoice
+can still leave a second claim unpaid, so request a fresh invoice for each
+withdrawal.
+
+The bridge waits for the existing own-ledger verification and DA confirmation
+depth before attempting a Lightning payment. `LightningPending` means the Glass
+coin is final but the Lightning payout is still unpaid; it is kept across
+reloads and continues polling. A reported `Paid` result must match the original
+key, invoice and amount and supply a preimage whose SHA256 equals the invoice's
+payment hash. A timeout is not proof of payment failure. The bridge recovers the
+original attempt by payment hash instead of creating a fresh payout.
+
+Invoice expiry can happen while waiting for finality or routing. After the coin
+is spent, its invoice cannot be changed, and there is no automatic refund or
+replacement-invoice mechanism. The pending status retains the reason for
+operator recovery. Use an invoice with enough lifetime for confirmations and
+routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
+from another Signet, so the Lightning node and receiving wallet must both be
+configured for Mutinynet.
+
+Consensus version 12 adds the typed opening and Lightning claim encoding while
+preserving the on-chain commitment preimage. Wallet keyfile and backup format
+23 store typed openings and Lightning pending state; older formats are refused
+without migration. This remains an unbacked, unaudited test-funds demo with stub
+recursive proofs; Lightning payouts use the bridge's separately funded channels.
+
+Earlier withdrawal compatibility: consensus version 11 introduced the three
+on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
@@ -1593,7 +1646,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 22 keep only the recording time of a paid
+Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
@@ -1602,7 +1656,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags; older formats lack the combined recovery state. All formats
-through 19 are recognised as older from their format prefix and refused without
+through 22 are recognised as older from their format prefix and refused without
 migration. Keyfiles and encrypted backups use the same versioned account record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in

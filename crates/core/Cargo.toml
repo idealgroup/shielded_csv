@@ -12,6 +12,7 @@ testing = []
 [dependencies]
 rand.workspace = true
 bitcoin.workspace = true
+lightning-invoice.workspace = true
 secp256k1.workspace = true
 hex.workspace = true
 ckb-merkle-mountain-range.workspace = true

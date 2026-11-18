@@ -72,6 +72,14 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
+- Amountless BOLT11 Lightning withdrawal destinations use a separate typed
+  commitment to the signed invoice. The invoice parser checks its signature,
+  network and expiry without adding network access to core; the selected
+  satoshi amount belongs to the coin's existing leaf. A Lightning payout
+  requires a separately funded Lightning node, outbound channel liquidity,
+  durable retry state and a preimage matching the invoice payment hash. It
+  remains a trusted bridge payout after the configured L1 confirmation depth,
+  with the same unbacked demo issuance and stub-proof limitations.
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal

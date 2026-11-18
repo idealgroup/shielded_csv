@@ -285,7 +285,10 @@ validator-batch ingest rule, on top of version 3's counted MMR roots. Both
 sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
-and bridge acknowledgements; both modes now report version 11. Earlier-version
+and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
+separate commitment domain for amountless Lightning invoices; both modes now
+report version 12. Account relations and L1 commitment hashes are unchanged.
+Earlier-version
 data directories are refused (exit 65) and must be rebuilt; wallets and services
 must run matching versions. Existing MMR roots retain version 3's counted
 encoding; withdrawal hash domains are specified in
@@ -640,7 +643,7 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 11 refuse
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
 older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and

@@ -234,6 +234,23 @@ pub struct BridgeSection {
     /// and tokens are issued for a public post on X. Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
+    /// Optional LND transport for exact-amount Lightning payouts; disabled
+    /// unless its endpoint is set. Routing fees come from the bridge.
+    #[serde(default)]
+    pub lightning: LightningSection,
+}
+
+/// `[bridge.lightning]`: a dedicated LND node on the same test chain.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightningSection {
+    pub endpoint: Option<String>,
+    /// Binary macaroon file; its bytes are never logged.
+    pub macaroon_file: Option<PathBuf>,
+    /// PEM certificate to trust for LND's HTTPS endpoint.
+    pub tls_cert: Option<PathBuf>,
+    /// Maximum routing fee sponsored for one payment; default 10 sats.
+    pub fee_limit_sats: Option<u64>,
 }
 
 /// `[bridge.gate]`: the bridge's post gate.

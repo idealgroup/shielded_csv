@@ -20,12 +20,12 @@ da = "mutinynet"
 # The height this network began at: a fresh ledger replays from here, and
 # nothing published before it is scanned. Never raise it for this network:
 # its blocks need their predecessors.
-scan_start_height = 3592438
+scan_start_height = 3599933
 uniqueness_window = 200
 max_anchor_age = 100
-# This network's own marker, so its publications never meet the demo
-# networks' (5c05, 5c06).
-marker = "d3a7"
+# The v12 staging network uses its own marker, separate from the previous
+# staging network (d3a7) and the demo networks (5c05, 5c06).
+marker = "d3b6"
 # The validator orders sigils into ledger blocks every [validator]
 # block_time_ms, signs each root and receipts, and posts the blocks to
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
@@ -38,18 +38,18 @@ enable = true
 pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 addr = "127.0.0.1:9480"
 interval = 5
-data_dir = "/var/lib/glass-faucet-test/node/publisher"
+data_dir = "/var/lib/glass-faucet-test/node-v12/publisher"
 
 [vrpc]
 enable = true
 addr = "127.0.0.1:9490"
 retention = 400
-data_dir = "/var/lib/glass-faucet-test/node/vrpc"
+data_dir = "/var/lib/glass-faucet-test/node-v12/vrpc"
 
 [archive]
 enable = true
 addr = "127.0.0.1:9500"
-data_dir = "/var/lib/glass-faucet-test/node/archive"
+data_dir = "/var/lib/glass-faucet-test/node-v12/archive"
 persist_snapshots = true
 
 [validator]
@@ -65,7 +65,7 @@ block_time_ms = 2000
 [courier]
 enable = true
 addr = "127.0.0.1:9510"
-data_dir = "/var/lib/glass-faucet-test/node/courier"
+data_dir = "/var/lib/glass-faucet-test/node-v12/courier"
 mailbox_cap = 64
 store_cap_mb = 1024
 ttl_hours = 168
@@ -88,7 +88,15 @@ depth = 1
 min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
-data_dir = "/var/lib/glass-faucet-test/bridge"
+data_dir = "/var/lib/glass-faucet-test/bridge-v1"
+
+# Lightning payouts use the funded Mutinynet LND on the staging host.
+# The operator installs the restricted macaroon and CA certificate locally.
+[bridge.lightning]
+endpoint = "https://127.0.0.1:8081"
+macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
+tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
+fee_limit_sats = 10
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs
@@ -96,7 +104,7 @@ data_dir = "/var/lib/glass-faucet-test/bridge"
 # page and asks X for any other. A new `epoch` lets every account earn again.
 [bridge.gate]
 issuer = "https://DEPLOY_HOST/bridge"
-epoch = "staging-2"
+epoch = "staging-3"
 tokens = 8
 require = ["@ShieldedCSV"]
 oembed = "http://127.0.0.1:9570/oembed"

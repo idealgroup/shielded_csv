@@ -53,7 +53,10 @@ use crate::{
 };
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
-use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
+use glass_core::claim::withdrawal::{
+    L1Network, PolicyError, WithdrawalOpening, parse_amountless_invoice, validate_lightning_amount,
+    verify_acknowledgement,
+};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
     StateRoot,
@@ -384,8 +387,10 @@ pub struct Withdrawn {
     /// The withdrawal key: what the bridge records the payout under, and
     /// what its L1 payout would carry.
     pub key: Digest,
-    /// The output script withdrawn to.
+    /// The output script withdrawn to; empty for Lightning.
     pub script: Vec<u8>,
+    /// The canonical amountless BOLT11 invoice for a Lightning withdrawal.
+    pub invoice: Option<String>,
     pub published: Finalised,
     /// The bridge's acknowledgement, when the claim reached it: as the
     /// pending coin as soon as the receipt was held, else as the proof once
@@ -489,6 +494,10 @@ pub enum Error {
     /// The script or amount fails the bridge's withdrawal policy: a coin to
     /// it would be spent and unpayable, so none is made.
     Policy(PolicyError),
+    /// The invoice, amount or advertised network is unsuitable before spending.
+    Lightning(String),
+    /// This bridge does not advertise Lightning payouts.
+    LightningUnavailable,
     /// The bridge's acknowledgement does not verify under the pinned
     /// `bridge_key`.
     BadAcknowledgement,
@@ -622,6 +631,10 @@ impl std::fmt::Display for Error {
             Error::Courier(e) => e.fmt(f),
             Error::Bridge(e) => e.fmt(f),
             Error::Policy(e) => write!(f, "the bridge would not pay this withdrawal: {e}"),
+            Error::Lightning(reason) => write!(f, "cannot withdraw over Lightning: {reason}"),
+            Error::LightningUnavailable => {
+                f.write_str("this bridge does not support Lightning withdrawals")
+            }
             Error::TokenRequired => f.write_str(
                 "this bridge needs a withdrawal token: post on X to unlock withdrawals first",
             ),
@@ -641,7 +654,7 @@ impl std::fmt::Display for Error {
             Error::WrongClaim => write!(f, "the bridge acknowledged another claim"),
             Error::WrongPayout => write!(
                 f,
-                "the bridge payout does not match this withdrawal's key, script and value"
+                "the bridge payout does not match this withdrawal's destination, value or settlement evidence"
             ),
             Error::PaymentAfterSpend { ids, cause } => write!(
                 f,
@@ -1970,6 +1983,52 @@ impl WalletService {
         amount: Value,
         token: Option<Vec<u8>>,
         timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let opening = WithdrawalOpening::Onchain {
+            script,
+            salt: rand::RngExt::random(&mut rng),
+        };
+        self.withdraw_opening(opening, amount, token, timeout, sleep)
+            .await
+    }
+
+    /// Withdraw an explicitly chosen amount to an amountless BOLT11 invoice.
+    /// The bridge sponsors its routing fee; the coin amount is what the
+    /// recipient receives. An invoice already containing an amount is refused.
+    /// The original invoice is retained through failures and retries.
+    pub async fn withdraw_lightning_with<S, F>(
+        &mut self,
+        invoice: String,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let opening = WithdrawalOpening::Lightning {
+            invoice,
+            salt: rand::RngExt::random(&mut rng),
+        };
+        self.withdraw_opening(opening, amount, token, timeout, sleep)
+            .await
+    }
+
+    async fn withdraw_opening<S, F>(
+        &mut self,
+        mut opening: WithdrawalOpening,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        timeout: Duration,
         mut sleep: S,
     ) -> Result<Withdrawn, Error>
     where
@@ -1990,10 +2049,52 @@ impl WalletService {
         if Some(status.bridge.0) != self.network.bridge_key {
             return Err(Error::BridgeKeyMismatch);
         }
-        status
-            .policy
-            .check(&script, amount)
-            .map_err(Error::Policy)?;
+        match &mut opening {
+            WithdrawalOpening::Onchain { script, .. } => {
+                status.policy.check(script, amount).map_err(Error::Policy)?;
+            }
+            WithdrawalOpening::Lightning { invoice, .. } => {
+                let capability = status
+                    .lightning
+                    .as_ref()
+                    .ok_or(Error::LightningUnavailable)?;
+                let network = capability.network.parse::<L1Network>().map_err(|_| {
+                    Error::Lightning("the bridge advertises an unknown Lightning network".into())
+                })?;
+                if capability.fees_paid_by != "bridge" {
+                    return Err(Error::Lightning(
+                        "the bridge does not sponsor routing fees".into(),
+                    ));
+                }
+                if matches!(self.network.chain, Chain::Main) != (network == L1Network::Bitcoin)
+                    && self.network.chain != Chain::Local
+                {
+                    return Err(Error::Lightning(
+                        "the bridge's Lightning network differs from this wallet".into(),
+                    ));
+                }
+                let now = self.now().ok_or(Error::MissingConfig(
+                    "a clock is required to check Lightning invoice expiry",
+                ))?;
+                let parsed = parse_amountless_invoice(invoice, Some(network), now)
+                    .map_err(|e| Error::Lightning(e.to_string()))?;
+                parsed
+                    .check_lifetime(now)
+                    .map_err(|e| Error::Lightning(e.to_string()))?;
+                validate_lightning_amount(amount).map_err(|e| Error::Lightning(e.to_string()))?;
+                status.policy.check_value(amount).map_err(Error::Policy)?;
+                if self.wallet.withdrawals().iter().any(|withdrawal| {
+                    withdrawal
+                        .opening
+                        .lightning_invoice()
+                        .and_then(|invoice| parse_amountless_invoice(invoice, None, 0).ok())
+                        .is_some_and(|previous| previous.payment_hash == parsed.payment_hash)
+                }) {
+                    return Err(Error::Lightning("this invoice was already used for a withdrawal; retry that withdrawal or request a new invoice".into()));
+                }
+                *invoice = parsed.invoice;
+            }
+        }
         if status.gate.is_some() {
             // A coin made with a token the bridge will not take is spent
             // and cannot be claimed, so the bridge is asked first. Its yes
@@ -2011,11 +2112,11 @@ impl WalletService {
         if amount > self.wallet.balance() {
             return Err(Error::Balance(BalanceError::InsufficientBalance));
         }
-        let mut rng: rand::rngs::StdRng = rand::make_rng();
-        let opening = WithdrawalOpening {
-            script: script.clone(),
-            salt: rand::RngExt::random(&mut rng),
-        };
+        if let Some(invoice) = opening.lightning_invoice() {
+            bridge.check_lightning(invoice, amount).await?;
+        }
+        let script = opening.onchain_script().unwrap_or_default().to_vec();
+        let invoice = opening.lightning_invoice().map(str::to_owned);
         // The wallet as it stands, to go back to if the coin cannot be
         // saved: nothing has left this process until it is.
         let unspent = self.wallet.clone();
@@ -2101,6 +2202,7 @@ impl WalletService {
             id,
             key,
             script,
+            invoice,
             published,
             acknowledged,
             claim_token_refused: claim_error
@@ -2217,7 +2319,13 @@ impl WalletService {
             .wallet
             .withdrawals()
             .iter()
-            .filter(|w| w.claimed() && w.outcome.is_none())
+            .filter(|w| {
+                w.claimed()
+                    && matches!(
+                        w.outcome,
+                        None | Some(WithdrawalOutcome::LightningPending { .. })
+                    )
+            })
             .map(|w| w.payment)
             .collect();
         let mut changed = false;
@@ -2242,8 +2350,15 @@ impl WalletService {
             }.await;
             match result {
                 Ok(Some(outcome)) => {
-                    self.wallet.mark_settled(payment, outcome);
-                    changed = true;
+                    if self
+                        .wallet
+                        .withdrawal(payment)
+                        .and_then(|w| w.outcome.as_ref())
+                        != Some(&outcome)
+                    {
+                        self.wallet.mark_settled(payment, outcome);
+                        changed = true;
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -2269,7 +2384,9 @@ impl WalletService {
         payment: u64,
         state: &bridge::ClaimState,
     ) -> Result<Option<WithdrawalOutcome>, Error> {
-        if let bridge::ClaimState::Paid { payout } = state {
+        if let bridge::ClaimState::Paid { payout }
+        | bridge::ClaimState::LightningPending { payout, .. } = state
+        {
             let key = self
                 .wallet
                 .withdrawal_key(payment)
@@ -2284,11 +2401,45 @@ impl WalletService {
                 .get(payment as usize)
                 .ok_or(WalletError::NotAWithdrawal)?;
             if hex::decode(&payout.key).ok().as_deref() != Some(key.as_slice())
-                || hex::decode(&payout.script).ok().as_deref()
-                    != Some(withdrawal.opening.script.as_slice())
                 || payout.value != transfer.amount.0
             {
                 return Err(Error::WrongPayout);
+            }
+            match &withdrawal.opening {
+                WithdrawalOpening::Onchain { script, .. } => {
+                    if !matches!(state, bridge::ClaimState::Paid { .. })
+                        || hex::decode(&payout.script).ok().as_deref() != Some(script.as_slice())
+                        || payout.lightning.is_some()
+                    {
+                        return Err(Error::WrongPayout);
+                    }
+                }
+                WithdrawalOpening::Lightning { invoice, .. } => {
+                    if !payout.script.is_empty() {
+                        return Err(Error::WrongPayout);
+                    }
+                    if matches!(state, bridge::ClaimState::LightningPending { .. }) {
+                        if payout.lightning.is_some() {
+                            return Err(Error::WrongPayout);
+                        }
+                        return Ok(outcome_of(state));
+                    }
+                    let evidence = payout.lightning.as_ref().ok_or(Error::WrongPayout)?;
+                    let parsed = parse_amountless_invoice(invoice, None, 0)
+                        .map_err(|_| Error::WrongPayout)?;
+                    let preimage: Digest = hex::decode(&evidence.preimage)
+                        .ok()
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .ok_or(Error::WrongPayout)?;
+                    if !payout.script.is_empty()
+                        || evidence.invoice != parsed.invoice
+                        || hex::decode(&evidence.payment_hash).ok().as_deref()
+                            != Some(parsed.payment_hash.as_slice())
+                        || !parsed.verifies_preimage(&preimage)
+                    {
+                        return Err(Error::WrongPayout);
+                    }
+                }
             }
         }
         Ok(outcome_of(state))
@@ -4007,6 +4158,11 @@ fn default_clock() -> Option<Clock> {
 fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
     match state {
         bridge::ClaimState::Acknowledged => None,
+        bridge::ClaimState::LightningPending { reason, .. } => {
+            Some(WithdrawalOutcome::LightningPending {
+                reason: reason.clone(),
+            })
+        }
         bridge::ClaimState::Paid { payout } => Some(WithdrawalOutcome::Paid {
             recorded_at: payout.recorded_at,
         }),

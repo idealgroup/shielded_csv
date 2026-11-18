@@ -211,6 +211,36 @@ A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment
 
 If the sigil is never published, the sender may replace it and give the bridge the new $\pi_{\mathsf{prep}}$ (see [Signing and retries](#signing-and-retries)). If it drops the coin instead, nothing is paid. The payout is public on L1; the bridge learns the coin proof’s public fields and the withdrawal opening. A finalised withdrawal cannot be refunded, so the sender trusts the [bridge](#bridge) to pay it. Fees are not otherwise specified in this version.
 
+#### Lightning withdrawal extension
+
+Implementation consensus version 12 additionally supports an amountless BOLT11
+invoice as a withdrawal destination. Its distinct commitment is
+`H(0x12 || len(invoice)_le16 || invoice_utf8 || salt)`, with the signed invoice
+in canonical lowercase form. The coin's amount is the exact number of whole
+satoshis the recipient receives; the withdrawal key and acknowledgement already
+bind that amount through the coin leaf. On-chain withdrawal preimages and the
+account relations remain unchanged. The wire opening explicitly identifies
+on-chain or Lightning, so an invoice never masquerades as an L1 script.
+
+Before spending, the wallet verifies the signed invoice, absence of an encoded
+amount, network, expiry, bridge limits and Lightning availability, and asks the
+bridge whether the invoice is already reserved or paid. This check reserves
+nothing; admission atomically rejects a hash already used by another claim.
+The bridge verifies the claim against its own ledger and requires the same DA
+confirmation depth as an on-chain withdrawal. It logs a payment intent before
+contacting its funded Lightning node. Finality alone is `lightning_pending`;
+`paid` requires a valid preimage for the invoice's payment hash, with the exact
+amount checked against the node's response. Recovery looks up the same payment
+hash before another attempt. Routing fees come from the bridge under a configured
+cap, separately from the coin's value.
+
+The Lightning node must use the same Bitcoin chain as the bridge. BOLT11's
+signet prefix alone cannot distinguish custom signets. Invoice expiry or a
+failed route after the coin is spent leaves an unpaid claim: this version has
+no automatic refund or invoice replacement. The sender relies on the bridge
+operator for recovery. This extension retains the implementation's unbacked demo
+issuance and stub recursive proofs; it establishes no audited backing or security.
+
 ### Notation guide
 
 The formal definitions below use the following notation. Ledger heights count L2 blocks unless explicitly labelled L1.

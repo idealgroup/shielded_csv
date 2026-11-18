@@ -44,9 +44,10 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 11: origin-bound replay from version 9,
+This layer reports consensus version 12: origin-bound replay from version 9,
 prepared sigils from version 10, and withdrawal commitments, claims and bridge
-acknowledgements. Versions 7 and 8 already identified
+acknowledgements from version 11, and typed on-chain/Lightning withdrawal
+openings from version 12. Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
 The sidecar remains format 21; older data directories must be re-synced.
@@ -200,12 +201,12 @@ an unterminated final record; corrupt complete records still fail startup.
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
 | `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `lightning_pending`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
-| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, recorded_at }`: what the L1 transaction carries and when the bridge recorded it. No route says where on the ledger the coin was finalised: the record is read by its key alone, and a paid claim's key is public (it is in `GET /payouts` and the payout transaction's `OP_RETURN`), so the anchor and DA height would tie an L1 payout to one ledger block for anyone. The bridge keeps them in its claim log. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
-| `GET /payouts` | Every payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, recorded_at }`: what the L1 transaction carries and when the bridge recorded it. No route says where on the ledger the coin was finalised: the record is read by its key alone, and an on-chain paid claim's key is public (it is in `GET /payouts` and the payout transaction's `OP_RETURN`), so the anchor and DA height would tie an L1 payout to one ledger block for anyone. The bridge keeps them in its claim log. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
+| `GET /payouts` | Every on-chain payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
 
 ### Post gate
 
@@ -346,6 +347,109 @@ the sender keeps; it promises payment only on finalisation. A withdrawal has no
 refund path, so a bridge that never pays strands the coin: the trust deposits
 would place in the bridge's custody, extended to its liveness, and in this
 demo the bridge's entire operation.
+
+### Lightning payouts
+
+With `[bridge.lightning] endpoint`, the bridge can pay amountless BOLT11 invoices
+through a separately funded LND REST node. Configure `macaroon_file`, optional
+`tls_cert`, and `fee_limit_sats` (default 10) as shown in the example config.
+HTTPS is required except on loopback; credentials are read from the file and
+never returned by the API. Startup checks LND's identity, network and an actual
+block against the DA backend, distinguishing Mutinynet from other signets.
+Use a dedicated test node with funded channels and retain its payment history:
+the claim log pins that node's identity for payment recovery. This is still
+unbacked demo issuance with stub recursive proofs, for test funds only.
+
+The bridge needs a reachable LND REST endpoint. LND and its Bitcoin Core
+backend may run on a server or VPS; neither requires a Mac instance. Keep
+their state persistent independently of the browser wallet.
+
+The Rust TLS client requires an end-entity server certificate (`CA:FALSE`)
+whose subject alternative names cover the endpoint hostname or IP. LND's
+default generated certificate is marked `CA:TRUE` and is rejected with
+`CaUsedAsEndEntity`. Install a server certificate and matching private key
+in LND, signed by a private CA, and point the bridge's `tls_cert` at that
+CA's PEM certificate. Keep the CA private key outside the service account,
+preserve the wallet and channel state when replacing TLS files, and renew
+the server certificate before it expires. Do not disable TLS verification.
+
+For stock LND v0.21.8-beta using `bitcoin.node=bitcoind` on Mutinynet, set
+`bitcoin.signet=1` in LND and omit its `bitcoin.signetchallenge` and
+`bitcoin.signetseednode` settings. The custom challenge and
+`signetblocktime=30` belong in the compatible Bitcoin Core configuration.
+The pinned btcwallet backend [detects its network from the genesis hash](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L378),
+which all signets share, and [requires its generic Signet magic to match LND's](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L159).
+Setting the custom challenge in LND instead makes that startup check fail.
+Core still validates Mutinynet's actual chain, and the bridge independently
+compares a block with its DA backend before enabling payouts.
+
+LND's [default Signet Lightning DNS seed](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/chainreg/chainregistry.go#L903)
+is also indexed by that shared genesis. Disable automatic peer discovery and
+specify a Mutinynet bootstrap peer explicitly, such as the one currently
+published by the [Mutinynet faucet](https://faucet.mutinynet.com/):
+
+```ini
+[Application Options]
+nobootstrap=1
+addpeer=02465ed5be53d04fde66c9418ff14a5f2267723810176c9212b722e542dc1afb1b@45.79.52.207:9735
+
+[Bitcoin]
+bitcoin.signet=1
+bitcoin.node=bitcoind
+```
+
+These settings accompany the operator's Core RPC/ZMQ connection settings.
+The [configured peer is retried at startup](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/server.go#L2620)
+and supplies graph discovery; connecting creates no channel or payment.
+It does not hardcode an outbound channel for withdrawals, whose routes use
+the LND node's available Mutinynet channels.
+
+Keep the full Core block history available for this stock-LND custom-signet
+setup. Its [pruned-block fallback inherits LND's chain parameters](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/bitcoind_conn.go#L177)
+and [uses them for P2P connections](https://github.com/btcsuite/btcwallet/blob/245ce39ba343/chain/pruned_block_dispatcher.go#L461).
+With generic Signet magic, those connections cannot retrieve Mutinynet blocks
+that Core has already pruned. Normal RPC/ZMQ operation does not establish
+that historical recovery will work.
+
+`GET /status` additionally returns optional `lightning` capability
+`{ network, fee_limit_sats, fees_paid_by: "bridge" }`; absent or null means
+Lightning is disabled. The coin's value is exactly what the invoice recipient
+receives, in whole sats. The bridge pays routing fees from its own balance up
+to the cap; it never subtracts them from the selected amount.
+
+`POST /lightning/check` takes JSON `{ invoice, amount }` and answers `204` when
+the signed, amountless invoice is of the configured network and has at least
+ten minutes of lifetime left (`MIN_INVOICE_LIFETIME_SECS`, the wait for
+confirmation depth; claim admission itself requires only that it is unexpired,
+since its coin is already spent), the amount meets policy, and its payment hash is neither held by another claim nor
+already present at LND. Refused checks, including an unavailable payment lookup,
+return `422` with a reason. This pre-spend check reserves nothing: admission checks
+again and atomically reserves the payment hash for the accepted claim. Use each
+invoice once, even though it contains no amount.
+
+The binary claim carries a typed `Lightning { invoice, salt }` opening, with the
+canonical signed invoice committed under hash domain `0x12`. Its coin leaf binds
+the chosen amount. The normal handoff, pinned receipt, own-ledger verification,
+acknowledgement, post gate and DA confirmation depth all still apply.
+
+After finality the claim reports `lightning_pending`, with `payout` holding its
+key, destination value and record time, and optional `reason` explaining a routing
+or expiry problem. Its ledger anchor, DA height and depth stay private in the log.
+`script` is empty for Lightning. A durable payment intent precedes submission;
+after a timeout or restart the bridge looks up the same payment hash before
+retrying. Only a verified LND success changes the claim to `paid`, with
+`payout.lightning: { invoice, payment_hash, preimage, fee_msat }`. Wallets bind
+that evidence to the stored invoice, amount and claim key, and check the
+preimage against the invoice's SHA-256 payment hash.
+Lightning payouts are excluded from public `GET /payouts`; the wallet fetches
+their evidence with its opaque withdrawal key at `GET /claims/{key}`.
+
+Invoice expiry after spending leaves an unpaid claim requiring bridge-operator
+recovery. There is no automatic refund or replacement invoice. Routing failures
+retain the same claim and can be retried while the invoice is valid. A timed-out
+request never proves payment failed. Bridge logs created before format 1's typed
+openings are refused; use a fresh data directory rather than deleting individual
+payment records.
 
 ## Courier
 
