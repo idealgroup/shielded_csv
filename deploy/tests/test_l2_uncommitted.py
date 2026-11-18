@@ -8,18 +8,18 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / 'deploy/check-l2-uncommitted.py'
+VERSION_LINE = b'{"event":"version","consensus":12}\n'
 
 
 def startup_index(path):
     db = sqlite3.connect(path)
     db.executescript('''
         PRAGMA journal_mode=WAL;
-        PRAGMA user_version=3;
+        PRAGMA user_version=5;
         CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
         INSERT INTO progress VALUES (1,0);
         CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
         CREATE INDEX unposted ON blocks(batch,ordinal);
-        CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB,
             handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]',
             ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
@@ -38,6 +38,8 @@ def initialize_startup(node_dir, checkpoint=True):
                        ('history-openings', 68), ('blocks.0.log', 66),
                        ('history/mmr_leaves', 32), ('history/mmr_nodes', 32)]:
         (archive / name).write_bytes(bytes(size))
+    # The node names the log's consensus version as it opens the directory.
+    (archive / 'bundles.jsonl').write_bytes(VERSION_LINE)
     if checkpoint:
         (archive / 'state.bin').write_bytes(bytes([21]) + b'public checkpoint')
     db = startup_index(archive / 'publisher-index.sqlite')
@@ -78,6 +80,27 @@ class UncommittedState(unittest.TestCase):
             (config / 'l2-config-pending/glass_coins_l2.toml').touch()
             self.check(config, node, False)
 
+    def test_a_log_is_reconstructible_only_while_it_is_just_its_version_line(self):
+        signed = VERSION_LINE + b'{"event":"sequenced","block":"00"}\n'
+        for contents, expected in [(VERSION_LINE, True), (b'{"event":"version","consensus":7}\n', True),
+                                   (signed, False), (VERSION_LINE * 2, False), (VERSION_LINE[:-1], False),
+                                   (b'{"event":"version"}\n', False), (b'{"event":"sequenced","block":"00"}\n', False),
+                                   (b'{"event":"version","consensus":12}\r\n', False),
+                                   (VERSION_LINE + bytes(300), False), (b'', False)]:
+            with self.subTest(contents=contents[:60]), tempfile.TemporaryDirectory() as tmp:
+                config, node = self.fixture(Path(tmp))
+                initialize_startup(node)
+                (node / 'archive/bundles.jsonl').write_bytes(contents)
+                self.check(config, node, expected)
+        # The index may have applied that one line and nothing more.
+        for offset, expected in [(len(VERSION_LINE), True), (len(VERSION_LINE) + 1, False), (1, False)]:
+            with self.subTest(offset=offset), tempfile.TemporaryDirectory() as tmp:
+                config, node = self.fixture(Path(tmp))
+                initialize_startup(node)
+                with sqlite3.connect(node / 'archive/publisher-index.sqlite') as db:
+                    db.execute('UPDATE progress SET offset=?', (offset,))
+                self.check(config, node, expected)
+
     def test_signed_queued_external_or_unknown_files_always_preserve_identity(self):
         for name in ['archive/bundles.jsonl', 'archive/queue.bin', 'archive/queue.bin.tmp',
                      'archive/publication-scan.json', 'courier/store', 'archive/unknown',
@@ -99,7 +122,7 @@ class UncommittedState(unittest.TestCase):
 
     def test_nonempty_unknown_and_corrupt_sqlite_are_preserved(self):
         for change in ["INSERT INTO blocks VALUES(1,X'01',NULL)",
-                       "INSERT INTO sigils VALUES(X'01')", "INSERT INTO batches(id) VALUES(1)",
+                       "INSERT INTO batches(id) VALUES(1)",
                        "INSERT INTO carriers VALUES('handle',1)", "UPDATE progress SET offset=1",
                        "PRAGMA user_version=99", "CREATE TABLE unknown(body BLOB)"]:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:

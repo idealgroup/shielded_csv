@@ -85,8 +85,12 @@ scripts/build-wasm.sh
 
 [The build script](scripts/build-wasm.sh) documents the required WASM-capable C
 compiler and libc headers, and installs the `wasm-bindgen-cli` version matching
-[the binding crate](crates/wallet-wasm/Cargo.toml). It can provision the C toolchain
-with Nix; outside Nix, set the documented compiler/header variables.
+[the binding crate](crates/wallet-wasm/Cargo.toml) when the one on `PATH` differs.
+With Nix it runs inside the repository's [flake](flake.nix), whose `nix develop`
+shell has everything this guide uses: stable Rust with the wasm32 target, the
+wasm C compiler and headers, `wasm-bindgen-cli`, binaryen, Node.js 22 and Python.
+Outside Nix, add the target with rustup as above and set the documented
+compiler/header variables.
 `scripts/build-wasm.sh web/client/pkg` builds the package the [web app](web/README.md)
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.

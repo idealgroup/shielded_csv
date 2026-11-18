@@ -61,11 +61,15 @@ addr = "127.0.0.1:8130"
 
 # The faucet (glasscoins-faucet.service, started by the deploy job): it reads
 # this file for its wallet's endpoints. .github/workflows/deploy.yml puts the
-# demo host in place of DEPLOY_HOST, as in the Caddyfile.
+# demo host in place of DEPLOY_HOST. configure-main-faucet.py selects the
+# wallet origin for welcomes only, or FAUCET_HOST when social login is enabled.
 [faucet]
 addr = "127.0.0.1:8140"
-url = "https://DEPLOY_HOST/faucet"
-app = "https://DEPLOY_HOST/"
+url = "https://FAUCET_HOST/faucet"
+app = "FAUCET_APP_URL"
+# Keep the original token identity across the host move. Existing enrolments,
+# wallet-derived blinded requests and unspent tokens continue to verify.
+issuer = "https://DEPLOY_HOST/faucet"
 data_dir = "/var/lib/glasscoins/faucet"
 # The courier the app's requests name, network.json's.
 courier = "https://DEPLOY_HOST/courier"
@@ -73,14 +77,15 @@ courier = "https://DEPLOY_HOST/courier"
 # (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:8141"
 
-# No sign-in here: welcomes only, unless the deploy job appends a campaign
-# below. With the repository's FAUCET_CAMPAIGN variable set, it adds that
+# No sign-in here: welcomes only, unless FAUCET_SOCIAL_ENABLED is true and
+# the deploy job appends a campaign below. With the repository's
+# FAUCET_CAMPAIGN variable set, it adds that
 # variable's lines here (campaign_start and the campaign's amounts and
 # limits, which belong to this section), then [faucet.github] and [faucet.x]
 # for whichever of the FAUCET_<PROVIDER>_CLIENT_ID variables are set, and
 # writes their secrets to
 # /etc/glasscoins/faucet.env (see .github/workflows/deploy.yml). Providers
-# need a host name in DEPLOY_HOST, not a bare IP address, and the redirect URI
-# https://DEPLOY_HOST/faucet/callback/<provider> allowed in the OAuth app.
+# need the redirect URI https://FAUCET_HOST/faucet/callback/<provider>
+# allowed in the OAuth app; FAUCET_HOST is a host name, not an IP address.
 # Keep this the end of the file, with [faucet] the last section: the lines
 # and sections are appended.

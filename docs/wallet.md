@@ -646,20 +646,17 @@ request for this wallet's network it finds there
 once however often or wherever it was posted); `WalletService::has_paid` says
 whether this wallet has paid a request's address, which is the request's own.
 
-A request names a contact only by its signature: `PaymentRequest::signer`
-is the key whose signature over it verifies, and the web app shows a
-contact's name only when that is the key on the card saved for that contact.
-This proves the request was made by whoever holds the seed behind that card,
-for the address, amount, courier and memo it shows, so having a contact's card
-(or link) does not let anyone ask in their name. It proves no more than the
-card: whoever handed over a card with their own key under someone else's name
-is that name to this wallet, and a card saved before cards carried a key (or
-a bare request) never names anyone. Nothing else is checked: unsigned
-requests, and requests signed by a key on no saved card, are still listed, by
-the address they pay; anyone who has one of the wallet's addresses can post
-one; and the courier holds every request in plaintext, so it sees who asks
-whom for what — the one key links every request a wallet sends — and can
-withhold or alter a request, though an altered one names no contact.
+A request is named only by the address it pays: the web app shows a
+contact's name only when that address is the one saved for the contact, so
+paying a request named after a contact pays that contact's saved address, and
+a request can never borrow a contact's name for another address. A name is the
+user's own note on an address and decides nothing else; the signature
+(`PaymentRequest::signer`) is not used to name a request. A request a
+contact sends on a fresh address is therefore listed by that address, like
+any other. Nothing else is checked: anyone who has one of the wallet's
+addresses can post a request, and the courier holds every request in
+plaintext, so it sees who asks whom for what (the one contact key links every
+request a wallet sends) and can withhold or alter a request.
 A signed request can be posted again by anyone who has it, which only asks
 again for a payment to its signer. Spam and unencrypted requests are accepted
 for now; a request is only ever paid by the user. Listing a request changes
@@ -788,7 +785,7 @@ web app also asks the browser to keep its storage (`navigator.storage.persist()`
 ## Withdrawals
 
 A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
-recipient is not an account: `WalletService::withdraw` pays a coin to a
+recipient is not an account. `WalletService::withdraw` pays an on-chain
 **withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
 L1 `scriptPubKey` and a fresh random salt
 (`glass_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
@@ -802,7 +799,11 @@ Before the coin is made the wallet fetches the bridge's policy
 (`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
 checks the script's type and the amount against the policy and the script's
 dust limit: a coin to a script the bridge will not pay is spent and unpayable,
-like a deposit with a malformed `OP_RETURN`. Then one coin, one `publish`, and
+like a deposit with a malformed `OP_RETURN`. The policy's minimum already
+covers the payout's fee: a bridge refuses to start with a `min_value` below the
+1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
+claim for a smaller coin whatever its policy says, since it would otherwise
+record as paid a coin no transaction could pay. Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
@@ -829,12 +830,19 @@ failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
 The recorded outcome is **paid**, with
-the DA height and confirmations the bridge recorded the payout at; **expired**,
+the time the bridge recorded the payout (the bridge does not tell where on the
+ledger the coin was finalised: a paid claim's key is public, in the payout's
+`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone);
+**expired**,
 no retained inclusion was found and the anchor is now stale (on a pruned
 node the sigil may have landed earlier); or **rejected**, the bridge could not
 complete the proof from the landed sigil. An unpaid pending claim, including an
 acknowledged or rejected one, may be replaced by a verified pending handoff at a
-later exclusion ordinal, or a completed proof of the same coin. A held completed
+later exclusion ordinal, or a completed proof of the same coin. The ordinal is
+the bridge's own ledger's for the handoff's exclusion root: a pending claim
+whose root that ledger has not had, or whose stated ordinal differs from the
+ledger's, is refused, so a later handoff takes a sigil signed over a later root
+and its receipt, and an unlanded claim expires by the ledger's count. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
@@ -874,7 +882,12 @@ last line on startup, and refuses malformed complete lines. A log write failure
 blocks further appends until restart and makes `/health` return HTTP 503.
 Depth counts only from a verified L1 location carrying the complete canonical
 block at the coin proof's anchor. A pending handoff must also name a sigil in
-that block; partial carriers and orphaned locations do not count.
+that block; partial carriers and orphaned locations do not count. Of several
+complete locations the earliest still on the chain is the one counted from:
+anyone can post a copy of a signed bundle or batch in a later DA block, and a
+copy that moved the location forward would hold a withdrawal below depth for
+as long as it was repeated. After a reorganisation orphans the earliest
+location, the next one takes its place.
 The default depth is 1: this provides no reorg margin, and a paid record is
 final. Configure a larger depth for a confirmation margin. Bridge policy from
 `/status` is unsigned and depends on the configured endpoint's transport integrity;
@@ -897,12 +910,66 @@ use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
 
-Withdrawal protocol compatibility: consensus version 11 adds the three withdrawal
-hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
+### Amountless Lightning withdrawals
+
+`WalletService::withdraw_lightning_with` takes a signed amountless BOLT11
+invoice and the amount chosen in Glass, in whole satoshis. The receiver creates
+an invoice in their Lightning wallet without entering an amount, then pastes
+it into Glass and enters the amount there. The bridge advertises Lightning
+support and its network in `/status`; the wallet checks that capability, the
+pinned bridge identity, invoice signature, network, expiry, positive amount,
+millisatoshi overflow, and the bridge's value bounds before making a coin.
+The invoice must have at least ten minutes of lifetime left
+(`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
+and an invoice that expires during that wait leaves the coin spent and unpaid.
+An invoice containing an amount is refused. A clock is required for expiry
+checks, including in the browser.
+
+The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
+`wallet withdraw --to '<amountless BOLT11 invoice>' --amount 12345`.
+`wallet withdrawals` follows the saved claim, including after a reload or timeout.
+
+The coin amount is the exact amount the Lightning recipient receives. Routing
+fees are sponsored by the bridge, up to its advertised cap. The opening holds
+the canonical invoice and a fresh salt, under the distinct Lightning withdrawal
+hash domain; the coin leaf and acknowledgement also bind the chosen amount.
+The invoice is retained in the keyfile before publication, and retries reuse
+that same withdrawal rather than creating another payment. Each invoice is
+single-use: the wallet rejects a payment hash already in its withdrawal history,
+and asks the bridge's `POST /lightning/check` whether the invoice was claimed or
+paid before spending. The check reserves nothing; concurrent use of one invoice
+can still leave a second claim unpaid, so request a fresh invoice for each
+withdrawal.
+
+The bridge waits for the existing own-ledger verification and DA confirmation
+depth before attempting a Lightning payment. `LightningPending` means the Glass
+coin is final but the Lightning payout is still unpaid; it is kept across
+reloads and continues polling. A reported `Paid` result must match the original
+key, invoice and amount and supply a preimage whose SHA256 equals the invoice's
+payment hash. A timeout is not proof of payment failure. The bridge recovers the
+original attempt by payment hash instead of creating a fresh payout.
+
+Invoice expiry can happen while waiting for finality or routing. After the coin
+is spent, its invoice cannot be changed, and there is no automatic refund or
+replacement-invoice mechanism. The pending status retains the reason for
+operator recovery. Use an invoice with enough lifetime for confirmations and
+routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
+from another Signet, so the Lightning node and receiving wallet must both be
+configured for Mutinynet.
+
+Consensus version 12 adds the typed opening and Lightning claim encoding while
+preserving the on-chain commitment preimage. Wallet keyfile and backup format
+23 store typed openings and Lightning pending state; older formats are refused
+without migration. This remains an unbacked, unaudited test-funds demo with stub
+recursive proofs; Lightning payouts use the bridge's separately funded channels.
+
+Earlier withdrawal compatibility: consensus version 11 introduced the three
+on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
 rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19, and format 21 the withdrawal token of an unacknowledged claim; older
+19, format 21 the withdrawal token of an unacknowledged claim, and format 22
+drops the DA height and confirmations from a paid outcome; older
 formats are refused.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -997,6 +1064,20 @@ days they missed and nothing else. The first token is what the app claims
 straight after the sign-in; it is not tied to that day so that a claim the
 faucet could not pay then (busy, or out of coins) is not lost.
 
+The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
+url` without trailing slashes. When moving its HTTP service, set `issuer` to
+the original name and change only `url` (the OAuth callback base) and `app`
+(the faucet page receiving the callback). Both `/status` and redemption use
+that stable issuer name. Existing seed-derived requests, recorded enrolments
+and token challenges then remain identical, without changing token bytes or
+persistence formats. Changing the issuer name during a campaign instead
+invalidates that compatibility.
+
+The web UI opens the separate faucet page from its wallet tab. It retains
+keys, claim tokens, receiving requests and durable ask state in the wallet;
+the faucet page relays only selected actions and public login outcomes. See
+[the web faucet](../web/README.md#the-faucet) for tab recovery and deployment.
+
 The tokens are Privacy Pass privately verifiable tokens
 ([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
 P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
@@ -1027,10 +1108,13 @@ for the wallet's side):
   wallet it signed in from for the whole campaign. A new account needs a
   place (see Enrolment below).
 - The **redeemer** knows tokens, not accounts. It checks a token under the
-  first tokens' key or today's, and this faucet's challenge, holds its nonce
-  in memory while the claim is paid, and writes it out as spent once a coin
-  is made (`<data_dir>/wallet/spent.json`: the first tokens' nonces for the
-  campaign, and today's; one write at a time). A second claim with a token
+  first tokens' key or today's, and this faucet's challenge, and holds its
+  nonce in memory while the claim waits to be paid. Just before the coin is
+  made it writes the nonce out as being paid, with the payment the coin will
+  be (its id in the faucet wallet's history, and its payee), and once the
+  coin is made as spent (`<data_dir>/wallet/spent.json`: the first tokens'
+  nonces for the campaign, today's, and the claims being paid; one write at
+  a time). A second claim with a token
   still being paid is told so (`pending`), apart from one already paid
   (`spent`), so a wallet retrying after a lost answer keeps its token.
   The day it keeps nonces for only moves forward: a claim that read the
@@ -1114,12 +1198,22 @@ rest on are unaudited pre-releases or carry no audit this project knows of.
 
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
-requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`). The faucet keeps
+requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`).
+`first` is the day the requests were made on, which must be today (UTC). In
+the ten minutes after midnight it may also be the day before, for requests
+made just before it: that is as long as a login lasts. Any later, a sign-in
+naming yesterday would be signed today's token along with the first, a day's
+amount more than a sign-in today is owed, so it starts no login
+(`?faucet=request`). The faucet keeps
 each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
 others short rather than locking everyone out) and sets the `state` as an
-HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https.
+GitHub is sent `prompt=select_account`, so it shows its account picker and a
+browser signed in to one GitHub account, which GitHub would otherwise pass
+straight through, can choose another. X's authorization page documents no
+such parameter, so switching X accounts means signing out at X first. It
 exchanges the code, reads the account's stable id and creation date from
 the provider's user info (GitHub `id` and `created_at`, X `data.id` and
 `data.created_at`), puts the requests on record under the account's
@@ -1148,16 +1242,37 @@ on the sigil once it lands. The separate delivery worker uploads the finalised
 proofs and retries failed deliveries without holding the wallet lock across
 courier calls.
 A wallet signs one sigil at a time, so a claim arriving while the last payout
-is still landing waits for it, up to two minutes. The token is written out as
-spent only once its coin is made, so a restart during that wait does not
-count it. A client that leaves during the wait does not cancel the claim: it
+is still landing waits for it, up to two minutes, with its token held in
+memory only: a restart during that wait does not count it.
+
+The wallet saves a coin before it publishes it, and the faucet can be stopped
+anywhere in between, so the token is on record before the coin is. Holding
+the wallet, a claim first writes its token out as being paid, naming the
+payment its coin will be: the next id in the wallet's history, and the payee.
+A token that cannot be written is not paid (`failed`), and keeps. Then the
+coin is made, and the token written out as spent; a claim that made no coin
+takes its entry back before it releases the wallet. When the faucet starts,
+before it pays anything, each claim still on record as being paid is settled
+against the wallet's history: if the payment it names is there, the coin was
+made, the background step publishes it, and the token is spent; if not, the
+token is free again. Either way a claim cut short by a restart is paid once:
+its retry finds the token `spent` and the coin on its way, or is paid as if
+for the first time. If that settlement cannot be written the faucet does not
+start. A client that leaves during the wait does not cancel the claim: it
 runs to the end, paid or released.
 
+Both listeners are served as the node's services are
+([HTTP API](../API.md)): a connection that takes over 30 s to send the head
+of a request is closed, and a request that takes over 60 s is answered
+`503`. `POST /redeem` alone has three minutes, the two it may wait for a
+payout and one for the payment. That limit ends the answer and not the
+claim, which runs on as it does when a client leaves.
+
 A sign-in spends the account's enrolment on the token requests it was started
-with, and a user already signed in
-at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's enrolment on
-its own wallet. The `state` cookie refuses a callback in another browser
+with, and a user already signed in at a provider that remembers their
+consent has little in the way: GitHub stops at its account picker, which one
+click passes, and X may pass the login with no page at all. So two checks
+keep another site from spending a user's enrolment on its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
 their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
@@ -1167,13 +1282,18 @@ sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
 login for requests not its user's: the faucet never shows which wallet a
 login is for, and trusts the app to start one only with the requests of the
-wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+wallet it runs. The separate faucet page therefore accepts its opener only
+at the deployed `faucet_wallet_origin` (its own origin if unset), before any
+state or login message is processed. The fragment's claimed wallet origin
+must match that configuration; it does not establish trust. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account
 enrolled, its nullifier, the day it signed in and the hash of
-the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's), both written atomically under a
-lock like the keyfile. Neither names a provider, an account or a wallet; a
+the token requests it was issued for) and `spent.json` (the spent nonces: the first tokens', and today's; and for a claim being paid, its nonce, its payment's id and its payee), both written atomically under a
+lock like the keyfile. Neither names a provider or an account, and the only
+wallet named is the payee of a claim being paid, in `spent.json` until its
+coin is made or given up (the keyfile's history holds every payee for good); a
 provider's account ids are not secret, so `issued.json` is only as private
 as the token secret beside it. The faucet pays only requests naming
 its own courier (`[faucet] courier`), since the delivery worker posts the
@@ -1526,14 +1646,17 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+pending payout state; format 22 keeps only the recording time of a paid
+withdrawal, without the DA height and confirmations the bridge no longer
+tells; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags; older formats lack the combined recovery state. All formats
-through 19 are recognised as older from their format prefix and refused without
+through 22 are recognised as older from their format prefix and refused without
 migration. Keyfiles and encrypted backups use the same versioned account record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in

@@ -26,7 +26,11 @@
 //! X is asked about a post at most once: what it said is remembered, in
 //! memory, claims that arrive together for one post share one lookup, and
 //! new lookups are capped per minute whoever asks, so claims cannot get
-//! the bridge throttled at X.
+//! the bridge throttled at X. One caller ([`Caller`]) gets a tenth of that
+//! cap, so that naming posts nobody has seen, which costs a caller nothing,
+//! does not spend the lookups everyone else's posts need. It takes ten
+//! addresses to spend them all: the cap by caller raises what a flood
+//! costs, it does not rule one out.
 //!
 //! The gate keeps two things under the bridge's data directory: `gate.key`,
 //! the secret its handle hashes are keyed with and its token key derives
@@ -58,6 +62,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::rpc::Caller;
 use glass_core::hash::hash_bytes;
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
@@ -92,6 +97,11 @@ const NOT_FOUND_FOR: Duration = Duration::from_secs(20);
 /// bridge throttled at X, which would stop everyone unlocking.
 const LOOKUPS_PER_WINDOW: usize = 60;
 const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
+/// New lookups let through for one caller in any [`LOOKUP_WINDOW`]. A wallet
+/// claims one post, and asks again only when X did not have it yet, which
+/// is remembered for [`NOT_FOUND_FOR`]; a caller that wants more is naming
+/// posts to spend the budget, and is kept to a tenth of it.
+const LOOKUPS_PER_CALLER: usize = 6;
 
 /// The word a post must carry to be claimed with `secret`:
 /// `shielded-` and the first twelve hex digits of
@@ -151,8 +161,11 @@ pub enum IssueError {
     NotAPost,
     /// The token requests are not exactly the configured number.
     Requests,
-    /// The post could not be looked up: X did not answer, or not usably.
+    /// The post could not be looked up: X did not answer, or not usably,
+    /// or the lookups all callers share are spent for now.
     Unavailable,
+    /// The caller has had its own share of new lookups for now.
+    TooMany,
     /// X has no such public post.
     NotFound,
     /// The post does not carry the code its secret gives.
@@ -171,6 +184,9 @@ impl std::fmt::Display for IssueError {
             Self::NotAPost => f.write_str("not the address of a post on X"),
             Self::Requests => f.write_str("the token requests are malformed"),
             Self::Unavailable => f.write_str("the post could not be looked up; try again"),
+            Self::TooMany => f.write_str(
+                "too many posts were looked up from this address; try again in a minute",
+            ),
             Self::NotFound => f.write_str("no public post at that address"),
             Self::MissingCode => f.write_str("the post does not carry this wallet's code"),
             Self::MissingText(text) => write!(f, "the post must mention {text}"),
@@ -244,12 +260,15 @@ struct Issued {
 /// A post found is not looked up again: a post's author and number do not
 /// change, and its text matters only when it is first claimed. A post X
 /// did not have is asked about again only after [`NOT_FOUND_FOR`]. Every
-/// lookup that does go to X counts against [`LOOKUPS_PER_WINDOW`].
+/// lookup that does go to X counts against [`LOOKUPS_PER_WINDOW`], and
+/// against its caller's [`LOOKUPS_PER_CALLER`].
 #[derive(Default)]
 struct Lookups {
     posts: HashMap<String, (Instant, Option<Post>)>,
     order: VecDeque<String>,
-    recent: VecDeque<Instant>,
+    /// The lookups made in the last [`LOOKUP_WINDOW`], oldest first, each
+    /// with who it was made for: never more than [`LOOKUPS_PER_WINDOW`].
+    recent: VecDeque<(Instant, Caller)>,
     /// The posts being asked about now, each with the turn its askers take
     /// one at a time: the first asks X, and those behind it find the
     /// answer remembered, so claims arriving together for one post make
@@ -284,6 +303,9 @@ enum Remembered {
     Ask,
     /// Not known, and the budget for new lookups is spent for now.
     Busy,
+    /// Not known, and the caller's own share of the budget is spent for
+    /// now.
+    CallerBusy,
 }
 
 impl Lookups {
@@ -312,8 +334,9 @@ impl Lookups {
     }
 
     /// What is known of post `id` at `now`; `Ask` takes one lookup from the
-    /// budget.
-    fn recall(&mut self, id: &str, now: Instant) -> Remembered {
+    /// budget, and from `caller`'s share of it. A caller past its share is
+    /// told so even when the whole budget is spent too.
+    fn recall(&mut self, id: &str, caller: Caller, now: Instant) -> Remembered {
         match self.known(id, now) {
             Some(Some(post)) => return Remembered::Found(post),
             Some(None) => return Remembered::NotFound,
@@ -322,14 +345,18 @@ impl Lookups {
         while self
             .recent
             .front()
-            .is_some_and(|at| now.duration_since(*at) >= LOOKUP_WINDOW)
+            .is_some_and(|(at, _)| now.duration_since(*at) >= LOOKUP_WINDOW)
         {
             self.recent.pop_front();
+        }
+        let asked = self.recent.iter().filter(|(_, by)| *by == caller).count();
+        if asked >= LOOKUPS_PER_CALLER {
+            return Remembered::CallerBusy;
         }
         if self.recent.len() >= LOOKUPS_PER_WINDOW {
             return Remembered::Busy;
         }
-        self.recent.push_back(now);
+        self.recent.push_back((now, caller));
         Remembered::Ask
     }
 
@@ -481,10 +508,11 @@ impl Gate {
     }
 
     /// Post `id`, from what the gate remembers or from X ([`Lookups`]). X is
-    /// asked at most once for a post it has, no more than the budget allows
-    /// for posts it has not been asked about, and once for any number of
-    /// claims that arrive for the same post together.
-    async fn post(&self, handle: &str, id: &str) -> Result<Post, IssueError> {
+    /// asked at most once for a post it has, no more than the budget and
+    /// `caller`'s share of it allow for posts it has not been asked about,
+    /// and once for any number of claims that arrive for the same post
+    /// together.
+    async fn post(&self, caller: Caller, handle: &str, id: &str) -> Result<Post, IssueError> {
         // Declared before the turn is taken, so it is let go after it:
         // however this ends, the place in the turn is given up.
         let asking = {
@@ -503,11 +531,16 @@ impl Gate {
         // by now, so what it learnt is looked for again before asking.
         let _turn = asking.turn.lock().await;
         // The guard is let go before anything is awaited.
-        let remembered = self.lookups.lock().unwrap().recall(id, Instant::now());
+        let remembered = self
+            .lookups
+            .lock()
+            .unwrap()
+            .recall(id, caller, Instant::now());
         match remembered {
             Remembered::Found(post) => Ok(post),
             Remembered::NotFound => Err(IssueError::NotFound),
             Remembered::Busy => Err(IssueError::Unavailable),
+            Remembered::CallerBusy => Err(IssueError::TooMany),
             Remembered::Ask => {
                 let found = self.fetch(handle, id).await;
                 let mut lookups = self.lookups.lock().unwrap();
@@ -570,20 +603,43 @@ impl Gate {
         })
     }
 
+    /// Whether `request` is a `TokenRequest` this gate's key signs: of the
+    /// tokens' type, naming this epoch's key, and carrying a point of the
+    /// group. These are the checks `issue_token_response` makes before it
+    /// signs, made here without signing.
+    fn signable(&self, request: &[u8; REQUEST_LEN]) -> bool {
+        let (token_type, rest) = request.split_at(2);
+        let (key_id, blinded) = rest.split_at(1);
+        token_type == (TokenType::PrivateP384 as u16).to_be_bytes()
+            && self.key.id().last() == key_id.first()
+            && p384::PublicKey::from_sec1_bytes(blinded).is_ok()
+    }
+
     /// Issue the tokens the post at `address` earns: the responses to
     /// `requests`, one `TokenResponse` after another. `secret` is the post
-    /// secret whose code the post must carry.
+    /// secret whose code the post must carry, and `caller` is who a lookup
+    /// of the post is counted against.
     pub async fn issue(
         &self,
+        caller: Caller,
         address: &str,
         secret: &[u8; 32],
         requests: &[u8],
     ) -> Result<Vec<u8>, IssueError> {
-        if requests.len() != self.config.tokens * REQUEST_LEN {
+        // Everything that can be said of the requests without the post is
+        // checked before the post is looked up: a claim that could never
+        // be signed takes nothing from the budget for lookups.
+        if requests.len() != self.config.tokens * REQUEST_LEN
+            || !requests
+                .as_chunks::<REQUEST_LEN>()
+                .0
+                .iter()
+                .all(|request| self.signable(request))
+        {
             return Err(IssueError::Requests);
         }
         let (handle, id) = parse_post(address).ok_or(IssueError::NotAPost)?;
-        let post = self.post(handle, id).await?;
+        let post = self.post(caller, handle, id).await?;
         let text = post.text.to_lowercase();
         if !text.contains(&post_code(secret)) {
             return Err(IssueError::MissingCode);
@@ -772,20 +828,21 @@ mod tests {
             author: "alice".into(),
             text: "hello".into(),
         };
+        let me = caller(1);
         // Unknown: ask. Found: never asked again.
-        assert!(matches!(lookups.recall("1", start), Remembered::Ask));
+        assert!(matches!(lookups.recall("1", me, start), Remembered::Ask));
         lookups.remember("1", Some(post.clone()), start);
         let later = start + Duration::from_secs(3600);
-        assert!(matches!(lookups.recall("1", later), Remembered::Found(p) if p == post));
+        assert!(matches!(lookups.recall("1", me, later), Remembered::Found(p) if p == post));
         // Not found: remembered for a while, then asked again.
-        assert!(matches!(lookups.recall("2", start), Remembered::Ask));
+        assert!(matches!(lookups.recall("2", me, start), Remembered::Ask));
         lookups.remember("2", None, start);
         assert!(matches!(
-            lookups.recall("2", start + NOT_FOUND_FOR - Duration::from_secs(1)),
+            lookups.recall("2", me, start + NOT_FOUND_FOR - Duration::from_secs(1)),
             Remembered::NotFound
         ));
         assert!(matches!(
-            lookups.recall("2", start + NOT_FOUND_FOR),
+            lookups.recall("2", me, start + NOT_FOUND_FOR),
             Remembered::Ask
         ));
         // Posts never seen before draw on one budget, whoever asks; what is
@@ -794,21 +851,21 @@ mod tests {
         lookups.remember("known", Some(post.clone()), start);
         for n in 0..LOOKUPS_PER_WINDOW {
             assert!(matches!(
-                lookups.recall(&format!("new-{n}"), start),
+                lookups.recall(&format!("new-{n}"), caller(n as u8), start),
                 Remembered::Ask
             ));
         }
         assert!(matches!(
-            lookups.recall("one-more", start),
+            lookups.recall("one-more", caller(200), start),
             Remembered::Busy
         ));
         assert!(matches!(
-            lookups.recall("known", start),
+            lookups.recall("known", caller(200), start),
             Remembered::Found(_)
         ));
         // The budget comes back as the window moves on.
         assert!(matches!(
-            lookups.recall("one-more", start + LOOKUP_WINDOW),
+            lookups.recall("one-more", caller(200), start + LOOKUP_WINDOW),
             Remembered::Ask
         ));
         // Askers about one post share a turn, which goes when the last of
@@ -831,6 +888,204 @@ mod tests {
         assert_eq!(lookups.posts.len(), REMEMBERED_POSTS);
         assert!(!lookups.posts.contains_key("0"));
         assert!(lookups.posts.contains_key(&REMEMBERED_POSTS.to_string()));
+    }
+
+    fn caller(host: u8) -> Caller {
+        Caller::at(std::net::Ipv4Addr::new(198, 51, 100, host).into())
+    }
+
+    /// One caller naming posts nobody has seen gets its share of the
+    /// lookups and no more, so the rest stay for everyone else: the flood
+    /// that used to spend all sixty is told it is over its share, and
+    /// another caller's post is still looked up.
+    #[test]
+    fn one_caller_cannot_spend_the_lookups_of_all() {
+        let mut lookups = Lookups::default();
+        let start = Instant::now();
+        let flood = caller(1);
+        let mut asked = 0;
+        for n in 0..10 * LOOKUPS_PER_WINDOW {
+            match lookups.recall(&format!("flood-{n}"), flood, start) {
+                Remembered::Ask => asked += 1,
+                Remembered::CallerBusy => {}
+                _ => panic!("a flood is refused for its caller, not for everyone"),
+            }
+        }
+        assert_eq!(asked, LOOKUPS_PER_CALLER);
+        assert_eq!(lookups.recent.len(), LOOKUPS_PER_CALLER);
+        // Someone else's post is looked up all the while.
+        assert!(matches!(
+            lookups.recall("a-real-post", caller(2), start),
+            Remembered::Ask
+        ));
+        // What is remembered costs the flooding caller nothing either.
+        lookups.remember("known", None, start);
+        assert!(matches!(
+            lookups.recall("known", flood, start),
+            Remembered::NotFound
+        ));
+        // Its share comes back as the window moves on.
+        assert!(matches!(
+            lookups.recall("later", flood, start + LOOKUP_WINDOW),
+            Remembered::Ask
+        ));
+        // Enough callers still spend the whole budget between them, and a
+        // caller past its own share hears that first.
+        let mut lookups = Lookups::default();
+        for n in 0..LOOKUPS_PER_WINDOW {
+            let by = caller((n / LOOKUPS_PER_CALLER) as u8);
+            assert!(matches!(
+                lookups.recall(&format!("post-{n}"), by, start),
+                Remembered::Ask
+            ));
+        }
+        assert!(matches!(
+            lookups.recall("one-more", caller(0), start),
+            Remembered::CallerBusy
+        ));
+        assert!(matches!(
+            lookups.recall("one-more", caller(100), start),
+            Remembered::Busy
+        ));
+    }
+
+    /// A gate for a test, keeping its files in a directory named for `name`
+    /// and looking posts up at `oembed`.
+    fn test_gate(name: &str, tokens: usize, oembed: String) -> (Gate, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("glass-gate-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = GateConfig {
+            issuer: "https://bridge.example".into(),
+            epoch: "test".into(),
+            tokens,
+            require: Vec::new(),
+            oembed,
+        };
+        (Gate::open(config, &dir).unwrap(), dir)
+    }
+
+    /// An oEmbed address nothing listens at: a lookup there fails at once.
+    async fn closed_oembed() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}/oembed", listener.local_addr().unwrap())
+    }
+
+    /// The token requests a wallet would send `gate`.
+    fn requests(gate: &Gate) -> Vec<u8> {
+        let challenge = challenge(&gate.config.issuer, &gate.config.epoch);
+        let mut out = Vec::new();
+        for _ in 0..gate.config.tokens {
+            let (request, _) =
+                TokenRequest::<Suite>::new(gate.key.0.get_public_key(), &challenge).unwrap();
+            request.tls_serialize(&mut out).unwrap();
+        }
+        assert_eq!(out.len(), gate.config.tokens * REQUEST_LEN);
+        out
+    }
+
+    /// Token requests the gate could never sign are refused before the post
+    /// is looked up, so they take nothing from the budget for lookups; the
+    /// requests a wallet makes go on to the lookup.
+    #[tokio::test]
+    async fn requests_that_cannot_be_signed_take_no_lookup() {
+        let (gate, dir) = test_gate("requests", 2, closed_oembed().await);
+        let post = "https://x.com/alice/status/1";
+        let good = requests(&gate);
+        // In the second request: another token type, another key, and
+        // bytes that are no point of the group.
+        let second = REQUEST_LEN;
+        let mut wrong_type = good.clone();
+        wrong_type[second + 1] ^= 0x02;
+        let mut wrong_key = good.clone();
+        wrong_key[second + 2] ^= 0x01;
+        let mut no_point = good.clone();
+        no_point[second + 4..].fill(0xff);
+        for bad in [&wrong_type, &wrong_key, &no_point, &good[..REQUEST_LEN]] {
+            assert_eq!(
+                gate.issue(caller(1), post, &[7; 32], bad).await,
+                Err(IssueError::Requests)
+            );
+        }
+        assert!(gate.lookups.lock().unwrap().recent.is_empty());
+        // A wallet's own requests reach the lookup, which finds nobody home.
+        assert_eq!(
+            gate.issue(caller(1), post, &[7; 32], &good).await,
+            Err(IssueError::Unavailable)
+        );
+        assert_eq!(gate.lookups.lock().unwrap().recent.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Over HTTP, behind the proxy: `POST /tokens` from one address is
+    /// answered `429` once that address has had its share of lookups, and a
+    /// claim from another address is still looked up: `422`, since the
+    /// oEmbed endpoint here has no post, where a spent budget is `503`.
+    #[tokio::test]
+    async fn a_flood_of_claims_from_one_address_leaves_the_lookups_of_others() {
+        use crate::bridge::{Bridge, BridgeConfig, router};
+        use glass_core::claim::sigil::PublisherKey;
+        use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+        use secp256k1::SecretKey;
+
+        // An oEmbed endpoint with no posts, counting what it is asked.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let oembed = axum::Router::new().route(
+            "/oembed",
+            axum::routing::get(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::NOT_FOUND }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oembed_url = format!("http://{}/oembed", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, oembed).await });
+
+        let (gate, dir) = test_gate("flood", 1, oembed_url);
+        let requests = hex::encode(requests(&gate));
+        let key = |byte| SecretKey::from_slice(&[byte; 32]).unwrap();
+        let bridge = Bridge::open(
+            BridgeConfig {
+                key: BridgeKey::new(key(3)),
+                receipt_key: PublisherKey::new(key(9)).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
+            Default::default(),
+            Some(&dir),
+        )
+        .unwrap()
+        .with_gate(gate)
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/tokens", listener.local_addr().unwrap());
+        tokio::spawn(crate::rpc::serve(listener, router(Arc::new(bridge))));
+
+        let client = reqwest::Client::new();
+        let claim = |from: &'static str, post: usize| {
+            let body = serde_json::json!({
+                "post": format!("https://x.com/someone/status/{post}"),
+                "secret": hex::encode([7; 32]),
+                "requests": requests,
+            });
+            let request = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", from)
+                .body(body.to_string());
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        for post in 0..LOOKUPS_PER_CALLER {
+            assert_eq!(claim("198.51.100.1", post).await, 422, "post {post}");
+        }
+        for post in LOOKUPS_PER_CALLER..LOOKUPS_PER_WINDOW + 5 {
+            assert_eq!(claim("198.51.100.1", post).await, 429, "post {post}");
+        }
+        assert_eq!(claim("198.51.100.2", 1_000).await, 422);
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, LOOKUPS_PER_CALLER + 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A claim dropped while X is being asked, as when its request is cut
@@ -856,7 +1111,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let ask = |gate: Arc<Gate>| tokio::spawn(async move { gate.post("alice", "1").await });
+        let ask =
+            |gate: Arc<Gate>| tokio::spawn(async move { gate.post(caller(1), "alice", "1").await });
         let first = ask(gate.clone());
         let second = ask(gate.clone());
         // Both are in: one asking X, one waiting its turn.

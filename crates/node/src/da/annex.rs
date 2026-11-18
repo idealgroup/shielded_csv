@@ -224,13 +224,19 @@ impl AnnexDa {
         &self.backend
     }
 
+    /// Whether `txid` carries this network's marker, which every publication
+    /// does: one without it is not fetched.
+    pub fn has_marker(&self, txid: &Txid) -> bool {
+        txid_matches_marker(txid, &self.marker_prefix)
+    }
+
     /// The publication in transaction `txid`, read from the chain: which
     /// carrier it used and its bytes as mined, whatever this node's own
     /// carrier is. `None` unless the transaction exists, has our txid marker
     /// and carries a publication. An RPC backend needs the block hash (or
     /// `txindex=1`) to find a confirmed transaction, which this does not pass.
     pub async fn carried(&self, txid: Txid) -> Result<Option<Carried>, DaError> {
-        if !txid_matches_marker(&txid, &self.marker_prefix) {
+        if !self.has_marker(&txid) {
             return Ok(None);
         }
         let tx = self.backend.transaction(txid, None).await?;
@@ -518,7 +524,11 @@ impl AnnexDa {
 /// successfully scanned, so a transient error surfaces as `Err` from
 /// `next_block` while leaving the cursor in place — re-calling re-scans the same
 /// height, never skipping a block. A robust loop therefore matches on the error
-/// and retries instead of propagating with `?`.
+/// and retries instead of propagating with `?`. A marker transaction the block
+/// lists and the backend cannot return is such an error
+/// ([`DaError::MissingBlockTransaction`]), not an empty result. The one
+/// exception is the genesis block's coinbase, which Bitcoin Core never
+/// returns and which cannot carry a publication.
 ///
 /// Note: blocks are returned as soon as they reach the tip, which can be
 /// reorged; the caller compares [`BlockPublications::prev_hash`] with the
@@ -569,12 +579,24 @@ async fn scan_block(
     let txids = backend.block_txids(&hash).await?;
 
     let mut publications = Vec::new();
-    for txid in txids {
+    for (position, txid) in txids.into_iter().enumerate() {
         if !txid_matches_marker(&txid, marker_prefix) {
             continue;
         }
-        let Some(tx) = backend.transaction(txid, Some(&hash)).await? else {
+        // Bitcoin Core never returns the genesis block's coinbase: it is not
+        // in the UTXO set or any index, and `getrawtransaction` refuses it
+        // for good. With an empty marker it would be a transaction the scan
+        // waits for and never gets. It spends nothing, so it has neither an
+        // annex nor a leaf script to carry a publication: pass over it.
+        if height == 0 && position == 0 {
             continue;
+        }
+        // The block just listed this transaction, so a backend without it is
+        // behind its own listing (esplora answers 404 until its index catches
+        // up) or replacing the block. Passing over it would complete the
+        // block without a publication it holds, and the cursor never returns.
+        let Some(tx) = backend.transaction(txid, Some(&hash)).await? else {
+            return Err(DaError::MissingBlockTransaction { txid, block: hash });
         };
         if let Some(data) = extract_payload(&tx) {
             publications.push(Publication {
@@ -673,6 +695,14 @@ pub enum DaError {
     IngestTimeout(Txid),
     /// The backend answered a request for a transaction with another one.
     TxidMismatch(Txid),
+    /// The backend listed a transaction in a block and then had no such
+    /// transaction: an index behind its own block listing, or a block being
+    /// replaced. The scan of that block must be repeated, not completed
+    /// without it.
+    MissingBlockTransaction {
+        txid: Txid,
+        block: BlockHash,
+    },
 }
 
 impl core::fmt::Display for DaError {
@@ -700,6 +730,12 @@ impl core::fmt::Display for DaError {
                 write!(
                     f,
                     "the backend answered a request for {txid} with another transaction"
+                )
+            }
+            Self::MissingBlockTransaction { txid, block } => {
+                write!(
+                    f,
+                    "the backend listed {txid} in block {block} but could not return it"
                 )
             }
         }
@@ -1096,6 +1132,165 @@ mod tests {
             .collect()
     }
 
+    /// A mock esplora whose chain is one block, at every height, listing
+    /// `listed`. It returns `tx` only once `indexed` is set, and no other
+    /// transaction at all. Returns the backend, the block's hash and the
+    /// server task.
+    async fn one_block_esplora(
+        listed: Vec<Txid>,
+        tx: &Transaction,
+        indexed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (BitcoinNetwork, BlockHash, tokio::task::JoinHandle<()>) {
+        use ::bitcoin::block::{Header, Version as BlockVersion};
+        use ::bitcoin::{CompactTarget, TxMerkleNode};
+        use axum::{Router, extract::Path, http::StatusCode, routing::get};
+        use std::sync::atomic::Ordering;
+
+        let txid = tx.compute_txid();
+        let raw = ::bitcoin::consensus::encode::serialize(tx);
+        let header = Header {
+            version: BlockVersion::ONE,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            bits: CompactTarget::from_consensus(0),
+            nonce: 0,
+        };
+        let hash = header.block_hash();
+        let listed = serde_json::to_string(&listed).unwrap();
+        let app = Router::new()
+            .route("/blocks/tip/height", get(|| async { "7" }))
+            .route(
+                "/block-height/{height}",
+                get(move || async move { hash.to_string() }),
+            )
+            .route(
+                "/block/{hash}/header",
+                get(move || async move { ::bitcoin::consensus::encode::serialize_hex(&header) }),
+            )
+            .route(
+                "/block/{hash}/txids",
+                get(move || {
+                    let listed = listed.clone();
+                    async move { listed }
+                }),
+            )
+            .route(
+                "/tx/{txid}/raw",
+                get(move |Path(asked): Path<Txid>| {
+                    let (indexed, raw) = (indexed.clone(), raw.clone());
+                    async move {
+                        if asked == txid && indexed.load(Ordering::SeqCst) {
+                            (StatusCode::OK, raw)
+                        } else {
+                            (StatusCode::NOT_FOUND, b"Transaction not found".to_vec())
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            crate::da::network::test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (backend, hash, server)
+    }
+
+    /// A block lists a marker transaction that the backend then answers 404
+    /// for (esplora's block listing ahead of its transaction index). Skipping
+    /// it would complete the block without its publication, for good: the
+    /// scan fails instead, the cursor stays, and the retry reads it.
+    #[tokio::test]
+    async fn a_listed_transaction_the_backend_cannot_return_is_retried() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tx = offline_da("")
+            .build_annex_tx(b"payload", fake_utxos(1))
+            .unwrap();
+        let txid = tx.compute_txid();
+        let indexed = Arc::new(AtomicBool::new(false));
+        let (backend, hash, server) = one_block_esplora(vec![txid], &tx, indexed.clone()).await;
+        let mut scanner = AnnexScanner {
+            backend,
+            marker_prefix: Vec::new(),
+            next_height: 7,
+            poll_interval: Duration::from_millis(1),
+        };
+
+        let missing = scanner.try_next_block().await;
+        assert!(
+            matches!(
+                missing,
+                Err(DaError::MissingBlockTransaction { txid: t, block }) if t == txid && block == hash
+            ),
+            "a listed transaction the backend lacks must fail the scan, got {missing:?}"
+        );
+        assert_eq!(scanner.next_height, 7, "the cursor must not pass the block");
+
+        indexed.store(true, Ordering::SeqCst);
+        let block = scanner.try_next_block().await.unwrap().unwrap();
+        assert_eq!(block.height, 7);
+        assert_eq!(block.publications.len(), 1);
+        assert_eq!(block.publications[0].handle, AnnexId(txid));
+        assert_eq!(block.publications[0].data, b"payload");
+        assert_eq!(scanner.next_height, 8);
+        server.abort();
+    }
+
+    /// Bitcoin Core never returns the genesis block's coinbase
+    /// (`getrawtransaction` answers -5 for it for good), and with an empty
+    /// marker every txid matches. A scan from height 0 must get past it: the
+    /// coinbase is not fetched, since it cannot carry a publication. Any
+    /// other transaction listed there is still one the scan waits for.
+    #[tokio::test]
+    async fn a_scan_from_genesis_does_not_wait_for_its_coinbase() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tx = offline_da("")
+            .build_annex_tx(b"payload", fake_utxos(1))
+            .unwrap();
+        let coinbase = Txid::from_byte_array([0xc0; 32]);
+        let scanner = |backend| AnnexScanner {
+            backend,
+            marker_prefix: Vec::new(),
+            next_height: 0,
+            poll_interval: Duration::from_millis(1),
+        };
+
+        // The genesis block as it is: its coinbase alone, never returned.
+        let never = Arc::new(AtomicBool::new(false));
+        let (backend, _, server) = one_block_esplora(vec![coinbase], &tx, never).await;
+        let mut genesis = scanner(backend);
+        let block = genesis.try_next_block().await.unwrap().unwrap();
+        assert_eq!((block.height, block.publications.len()), (0, 0));
+        assert_eq!(genesis.next_height, 1);
+        // The same listing at any other height is a missing transaction.
+        assert!(matches!(
+            genesis.try_next_block().await,
+            Err(DaError::MissingBlockTransaction { txid, .. }) if txid == coinbase
+        ));
+        assert_eq!(genesis.next_height, 1);
+        server.abort();
+
+        // Only the coinbase is excused: a later transaction in block 0 is
+        // waited for like any other.
+        let indexed = Arc::new(AtomicBool::new(false));
+        let listed = vec![coinbase, tx.compute_txid()];
+        let (backend, _, server) = one_block_esplora(listed, &tx, indexed.clone()).await;
+        let mut genesis = scanner(backend);
+        assert!(matches!(
+            genesis.try_next_block().await,
+            Err(DaError::MissingBlockTransaction { txid, .. }) if txid == tx.compute_txid()
+        ));
+        assert_eq!(genesis.next_height, 0);
+        indexed.store(true, Ordering::SeqCst);
+        let block = genesis.try_next_block().await.unwrap().unwrap();
+        assert_eq!(block.publications.len(), 1);
+        assert_eq!(genesis.next_height, 1);
+        server.abort();
+    }
+
     #[test]
     fn failed_broadcasts_preserve_accepted_change_and_ambiguous_attempts() {
         let txid = |n: u8| Txid::from_byte_array([n; 32]);
@@ -1341,19 +1536,18 @@ mod tests {
             .into_iter()
             .map(|sigils| {
                 validator
-                    .sequence_block(test_publisher().public(), &sigils, &test_validator())
+                    .sequence_block(&test_publisher(), &sigils, &test_validator())
                     .unwrap()
             })
-            .collect();
-        let batch = Batch { blocks };
-        let payload = batch.encode();
+            .collect::<Vec<_>>();
+        let payload = Batch::encode_blocks(&blocks);
         let (commit, reveal) = offline_da("")
             .build_commit_reveal(&payload, fake_utxos(1))
             .unwrap();
         assert_eq!(extract_payload(&commit), None);
         let recovered = extract_payload(&reveal).unwrap();
         assert_eq!(recovered, payload);
-        assert_eq!(Batch::decode(&recovered), Some(batch));
+        assert_eq!(Batch::decode(&recovered).unwrap().encode(), payload);
         let mut follower = Ledger::<Archival>::new(config);
         assert_eq!(follower.ingest_block(10, [recovered]).accepted, 3);
         assert_eq!(follower.root(), validator.root());

@@ -169,7 +169,7 @@ const REDEEMED = {
   paid: { title: "Coins on the way", description: "They show here once the faucet's payment lands." },
   spent: { title: "Already claimed", description: "These coins were claimed already. Come back tomorrow.", error: true },
   pending: { title: "Claim under way", description: "The faucet is still paying this claim. If the coins do not show in Activity in a few minutes, claim again.", error: true },
-  token: { title: "Could not get coins", description: "The faucet no longer accepts this wallet's claim.", error: true },
+  token: { title: "Could not get coins", description: "The faucet has restarted and no longer accepts this sign-in. Sign in again to claim.", error: true },
   request: { title: "Could not get coins", description: "The faucet could not pay this wallet's request.", error: true },
   empty: { title: "The faucet is empty", description: "It has too few coins left to pay you. The claim is kept for when it is refilled.", error: true },
   busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
@@ -257,7 +257,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
   // What the Faucet offers this wallet now: whether a claim is ready, and
   // the providers a sign-in would get new tokens from.
   const view = async (status, providers) => {
-    if (!tokens || !store || typeof status?.issuer !== "string") return { claimable: false, first: false, provider: null, signable: providers };
+    if (!tokens || !store || typeof status?.issuer !== "string") return { claimable: false, first: false, provider: null, signable: providers, tokens: {}, covered: [] };
     const owner = await tokens.owner();
     const campaign = running(status);
     const held = campaign === null ? null : store.today(owner, status.issuer, status.today, campaign);
@@ -267,6 +267,13 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
       // and the sign-in it came from.
       first: held?.day === FIRST,
       provider: held?.provider ?? null,
+      // Each sign-in's own claim for today, its first or the day's, and
+      // the sign-ins this wallet has used for the campaign: every sign-in
+      // has a button of its own, which says where it stands.
+      tokens: campaign === null ? {} : Object.fromEntries(providers
+        .map(provider => [provider, store.today(owner, status.issuer, status.today, campaign, provider)])
+        .filter(([, kept]) => kept).map(([provider, kept]) => [provider, kept.day === FIRST ? "first" : "day"])),
+      covered: campaign === null ? [] : providers.filter(provider => store.covers(owner, status.issuer, provider, campaign)),
       // Whether this wallet signed in for the campaign under way.
       enrolled: campaign !== null && providers.some(provider => store.covers(owner, status.issuer, provider, campaign)),
       // No sign-in outside the campaign, when today's places are taken, or

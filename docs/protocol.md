@@ -143,9 +143,13 @@ proof }`. Two handoffs build on it (`crates/core/src/relations/coin.rs`):
 Both go over the wire as a `CoinHandoff`, a tagged bincode enum (`Proof` or
 `Pending`), so neither reads as the other, and as a hex string for a manual
 handoff. Every coin one sigil finalises shares `R`, `N` and the time, so the
-payees of one finalisation can see they were paid together; nothing else about
-the sender shows — not its account anchor, the previous sigil's publication
-root, which would link them to the previous finalisation's payees. The receiver
+payees of one finalisation can see they were paid together. Payees of
+different finalisations by one account can link those too: `N` is the
+account's lifetime sent count, and a peak of the earlier accumulator stays a
+node of the later one, so openings under the two roots can contain the same
+MMR nodes. `R` and `N` are exposed so that one prepared sigil serves every
+coin it finalises. The rest of the sender's state stays out of the handoff,
+including its account anchor, the previous sigil's publication root. The receiver
 checks the time is a root the pinned validator attested, or one such a root
 extends (`CoinProof::anchor_is_attested` over an `AttestedRoot`, a check made
 outside the relations), moves its own ledger state up to that root, and then
@@ -274,14 +278,37 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = 0xc2 ‖ count u16 ‖ block ×count
-block = ordinal u64 ‖ publisher 32 ‖ n u16 ‖ sigil ×n ‖ root 32 ‖ sig 64
+batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ root 32 ‖ validator_sig 64)+
 ```
 
-Integers are little-endian, each sigil is in its 160-byte `canonical_bytes`
-form, and `sig` is the validator's root signature over `root`. The encoding is
-unique: at least one block, ordinals consecutive, every block non-empty,
-nothing trailing. A block's ordinal is also its height under this mode.
+Integers are little-endian. Each block is carried as a bundle in its
+[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher
+exactly as under L1 sequencing, with `len` its byte length. Block `i` has
+ordinal `first_ordinal + i`, which is also its height under this mode. `root`
+is the ledger root right after the block, and `validator_sig` is the
+validator's signature over the block as a whole:
+
+```
+H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+```
+
+(`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
+where `version` is the network's consensus version and `bundle_message` is
+the digest the publisher signed the bundle over. The version is there
+because a network is its consensus version: one restarted under a new
+version keeps its keys, marker and scan start height, so the batches of the
+network before it are in its scan range. Signed for another version, none of
+their blocks verifies, and a fresh ledger cannot take up the old history.
+Everything signed is in the batch, so a node verifies the signature as it
+reads a block, before it has the blocks ahead of it, and a copy of a block
+under another ordinal fails there
+([consensus](consensus.md#sequencing-modes)). That the root is the one the
+block produces is checked when the block is applied. The root costs 32 bytes
+a block. Without it the signature could not be checked until then, and the
+ordinal would be unauthenticated for exactly the blocks that have to wait.
+A block's sigils are in publication order (anchor, then nullifier), since a
+bundle requires it. The encoding is unique: at least one block, each bundle in its
+unique form, nothing trailing.
 
 ## Payment requests
 
@@ -377,30 +404,58 @@ faucet token key = H(0x11 ‖ seed)
 ## Withdrawals
 
 A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
-uses three more tags (`glass_core::claim::withdrawal`; pinned in tests):
+uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests):
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
+Lightning commitment  = H(0x12 ‖ len(invoice)_le16 ‖ invoice_utf8 ‖ salt)
 withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
 acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
 ```
 
-The commitment is a hiding, binding commitment to a raw `scriptPubKey` (at
-most 10 000 bytes, length-prefixed) under a 32-byte salt, in a domain apart
-from `H(0x04 ‖ identity ‖ blind)`, so no value opens as both. The key hashes
+The onchain commitment is a hiding, binding commitment to a raw `scriptPubKey`
+(at most 10 000 bytes, length-prefixed). The Lightning commitment binds the
+canonical lowercase signed BOLT11 amountless invoice (at most 7 089 bytes,
+UTF-8 with a two-byte little-endian length). Each uses a fresh 32-byte salt
+and a domain apart from addresses and the other withdrawal rail. A Lightning
+invoice specifies no amount: the withdrawal coin's positive satoshi value
+selects it and already binds it in the outgoing leaf and withdrawal key.
+The millisatoshi conversion is checked for overflow before spending.
+An invoice with a fixed amount, invalid signature, or malformed required
+fields is refused. Wallet and bridge admission additionally check expiry
+against an explicit Unix timestamp and the configured Bitcoin network.
+BOLT11 cannot distinguish custom signets such as Mutinynet, or testnet3 from
+testnet4; the configured Lightning node and its routing enforce those chain
+boundaries. Its returned payment preimage must hash with BOLT11's SHA256 to
+the signed invoice's payment hash. That external Lightning check does not
+replace any Glass commitment hash.
+
+The key hashes
 the same bytes as the coin's outgoing leaf under its own tag: a function of
 the leaf alone, it names one coin however many sigils finalise it, and links
 the payout that carries it to nothing on the ledger. The acknowledgement is
 the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
 
-A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening: { script,
-salt } }` (bincode, hex on the command line), and the bridge's answers are
+A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
+`opening` is `Onchain { script, salt }` (bincode variant 0) or
+`Lightning { invoice, salt }` (variant 1). Its bincode form is hex on the
+command line, and the bridge's answers are
 JSON ([API](../API.md#bridge)). The implementation's coin identifier already
 binds the post-debit state, index, recipient and amount
 ([status](status.md)), so keying the bridge's paid set by the leaf rather
 than by the identifier changes nothing here; it is the spec's choice, where
 `coinTag` is the sender's.
+
+Consensus version 12 adds the typed opening and Lightning hash domain. The
+onchain commitment, withdrawal key and acknowledgement preimages are unchanged;
+the opening's wire and persistence encoding changes even for onchain claims.
+All services and wallets must agree on the consensus version (13 since
+[validator batches](#batches) changed), and older node directories are refused
+and re-synced. `Send`, account relations and sigil ingestion rules
+are unchanged: the recipient remains an opaque commitment. Lightning payouts
+still require the bridge's own ledger verification and L1 confirmation depth;
+an invoice does not make a preconfirmation sufficient for an irreversible payout.
 
 ## Hashing
 

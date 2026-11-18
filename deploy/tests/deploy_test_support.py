@@ -10,7 +10,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def workflow_step(name, workflow="deploy.yml"):
     source=(ROOT/".github/workflows"/workflow).read_text()
-    section=source.split("      - name: "+name+"\n",1)[1].split("\n      - ",1)[0]
+    lines=source.splitlines(keepends=True)
+    marker="      - name: "+name
+    start=next(index for index,line in enumerate(lines) if line.rstrip('\r\n')==marker)
+    end=start+1
+    # A step ends at either the next list item or the next job. A heredoc's
+    # content remains indented inside run and must be preserved verbatim.
+    while end<len(lines):
+        line=lines[end]
+        if line.strip() and len(line)-len(line.lstrip())<=6:
+            break
+        end+=1
+    section=''.join(lines[start+1:end])
     body=section.split("        run: ",1)[1]
     return textwrap.dedent(body[2:]) if body.startswith("|\n") else body.strip()+"\n"
 

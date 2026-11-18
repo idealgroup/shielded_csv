@@ -38,9 +38,13 @@ pub struct WindowState {
     smt: SmtAccumulator,
     history: MmrAccumulator,
     /// Every root the history MMR has had, by root — what lets a client
-    /// address history by root alone. Filled lazily up to the current leaf
-    /// count on lookup (so a reopened node indexes its history on first
-    /// use), then kept current by [`Self::record_history`]. Interior
+    /// address history by root alone. Complete from the moment a ledger is
+    /// open: [`Self::truncate_history`], which every open ends its restore
+    /// with, indexes the history it keeps, and [`Self::record_history`]
+    /// adds each new root. A lookup therefore never computes a root; one
+    /// that did would compute every root of the history on the first lookup
+    /// after a restart, under the ledger's lock. The index holds one entry
+    /// per history leaf, 40 bytes and the map's overhead. Interior
     /// mutability because lookups take `&self`; the ledger is shared behind
     /// one mutex, so this inner lock is uncontended.
     roots: std::sync::Mutex<RootIndex>,
@@ -105,10 +109,10 @@ impl WindowState {
         }
     }
 
-    /// The leaf count at which the history MMR had `root` — the point a
-    /// client holding only a root needs to ask for a consistency proof from.
-    /// `None` for a root this history never had.
-    pub fn leaf_count_of(&self, root: &Digest) -> Option<u64> {
+    /// Bring the root index up to the current leaf count: one root computed
+    /// per leaf not yet indexed, which is every leaf of the history after a
+    /// reopen and none once the index is complete.
+    fn index_roots(&self) {
         let mut roots = self.roots.lock().unwrap();
         let tip = self.history.leaf_count();
         for leaves in roots.indexed + 1..=tip {
@@ -119,7 +123,16 @@ impl WindowState {
             roots.by_root.insert(historical, leaves);
         }
         roots.indexed = tip;
-        roots.by_root.get(root).copied()
+    }
+
+    /// The leaf count at which the history MMR had `root` — the point a
+    /// client holding only a root needs to ask for a consistency proof from.
+    /// `None` for a root this history never had. A map lookup on an open
+    /// ledger, whose index is complete; a state opened without the restore
+    /// that completes it ([`Self::truncate_history`]) is indexed here first.
+    pub fn leaf_count_of(&self, root: &Digest) -> Option<u64> {
+        self.index_roots();
+        self.roots.lock().unwrap().by_root.get(root).copied()
     }
 
     /// The history MMR's `(leaf_count, node_count)`, for the
@@ -128,10 +141,15 @@ impl WindowState {
         (self.history.leaf_count(), self.history.node_count())
     }
 
-    /// Truncate the history MMR back to a checkpoint.
+    /// Truncate the history MMR back to a checkpoint, and index the roots
+    /// of the history kept. This is the last step of restoring a ledger
+    /// that is being opened, before anything is served from it, so the pass
+    /// over the history is made here and not by whoever first asks about a
+    /// root.
     pub fn truncate_history(&mut self, leaves: u64, nodes: u64) -> io::Result<()> {
         self.history.truncate(leaves, nodes)?;
         *self.roots.lock().unwrap() = RootIndex::default();
+        self.index_roots();
         Ok(())
     }
 
@@ -325,5 +343,54 @@ impl SigilStore for Archival {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reopened history is indexed by its restore, so no lookup computes
+    /// a root: the first one after a restart is a map lookup like any other,
+    /// where it used to compute the root at every leaf count while holding
+    /// the ledger's lock.
+    #[test]
+    fn a_reopened_history_is_indexed_before_any_lookup() {
+        let dir = std::env::temp_dir().join(format!("glass-root-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let leaves = 37u64;
+        let (roots, counts) = {
+            let mut window = WindowState::open(&dir).unwrap();
+            let roots: Vec<Digest> = (0..leaves)
+                .map(|height| {
+                    window.record_history(height as u32, &[height as u8; 32]);
+                    window.history().get_root()
+                })
+                .collect();
+            (roots, window.history_counts())
+        };
+        // As `Ledger::open` restores it: one append past the checkpoint,
+        // which the restore discards.
+        let mut window = WindowState::open(&dir).unwrap();
+        window.record_history(99, &[99; 32]);
+        let discarded = window.history().get_root();
+        window.truncate_history(counts.0, counts.1).unwrap();
+        {
+            let index = window.roots.lock().unwrap();
+            assert_eq!(index.indexed, leaves, "indexed without a lookup");
+            assert_eq!(index.by_root.len() as u64, leaves);
+        }
+        for (count, root) in (1..).zip(&roots) {
+            assert_eq!(window.leaf_count_of(root), Some(count));
+        }
+        assert_eq!(window.leaf_count_of(&discarded), None);
+        // New roots are indexed as they are recorded.
+        window.record_history(100, &[100; 32]);
+        assert_eq!(window.roots.lock().unwrap().indexed, leaves + 1);
+        assert_eq!(
+            window.leaf_count_of(&window.history().get_root()),
+            Some(leaves + 1)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

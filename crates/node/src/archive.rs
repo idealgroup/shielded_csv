@@ -4,6 +4,13 @@
 //! (by the `node` binary), so the API layer only needs shared read access to
 //! an [`ArchiveApi`] provider.
 //!
+//! Proofs are made off the async runtime ([`crate::rpc::reading`],
+//! [`crate::rpc::proving`]) and take
+//! the archive's ledger only to read ([`ServedArchive`]): a range or a
+//! consistency proof is as long as the history it spans, and the ledger is
+//! the one the node's scan, and on a shared ledger its publisher and
+//! validator, are waiting to write to.
+//!
 //! Each proof that names a root is served inside an
 //! [`AttestedResponse`](glass_core::validator::AttestedResponse) carrying the validator's
 //! signature over that root when the node has it ([`Attestations`]); a
@@ -39,14 +46,50 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{OCTET_STREAM, parse_nullifier};
+use crate::rpc::{parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::StateRoot;
+use glass_core::ledger::serving::WithLedger;
+use glass_core::ledger::{Archival, Ledger, StateRoot};
+use glass_core::vrpc::{self, FullVrpc, MAX_CONSISTENCY_LEAVES};
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
+
+/// An archive this router serves: how a thread making a proof gets at its
+/// ledger, one brief hold at a time.
+pub trait ServedArchive: ArchiveApi + Send + Sized + 'static {
+    /// Read from the ledger behind `archive`, holding it for `read` alone.
+    /// Blocks, so never call it on the async runtime.
+    fn read<R>(archive: &Mutex<Self>, read: impl FnOnce(&Ledger<Archival>) -> R) -> R;
+}
+
+/// A standalone archive owns its ledger: its own lock is the ledger's, which
+/// its scan takes to commit a block.
+impl ServedArchive for Archive {
+    fn read<R>(archive: &Mutex<Self>, read: impl FnOnce(&Ledger<Archival>) -> R) -> R {
+        read(archive.blocking_lock().ledger())
+    }
+}
+
+/// A full vRPC serves from the node's shared ledger, which has its own
+/// lock: the service is held only to reach it.
+impl ServedArchive for FullVrpc {
+    fn read<R>(archive: &Mutex<Self>, read: impl FnOnce(&Ledger<Archival>) -> R) -> R {
+        let ledger = archive.blocking_lock().ledger().clone();
+        ledger.with_ledger(read)
+    }
+}
+
+/// The ledger of a served archive, as the proofs take one.
+struct Reader<A>(Arc<Mutex<A>>);
+
+impl<A: ServedArchive> WithLedger<Archival> for Reader<A> {
+    fn with_ledger<R>(&self, read: impl FnOnce(&Ledger<Archival>) -> R) -> R {
+        A::read(&self.0, read)
+    }
+}
 
 #[derive(Serialize)]
 struct StatusResponse {
@@ -81,7 +124,12 @@ impl<A> Clone for ArchiveState<A> {
     }
 }
 
-impl<A: ArchiveApi> ArchiveState<A> {
+impl<A: ServedArchive> ArchiveState<A> {
+    /// The archive's ledger, to make a proof from on another thread.
+    fn reader(&self) -> Reader<A> {
+        Reader(self.archive.clone())
+    }
+
     /// `response`, which verifies under `root`, as a proof route's body,
     /// carrying the consensus the ledger runs ([`Attestations::serve`]).
     async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
@@ -94,7 +142,7 @@ impl<A: ArchiveApi> ArchiveState<A> {
 /// a standalone [`Archive`] or a [`FullVrpc`](glass_core::vrpc::FullVrpc) —
 /// the node's publication index, and where it gets the roots its proofs
 /// name signed.
-pub fn router<A: ArchiveApi + Send + 'static>(
+pub fn router<A: ServedArchive>(
     archive: Arc<Mutex<A>>,
     index: PublicationIndex,
     attestations: Attestations,
@@ -125,7 +173,7 @@ pub fn router<A: ArchiveApi + Send + 'static>(
 }
 
 /// Bind `addr` and serve the archive API until the process exits.
-pub async fn serve<A: ArchiveApi + Send + 'static>(
+pub async fn serve<A: ServedArchive>(
     archive: Arc<Mutex<A>>,
     index: PublicationIndex,
     attestations: Attestations,
@@ -139,9 +187,7 @@ async fn health() -> &'static str {
     "OK"
 }
 
-async fn status<A: ArchiveApi + Send + 'static>(
-    State(state): State<ArchiveState<A>>,
-) -> impl IntoResponse {
+async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl IntoResponse {
     let archive = state.archive.lock().await;
     let config = archive.ledger_config();
     Json(StatusResponse {
@@ -155,7 +201,7 @@ async fn status<A: ArchiveApi + Send + 'static>(
     })
 }
 
-async fn inclusion<A: ArchiveApi + Send + 'static>(
+async fn inclusion<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse {
@@ -163,7 +209,8 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
         Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
-    let response = state.archive.lock().await.inclusion(nullifier);
+    let ledger = state.reader();
+    let response = reading(move || vrpc::full_inclusion(&ledger, nullifier)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -174,7 +221,7 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
     }
 }
 
-async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
+async fn range_non_inclusion<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((nullifier, anchor)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -182,11 +229,9 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
         (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    let response = state
-        .archive
-        .lock()
-        .await
-        .range_non_inclusion(nullifier, &anchor);
+    let ledger = state.reader();
+    let response =
+        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, None)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -197,7 +242,7 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
     }
 }
 
-async fn range_non_inclusion_as_of<A: ArchiveApi + Send + 'static>(
+async fn range_non_inclusion_as_of<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((nullifier, anchor, end)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
@@ -211,11 +256,9 @@ async fn range_non_inclusion_as_of<A: ArchiveApi + Send + 'static>(
         }
         (Err(response), _, _) | (_, Err(response), _) | (_, _, Err(response)) => return response,
     };
-    let response = state
-        .archive
-        .lock()
-        .await
-        .range_non_inclusion_as_of(nullifier, &anchor, &end);
+    let ledger = state.reader();
+    let response =
+        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, Some(&end))).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -226,7 +269,7 @@ async fn range_non_inclusion_as_of<A: ArchiveApi + Send + 'static>(
     }
 }
 
-async fn consistency_roots<A: ArchiveApi + Send + 'static>(
+async fn consistency_roots<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((from, to)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -234,17 +277,8 @@ async fn consistency_roots<A: ArchiveApi + Send + 'static>(
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    match state
-        .archive
-        .lock()
-        .await
-        .root_consistency_between(&from, &to)
-    {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            "one of the roots is not in this ledger's history, or the second precedes the first",
-        )
-            .into_response(),
-    }
+    let ledger = state.reader();
+    let proof =
+        proving(move || vrpc::root_consistency(&ledger, &from, &to, MAX_CONSISTENCY_LEAVES)).await;
+    crate::rpc::consistency(proof, "")
 }

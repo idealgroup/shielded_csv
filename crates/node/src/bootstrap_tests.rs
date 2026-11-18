@@ -684,15 +684,10 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
         ..LedgerConfig::new(8)
     });
     let first = sequencer
-        .sequence_block(test_publisher().public(), &[sigil(600)], &key)
+        .sequence_block(&test_publisher(), &[sigil(600)], &key)
         .unwrap();
     let da = MemoryDa::default();
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     let initial = build_services(&cfg, da.clone()).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
@@ -703,17 +698,12 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     std::fs::remove_dir_all(&dir).unwrap();
     let second = sequencer
         .sequence_block(
-            test_publisher().public(),
+            &test_publisher(),
             &[sigil_anchored(601, sequencer.root())],
             &key,
         )
         .unwrap();
-    da.mine(vec![
-        Batch {
-            blocks: vec![second],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[second])]);
     let rebuilt = build_services(&cfg, da.clone()).unwrap();
     start_scan(&rebuilt, &da).await.unwrap();
     caught_up(&rebuilt, &da).await;
@@ -724,6 +714,98 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     caught_up(&reopened, &da).await;
     assert_eq!(root(&reopened), sequencer.root());
     drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The L2 deploy's reset keeps `queue.bin` and `bundles.jsonl` and rebuilds
+/// the ledger around them. The publisher replays its signed blocks into the
+/// fresh ledger and checkpoints it before the scan starts, so the scan finds
+/// a checkpoint without a cursor and resumes, not seeds. Without
+/// `scan_start_height` that resume is from DA height 0: every earlier batch
+/// is found again, at the cost of the whole chain. The node says so.
+#[tokio::test]
+async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() {
+    let dir = std::env::temp_dir().join(format!("glass-l2-no-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = validator_key(5);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(key.public());
+    cfg.scan_start_height = None;
+    cfg.publisher = Some(PublisherSettings {
+        addr: String::new(),
+        bundle: 8,
+        max_queue: 100,
+        interval: 1,
+        data_dir: None,
+        key: test_publisher(),
+        sequencing: Some((key, Duration::from_millis(1))),
+    });
+    let publisher = |services: &Services<MemoryDa>| match services.publisher.clone() {
+        Some(PubHandle::Pruned(publisher)) => publisher,
+        _ => panic!("a pruned validator-publisher"),
+    };
+    let da = MemoryDa::default();
+    for _ in 0..40 {
+        da.mine(vec![]);
+    }
+
+    // A fresh node seeds its scan at the tip and warns of nothing.
+    let node = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(unrequested_genesis_scan(&node, &da).await.unwrap(), None);
+    start_scan(&node, &da).await.unwrap();
+    assert_eq!(node.committer.cursor().await.unwrap().height, 39);
+    assert_eq!(unrequested_genesis_scan(&node, &da).await.unwrap(), None);
+    let block = {
+        let publisher = publisher(&node);
+        publisher.lock().await.submit(sigil(650)).unwrap();
+        let block = publisher.lock().await.sequence().unwrap();
+        flush_round(&publisher, &da).await.unwrap();
+        block
+    };
+    caught_up(&node, &da).await;
+    assert_eq!(node.index.publications_at(&block.root).unwrap().height, 40);
+    drop(node);
+
+    // deploy/rebuild-l2-ledger.sh: everything but the queue and the log.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("queue.bin" | "bundles.jsonl")
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    da.mine(vec![]);
+
+    let rebuilt = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(root(&rebuilt), block.root, "replayed from the log");
+    assert_eq!(
+        unrequested_genesis_scan(&rebuilt, &da).await.unwrap(),
+        Some(41),
+        "the scan is about to cover heights 0 through the tip"
+    );
+    start_scan(&rebuilt, &da).await.unwrap();
+    assert_eq!(
+        rebuilt.committer.cursor().await,
+        None,
+        "resumed, not seeded"
+    );
+    assert!(rebuilt.index.publications_at(&block.root).is_none());
+    caught_up(&rebuilt, &da).await;
+    assert_eq!(
+        rebuilt.index.publications_at(&block.root).unwrap().height,
+        40,
+        "found again below the tip: the scan began at genesis"
+    );
+    assert_eq!(unrequested_genesis_scan(&rebuilt, &da).await.unwrap(), None);
+    drop(rebuilt);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -760,29 +842,19 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(test_publisher().public(), &[sigil(700)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(700)], &validator_key(5))
         .unwrap();
     let second = source
-        .sequence_block(test_publisher().public(), &[sigil(701)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(701)], &validator_key(5))
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![second],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[second])]);
     for _ in 11..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     let services = build_services(&cfg, da.clone()).unwrap();
     // Drive commits directly so the test can interrupt precisely when
     // replay rewinds to the old, long-expired DA source.
@@ -911,6 +983,77 @@ async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
     );
 }
 
+/// A node started over a publisher log of another consensus version, here
+/// one from before logs named a version, exits with status 66 and leaves
+/// the log as found.
+#[test]
+fn startup_over_a_publisher_log_of_another_version_exits_66() {
+    const CHILD: &str = "GLASS_TEST_STARTUP_OTHER_VERSION_LOG";
+    let line = b"{\"event\":\"reconciled\",\"through\":null}\n";
+    if let Ok(dir) = std::env::var(CHILD) {
+        let mut settings = settings(0, Some(PathBuf::from(dir)));
+        settings.publisher = Some(PublisherSettings {
+            addr: String::new(),
+            bundle: 8,
+            max_queue: 8,
+            interval: 1,
+            data_dir: None,
+            key: test_publisher(),
+            sequencing: None,
+        });
+        let _ = build_services(&settings, MemoryDa::default());
+        panic!("a log of another version must exit");
+    }
+    let dir = std::env::temp_dir().join(format!("glass-exit-66-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bundles.jsonl"), line).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cli::bootstrap_tests::startup_over_a_publisher_log_of_another_version_exits_66",
+            "--nocapture",
+        ])
+        .env(CHILD, &dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_LOG_OF_ANOTHER_VERSION),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("names no consensus version"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("bundles.jsonl")).unwrap(), line);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Only a publisher log of another consensus version exits with status 66;
+/// a damaged one is an ordinary failure.
+#[test]
+fn a_publisher_log_of_another_version_has_its_own_exit_status() {
+    use crate::publisher::LogOfAnotherVersion;
+    let invalid = |inner: Box<dyn std::error::Error + Send + Sync>| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, inner)
+    };
+    for logged in [Some(11), None] {
+        let refusal = LogOfAnotherVersion {
+            logged,
+            running: 12,
+        };
+        assert_eq!(
+            publisher_open_exit_status(&invalid(Box::new(refusal))),
+            Some(66)
+        );
+    }
+    assert_eq!(
+        publisher_open_exit_status(&invalid("undecodable publisher queue".into())),
+        None
+    );
+}
+
 #[tokio::test]
 async fn too_late_follower_origin_reports_the_missing_first_block() {
     use glass_core::ledger::batch::Batch;
@@ -926,14 +1069,9 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
     });
     for i in 1..=2 {
         let block = source
-            .sequence_block(cfg.publisher_key, &[sigil(i)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(i)], &validator_key(5))
             .unwrap();
-        da.mine(vec![
-            Batch {
-                blocks: vec![block],
-            }
-            .encode(),
-        ]);
+        da.mine(vec![Batch::encode_blocks(&[block])]);
     }
     let services = build_services(&cfg, da.clone()).unwrap();
     start_scan(&services, &da).await.unwrap();
@@ -961,28 +1099,18 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(cfg.publisher_key, &[sigil(901)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(901)], &validator_key(5))
         .unwrap();
     let copied = glass_core::ledger::batch::L2Block {
         ordinal: 99,
         ..first.clone()
     };
-    da.mine(vec![
-        Batch {
-            blocks: vec![copied],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[copied])]);
     let services = build_services(&cfg, da.clone()).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(root(&services), StateRoot::genesis());
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     caught_up(&services, &da).await;
     assert_eq!(root(&services), source.root());
 }
@@ -1024,29 +1152,19 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
             ..LedgerConfig::new(8)
         });
         let first = source
-            .sequence_block(cfg.publisher_key, &[sigil(1901)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(1901)], &validator_key(5))
             .unwrap();
         let second = source
-            .sequence_block(cfg.publisher_key, &[sigil(1902)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(1902)], &validator_key(5))
             .unwrap();
         for _ in 0..10 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![
-            Batch {
-                blocks: vec![second.clone()],
-            }
-            .encode(),
-        ]);
+        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
         for _ in 11..100 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![
-            Batch {
-                blocks: vec![first.clone()],
-            }
-            .encode(),
-        ]);
+        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
         let old_hash = memory.block_hash(100).await.unwrap().unwrap();
         let mut services = build_services(&cfg, da.clone()).unwrap();
         start_scan(&services, &da).await.unwrap();
@@ -1231,20 +1349,15 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
         ..LedgerConfig::new(8)
     });
     source
-        .sequence_block(cfg.publisher_key, &[sigil(1991)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(1991)], &validator_key(5))
         .unwrap();
     let future = source
-        .sequence_block(cfg.publisher_key, &[sigil(1992)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(1992)], &validator_key(5))
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![future],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[future])]);
     for _ in 11..=100 {
         da.mine(vec![]);
     }
@@ -1355,26 +1468,16 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(cfg.publisher_key, &[sigil(81001)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(81001)], &validator_key(5))
         .unwrap();
     let second = source
-        .sequence_block(cfg.publisher_key, &[sigil(81002)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(81002)], &validator_key(5))
         .unwrap();
     for _ in 0..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![second.clone()],
-        }
-        .encode(),
-    ]);
-    da.mine(vec![
-        Batch {
-            blocks: vec![first.clone()],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
+    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
     let mut follower = build_services(&cfg, da.clone()).unwrap();
     start_scan(&follower, &da).await.unwrap();
     let mut scanner = da.scanner(100);
@@ -1412,18 +1515,8 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     da.reorg(90);
     for height in 91..=101 {
         let payloads = match height {
-            92 => vec![
-                Batch {
-                    blocks: vec![second.clone()],
-                }
-                .encode(),
-            ],
-            100 => vec![
-                Batch {
-                    blocks: vec![first.clone()],
-                }
-                .encode(),
-            ],
+            92 => vec![Batch::encode_blocks(std::slice::from_ref(&second))],
+            100 => vec![Batch::encode_blocks(std::slice::from_ref(&first))],
             _ => vec![],
         };
         da.mine(payloads);

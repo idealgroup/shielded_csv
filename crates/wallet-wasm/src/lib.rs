@@ -70,7 +70,9 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use glass_core::claim::withdrawal::{L1Network, ScriptType, script_of_address};
+use glass_core::claim::withdrawal::{
+    L1Network, ScriptType, parse_amountless_invoice, script_of_address,
+};
 use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -470,16 +472,39 @@ struct TransferView {
 struct WithdrawalView {
     /// The L1 `scriptPubKey` withdrawn to, hex.
     script: String,
-    /// `unclaimed`, `acknowledged`, `paid`, `expired` or `rejected`.
+    kind: &'static str,
+    invoice: Option<String>,
+    reason: Option<String>,
+    /// `unclaimed`, `acknowledged`, `lightning_pending`, `paid`, `expired` or `rejected`.
     state: &'static str,
 }
 
 impl From<&glass_wallet::Withdrawal> for WithdrawalView {
     fn from(w: &glass_wallet::Withdrawal) -> Self {
         Self {
-            script: hex::encode(&w.opening.script),
+            script: w
+                .opening
+                .onchain_script()
+                .map(hex::encode)
+                .unwrap_or_default(),
+            kind: if w.opening.lightning_invoice().is_some() {
+                "lightning"
+            } else {
+                "onchain"
+            },
+            invoice: w.opening.lightning_invoice().map(str::to_owned),
+            reason: match &w.outcome {
+                Some(glass_wallet::WithdrawalOutcome::LightningPending { reason }) => {
+                    reason.clone()
+                }
+                Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                _ => None,
+            },
             state: match &w.outcome {
                 Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => "paid",
+                Some(glass_wallet::WithdrawalOutcome::LightningPending { .. }) => {
+                    "lightning_pending"
+                }
                 Some(glass_wallet::WithdrawalOutcome::Expired) => "expired",
                 Some(glass_wallet::WithdrawalOutcome::Rejected(_)) => "rejected",
                 None if w.claimed() => "acknowledged",
@@ -1508,6 +1533,7 @@ impl GlassWallet {
             depth: u32,
             gate: Option<withdrawal_tokens::Gate>,
             post_code: Option<String>,
+            lightning: Option<glass_wallet::bridge::LightningCapability>,
         }
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -1529,6 +1555,7 @@ impl GlassWallet {
                 .as_ref()
                 .map(|gate| service.withdrawal_post_code(gate)),
             gate: status.gate,
+            lightning: status.lightning,
         })
     }
 
@@ -1557,7 +1584,41 @@ impl GlassWallet {
         Ok(script_of_address(to.trim(), network).is_ok())
     }
 
-    /// Withdraw `amount` to the Bitcoin address `to`, with `token` (hex) at
+    /// Inspect a signed amountless BOLT11 invoice with enough lifetime left
+    /// before showing the withdrawal confirmation. The service rechecks it
+    /// before spending.
+    pub fn parse_lightning_invoice(
+        &self,
+        invoice: String,
+        expected_network: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            invoice: String,
+            payment_hash: String,
+            expires_at: u64,
+        }
+        let network = match expected_network {
+            Some(network) => Some(network.parse::<L1Network>().map_err(error)?),
+            None => match self.service()?.network().chain {
+                Chain::Main => Some(L1Network::Bitcoin),
+                // Until status arrives, Test can mean Signet or Regtest.
+                // The UI then supplies the advertised bridge network.
+                Chain::Test | Chain::Local => None,
+            },
+        };
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let info = parse_amountless_invoice(&invoice, network, now).map_err(error)?;
+        info.check_lifetime(now).map_err(error)?;
+        to_js(&View {
+            invoice: info.invoice,
+            payment_hash: hex::encode(info.payment_hash),
+            expires_at: info.expires_at,
+        })
+    }
+
+    /// Withdraw `amount` to Bitcoin or an amountless Lightning invoice `to`,
+    /// with `token` (hex) at
     /// a bridge with a post gate. Asks the ledger for up to `timeout_ms`.
     /// Returns `{ id, key, balance, claimed, claim_error?, landed }`: with
     /// `claimed` false the coin is spent and the claim still to be made,
@@ -1582,19 +1643,35 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let script = script_of_address(to.trim(), l1_network(service.borrow().network().chain))
-            .map_err(error)?;
-        let withdrawn = service
-            .borrow_mut()
-            .withdraw_with(
-                script,
-                Value(amount),
-                token,
-                std::time::Duration::from_millis(timeout_ms.into()),
-                |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
-            )
-            .await
-            .map_err(service_error)?;
+        let destination = to.trim();
+        let invoice = if destination
+            .get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case("lightning:"))
+        {
+            destination[10..].trim()
+        } else {
+            destination
+        };
+        let timeout = std::time::Duration::from_millis(timeout_ms.into());
+        let withdrawn = if invoice.to_ascii_lowercase().starts_with("ln") {
+            service
+                .borrow_mut()
+                .withdraw_lightning_with(invoice.to_string(), Value(amount), token, timeout, |d| {
+                    sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+                })
+                .await
+        } else {
+            let script =
+                script_of_address(destination, l1_network(service.borrow().network().chain))
+                    .map_err(error)?;
+            service
+                .borrow_mut()
+                .withdraw_with(script, Value(amount), token, timeout, |d| {
+                    sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+                })
+                .await
+        }
+        .map_err(service_error)?;
         to_js(&View {
             id: withdrawn.id,
             key: hex::encode(withdrawn.key),
@@ -1637,9 +1714,9 @@ impl GlassWallet {
 
     /// Every withdrawal, oldest first, after asking the bridge where each
     /// claim stands and making any claim not yet with it (with `token`, hex,
-    /// for one whose own token the bridge would not take): `[{ id, script,
+    /// for one whose own token the bridge would not take): `[{ id, script, kind, invoice?,
     /// amount, claimed, state, reason?, needs_token, token_tried }]`,
-    /// `state` one of `unclaimed`, `acknowledged`, `paid`, `expired`,
+    /// `state` one of `unclaimed`, `acknowledged`, `lightning_pending`, `paid`, `expired`,
     /// `rejected`. `token_tried` marks the withdrawal `token` was given to:
     /// the wallet keeps it with that withdrawal from then on, whatever the
     /// bridge answered, so the caller must not offer it to another.
@@ -1648,6 +1725,8 @@ impl GlassWallet {
         struct View {
             id: u64,
             script: String,
+            kind: &'static str,
+            invoice: Option<String>,
             amount: u64,
             claimed: bool,
             state: &'static str,
@@ -1672,7 +1751,14 @@ impl GlassWallet {
                 !matches!(
                     w.outcome,
                     Some(glass_wallet::WithdrawalOutcome::Paid { .. })
-                ) && (!w.claimed() || w.outcome.is_some())
+                ) && (!w.claimed()
+                    || matches!(
+                        w.outcome,
+                        Some(
+                            glass_wallet::WithdrawalOutcome::Expired
+                                | glass_wallet::WithdrawalOutcome::Rejected(_)
+                        )
+                    ))
             })
             .map(|w| w.payment)
             .collect();
@@ -1710,6 +1796,9 @@ impl GlassWallet {
             .map(|w| {
                 let (state, reason) = match &w.outcome {
                     Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => ("paid", None),
+                    Some(glass_wallet::WithdrawalOutcome::LightningPending { reason }) => {
+                        ("lightning_pending", reason.clone())
+                    }
                     Some(glass_wallet::WithdrawalOutcome::Expired) => ("expired", None),
                     Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => {
                         ("rejected", Some(reason.clone()))
@@ -1719,7 +1808,17 @@ impl GlassWallet {
                 };
                 View {
                     id: w.payment,
-                    script: hex::encode(&w.opening.script),
+                    script: w
+                        .opening
+                        .onchain_script()
+                        .map(hex::encode)
+                        .unwrap_or_default(),
+                    kind: if w.opening.lightning_invoice().is_some() {
+                        "lightning"
+                    } else {
+                        "onchain"
+                    },
+                    invoice: w.opening.lightning_invoice().map(str::to_owned),
                     amount: service
                         .history()
                         .iter()

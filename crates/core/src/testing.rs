@@ -7,9 +7,48 @@ use crate::account::AccountState;
 use crate::claim::sigil::{AccountStateCommitment, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
 use crate::ledger::StateRoot;
+use crate::ledger::batch::L2Block;
 use crate::resource::id::{ID, IDSeed, PrivateKey, PublicKey};
 use crate::validator::{AttestedRoot, ValidatorKey};
 use crate::vrpc::{FullVrpc, VrpcConfig};
+
+/// A deterministic signed BOLT11 invoice for withdrawal integration tests.
+/// `None` leaves the amount for the payer; the payment hash is SHA256 of
+/// `preimage`. Testnet3 and testnet4 share BOLT11's testnet currency prefix.
+pub fn lightning_invoice(
+    network: crate::claim::withdrawal::L1Network,
+    preimage: crate::hash::Digest,
+    timestamp: u64,
+    expiry: u64,
+    amount_msat: Option<u64>,
+) -> String {
+    use bitcoin::hashes::Hash;
+    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+    use std::time::Duration;
+    let currency = match network {
+        bitcoin::Network::Bitcoin => Currency::Bitcoin,
+        bitcoin::Network::Testnet | bitcoin::Network::Testnet4 => Currency::BitcoinTestnet,
+        bitcoin::Network::Signet => Currency::Signet,
+        bitcoin::Network::Regtest => Currency::Regtest,
+    };
+    let mut builder = InvoiceBuilder::new(currency)
+        .description("Glass Coins withdrawal fixture".to_owned())
+        .payment_hash(bitcoin::hashes::sha256::Hash::hash(&preimage))
+        .payment_secret(PaymentSecret([8u8; 32]))
+        .duration_since_epoch(Duration::from_secs(timestamp))
+        .expiry_time(Duration::from_secs(expiry))
+        .min_final_cltv_expiry_delta(18);
+    if let Some(amount) = amount_msat {
+        builder = builder.amount_milli_satoshis(amount);
+    }
+    builder
+        .build_signed(|message| {
+            secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(message, &SecretKey::from_slice(&[9u8; 32]).unwrap())
+        })
+        .unwrap()
+        .to_string()
+}
 
 /// A distinct, validly-signed [`Sigil`] for `i`: a deterministic genesis key
 /// derived from `i` against the zero ledger accumulator, signing a dummy
@@ -157,6 +196,28 @@ pub fn publisher_key(byte: u8) -> PublisherKey {
 /// sigils ingested from it are attributed to.
 pub fn test_publisher() -> PublisherKey {
     publisher_key(0xbb)
+}
+
+/// `block` with its sigils replaced by `sigils`, signed as a bundle by
+/// [`test_publisher`] and signed again by [`test_validator`]: a different
+/// body at the same ordinal under the same root, as a validator signing a
+/// second block at an ordinal would make. Its signatures verify; its body
+/// does not produce its root.
+pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
+    let bundle = test_publisher().sign(sigils);
+    let signature = test_validator().sign_block(
+        crate::parameters::CONSENSUS_VERSION,
+        block.ordinal,
+        &bundle,
+        &block.root,
+    );
+    L2Block {
+        publisher: bundle.publisher,
+        sigils: bundle.sigils,
+        bundle_sig: bundle.sig,
+        signature,
+        ..block.clone()
+    }
 }
 
 /// A DA payload: `sigils` bundled and signed by [`test_publisher`]. The common

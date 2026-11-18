@@ -18,13 +18,15 @@ unsafe impl GlobalAlloc for Count {
 #[global_allocator]
 static ALLOC: Count = Count;
 #[test]
-fn malformed_batch_header_does_not_reserve_from_untrusted_count() {
+fn malformed_batch_does_not_reserve_from_an_untrusted_length() {
+    let mut bytes = 1u64.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
     ACTIVE.store(true, Ordering::SeqCst);
-    let result = Batch::decode(&[0xc2, 0xff, 0xff]);
+    let result = Batch::decode(&bytes);
     ACTIVE.store(false, Ordering::SeqCst);
     assert!(result.is_none());
     assert!(
         LARGEST.load(Ordering::SeqCst) < 4096,
-        "three input bytes must not cause a multi-megabyte allocation"
+        "twelve input bytes must not cause a multi-gigabyte allocation"
     );
 }

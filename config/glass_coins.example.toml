@@ -87,7 +87,8 @@ pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 addr = "127.0.0.1:8080"
 # Sigils per published bundle (default and maximum 2000, the most that always
 # fit one DA payload). Do not lower it while the publisher has a queue: the
-# sigils already accepted were admitted counting the old value.
+# sigils already accepted were admitted counting the old value. The node warns
+# at startup with how many queued sigils a lower value would let expire.
 #bundle = 2000
 # Sigils the queue holds while they wait for a bundle (default 10000); a
 # submission beyond it is answered `429 backlogged`. It bounds the queue's own
@@ -96,7 +97,7 @@ addr = "127.0.0.1:8080"
 # memory, so `bundle` times `uniqueness_window` is what an open publisher can
 # fill.
 #max_queue = 10000
-# Seconds between publish attempts
+# Seconds between publish attempts; at least 1
 interval = 2
 # State directory. Leave unset with da = "memory": the in-memory chain is gone
 # on restart, so a persisted ledger would no longer match it.
@@ -109,7 +110,9 @@ enable = true
 addr = "127.0.0.1:8090"
 # Retention B': how many recent nullifier-bearing blocks the vRPC keeps in full,
 # which bounds how far back it can serve proofs; at least B (the node refuses
-# less), typically 2 * B
+# less), typically 2 * B. Not used while [archive] is enabled: the two then
+# share one ledger that keeps every block, and the node warns at startup that
+# this value changes nothing.
 retention = 400
 # State directory; leave unset with da = "memory" (see [publisher])
 #data_dir = ".data/vrpc"
@@ -150,6 +153,7 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 #url = "http://127.0.0.1:8120"
 # Under validator sequencing: the minimum time between ledger blocks, in
 # milliseconds (default 2000). Local to the validator; no other node checks it.
+# Under L1 sequencing it is not used, and the node warns at startup if it is set.
 #block_time_ms = 2000
 
 [courier]
@@ -194,7 +198,10 @@ pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
 # L1 confirmations of the block carrying a sigil before its withdrawals are
 # paid (the spec's D); default 1
 depth = 1
-# Least withdrawal, in satoshis; default 1000
+# Least withdrawal, in satoshis; default 1000. It must cover a payout to every
+# type in `scripts`: the 1 sat/vB fee plus the script's dust limit (436 for
+# p2wpkh, 484 for p2wsh and p2tr, 691 for p2pkh, 683 for p2sh). The node
+# refuses to start with less, since such a coin could never be paid.
 min_value = 1000
 # Greatest withdrawal, in satoshis: a bound on what one claim can take from
 # the bridge whatever the ledger says the coin is worth; no ceiling when unset
@@ -211,6 +218,22 @@ data_dir = ".data/bridge"
 # The address pays out whatever is sent to it; no deposit backs it. Test keys
 # only! GLASS_BRIDGE_PAYOUT_SECRET in the environment may hold it instead.
 #payout_secret = "4444444444444444444444444444444444444444444444444444444444444444"
+
+# Optional real Lightning payouts from a dedicated LND node on the same
+# Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
+# and chooses the exact sats to receive; this bridge sponsors routing fees.
+# Needs persistent data_dir. Keep LND's identity AND payment database: recovery
+# looks up the original payment hash, so deleting payment history is unsafe.
+# LND is checked against the DA backend's current block at startup, including
+# custom signets. HTTPS required except on loopback (e.g. an SSH tunnel).
+# Invoices that expire after a coin is spent remain unpaid claims for operator
+# recovery; there is no automatic refund or destination replacement yet.
+[bridge.lightning]
+#endpoint = "https://127.0.0.1:8081"
+#macaroon_file = "/path/to/lnd/data/chain/bitcoin/signet/bridge.macaroon"
+#tls_cert = "/path/to/lnd/tls.cert"
+# Maximum routing fee per payment, paid by the bridge; default 10 sats.
+#fee_limit_sats = 10
 
 # The post gate: with `issuer` set, a coin the bridge holds no claim for is
 # admitted only with a withdrawal token, and `tokens` of them are issued for
@@ -257,9 +280,12 @@ addr = "127.0.0.1:8140"
 # Public base URL: each provider sends users back to <url>/callback/<provider>,
 # the redirect URI its OAuth app must allow
 url = "http://127.0.0.1:8140"
-# The wallet app, where a sign-in returns with ?faucet=<outcome>. A login starts
+# The stable token issuer name defaults to url. When moving the public URL,
+# set issuer to the old URL so existing enrolments and tokens keep working.
+#issuer = "http://127.0.0.1:8140"
+# The faucet page, where a sign-in returns with ?faucet=<outcome>. A login starts
 # only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
-app = "http://127.0.0.1:3000/"
+app = "http://127.0.0.1:3000/faucet-page"
 # The faucet's directory: its keyfile, token secret and records of issued and
 # spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock

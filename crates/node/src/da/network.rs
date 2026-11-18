@@ -246,7 +246,9 @@ impl BitcoinNetwork {
 
     /// Whether `txid` has been ingested: it is in the mempool or already
     /// confirmed. `address`/`descriptor` identify the publisher for backends
-    /// that answer via their wallet.
+    /// that answer via their wallet. On esplora a pending transaction is
+    /// found whether or not the capped address-mempool page lists it, and one
+    /// left behind by a reorganisation, in neither, is not ingested.
     pub async fn is_ingested(
         &self,
         txid: Txid,
@@ -264,7 +266,10 @@ impl BitcoinNetwork {
                 if in_mempool {
                     return Ok(true);
                 }
-                esplora_confirmed(&esplora.client, txid).await
+                // The page above is capped at 50 transactions, which anyone
+                // can fill by paying the address: absence from it does not
+                // establish that our transaction is not pending.
+                esplora_ingested(&esplora.client, txid).await
             }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
@@ -639,17 +644,38 @@ fn setup_watch_wallet(
     Ok(wallet)
 }
 
-// An unknown transaction is absent, including a payout logged before its first
-// broadcast. Other HTTP failures must still stop the pass.
-async fn esplora_confirmed(
+/// Whether esplora has `txid` on the chain or in the mempool, asked by txid
+/// and not through an address page. An unknown transaction is absent; other
+/// HTTP failures are errors.
+///
+/// Neither the status nor the transaction itself settles an unconfirmed one.
+/// Status reports `confirmed: false` for unknown txids too, and esplora keeps
+/// returning a transaction whose block was reorganised out, whether or not it
+/// went back to the mempool. What tells a pending transaction from such a
+/// leftover is the output it spends: esplora names the spender of an output
+/// from the chain and the mempool only, so the transaction is pending iff its
+/// first input's output is spent by it.
+async fn esplora_ingested(
     client: &AsyncClient<DefaultSleeper>,
     txid: Txid,
 ) -> Result<bool, DaError> {
     match client.get_tx_status(&txid).await {
-        Ok(status) => Ok(status.confirmed),
-        Err(esplora_client::Error::HttpResponse { status: 404, .. }) => Ok(false),
-        Err(error) => Err(error.into()),
+        Ok(status) if status.confirmed => return Ok(true),
+        Ok(_) => {}
+        Err(esplora_client::Error::HttpResponse { status: 404, .. }) => return Ok(false),
+        Err(error) => return Err(error.into()),
     }
+    let Some(tx) = checked(txid, client.get_tx(&txid).await?)? else {
+        return Ok(false);
+    };
+    // A transaction without inputs cannot be in a mempool.
+    let Some(spent) = tx.input.first().map(|input| input.previous_output) else {
+        return Ok(false);
+    };
+    let spender = client
+        .get_output_status(&spent.txid, u64::from(spent.vout))
+        .await?;
+    Ok(spender.is_some_and(|spender| spender.spent && spender.txid == Some(txid)))
 }
 
 #[cfg(test)]
@@ -802,6 +828,124 @@ mod tests {
             "a missing transaction must not be accepted as ingested"
         );
         payer.wait_until_ingested(txid).await.unwrap();
+        server.abort();
+    }
+
+    /// Esplora's address-mempool page holds at most 50 transactions, and
+    /// anyone can fill it by paying the publisher's address. A pending
+    /// transaction left off the page is still ingested: `known` and the wait
+    /// after a broadcast must see it, or a published bundle looks lost and is
+    /// broadcast again every round.
+    ///
+    /// Esplora also keeps returning a transaction whose block was
+    /// reorganised out, unconfirmed, whether or not it went back to the
+    /// mempool. Such a leftover is not ingested, or the bundle it carried
+    /// would never be published again: what counts is that esplora names the
+    /// transaction as the spender of its input.
+    #[tokio::test]
+    async fn a_pending_transaction_past_the_mempool_page_is_ingested() {
+        use ::bitcoin::hashes::Hash;
+        use ::bitcoin::{OutPoint, TxIn, TxOut};
+        use axum::{Router, extract::Path, http::StatusCode, routing::get};
+        use std::collections::HashMap;
+
+        let spending = |funding: u8| Transaction {
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([funding; 32]), 1),
+                ..TxIn::default()
+            }],
+            output: vec![TxOut::NULL],
+            ..empty_tx(0)
+        };
+        // In the mempool; reorganised out and dropped; reorganised out and
+        // its input spent by another transaction since.
+        let [pending, orphaned, replaced] = [1, 2, 3].map(spending);
+        let other = empty_tx(9).compute_txid();
+        let raw: HashMap<Txid, Vec<u8>> = [&pending, &orphaned, &replaced]
+            .into_iter()
+            .map(|tx| {
+                (
+                    tx.compute_txid(),
+                    ::bitcoin::consensus::encode::serialize(tx),
+                )
+            })
+            .collect();
+        let spent_by = |txid: Txid| {
+            format!(r#"{{"spent":true,"txid":"{txid}","vin":0,"status":{{"confirmed":false}}}}"#)
+        };
+        let spenders: HashMap<Txid, String> = [
+            (
+                Txid::from_byte_array([1; 32]),
+                spent_by(pending.compute_txid()),
+            ),
+            (Txid::from_byte_array([2; 32]), r#"{"spent":false}"#.into()),
+            (Txid::from_byte_array([3; 32]), spent_by(other)),
+        ]
+        .into();
+        let app = Router::new()
+            // A full page of other people's payments: ours is not on it.
+            .route("/address/{address}/txs/mempool", get(|| async { "[]" }))
+            .route(
+                "/tx/{txid}/status",
+                get(|| async { r#"{"confirmed":false}"# }),
+            )
+            .route(
+                "/tx/{txid}/raw",
+                get(move |Path(asked): Path<Txid>| {
+                    let raw = raw.get(&asked).cloned();
+                    async move {
+                        match raw {
+                            Some(raw) => (StatusCode::OK, raw),
+                            None => (StatusCode::NOT_FOUND, b"unknown".to_vec()),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/tx/{txid}/outspend/{index}",
+                get(move |Path((funding, index)): Path<(Txid, u32)>| {
+                    let spender = spenders.get(&funding).filter(|_| index == 1).cloned();
+                    async move {
+                        match spender {
+                            Some(spender) => (StatusCode::OK, spender),
+                            None => (StatusCode::NOT_FOUND, "unknown".into()),
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = ::bitcoin::secp256k1::Keypair::from_secret_key(
+            ::bitcoin::secp256k1::SECP256K1,
+            &::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+        );
+        let address = Address::p2tr(
+            ::bitcoin::secp256k1::SECP256K1,
+            key.x_only_public_key().0,
+            None,
+            Network::Signet,
+        );
+        let ingested = |tx: &Transaction| {
+            let (backend, address, txid) = (&backend, &address, tx.compute_txid());
+            async move { backend.is_ingested(txid, address, "").await.unwrap() }
+        };
+        assert!(
+            ingested(&pending).await,
+            "a pending transaction omitted from the address page is ingested"
+        );
+        assert!(
+            !ingested(&orphaned).await,
+            "a transaction esplora still returns but no longer shows spending its input is lost"
+        );
+        assert!(
+            !ingested(&replaced).await,
+            "so is one whose input another transaction spent"
+        );
+        assert!(
+            !ingested(&spending(4)).await,
+            "an unconfirmed status alone does not make an unknown transaction ingested"
+        );
         server.abort();
     }
 

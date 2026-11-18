@@ -250,7 +250,37 @@ function components() {
 
 const offers = (overrides = {}) => ({ providers: [], welcome: false, amounts: { welcome: null, claim: null }, ...overrides });
 const pane = props => renderToStaticMarkup(React.createElement(components().FaucetPane, { offers: offers(), ask: null, welcomed: null, ...props }));
-const buttons = html => (html.match(/<button[^>]*>[^<]*/g) ?? []).map(b => b.replace(/<button[^>]*>/, ""));
+// The buttons that can be pressed, and every button with the greyed-out ones.
+const allButtons = html => (html.match(/<button[^>]*>[^<]*/g) ?? []).map(b => ({ label: b.replace(/<button[^>]*>/, "").replaceAll("&#x27;", "'"), off: /<button[^>]*\sdisabled/.test(b) }));
+const buttons = html => allButtons(html).filter(b => !b.off).map(b => b.label);
+// What the view said before each sign-in had a button of its own.
+const summary = ({ tokens, covered, ...rest }) => rest;
+const greyed = html => allButtons(html).filter(b => b.off).map(b => b.label);
+
+test("every sign-in keeps its button, greyed out when there is nothing to press it for", () => {
+  const both = offers({ providers: ["github", "x"], amounts: { welcome: null, claim: 230, first: 800 } });
+  const view = extra => ({ claimable: false, first: false, provider: null, enrolled: true, signable: [], tokens: {}, covered: [], ...extra });
+  // Both sign-ins have coins: each has its own Claim.
+  const two = pane({ offers: both, claims: view({ claimable: true, provider: "github", tokens: { github: "day", x: "first" }, covered: ["github", "x"] }) });
+  assert.deepEqual(buttons(two), ["Claim today's GitHub coins", "Claim today's X coins"]);
+  assert.deepEqual(greyed(two), []);
+  // One claimed already today, the other still to claim.
+  const one = pane({ offers: both, claims: view({ claimable: true, provider: "x", tokens: { x: "day" }, covered: ["github", "x"] }) });
+  assert.deepEqual(buttons(one), ["Claim today's X coins"]);
+  assert.deepEqual(greyed(one), ["GitHub coins claimed today"]);
+  // One used, the other open to sign in with.
+  const mixed = pane({ offers: both, claims: view({ signable: ["x"], covered: ["github"] }) });
+  assert.deepEqual(buttons(mixed), ["Ask with X"]);
+  assert.deepEqual(greyed(mixed), ["GitHub coins claimed today"]);
+  // The faucet is not taking sign-ins: the buttons stay, and cannot be pressed.
+  const closed = pane({ offers: both, claims: view({ enrolled: false }) });
+  assert.deepEqual(buttons(closed), []);
+  assert.deepEqual(greyed(closed), ["Ask with GitHub", "Ask with X"]);
+  // A wallet the faucet has welcomed keeps the welcome's button, greyed out.
+  const welcomed = pane({ offers: offers({ welcome: true, providers: ["github"], amounts: { welcome: 5, claim: 230 } }), welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
+  assert.deepEqual(buttons(welcomed), ["Ask with GitHub"]);
+  assert.deepEqual(greyed(welcomed), ["Welcome coins claimed"]);
+});
 
 test("a faucet that offers nothing has no button, and a welcomed wallet is told so", () => {
   assert.deepEqual(buttons(pane({})), []);
@@ -349,11 +379,32 @@ test("a live ask hides actions, a queued ask keeps its guarded retry, and failur
 
   const mixed = offers({ ...welcome, providers: ["github", "x"] });
   const queuedWelcome = { state: "queued", created: "welcome-time", amount: 5 };
-  const failedClaim = { state: "failed", provider: "github", note: "Sign-in cancelled" };
+  // A refusal that came back from the faucet's sign-in callback.
+  const failedClaim = { state: "failed", provider: "github", note: "Sign-in cancelled", refused: true };
   const openClaim = { state: "asked", provider: "x", created: "claim-time" };
   const all = pane({ offers: mixed, asks: [failedClaim, openClaim, queuedWelcome], busy: false,
     askedAgo: created => created === "welcome-time" ? "an hour ago" : "just now" });
-  assert.match(all, /Not queued: Sign-in cancelled/);
+  // A sign-in's refusal from its callback is left to its own tab and to
+  // Activity.
+  assert.doesNotMatch(all, /Not queued|Sign-in cancelled/);
+  const alone = pane({ offers: mixed, asks: [{ ...failedClaim, note: "This account is already claiming in another wallet" }], busy: false, askedAgo: "just now" });
+  assert.doesNotMatch(alone, /Not queued|already claiming/);
+  assert.deepEqual(buttons(alone).slice(0, 2), ["Ask with GitHub", "Ask with X"]);
+  // A claim the faucet could not pay has no other place: it stays, under
+  // its sign-in's name, with the reason.
+  const unpaid = { state: "failed", provider: "x", claim: true, note: "It has too few coins left to pay you. The claim is kept for when it is refilled." };
+  const unpaidAlone = pane({ offers: mixed, asks: [unpaid], busy: false, askedAgo: "just now" });
+  assert.match(unpaidAlone, /<p class="font-semibold">X<\/p><p class="text-red-600[^"]*">Not queued: It has too few coins left to pay you\./);
+  const unpaidMixed = pane({ offers: mixed, asks: [failedClaim, unpaid, queuedWelcome], busy: false, askedAgo: "just now" });
+  assert.match(unpaidMixed, /X<[^>]*>.*Not queued: It has too few coins left/);
+  assert.doesNotMatch(unpaidMixed, /Sign-in cancelled/);
+  // So does a sign-in that failed without its callback.
+  const unfinished = pane({ offers: mixed, asks: [{ state: "failed", provider: "github", note: "Sign-in did not finish. Choose a sign-in to try again." }], busy: false, askedAgo: "just now" });
+  assert.match(unfinished, /GitHub<[^>]*>.*Not queued: Sign-in did not finish\./);
+  // Marked as a callback's refusal, the same entry is not shown.
+  assert.doesNotMatch(pane({ offers: mixed, asks: [{ ...unpaid, refused: true }], busy: false, askedAgo: "just now" }), /Not queued|too few coins/);
+  // A welcome's refusal has no other place, and names its ask.
+  assert.match(pane({ offers: mixed, asks: [{ state: "failed", note: "queue full" }], busy: false, askedAgo: "just now" }), /Welcome<[^>]*>.*Not queued: queue full/);
   assert.match(all, /Welcome<[^>]*>.*Asked an hour ago/);
   assert.match(all, /X<[^>]*>.*Your X sign-in didn&#x27;t finish\. Ask again to continue\./);
   assert.deepEqual(buttons(all), ["Ask with GitHub", "Ask with X", "Retry welcome"],
@@ -524,7 +575,7 @@ test("back from a sign-in the campaign's tokens are kept and the first is claime
   // tomorrow's waits.
   assert.equal(app.store.today("wallet-1", STATUS.issuer, 20771, 20770), null);
   assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20772, 20770), { provider: "github", token: "github-20772", day: 20772 });
-  assert.deepEqual(await app.actions.view(STATUS, STATUS.providers), { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, STATUS.providers)), { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
   // The next day: a claim with no sign-in and no token fetch.
   const next = faucetApi({ status: { ...STATUS, today: 20772 } });
   await app.actions.claim();
@@ -532,10 +583,10 @@ test("back from a sign-in the campaign's tokens are kept and the first is claime
   assert.deepEqual(app.destinations, []);
   assert.deepEqual(next.map(call => call.body).filter(Boolean), [{ token: "github-20772", request: "saved+request" }]);
   // The campaign is over: nothing to claim and no sign-in.
-  assert.deepEqual(await app.actions.view({ ...STATUS, today: 20773 }, ["github"]), { claimable: false, first: false, provider: null, enrolled: false, signable: [] });
+  assert.deepEqual(summary(await app.actions.view({ ...STATUS, today: 20773 }, ["github"])), { claimable: false, first: false, provider: null, enrolled: false, signable: [] });
   // A later campaign offers the provider again.
   const later = { ...STATUS, today: 20800, campaign: { start: 20800, days: 3 } };
-  assert.deepEqual(await app.actions.view(later, ["github"]), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
+  assert.deepEqual(summary(await app.actions.view(later, ["github"])), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
 });
 
 test("a first token left from an earlier campaign is not offered in the next", async () => {
@@ -543,10 +594,10 @@ test("a first token left from an earlier campaign is not offered in the next", a
   faucetApi({ recorded: new Set(["ask:github:3"]), redeem: () => [503, "empty"] });
   const app = claims();
   await app.actions.resume("github");
-  assert.deepEqual(await app.actions.view(STATUS, ["github"]), { claimable: true, first: true, provider: "github", enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["github"])), { claimable: true, first: true, provider: "github", enrolled: true, signable: [] });
   // The same faucet runs another campaign, with other keys.
   const later = { ...STATUS, today: 20800, campaign: { start: 20800, days: 3 } };
-  assert.deepEqual(await app.actions.view(later, ["github"]), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
+  assert.deepEqual(summary(await app.actions.view(later, ["github"])), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
   const calls = faucetApi({ status: later });
   await app.actions.claim();
   assert.equal(app.results.at(-1).title, "Nothing to claim today");
@@ -559,10 +610,10 @@ test("no sign-in is offered outside the campaign or when today's places are take
   faucetApi();
   const app = claims();
   const none = { claimable: false, first: false, provider: null, enrolled: false, signable: [] };
-  assert.deepEqual(await app.actions.view({ ...STATUS, today: 20769 }, ["github"]), none);
-  assert.deepEqual(await app.actions.view({ ...STATUS, campaign: null }, ["github"]), none);
-  assert.deepEqual(await app.actions.view({ ...STATUS, places: 0 }, ["github"]), none);
-  assert.deepEqual(await app.actions.view({ ...STATUS, places: 4 }, ["github"]), { ...none, signable: ["github"] });
+  assert.deepEqual(summary(await app.actions.view({ ...STATUS, today: 20769 }, ["github"])), none);
+  assert.deepEqual(summary(await app.actions.view({ ...STATUS, campaign: null }, ["github"])), none);
+  assert.deepEqual(summary(await app.actions.view({ ...STATUS, places: 0 }, ["github"])), none);
+  assert.deepEqual(summary(await app.actions.view({ ...STATUS, places: 4 }, ["github"])), { ...none, signable: ["github"] });
   // Nor does one start: the faucet would turn it away.
   faucetApi({ status: { ...STATUS, today: 20773 } });
   await app.actions.signIn("github");
@@ -576,7 +627,7 @@ test("a sign-in the faucet has no record of reports the failure and keeps nothin
   await app.actions.resume("github");
   assert.equal(app.results.at(-1).title, "Could not get coins");
   assert.match(app.results.at(-1).description, /did not complete/);
-  assert.deepEqual(await app.actions.view(STATUS, ["github"]), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["github"])), { claimable: false, first: false, provider: null, enrolled: false, signable: ["github"] });
 });
 
 test("a claim the faucet could not pay keeps its token, and one it does not know is dropped", async () => {
@@ -586,18 +637,18 @@ test("a claim the faucet could not pay keeps its token, and one it does not know
   await app.actions.resume("x");
   assert.equal(app.results.at(-1).title, "The faucet is empty");
   // The first token is still there to claim, and says so.
-  assert.deepEqual(await app.actions.view(STATUS, ["x"]), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["x"])), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
   answer = [409, "spent"];
   await app.actions.claim();
   assert.equal(app.results.at(-1).title, "Already claimed");
-  assert.deepEqual(await app.actions.view(STATUS, ["x"]), { claimable: false, first: false, provider: null, enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["x"])), { claimable: false, first: false, provider: null, enrolled: true, signable: [] });
   // The faucet started afresh: tomorrow's token is no longer its own.
   const tomorrow = { ...STATUS, today: 20772 };
   answer = [400, "token"];
   faucetApi({ status: tomorrow, redeem: () => answer });
   await app.actions.claim();
   assert.equal(app.results.at(-1).title, "Could not get coins");
-  assert.deepEqual(await app.actions.view(tomorrow, ["x"]), { claimable: false, first: false, provider: null, enrolled: false, signable: ["x"] });
+  assert.deepEqual(summary(await app.actions.view(tomorrow, ["x"])), { claimable: false, first: false, provider: null, enrolled: false, signable: ["x"] });
   assert.equal(app.busy.at(-1), false);
 });
 
@@ -608,7 +659,11 @@ test("a restored wallet quietly fetches the tokens its earlier sign-ins got", as
   assert.deepEqual(app.results, []);
   assert.deepEqual(app.busy, []);
   assert.deepEqual(calls.map(call => call.body), [{ tokens: "ask:github:3" }, { tokens: "ask:x:3" }]);
-  assert.deepEqual(await app.actions.view(STATUS, ["github", "x"]), { claimable: true, first: true, provider: "x", enrolled: true, signable: ["github"] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["github", "x"])), { claimable: true, first: true, provider: "x", enrolled: true, signable: ["github"] });
+  // Each sign-in's own claim and use, for its own button.
+  const each = await app.actions.view(STATUS, ["github", "x"]);
+  assert.deepEqual(each.tokens, { x: "first" });
+  assert.deepEqual(each.covered, ["x"]);
   // A covered provider is not asked again, nor one already asked today.
   calls.length = 0;
   await app.actions.restore(STATUS, ["github", "x"]);
@@ -630,12 +685,12 @@ test("a claim the faucet is still paying keeps its token", async () => {
   const app = claims();
   await app.actions.resume("x");
   assert.equal(app.results.at(-1).title, "Claim under way");
-  assert.deepEqual(await app.actions.view(STATUS, ["x"]), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["x"])), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
   // The first try paid nothing after all and released it: it is claimed.
   answer = [200, "paid"];
   await app.actions.claim();
   assert.equal(app.results.at(-1).title, "Coins on the way");
-  assert.deepEqual(await app.actions.view(STATUS, ["x"]), { claimable: false, first: false, provider: null, enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["x"])), { claimable: false, first: false, provider: null, enrolled: true, signable: [] });
 });
 
 test("a token fetch that never got an answer is tried again the same day", async () => {
@@ -649,7 +704,7 @@ test("a token fetch that never got an answer is tried again the same day", async
   const calls = faucetApi({ recorded: new Set(["ask:x:3"]) });
   assert.equal(await app.actions.restore(STATUS, ["x"]), true);
   assert.deepEqual(calls.map(call => call.body.tokens), ["ask:x:3"]);
-  assert.deepEqual(await app.actions.view(STATUS, ["x"]), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["x"])), { claimable: true, first: true, provider: "x", enrolled: true, signable: [] });
   // A wallet that is not open yet restores nothing and notes nothing.
   const closed = claims();
   closed.tokens.owner = async () => { throw new Error("no wallet"); };
@@ -705,7 +760,7 @@ test("tokens a sign-in has just put on record are fetched though the faucet had 
   // but the one a returned sign-in asks for does not.
   assert.equal(await app.actions.restore(STATUS, ["github"], { force: true }), true);
   assert.deepEqual(calls.filter(call => call.url.endsWith("/tokens")).map(call => call.body.tokens), ["ask:github:3"]);
-  assert.deepEqual(await app.actions.view(STATUS, ["github"]), { claimable: true, first: true, provider: "github", enrolled: true, signable: [] });
+  assert.deepEqual(summary(await app.actions.view(STATUS, ["github"])), { claimable: true, first: true, provider: "github", enrolled: true, signable: [] });
 });
 
 test("a sign-in taken up again counts a claim its first try made as made", async () => {

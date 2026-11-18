@@ -1187,10 +1187,14 @@ async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_ou
     assert!(alice.history()[id as usize].txid.is_none());
     assert!(bob.history()[0].txid.is_none());
 
-    // The old carrier becomes available after a long poster outage, with
-    // no subsequent ledger advance. A saturated schedule must still recover.
+    // After a long poster outage the split location is orphaned and the
+    // block lands again whole in one carrier, with no subsequent ledger
+    // advance. A later copy alone would not move the root's location: the
+    // index keeps the earliest one still on the chain. A saturated schedule
+    // must still recover.
     let root = node.root();
     let old_txid = "dd".repeat(32);
+    node.index.rewind_to(None).unwrap();
     node.index
         .record(PublishedBlock {
             height: 2,

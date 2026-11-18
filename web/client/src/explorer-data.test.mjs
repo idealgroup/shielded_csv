@@ -138,7 +138,7 @@ test('no server payload kind or self-reported verification authenticates a copie
   for (const verification of [undefined, 'not_checked', 'verified']) {
     for (const payload of [
       {kind:'block', ...block, verification},
-      {kind:'batch',verification,count:1,blocks:[block]},
+      {kind:'batch',verification,count:1,blocks:[{ordinal:1,publisher:block.publisher,bundle_signature:'88'.repeat(64),groups:[{anchor:forged.anchor,count:1,sigils:[forged]}],root:block.root,signature:block.signature}]},
       {kind:'bundle',verification,groups:[{count:1,sigils:[forged]}]},
     ]) {
       const tokens = bundleParts(payload, new Set([nullifier]));
@@ -155,6 +155,9 @@ test('no server payload kind or self-reported verification authenticates a copie
       }
     }
   }
+  // A batch begins with its first ordinal; each block with its bundle's length.
+  const batch = bundleParts({kind:'batch',count:1,blocks:[{ordinal:2,publisher:'55'.repeat(32),bundle_signature:'88'.repeat(64),groups:[{anchor:'33'.repeat(32),count:1,sigils:[forged]}],root:'66'.repeat(32),signature:'77'.repeat(64)}]}, new Set());
+  assert.deepEqual(batch.slice(0, 2).map(p => p.text), ['0200000000000000', '01010000']);
   assert.equal(publicationNotice(null), null);
   assert.equal(publicationNotice(undefined), null);
 });

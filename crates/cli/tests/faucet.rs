@@ -37,7 +37,7 @@ use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{Faucet, MAX_WELCOMES, Unwelcome, WelcomeStatus};
+use glass_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus};
 use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
@@ -178,6 +178,7 @@ struct Authorize {
     state: String,
     code_challenge: String,
     code_challenge_method: String,
+    prompt: Option<String>,
     user: String,
 }
 
@@ -194,6 +195,8 @@ fn provider_router(provider: Provider) -> Router {
             "/authorize",
             get(|State(p): State<Provider>, Query(q): Query<Authorize>| async move {
                 assert_eq!(q.code_challenge_method, "S256");
+                // The stand-in is GitHub's: its account picker is asked for.
+                assert_eq!(q.prompt.as_deref(), Some("select_account"));
                 let code = format!("code-{}", q.state);
                 p.codes
                     .lock()
@@ -450,8 +453,12 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The HTTP host can move without changing the seed-derived requests or
+    // challenge of a campaign already enrolled under this issuer name.
+    let original_issuer = "https://original.example/faucet";
     let section = campaign(FaucetSection {
         url: Some(url.clone()),
+        issuer: Some(original_issuer.into()),
         app: Some("https://app.test/".into()),
         data_dir: Some(dir.join("faucet")),
         // Two claims and a half.
@@ -479,7 +486,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     };
     let status = browser.status().await;
     let (issuer, today, days) = browser.keys().await;
-    assert_eq!(issuer, url);
+    assert_eq!(issuer, original_issuer);
     let (_, _, published) = browser.published().await;
     // The campaign began yesterday: the first token's key and one for each
     // of the thirteen days after its first. A sign-in today asks for the
@@ -2000,4 +2007,170 @@ async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() 
         1
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A faucet with a GitHub login at `provider`, serving on a local port, and
+/// a browser for it. The section opens the same faucet again after a stop.
+async fn serving(
+    network: &Network,
+    dir: &std::path::Path,
+    provider: &str,
+    total: u64,
+) -> (
+    Arc<Faucet>,
+    FaucetSection,
+    Browser,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = campaign(FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(total),
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+        },
+        ..Default::default()
+    });
+    let faucet = Arc::new(Faucet::open(network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        faucet: url,
+    };
+    (faucet, section, browser, server)
+}
+
+/// A faucet killed while a claim's payout is being published has saved the
+/// coin and publishes it after the restart. The token that paid for it is
+/// spent all the same: the claim's retry, which saw only a lost connection,
+/// is not paid a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-killed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    // A publisher that takes a request and never answers: the faucet is
+    // stopped while it waits, as a kill or a redeploy would stop it.
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let stalled = spawn_router(Router::new().fallback({
+        let arrived = arrived.clone();
+        move || {
+            arrived.notify_one();
+            std::future::pending::<()>()
+        }
+    }))
+    .await;
+    let mut stalling = nodes.network.clone();
+    stalling.publisher = stalled;
+    let (faucet, section, browser, server) = serving(&stalling, &dir, &provider, 3 * AMOUNT).await;
+
+    let mut alice = wallet(&nodes.network).await;
+    let to = request(&mut alice).await;
+    assert_eq!(
+        browser.join(&alice, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let token = browser.token(&alice, FIRST).await;
+    let claim = tokio::spawn({
+        let (faucet, token, to) = (faucet.clone(), token.clone(), to.clone());
+        async move { faucet.redeem(&token, &to).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), arrived.notified())
+        .await
+        .expect("the payout reaches the publisher");
+    for task in [claim.abort_handle(), server.abort_handle()] {
+        task.abort();
+    }
+    let _ = (claim.await, server.await);
+    // The browser's open connections keep the server's handle on the
+    // faucet: closed with it, they let go, and the faucet's files unlock.
+    drop(browser);
+    let stopped = async {
+        while Arc::strong_count(&faucet) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+        .await
+        .expect("the faucet is stopped");
+    drop(faucet);
+    assert_eq!(spent(&dir), 0);
+
+    // Restarted, the faucet publishes the coin it had saved, and the claim's
+    // retry finds its token spent.
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    faucet.settle().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(faucet.redeem(&token, &to).await, Redeemed::Spent);
+    assert_eq!(spent(&dir), 1);
+    // One coin, the one the first claim made.
+    assert_eq!(
+        alice.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(alice.balance(), Value(AMOUNT));
+
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A claim whose token cannot be put on record is not paid: a coin made for
+/// a token the record does not hold would be paid again after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-unrecorded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let (faucet, _, browser, _) = serving(&nodes.network, &dir, &provider, 3 * AMOUNT).await;
+    let balance = || async { browser.status().await["balance"].as_u64().unwrap() };
+
+    let mut alice = wallet(&nodes.network).await;
+    let to = request(&mut alice).await;
+    assert_eq!(
+        browser.join(&alice, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let token = browser.token(&alice, FIRST).await;
+    // The record is written to a temporary file beside it and renamed: a
+    // directory in that file's place fails every write of the record, and
+    // of nothing else.
+    let blocked = dir.join("faucet/wallet/spent.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::BAD_GATEWAY, "failed".into())
+    );
+    assert_eq!(balance().await, 3 * AMOUNT, "no coin was made");
+    // The token is kept: once the record can be written, it is paid.
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    assert_eq!(balance().await, 2 * AMOUNT);
+    assert_eq!(spent(&dir), 1);
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        alice.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }

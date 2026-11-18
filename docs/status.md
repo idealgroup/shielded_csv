@@ -72,6 +72,14 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
+- Amountless BOLT11 Lightning withdrawal destinations use a separate typed
+  commitment to the signed invoice. The invoice parser checks its signature,
+  network and expiry without adding network access to core; the selected
+  satoshi amount belongs to the coin's existing leaf. A Lightning payout
+  requires a separately funded Lightning node, outbound channel liquidity,
+  durable retry state and a preimage matching the invoice payment hash. It
+  remains a trusted bridge payout after the configured L1 confirmation depth,
+  with the same unbacked demo issuance and stub-proof limitations.
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
@@ -114,6 +122,22 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   bridge's UTXO set at the spammer's L1 fee cost alone. No minimum deposit value
   is specified; the alternatives are a consensus minimum or one deposit account
   per deposit output at one sigil per deposit.
+- **A consistency proof is as long as the history it spans.** It carries a
+  hash for every block between its two roots, and the vRPC and the archive
+  serve one over any gap: 32 bytes and a hash per block, for anyone who names
+  an old root. The services can refuse past a bound (`MAX_CONSISTENCY_LEAVES`,
+  answered `422`), but it is set to none, because a wallet crosses a gap in
+  one proof or not at all. Receiving a payment chains the sender's anchor to
+  the tip in one proof, so a bound would make every payment whose publication
+  is older than it unreceivable until the sender ratchets and hands off
+  again; an account bound to an old root (one made offline, or a gift, binds
+  the genesis root) could not advance either. Bounding the proof needs a way
+  for wallets to catch up in bounded steps first: intermediate roots they
+  accept, or a proof that does not carry every leaf. Both are wire changes.
+  Until then a long proof costs the node its bandwidth and one of four
+  proving turns, not the ledger lock. The lifetime range proof from an old
+  root has the same shape, one tile per `B` blocks, and is not bounded
+  either.
 - **DA reorganisations do not roll the ledger back.** The node detects a
   reorganisation from its scan trail and rescans from the fork point; ledger
   blocks from orphaned DA blocks stay, and rescanned bundles change nothing.
@@ -153,7 +177,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   relies on is still one that single key signed, whether the wallet fetched
   the signature or the serving node relayed it. A signature says the root
   was in the validator's history, not that it is current; freshness rests on
-  the publisher's anchor check at submit. Consistency proofs establish extension; they do
+  the publisher's anchor check at submit. Nor does a signed root or a receipt
+  name its network: the validator-sequenced deploys start a new network under
+  the same keys after a consensus version change
+  ([consensus](consensus.md#sequencer-recovery-indexing-and-service-limits)),
+  and the old network's roots and receipts still verify under the pinned key. Consistency proofs establish extension; they do
   not establish honest consensus execution or prevent validator equivocation.
 - **Coin proofs expose more than the spec's statement.** The spec's account
   coin proof exposes the coin, the sent-coin root and length, and the
@@ -161,8 +189,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   opening, and the prepared sigil a pending coin carries exposes the sigil,
   the exclusion root and its ordinal, so that the receiver can redo the
   hash-only checks the stubbed recursive proof would make. Recipients paid in
-  the same finalisation can link their coins under either, as the spec
-  states. A pending coin's receipt is a promise checked under a pinned key,
+  the same finalisation can link their coins under either, and recipients of
+  different finalisations by one sender can link them through the sent count
+  and the MMR nodes their openings share, as the spec states. A pending
+  coin's receipt is a promise checked under a pinned key,
   not evidence; with the demo publisher key, whose secret is public, anyone
   can sign one.
 
@@ -174,7 +204,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount, and the receiver keys `receivedCoins` by it directly | Spec leaves the leaf's `coinTag` to the sender but keys the receiver by `coinID = H_send(coinTag)`, derived inside the coin proof; deposit coins use `H_dep`, so no sent coin can collide with one. The implementation has neither the derivation nor the domain split |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the prepared sigil's exclusion endpoint and returns the first publication after it; the endpoint has no root parameter |
 | Address keys | `address = H(0x04 ‖ identity ‖ blind)` commits to no key; a request carries the bare 32-byte address; requests to contacts carry one contact key per wallet (type 9), which no address binds, and are signed over re-encoded known fields | Spec commits each address to its own key, `H_addr(Q, H_bid(id, r))`; a request carries the public opening `Q ‖ b` (type 2), optionally a signer address's opening (type 9), and a signature by that address's key over every other record (type 11). Implementing it changes the address preimage, the receive witness and the request's types 2 and 9; the contact key becomes the contact card's address key |
-| Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_at_ordinal`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
+| Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
 
 The specification already specifies the received SMT, immutable sent accumulator with
 a finalised watermark, proof-supplied coin time, the hash-bound genesis key,

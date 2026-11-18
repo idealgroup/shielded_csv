@@ -1,0 +1,288 @@
+# Called by deploy.yml after main succeeds: deploy the dev staging site with
+# the same binary and web wallet built for the demo host, on a network
+# of its own whose configuration differs in three ways, all of them in
+# deploy/staging/glass_coins.toml. The validator sequences it; the faucet
+# runs a campaign with GitHub and X sign-ins; and a bridge pays withdrawals
+# behind a post gate. Nothing else is staging's own, so staging shows what
+# main's wallet does with those three switched on.
+# A manual dispatch deploys the dispatched ref, whichever it is, so a change
+# can be tried on staging before it merges; the next merge to main puts
+# main's revision back.
+#
+# The job installs the binary, the config, the units, the app and the Caddy
+# site from deploy/staging, then restarts the node, the faucet, the stand-in
+# for X and the app. The faucet keeps its wallet and its enrolment records
+# under /run, so each deploy starts it with no sign-ins: an account that
+# enrolled before a deploy can enrol again after it, with a new wallet.
+#
+# The host holds the keys, and the job never reads or writes them:
+# /etc/glass-faucet-test/node.env (GLASS_DA_SECRET, GLASS_VALIDATOR_SECRET,
+# GLASS_BRIDGE_PAYOUT_SECRET) and /etc/glass-faucet-test/faucet.env
+# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET). It also expects the
+# `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
+# /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
+#
+# If the restarted node exits with status 65 (its data directory cannot be
+# resumed, say an older on-disk format), the job moves the ledger files to a
+# dated backup, keeping the signed-block log, the pending queue, the
+# courier's data and the bridge's claim log in place, and starts the node
+# again to replay the network from its first height. If it exits with status
+# 66 (the signed-block log is of another consensus version, so main changed
+# the consensus rules and no replay of that log can succeed), the log and
+# the queue go to the dated backup too and the node starts a new network
+# from the same first height: every coin of the old one is gone, and the
+# faucet, which starts over on each deploy anyway, pays from the new one.
+# The courier's data and the bridge's claim log stay in both cases. A
+# consensus change shows as 65 and then 66, so each is handled at most once.
+# Any other failure, a damaged log among them, fails the job and leaves the
+# data alone. A new network is reported as a warning on the job page
+# (deploy/staging/restart-node.sh).
+#
+# Settings, all on the `staging` Environment so that this job can reach no
+# other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY
+# (its ssh-keyscan line) and the DEPLOY_SSH_KEY secret (a private key in
+# root's authorized_keys there). The job runs on the runner labelled
+# `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
+#
+# The faucet has a host of its own, FAUCET_HOST, set once in the job's `env`
+# below (not taken from deploy.yml, whose env does not reach a called
+# workflow). network-json.py writes it into network.json, and the job puts it
+# in place of FAUCET_HOST in deploy/staging, as it does DEPLOY_HOST.
+name: Deploy staging
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, chat-demo]
+    environment: staging
+    env:
+      # The faucet's page, API and OAuth callbacks, apart from the wallet.
+      FAUCET_HOST: dev-faucet.ideal.group
+    steps:
+      - name: Check the Environment's settings
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          missing=
+          for name in DEPLOY_HOST DEPLOY_HOST_KEY DEPLOY_SSH_KEY; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          [ -z "$missing" ] || { echo "::error::the staging Environment lacks:$missing"; exit 1; }
+          # The name goes into file contents and URLs below.
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::DEPLOY_HOST must be a bare host name"; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release -p glass-cli
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The app for this network: its network.json names the staging origin
+      # and pins the keys and the sequencing mode the config beside it sets.
+      - name: Build the web app
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
+          cat web/client/network.json
+          cd web
+          npm ci
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
+
+      # The key, the host's key and the `deploy` alias live in this job's own
+      # temporary directory, and every ssh and scp below reads only that
+      # config (-F), so nothing in the runner's ~/.ssh can send the job to
+      # another host. Only DEPLOY_HOST_KEY is trusted, so a different host
+      # fails the job.
+      - name: Set up ssh
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          d="$RUNNER_TEMP/deploy-ssh"
+          rm -rf "$d" && mkdir -m 700 "$d"
+          printf "%s\n" "$DEPLOY_SSH_KEY" > "$d/key"
+          chmod 600 "$d/key"
+          printf "%s\n" "$DEPLOY_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<CFG
+          Host deploy
+            HostName $DEPLOY_HOST
+            User root
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+          CFG
+
+      # Everything the host installs is copied into a directory `mktemp -d`
+      # makes there (0700, root's), so that no other account on the host can
+      # place or swap a file between the copy and the install.
+      - name: Copy the binary, config, units, app and Caddy site
+        run: |
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" \
+            target/release/glass app-staging.tar.gz \
+            deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
+            deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
+            deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
+            deploy/rebuild-l2-ledger.sh deploy/staging/restart-node.sh \
+            "deploy:$stage/"
+
+      # Remote shell payloads travel over literal stdin, so nothing in them
+      # is expanded on the runner.
+      - name: Install and restart the node
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            unit=glass-faucet-test-node
+            id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
+            [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
+            for file in bridge.macaroon ca.cert; do
+              runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
+            done
+            grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
+            install -d /opt/glass-faucet-test
+            install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
+            install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
+            for name in node faucet app xstandin; do
+              install -m 644 "$stage/glass-faucet-test-$name.service" "/etc/systemd/system/glass-faucet-test-$name.service"
+            done
+            # The node unit sets its state directory itself; a drop-in that
+            # did so before the unit was tracked is no longer needed.
+            rm -rf /etc/systemd/system/glass-faucet-test-node.service.d
+            systemctl daemon-reload
+            systemctl reset-failed "$unit" 2>/dev/null || true
+            systemctl enable "$unit"
+            # Restart it and wait until it serves; statuses 65 and 66 are
+            # handled there, as the comment at the top of this file says.
+            bash "$stage/restart-node.sh" "$stage"
+          REMOTE
+
+      # Restarting the faucet is what frees the accounts that signed in
+      # before this deploy: its records are under /run. The stand-in for X
+      # keeps its posts in memory, and they go with its restart too.
+      - name: Restart the faucet and the stand-in for X
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            install -m 644 "$stage/x-standin.mjs" /opt/glass-faucet-test/x-standin.mjs
+            systemctl enable glass-faucet-test-faucet glass-faucet-test-xstandin
+            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin
+            for _ in $(seq 60); do
+              if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9540/status \
+                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9570/; then
+                exit 0
+              fi
+              sleep 1
+            done
+            journalctl -u glass-faucet-test-faucet -u glass-faucet-test-xstandin -n 30 --no-pager
+            exit 1
+          REMOTE
+
+      - name: Install and restart the app
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            rm -rf /opt/glass-faucet-test/app.new
+            install -d /opt/glass-faucet-test/app.new
+            tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/glass-faucet-test/app.new
+            rm -rf /opt/glass-faucet-test/app
+            mv /opt/glass-faucet-test/app.new /opt/glass-faucet-test/app
+            systemctl enable glass-faucet-test-app
+            systemctl restart glass-faucet-test-app
+            for _ in $(seq 30); do
+              if systemctl is-active --quiet glass-faucet-test-app && curl -fsS -o /dev/null http://127.0.0.1:9550/network.json; then exit 0; fi
+              systemctl is-failed --quiet glass-faucet-test-app && break
+              sleep 1
+            done
+            journalctl -u glass-faucet-test-app -n 20 --no-pager
+            exit 1
+          REMOTE
+
+      # The site is one file among those the Caddyfile imports. It is
+      # replaced only when it changed, and if Caddy refuses the result the
+      # previous file is put back before the job fails, so the other sites
+      # the host serves keep the configuration they had.
+      - name: Install the Caddy site
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            site=/etc/caddy/conf.d/faucet-test.caddy
+            if cmp -s "$stage/site.caddy" "$site"; then
+              echo "the Caddy site is unchanged"
+              exit 0
+            fi
+            [ ! -e "$site" ] || cp -p "$site" "$stage/site.caddy.previous"
+            install -m 644 "$stage/site.caddy" "$site"
+            if /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy; then
+              exit 0
+            fi
+            echo "Caddy refused the new site; putting the previous one back"
+            if [ -e "$stage/site.caddy.previous" ]; then
+              cp -p "$stage/site.caddy.previous" "$site"
+            else
+              rm -f "$site"
+            fi
+            systemctl reload caddy || true
+            exit 1
+          REMOTE
+
+      - name: Check HTTPS
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null "https://$DEPLOY_HOST/network.json"
+          curl -fsS -o /dev/null "https://$DEPLOY_HOST/vrpc/health"
+          curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
+          curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
+          curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
+          curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
+          curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          if not status.get("gate") or (status.get("lightning") or {}).get("network") != "signet":
+              sys.exit("staging bridge must advertise the post gate and Signet Lightning")
+          '
+
+      # Whatever happened above, the host keeps no staged copy of the files ...
+      - name: Remove the staged files from the host
+        if: always() && env.STAGE != ''
+        run: ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "rm -rf '$STAGE'"
+
+      # ... and the runner keeps no copy of the deploy key.
+      - name: Remove the ssh key and config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"

@@ -68,13 +68,27 @@ style. The ledger takes the most capable shape any enabled role needs:
   to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
   `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in
   memory only, so a restart forgets accepted sigils and the guarantee holds
-  only while the process runs. The log is append-only and never compacted:
-  it grows with every bundle, and startup reads all of it and keeps every
-  bundle's bytes in memory. After a restart the ledger, not the
-  log, decides whether the newest bundle was ingested. A bundle the DA layer
+  only while the process runs. The bound behind a receipt counts
+  `[publisher] bundle` sigils per block and the queue file does not record
+  that size: restarted with a smaller `bundle`, queued sigils can sit behind
+  more blocks than their anchors stay fresh for. The node counts them at
+  startup (`Publisher::queued_past_admission_bound`) and warns; they are
+  dropped unless the larger value is restored. `[publisher] interval`, the
+  seconds between publish attempts, must be at least 1. The log is append-only and never compacted:
+  it grows with every bundle. Beside it the publisher keeps
+  `publisher-index.sqlite`, an index derived from the log that holds every
+  bundle's bytes and where it stands, so startup reads only the log events
+  the index has not applied and no bundle history stays in memory
+  (see [sequencer recovery](consensus.md#sequencer-recovery-indexing-and-service-limits)).
+  After a restart the ledger, not the
+  log, decides whether the newest bundle was ingested: by holding each of its
+  sigils, not just their nullifiers, since a nullifier may be spent again in the
+  block that pushes its last occurrence out of the window. A bundle the DA layer
   loses — in flight, or disconnected by a reorganisation until a copy lands
-  again — is published again, byte for byte. Rejects a
-  uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
+  again — is published again, byte for byte. A submission carries no
+  uniqueness proof: the publisher checks the sigil against its own ledger view,
+  refusing a nullifier still in the window (unless its block is the one about
+  to leave it) and an anchor that is not among the last `A` roots. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
@@ -118,7 +132,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
-  the opening of its recipient field to an L1 script), checks it as a payee would against the
+  the typed opening of its recipient field to an L1 script or amountless
+  Lightning invoice), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
   acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
@@ -132,6 +147,13 @@ style. The ledger takes the most capable shape any enabled role needs:
   them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
+  Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
+  BOLT11 invoices through a separately funded LND node on the same Bitcoin chain.
+  The coin's value is the amount received, with capped routing fees sponsored by
+  the bridge. Finalised Lightning claims stay pending until LND's success
+  evidence verifies; a durable intent and lookup by payment hash preserve
+  recovery across timeouts and restarts. Invoice expiry leaves an unpaid claim
+  requiring operator recovery; there is no automatic refund or invoice replacement.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
   ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
@@ -149,6 +171,13 @@ The `mutinynet` DA is whatever the hosted esplora reports: the scanner takes its
 list, headers and transactions on trust, and checks only that a transaction it fetches has
 the txid it asked for. The txid does not commit to the witness, where a publication's
 payload sits, so a hostile backend can still alter a payload; the pinned publisher
-signature is what then rejects it.
+signature is what then rejects it. Whether one of the node's own transactions is still
+pending is asked by txid when esplora's address-mempool page does not list it: the page
+holds 50 transactions and anyone can fill it by paying the publisher's address, which
+must not make a broadcast bundle look lost. Esplora also keeps returning, unconfirmed, a
+transaction whose block was reorganised out, in the mempool or not, so being returned is
+not enough: an unconfirmed transaction is pending only while esplora names it as the
+spender of its first input, which it reads from the chain and the mempool alone. One that
+fails this is lost, and its bundle is published again.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.

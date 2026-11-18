@@ -1,0 +1,34 @@
+[Unit]
+Description=Glass Coins staging node (publisher, vRPC, archive, validator, courier, bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glass-faucet-test
+# The DA, validator and bridge payout keys, made on the host by hand; no
+# deploy writes this file.
+EnvironmentFile=/etc/glass-faucet-test/node.env
+ExecStart=/opt/glass-faucet-test/glass node --config /opt/glass-faucet-test/glass_coins.toml
+# /var/lib/glass-faucet-test: the ledger, the courier's mailboxes and the
+# bridge's claim log outlive a restart.
+StateDirectory=glass-faucet-test
+StateDirectoryMode=0700
+RuntimeDirectory=glass-faucet-test-node
+RuntimeDirectoryMode=0700
+# Every service's connections are descriptors; systemd's default limit is 1024.
+LimitNOFILE=65536
+Restart=always
+RestartSec=2
+# 65: the data directory cannot be resumed; restarting will not fix it, so
+# stop and leave it to the deploy job, which rebuilds the ledger while
+# keeping the signed-block log, the pending queue and the courier's data.
+# 66: the signed-block log is of another consensus version; the deploy job
+# sets it aside with the ledger and starts a new network.
+RestartPreventExitStatus=65 66
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

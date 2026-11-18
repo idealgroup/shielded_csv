@@ -16,6 +16,7 @@ glass-node = { path = "crates/node" }
 
 rand = { version = "0.10.0", features = ["std_rng", "sys_rng"] }
 bitcoin = "0.32"
+lightning-invoice = { version = "0.34.1", default-features = false }
 secp256k1 = { version = "0.29", features = ["global-context", "serde"] }
 esplora-client = { version = "0.12", default-features = false, features = ["async-https-rustls", "tokio"] }
 hex = "0.4"

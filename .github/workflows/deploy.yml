@@ -1,15 +1,18 @@
+# A merge to main deploys the main wallet/welcome faucet, then dev-wallet/dev-faucet
+# from the same commit, each with its own configuration and Environment.
 # Build the glass binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin. The faucet runs beside the node, paying each new web wallet
-# ₿ 5 through a loopback listener, and offers the sign-ins the repository
-# settings below configure: none unless they are set.
+# same origin. The faucet pays each new web wallet ₿ 5 through a loopback
+# listener. Social login and the separate faucet host are disabled unless
+# FAUCET_SOCIAL_ENABLED below is changed to "true".
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
 # If the restarted node does not come up because it exited with status 65
-# (its data directory cannot be resumed, say an older on-disk format), the job
+# (its data directory cannot be resumed, say an older on-disk format) or 66
+# (its publisher log is of another consensus version), the job
 # moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
 # the node once more from empty, except for the courier's directory, which is
 # moved back: mailboxes and account backups are not ledger data, and the
@@ -30,17 +33,21 @@
 # before DEPLOY_HOST (its bare IP address, before it had a name): the job adds
 # a site for it to the Caddyfile that sends every request on to DEPLOY_HOST.
 #
-# The faucet's sign-ins (docs/wallet.md, Faucet) are offered during a
+# When FAUCET_SOCIAL_ENABLED is true, sign-ins (docs/wallet.md, Faucet) run in a
 # campaign, set by the FAUCET_CAMPAIGN variable: lines of the faucet's config
 # (campaign_start = "2026-12-01" at least, and with it campaign_days, amount,
 # first_amount, total, created_before, the enrolment limits and
 # welcome_budget as the campaign needs them). Without it the faucet stays
 # welcomes-only. With it, each sign-in is offered once its variable is set:
 # FAUCET_GITHUB_CLIENT_ID and FAUCET_X_CLIENT_ID (OAuth apps whose callback
-# is https://<host>/faucet/callback/<provider>), with their client secrets in
-# the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
+# is https://FAUCET_HOST/faucet/callback/<provider>), with their client
+# secrets in the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
 # /etc/glasscoins/faucet.env. Providers need a host name: they do not take a
 # bare IP address in a redirect URI.
+#
+# FAUCET_HOST below selects the separate site once social login is enabled.
+# configure-main-faucet.py renders matching browser/server URLs and appends
+# deploy/faucet.caddy only in that mode. Welcomes-only mode uses DEPLOY_HOST.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -65,9 +72,17 @@ env:
   # asset fails the deploy). Change both together.
   CADDY_VERSION: 2.11.4
   CADDY_SHA512: 8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9
+  # When social login is enabled, its page, API and callbacks use this host.
+  # Welcomes-only mode uses DEPLOY_HOST. Caller env does not reach the staging
+  # workflow this one calls, which sets its own.
+  FAUCET_HOST: faucet.ideal.group
+  # One-line activation: keep welcomes on main, enable social login when ready.
+  FAUCET_SOCIAL_ENABLED: "false"
 
 jobs:
   deploy:
+    name: Deploy main wallet and welcome faucet
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -101,7 +116,8 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://${{ vars.DEPLOY_HOST }}/faucet"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
+          python3 ../deploy/configure-main-faucet.py "$HOST" "$FAUCET_HOST" "$FAUCET_SOCIAL_ENABLED"
           cat client/network.json
           npm run build
           npm prune --omit=dev
@@ -124,6 +140,7 @@ jobs:
       # a provider and no campaign to pay it in. Client ids are not secret;
       # the secrets go to the host in faucet.env, below.
       - name: Configure the faucet's campaign and sign-ins
+        if: env.FAUCET_SOCIAL_ENABLED == 'true'
         env:
           CAMPAIGN: ${{ vars.FAUCET_CAMPAIGN }}
           GITHUB_CLIENT: ${{ vars.FAUCET_GITHUB_CLIENT_ID }}
@@ -189,10 +206,13 @@ jobs:
           ) > node.env
           # The OAuth client secrets the faucet reads from its environment.
           # Empty when none is set: the host then keeps the file it has.
-          (
-            [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'GLASS_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
-            [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
-          ) > faucet.env
+          : > faucet.env
+          if [ "$FAUCET_SOCIAL_ENABLED" = true ]; then
+            (
+              [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'GLASS_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
+              [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
+            ) > faucet.env
+          fi
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
@@ -229,7 +249,11 @@ jobs:
             }
             systemctl restart glasscoins-node
             if ! healthy; then
-              [ "$(systemctl show -p ExecMainStatus --value glasscoins-node)" = 65 ] || exit 1
+              # 65 and 66 both mean this data cannot go on. Under L1
+              # sequencing the ledger is rebuilt from the chain, so the
+              # whole directory starts over for either.
+              status=$(systemctl show -p ExecMainStatus --value glasscoins-node)
+              [ "$status" = 65 ] || [ "$status" = 66 ] || exit 1
               backup=/var/lib/glasscoins/node.bak-$(date -u +%Y%m%dT%H%M%SZ)
               echo "node cannot resume its data; moving it to $backup and starting fresh"
               systemctl stop glasscoins-node
@@ -310,6 +334,11 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
+          curl -fsS -o /dev/null https://${{ vars.DEPLOY_HOST }}/faucet/status
+          if [ "$FAUCET_SOCIAL_ENABLED" = true ]; then
+            curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
+            curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
+          fi
 
       # Whatever happened above, the host keeps no staged copy of the files
       # (the binary, the DA key) ...
@@ -321,3 +350,9 @@ jobs:
       - name: Remove the ssh key and config
         if: always()
         run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+
+  deploy-dev:
+    name: Deploy dev wallet and faucet
+    needs: deploy
+    uses: ./.github/workflows/deploy-staging.yml
+    secrets: inherit
