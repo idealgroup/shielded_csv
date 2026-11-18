@@ -26,7 +26,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // batches as an alternative ingest rule; version 3 introduced counted MMR roots.
 // Version 10 adds prepared sigils and binds their anchors to exclusion endpoints.
 // Version 11 adds withdrawal commitments, claims and bridge acknowledgements.
-pub const CONSENSUS_VERSION: u32 = 11;
+// Version 12 adds typed onchain/Lightning withdrawal openings and the
+// Lightning invoice commitment domain. Existing onchain hashes are unchanged.
+pub const CONSENSUS_VERSION: u32 = 12;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

@@ -35,6 +35,25 @@ pub struct BridgeStatus {
     /// The bridge's post gate, when a coin it holds no claim for needs a
     /// withdrawal token ([`crate::withdrawal_tokens`]).
     pub gate: Option<Gate>,
+    /// Lightning support advertised by the pinned bridge.
+    pub lightning: Option<LightningCapability>,
+}
+
+/// A bridge's Lightning payout policy. Routing fees are sponsored by the bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct LightningCapability {
+    pub network: String,
+    pub fee_limit_sats: u64,
+    pub fees_paid_by: String,
+}
+
+/// Evidence that the exact Lightning invoice was settled.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct LightningPayout {
+    pub invoice: String,
+    pub payment_hash: String,
+    pub preimage: String,
+    pub fee_msat: u64,
 }
 
 /// A recorded payout as the bridge tells it: what its L1 transaction
@@ -50,6 +69,8 @@ pub struct Payout {
     pub value: u64,
     /// Unix seconds.
     pub recorded_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightning: Option<LightningPayout>,
 }
 
 /// Where the bridge says a claim stands.
@@ -57,9 +78,17 @@ pub struct Payout {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaimState {
     Acknowledged,
-    Paid { payout: Payout },
+    LightningPending {
+        payout: Payout,
+        reason: Option<String>,
+    },
+    Paid {
+        payout: Payout,
+    },
     Expired,
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
 }
 
 /// A claim acknowledged.
@@ -195,6 +224,8 @@ struct WireStatus {
     max_value: Option<u64>,
     #[serde(default)]
     gate: Option<Gate>,
+    #[serde(default)]
+    lightning: Option<LightningCapability>,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +270,7 @@ impl BridgeClient {
                 max_value: status.max_value.map(Value),
             },
             gate: status.gate,
+            lightning: status.lightning,
         })
     }
 
@@ -293,6 +325,23 @@ impl BridgeClient {
             )
             .await?;
         body(response).map(|_| ()).map_err(token_refusal)
+    }
+
+    /// Ask whether the invoice and amount can be admitted now. This checks
+    /// prior payment and bridge claim state, without reserving the invoice.
+    pub async fn check_lightning(&self, invoice: &str, amount: Value) -> Result<(), ClientError> {
+        let request = serde_json::json!({"invoice": invoice, "amount": amount.0});
+        let response = self
+            .http
+            .transport()
+            .post(
+                &self.http.url("lightning/check"),
+                "application/json",
+                request.to_string().into_bytes(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        body(response).map(|_| ())
     }
 
     /// Submit `claim`. The bridge verifies it and answers with its

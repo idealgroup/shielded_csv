@@ -35,6 +35,8 @@ export function createWithdrawals({ serialized, requireWallet, available, chain 
     // Whether `to` is a Bitcoin address of this network's chain: the same
     // for every wallet of the network.
     isAddress: (to) => serialized(() => requireWallet().is_l1_address(String(to))),
+    // Parse the actual BOLT11 destination, independently of Glass requests.
+    invoice: (to, network) => serialized(() => requireWallet().parse_lightning_invoice(String(to), network)),
     // What the bridge pays, its post gate, this wallet's post code, and
     // `owner`, the wallet the rest is to be asked of.
     status: () => serialized(async () => {
@@ -211,7 +213,7 @@ export function withdrawalRefusal(status, sats, format = String) {
 
 // Whether a withdrawal in `state` still has something to hear from the
 // bridge, or a claim to make.
-export const unsettledWithdrawal = (state) => state === "unclaimed" || state === "acknowledged";
+export const unsettledWithdrawal = (state) => state === "unclaimed" || state === "acknowledged" || state === "lightning_pending";
 // Whether a withdrawal in `state` was given up on by the bridge but can
 // still be claimed again: an expired or rejected attempt is replaced by a
 // later one, and a replacement that failed for a passing reason (the bridge
@@ -383,3 +385,18 @@ export const WITHDRAWAL_MEMOS = {
   expired: "The payment did not land in time; trying again",
   rejected: "The bridge could not pay this; trying again",
 };
+
+// This only chooses the parser; the wallet validates the signed invoice.
+export const isLightningInvoice = (text) => /^(?:lightning:)?ln(?:bc|tb)/i.test(String(text).trim());
+
+export function withdrawalLabel(withdrawal) {
+  if (withdrawal.state === "paid" && withdrawal.kind === "lightning") return "Withdrawn to Lightning";
+  if (withdrawal.state === "lightning_pending") return withdrawal.reason ? "Lightning unpaid" : "Withdrawing to Lightning";
+  return WITHDRAWAL_LABELS[withdrawal.state] ?? "Withdrawing";
+}
+
+export function withdrawalMemo(withdrawal) {
+  if (withdrawal.state === "lightning_pending") return withdrawal.reason || "Waiting for the Lightning payment";
+  const memo = WITHDRAWAL_MEMOS[withdrawal.state] ?? "";
+  return withdrawal.kind === "lightning" ? memo.replace("Bitcoin", "Lightning") : memo;
+}
