@@ -107,13 +107,21 @@ Activity shows a withdrawal as Withdrawing ("Publishing the withdrawal" until it
 
 ## The faucet
 
-The faucet and social sign-in controls live on a separate page. In the public
-demo it is `https://faucet.ideal.group/`; Request's Faucet contact and Activity's
-faucet Retry buttons open it in a new tab, leaving the wallet open. The
+The faucet and social sign-in controls live on a separate page. Staging uses
+`https://dev-faucet.ideal.group/` with GitHub and X sign-ins. Main currently
+keeps automatic welcome coins only: its retry page is `/faucet-page` on the
+wallet origin. Request's Faucet contact and Activity's faucet Retry buttons
+open the configured page in a new tab, leaving the wallet open. The
 `faucet_page` entry in `client/network.json` selects that page; without it the
-wallet opens `/faucet-page` on its own origin for local development. The page
-is a separate build entry (`client/src/faucet-page.jsx`), with no wallet SDK or
-keyfile access. Direct visitors are told to open it from their wallet.
+wallet opens `/faucet-page` on its own origin, as local development does. The
+page is a separate build entry (`client/src/faucet-page.jsx`) that loads no
+wallet SDK and reads no keyfile. Where it has a host of its own (staging, and
+main once social login is enabled) the browser's origin boundary also keeps it
+from the wallet's stored keyfile, which matters because a provider sends users
+back to that page. On the wallet's own origin (main's welcomes-only mode, and
+local development) there is no such boundary: only the page's own code keeps
+it away from wallet storage, and no sign-in returns there. Direct visitors are
+told to open it from their wallet.
 
 `faucet_wallet_origin` in the faucet page's built network configuration is the
 only wallet origin allowed to connect. Main and staging deployments set it
@@ -337,14 +345,32 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 ## Deploy
 
-A merge to `main` automatically deploys both wallets and faucets. The main
-`Deploy` workflow installs main-wallet and `faucet.ideal.group`, verifies their
-HTTPS endpoints, then calls the reusable staging workflow for dev-wallet and
-`dev-faucet.ideal.group` from the same commit. Main failure skips dev. Each
-network keeps its own configuration, keys, data and GitHub Environment; a
+A merge to `main` automatically deploys both wallets and their faucet services.
+The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
+verifies their HTTPS endpoints, then calls the reusable staging workflow for
+dev-wallet and `dev-faucet.ideal.group` from the same commit. Main failure
+skips dev. Each network keeps its own configuration, keys, data and GitHub Environment; a
 shared source revision does not share ledger state. The parent concurrency
 lock serializes complete main-then-dev deployment pairs without cancelling a
 running deployment. Manual main-ref dispatch remains available for recovery.
+
+Main keeps automatic welcome payments and welcome retries, with its faucet API
+at the wallet's `/faucet` and its retry page at `/faucet-page`. Its workflow has
+`FAUCET_SOCIAL_ENABLED: "false"`: campaign/provider variables are ignored, no
+OAuth secrets are sent to the host, and the separate `faucet.ideal.group` Caddy
+site and HTTPS checks are omitted. The faucet wallet and host credentials are
+kept: a secrets file an earlier deploy installed stays in
+`/etc/glasscoins/faucet.env` and is still read by the faucet, but with no
+provider configured it has no sign-in to use them for.
+Staging keeps its own campaign and GitHub/X configuration independently.
+
+To activate main social login, change that single workflow line to
+`FAUCET_SOCIAL_ENABLED: "true"` and deploy. The existing `FAUCET_HOST`, campaign,
+client IDs and secrets supply the configuration; DNS and provider callbacks
+must already be ready as described below. The build renderer
+(`deploy/configure-main-faucet.py`) selects matching browser/server URLs and
+appends `deploy/faucet.caddy` only when enabled. The token issuer stays the
+same in both modes, and neither mode uses browser minting for new wallets.
 
 To try a change on staging before it merges, dispatch `Deploy staging` by hand
 from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. The run
@@ -385,10 +411,8 @@ allow first issuance. These changes do not change signing or persistence
 encodings, and do not establish protocol security.
 
 
-Before deploying, point the DNS A/AAAA records for `faucet.ideal.group` (the
-`FAUCET_HOST` set once in `deploy.yml`'s `env`; dev's `dev-faucet.ideal.group`
-is set in the deploy job's `env` in `deploy-staging.yml`, and each workflow
-puts its host in place of `FAUCET_HOST` in the Caddy and config files) at the
+Before enabling main social login, point the DNS A/AAAA records for
+`faucet.ideal.group` (the `FAUCET_HOST` set once in `deploy.yml`'s `env`) at the
 demo server and allow HTTPS certificate issuance. Caddy serves the page,
 static assets and faucet API on that host, while the wallet remains on
 `DEPLOY_HOST`. Update the existing OAuth clients' callback allowlists:
@@ -406,7 +430,7 @@ routing/configuration change; no token, signing, keyfile or ledger encoding
 changes. The old main-origin API route remains available for existing clients.
 
 
-[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). Where the host was once reached at another address (its bare IP address, before it had a name), the `DEPLOY_FORMER_HOST` variable has Caddy send that address's visitors on to the present one; a wallet saved in the browser under the old address does not come along, since storage is per origin, and is restored from its words. It sets `metrics` and `captcha` in the built `network.json` to the demo host's `/metrics` and `/create`, and `faucet` and `faucet_page` to `https://faucet.ideal.group/faucet` and `https://faucet.ideal.group/`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). Without `FAUCET_CAMPAIGN` it runs in welcomes-only mode: new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
+[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). Where the host was once reached at another address (its bare IP address, before it had a name), the `DEPLOY_FORMER_HOST` variable has Caddy send that address's visitors on to the present one; a wallet saved in the browser under the old address does not come along, since storage is per origin, and is restored from its words. It sets `metrics` and `captcha` in the built `network.json` to the demo host's `/metrics` and `/create`. With `FAUCET_SOCIAL_ENABLED` false, `faucet` and `faucet_page` use that wallet host's `/faucet` and `/faucet-page`; with it true they use `https://faucet.ideal.group/faucet` and `https://faucet.ideal.group/`. The app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets when `FAUCET_SOCIAL_ENABLED` is true (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). With social login disabled, or without `FAUCET_CAMPAIGN`, it runs in welcomes-only mode: new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
 
 Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
 The main workflow installs and health-checks the app first, then installs,

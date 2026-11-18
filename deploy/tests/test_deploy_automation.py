@@ -5,13 +5,16 @@ the deployment credentials. The legacy validator-demo network is separate
 from dev-wallet and is deliberately outside this automatic pipeline.
 """
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 
 from deploy_test_support import ROOT, workflow_step
+from test_main_faucet import copy_main_fixture
 
 STAGING_DIR = ROOT / 'deploy/staging'
 
@@ -123,25 +126,37 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(value(main_lock, 'cancel-in-progress', 2), 'false')
         self.assertEqual(value(dev_lock, 'cancel-in-progress', 2), 'false')
 
-    def test_main_build_configures_the_faucet_trusted_wallet_origin(self):
-        sed = re.search(r"(?ms)^          sed -i .*?client/network.json$", self.main).group()
-        sed = sed.replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
-        sed = sed.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
+    def build_main(self, enabled):
+        step = workflow_step('Build the web app')
+        network_sed = re.search(r"(?ms)^sed -i .*?client/network.json$", step).group()
+        configure = re.search(r'(?m)^python3 ../deploy/configure-main-faucet\.py .*$', step).group()
+        host_sed = re.search(r"(?ms)^sed -i 's#https://DEPLOY_HOST.*?glass_coins\.toml$", step).group()
+        commands = [bsd(network_sed), configure.replace('python3 ', sys.executable + ' ', 1), bsd(host_sed)]
+        script = '\n'.join(commands).replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
+        self.assertNotIn('${{', script)
+        env = {**os.environ, 'HOST': 'wallet.ideal.group', 'FAUCET_HOST': faucet_host(self.main),
+               'FAUCET_SOCIAL_ENABLED': enabled}
         with tempfile.TemporaryDirectory() as temporary:
-            client = Path(temporary) / 'client'
-            client.mkdir()
-            network = client / 'network.json'
-            network.write_text((ROOT / 'web/client/network.json').read_text())
-            # BSD sed needs an explicit empty backup suffix on macOS.
-            import sys
-            if sys.platform == 'darwin':
-                sed = sed.replace('sed -i ', "sed -i '' ", 1)
-            result = subprocess.run(['bash', '-c', sed], cwd=temporary, capture_output=True, text=True)
+            root = Path(temporary)
+            copy_main_fixture(root)
+            result = subprocess.run(['bash', '-ec', script], cwd=root / 'web', env=env,
+                                    capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            config = json.loads(network.read_text())
-            self.assertEqual(config['faucet_wallet_origin'], 'https://wallet.ideal.group')
-            self.assertEqual(config['faucet'], 'https://faucet.ideal.group/faucet')
-            self.assertEqual(config['faucet_page'], 'https://faucet.ideal.group/')
+            return (json.loads((root / 'web/client/network.json').read_text()),
+                    (root / 'deploy/Caddyfile').read_text(), (root / 'deploy/glass_coins.toml').read_text())
+
+    def test_main_build_configures_the_faucet_trusted_wallet_origin(self):
+        for enabled in ['false', 'true']:
+            with self.subTest(social_enabled=enabled):
+                network, _, _ = self.build_main(enabled)
+                origin = 'https://faucet.ideal.group' if enabled == 'true' else 'https://wallet.ideal.group'
+                self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.ideal.group')
+                self.assertEqual(network['faucet'], origin + '/faucet')
+                self.assertEqual(network['faucet_page'], origin + ('/' if enabled == 'true' else '/faucet-page'))
+                self.assertEqual(network['captcha'], 'https://wallet.ideal.group/create')
+                self.assertEqual(network['metrics'], 'https://wallet.ideal.group/metrics')
+                self.assertEqual(network['chain'], 'test')
 
     def test_each_workflow_names_its_faucet_host_once(self):
         main_host = re.compile(r'(?<![\w-])faucet\.ideal\.group')
@@ -157,7 +172,7 @@ class DeployAutomation(unittest.TestCase):
         self.assertRegex(block(self.main, 'env'), r'(?m)^  FAUCET_HOST: faucet\.ideal\.group$')
         dev_job = block(block(self.dev, 'jobs'), 'deploy', 2)
         self.assertRegex(block(dev_job, 'env', 4), r'(?m)^      FAUCET_HOST: dev-faucet\.ideal\.group$')
-        for name in ['deploy/Caddyfile', 'deploy/glass_coins.toml', 'deploy/staging/site.caddy',
+        for name in ['deploy/Caddyfile', 'deploy/faucet.caddy', 'deploy/glass_coins.toml', 'deploy/staging/site.caddy',
                      'deploy/staging/glass_coins.toml', 'deploy/staging/network-json.py']:
             with self.subTest(file=name):
                 self.assertNotRegex((ROOT / name).read_text(), r'faucet\.ideal\.group',
@@ -170,32 +185,58 @@ class DeployAutomation(unittest.TestCase):
                 self.assertNotIn(placeholder, host)
 
     def test_main_deploy_substitutes_both_hosts_into_caddy_and_config(self):
-        step = workflow_step('Build the web app')
-        sed = re.search(r"(?ms)^sed -i -e 's#https://DEPLOY_HOST.*?glass_coins\.toml$", step).group()
-        sed = sed.replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
-        sed = sed.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
-        self.assertNotIn('${{', sed)
-        with tempfile.TemporaryDirectory() as temporary:
-            deploy = Path(temporary) / 'deploy'
-            deploy.mkdir()
-            (Path(temporary) / 'web').mkdir()
-            for name in ['Caddyfile', 'glass_coins.toml']:
-                (deploy / name).write_text((ROOT / 'deploy' / name).read_text())
-            result = subprocess.run(['bash', '-c', bsd(sed)], cwd=Path(temporary) / 'web',
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            caddy = (deploy / 'Caddyfile').read_text()
-            config = (deploy / 'glass_coins.toml').read_text()
-        self.assertRegex(caddy, r'(?m)^https://faucet\.ideal\.group \{$')
-        self.assertRegex(caddy, r'(?m)^https://wallet\.ideal\.group \{$')
-        faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('url = "https://faucet.ideal.group/faucet"', faucet)
-        self.assertIn('app = "https://faucet.ideal.group/"', faucet)
-        self.assertIn('issuer = "https://wallet.ideal.group/faucet"', faucet,
-                      'the token issuer keeps the wallet host name')
-        for text in [caddy, config]:
-            self.assertNotIn('https://FAUCET_HOST', text)
-            self.assertNotIn('https://DEPLOY_HOST', text)
+        for enabled in ['false', 'true']:
+            with self.subTest(social_enabled=enabled):
+                _, caddy, config = self.build_main(enabled)
+                origin = 'https://faucet.ideal.group' if enabled == 'true' else 'https://wallet.ideal.group'
+                self.assertEqual(bool(re.search(r'(?m)^https://faucet\.ideal\.group \{$', caddy)), enabled == 'true')
+                self.assertRegex(caddy, r'(?m)^https://wallet\.ideal\.group \{$')
+                faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
+                self.assertIn(f'url = "{origin}/faucet"', faucet)
+                self.assertIn(f'app = "{origin + ("/" if enabled == "true" else "/faucet-page")}"', faucet)
+                self.assertIn('issuer = "https://wallet.ideal.group/faucet"', faucet,
+                              'the token issuer keeps the wallet host name in both modes')
+                for text in [caddy, config]:
+                    self.assertNotIn('https://FAUCET_HOST', text)
+                    self.assertNotIn('https://DEPLOY_HOST', text)
+                    self.assertNotIn('FAUCET_APP_URL', text)
+
+    def test_main_social_login_is_off_by_default_and_only_one_setting_enables_it(self):
+        default = value(block(self.main, 'env'), 'FAUCET_SOCIAL_ENABLED', 2)
+        self.assertIn(default, ["'false'", '"false"'], 'quote the default so workflow env receives a string')
+        section = self.main.split("      - name: Configure the faucet's campaign and sign-ins\n", 1)[1].split('      - name:', 1)[0]
+        self.assertEqual(expression(value(section, 'if', 8)), "env.FAUCET_SOCIAL_ENABLED == 'true'",
+                         'repository campaign settings alone must not activate main social login')
+        build = workflow_step('Build the web app')
+        self.assertLess(build.index('configure-main-faucet.py'), build.index('npm run build'))
+        self.assertIn('"$FAUCET_SOCIAL_ENABLED"', build)
+        # Welcome-only main still runs its existing faucet and app services.
+        self.assertNotIn('FAUCET_SOCIAL_ENABLED', workflow_step('Install and restart the faucet'))
+        self.assertNotIn('FAUCET_SOCIAL_ENABLED', workflow_step('Install and restart the app'))
+        self.assertNotIn('FAUCET_SOCIAL_ENABLED', self.dev, 'main switch must not control staging')
+
+    def test_main_https_checks_follow_social_mode_without_requiring_its_domain_when_off(self):
+        script = workflow_step('Check HTTPS').replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
+        self.assertNotIn('${{', script)
+        for enabled in ['false', 'true']:
+            with self.subTest(social_enabled=enabled), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                log = root / 'curl.jsonl'
+                curl = root / 'curl'
+                curl.write_text('#!' + sys.executable + '\nimport json, os, sys\nwith open(os.environ["CURL_LOG"], "a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+                curl.chmod(0o755)
+                env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                       'CURL_LOG': str(log), 'FAUCET_SOCIAL_ENABLED': enabled, 'FAUCET_HOST': faucet_host(self.main)}
+                result = subprocess.run(['bash', '-ec', script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                urls = [arg for args in calls for arg in args if arg.startswith('https://')]
+                self.assertIn('https://wallet.ideal.group/faucet/status', urls)
+                for health in ['vrpc', 'validator', 'courier']:
+                    self.assertIn(f'https://wallet.ideal.group/{health}/health', urls)
+                for url in ['https://faucet.ideal.group/', 'https://faucet.ideal.group/faucet/status']:
+                    self.assertEqual(url in urls, enabled == 'true')
 
     def test_staging_deploy_substitutes_both_hosts_into_caddy_config_and_app(self):
         step = workflow_step('Build the web app', 'deploy-staging.yml')

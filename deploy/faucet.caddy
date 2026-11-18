@@ -1,0 +1,22 @@
+# Optional main social faucet site, appended by configure-main-faucet.py
+# only when FAUCET_SOCIAL_ENABLED is true in the main deployment.
+# Faucet UI and OAuth live on their own origin. Only this page and its
+# static assets are served here; the wallet entry point stays on DEPLOY_HOST.
+https://FAUCET_HOST {
+	handle_path /faucet/* {
+		reverse_proxy 127.0.0.1:8140
+	}
+	@page path / /faucet-page
+	handle @page {
+		rewrite * /faucet-page
+		reverse_proxy 127.0.0.1:3000
+	}
+	@assets path /assets/* /fonts/* /images/*
+	handle @assets {
+		reverse_proxy 127.0.0.1:3000
+	}
+	handle {
+		respond "Not found" 404
+	}
+}
+

@@ -61,12 +61,12 @@ addr = "127.0.0.1:8130"
 
 # The faucet (glasscoins-faucet.service, started by the deploy job): it reads
 # this file for its wallet's endpoints. .github/workflows/deploy.yml puts the
-# demo host in place of DEPLOY_HOST and the faucet's own host (FAUCET_HOST in
-# the workflow's env) in place of FAUCET_HOST, as in the Caddyfile.
+# demo host in place of DEPLOY_HOST. configure-main-faucet.py selects the
+# wallet origin for welcomes only, or FAUCET_HOST when social login is enabled.
 [faucet]
 addr = "127.0.0.1:8140"
 url = "https://FAUCET_HOST/faucet"
-app = "https://FAUCET_HOST/"
+app = "FAUCET_APP_URL"
 # Keep the original token identity across the host move. Existing enrolments,
 # wallet-derived blinded requests and unspent tokens continue to verify.
 issuer = "https://DEPLOY_HOST/faucet"
@@ -77,8 +77,9 @@ courier = "https://DEPLOY_HOST/courier"
 # (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:8141"
 
-# No sign-in here: welcomes only, unless the deploy job appends a campaign
-# below. With the repository's FAUCET_CAMPAIGN variable set, it adds that
+# No sign-in here: welcomes only, unless FAUCET_SOCIAL_ENABLED is true and
+# the deploy job appends a campaign below. With the repository's
+# FAUCET_CAMPAIGN variable set, it adds that
 # variable's lines here (campaign_start and the campaign's amounts and
 # limits, which belong to this section), then [faucet.github] and [faucet.x]
 # for whichever of the FAUCET_<PROVIDER>_CLIENT_ID variables are set, and
