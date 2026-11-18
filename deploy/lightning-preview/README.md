@@ -1,5 +1,16 @@
 # Lightning withdrawal preview
 
+On dev-wallet staging, `deploy/staging/glass_coins.toml` enables Lightning
+through the funded Mutinynet LND service and keeps the X-post gate enabled.
+The staging node account needs a readable restricted macaroon and CA
+certificate under `/etc/glass-faucet-test/lightning/`. The workflow checks
+these before installing and verifies that the deployed bridge advertises
+both the gate and Signet Lightning.
+
+This staging generation uses a fresh network marker, ledger, courier, and
+bridge store. It retains the previous generation's directories for rollback.
+Use a fresh staging wallet and unlock withdrawals with the new gate epoch.
+
 The isolated pre-merge preview runs on chat-demo at
 `https://lightning-preview.2-29-129-43.sslip.io/`. Its native binary and browser
 wallet were built from commit `3af68a9fbe7a70f82b2383ae9a3863003106d289`.

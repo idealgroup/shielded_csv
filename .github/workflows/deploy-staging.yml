@@ -158,6 +158,9 @@ jobs:
             unit=glass-faucet-test-node
             id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
             [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
+            for file in bridge.macaroon ca.cert; do
+              runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
+            done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
@@ -196,9 +199,9 @@ jobs:
             if ! ready; then
               [ "$(systemctl show -p ExecMainStatus --value "$unit")" = 65 ] || exit 1
               systemctl stop "$unit"
-              backup=/var/lib/glass-faucet-test/node-ledger.bak-$(date -u +%Y%m%dT%H%M%SZ)
+              backup=/var/lib/glass-faucet-test/node-v12-ledger.bak-$(date -u +%Y%m%dT%H%M%SZ)
               echo "the node cannot resume its data; rebuilding the ledger, old files in $backup"
-              bash "$stage/rebuild-l2-ledger.sh" /var/lib/glass-faucet-test/node/archive "$backup"
+              bash "$stage/rebuild-l2-ledger.sh" /var/lib/glass-faucet-test/node-v12/archive "$backup"
               systemctl reset-failed "$unit" 2>/dev/null || true
               systemctl start "$unit"
               ready
@@ -287,7 +290,12 @@ jobs:
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
           curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
           curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
-          curl -fsS -o /dev/null "https://$DEPLOY_HOST/bridge/status"
+          curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          if not status.get("gate") or (status.get("lightning") or {}).get("network") != "signet":
+              sys.exit("staging bridge must advertise the post gate and Signet Lightning")
+          '
 
       # Whatever happened above, the host keeps no staged copy of the files ...
       - name: Remove the staged files from the host
