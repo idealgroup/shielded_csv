@@ -50,8 +50,8 @@ use crate::lightning::{Lnd, LndConfig};
 use crate::payout::Payer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
+use crate::publisher::{LogOfAnotherVersion, Publisher, PublisherConfig, server::SharedPublisher};
 use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
-use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
@@ -1161,9 +1161,14 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
         publisher = publisher.sequencing_with(key.clone());
     }
     if let Some(dir) = data_dir {
-        publisher
-            .persist(dir)
-            .context("opening the publisher's queue and publication log")?;
+        if let Err(error) = publisher.persist(dir) {
+            let what = "opening the publisher's queue and publication log";
+            if let Some(status) = publisher_open_exit_status(&error) {
+                eprintln!("fatal: {what}: {error}");
+                std::process::exit(status);
+            }
+            return Err(error).context(what);
+        }
         let at_risk = publisher.queued_past_admission_bound();
         if at_risk > 0 {
             eprintln!(
@@ -1860,6 +1865,25 @@ async fn commit_all<D: NullifierDa>(
 /// parsing the message; the deploy workflow moves the directory aside and
 /// starts over.
 const EXIT_STALE_DATA: i32 = 65;
+
+/// Exit status (sysexits' `EX_NOINPUT`) for a publisher log written under
+/// another consensus version ([`LogOfAnotherVersion`]): the network it
+/// records cannot be continued by this binary. A supervisor that keeps the
+/// log through a status-65 rebuild, as the validator-sequenced deploys do,
+/// can act on this status alone: set the log and the queue aside with the
+/// ledger and start a new network. No damaged or unreadable log exits with
+/// it; those exit 1 and are left for an operator.
+const EXIT_LOG_OF_ANOTHER_VERSION: i32 = 66;
+
+/// The status to exit with when the publisher's log does not open, if the
+/// failure has one of its own. Every other failure, a damaged log among
+/// them, is an ordinary error (status 1).
+fn publisher_open_exit_status(error: &std::io::Error) -> Option<i32> {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LogOfAnotherVersion>())
+        .then_some(EXIT_LOG_OF_ANOTHER_VERSION)
+}
 
 /// A scan failure that restarting with the same directory cannot repair.
 #[derive(Debug)]
@@ -2586,7 +2610,7 @@ payout_secret = "{}"
     /// an invalid first copy cannot hide the genuine block or its L1 source.
     #[tokio::test]
     async fn scanning_replays_future_alternatives_and_indexes_the_genuine_source() {
-        use glass_core::ledger::batch::{Batch, L2Block};
+        use glass_core::ledger::batch::Batch;
         use glass_core::testing::test_validator;
         let da = MemoryDa::default();
         let validator = test_validator();
@@ -2599,28 +2623,17 @@ payout_secret = "{}"
             ..LedgerConfig::new(200)
         });
         let first = source
-            .sequence_block(test_publisher().public(), &[sigil(1)], &validator)
+            .sequence_block(&test_publisher(), &[sigil(1)], &validator)
             .unwrap();
         let second = source
-            .sequence_block(test_publisher().public(), &[sigil(2)], &validator)
+            .sequence_block(&test_publisher(), &[sigil(2)], &validator)
             .unwrap();
-        let bad = L2Block {
-            sigils: vec![sigil(99)],
-            ..second.clone()
-        };
-        da.mine(vec![Batch { blocks: vec![bad] }.encode()]);
-        da.mine(vec![
-            Batch {
-                blocks: vec![second.clone()],
-            }
-            .encode(),
-        ]);
-        da.mine(vec![
-            Batch {
-                blocks: vec![first],
-            }
-            .encode(),
-        ]);
+        // A validly bundled body the validator signed under the second
+        // block's root, which it does not produce.
+        let bad = glass_core::testing::rebundled(&second, vec![sigil(99)]);
+        da.mine(vec![Batch::encode_blocks(&[bad])]);
+        da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
+        da.mine(vec![Batch::encode_blocks(&[first])]);
         for _ in 0..200 {
             if let Some(landed) = follower.index.publications_at(&second.root)
                 && landed.height == 1

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from deploy_test_support import ROOT, workflow_step
+from l2_deploy_test_support import Host
 
 STAGING = ROOT / 'deploy/staging'
 WORKFLOW = 'deploy-staging.yml'
@@ -128,7 +129,77 @@ class StagingSite(unittest.TestCase):
         for name in ['node', 'faucet']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65', (STAGING / 'glass-faucet-test-node.service').read_text())
+        self.assertIn('RestartPreventExitStatus=65 66\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+
+    def restart(self, base, statuses):
+        """Run the node restart against the stand-in host, the node exiting
+        with each of `statuses` in turn before it serves."""
+        host = Host(base)
+        stage = base / 'stage'
+        stage.mkdir()
+        shutil.copy2(ROOT / 'deploy/rebuild-l2-ledger.sh', stage)
+        data = base / 'data'
+        archive = data / 'node-v12/archive'
+        archive.mkdir(parents=True)
+        (archive / 'state.bin').write_text('old ledger')
+        (archive / 'bundles.jsonl').write_text('signed blocks')
+        (archive / 'queue.bin').write_text('pending sigil')
+        for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl']:
+            (data / kept).parent.mkdir(parents=True)
+            (data / kept).write_text('kept')
+        # The clock jumps so that a node that never serves reaches the
+        # deadline in a few rounds.
+        result = host.run(STAGING / 'restart-node.sh', stage, data, EXIT_STATUS=statuses, CLOCK_STEP='600')
+        return host, data, result
+
+    def test_the_restart_step_runs_the_script_and_nothing_else_rebuilds(self):
+        step = workflow_step('Install and restart the node', WORKFLOW)
+        self.assertIn('bash "$stage/restart-node.sh" "$stage"\n', step)
+        self.assertNotIn('rebuild-l2-ledger.sh', step)
+        self.assertNotIn('ExecMainStatus', step)
+
+    def test_status_65_rebuilds_the_ledger_and_keeps_the_signed_log(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            host, data, result = self.restart(Path(temporary), '65')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archive = data / 'node-v12/archive'
+            self.assertEqual(sorted(p.name for p in archive.iterdir()), ['bundles.jsonl', 'queue.bin'])
+            self.assertEqual((data / 'node-ledger.bak-20261112T000000Z-65/state.bin').read_text(), 'old ledger')
+            self.assertNotIn('::warning', result.stdout)
+
+    def test_only_status_66_starts_a_new_network(self):
+        # A consensus version change: the ledger is refused, then the log.
+        for statuses in ['66', '65,66']:
+            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
+                host, data, result = self.restart(Path(temporary), statuses)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list((data / 'node-v12/archive').iterdir()), [])
+                old = data / 'node-ledger.bak-20261112T000000Z-66'
+                self.assertEqual((old / 'bundles.jsonl').read_text(), 'signed blocks')
+                self.assertEqual((old / 'queue.bin').read_text(), 'pending sigil')
+                self.assertIn('::warning title=Staging started a new network::', result.stdout)
+                for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl']:
+                    self.assertEqual((data / kept).read_text(), 'kept')
+                actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
+                self.assertEqual(actions.count('stop'), actions.count('start'))
+                self.assertEqual(actions.count('start'), len(statuses.split(',')))
+
+    def test_no_status_is_handled_twice_and_any_other_failure_keeps_the_log(self):
+        for statuses, log_kept in [('1', True), ('65,65', True), ('65,1', True),
+                                   ('66,66', False), ('66,65', False), ('65,66,65', False)]:
+            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
+                host, data, result = self.restart(Path(temporary), statuses)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual((data / 'node-v12/archive/bundles.jsonl').exists(), log_kept)
+                self.assertEqual((data / 'node-v12/archive/queue.bin').exists(), log_kept)
+
+    def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
+        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
+                     ROOT / 'deploy/glasscoins-node.service']:
+            self.assertIn('RestartPreventExitStatus=65 66\n', unit.read_text(), unit.name)
+        # The L1 demo starts its whole directory over for either status.
+        restart = workflow_step('Install and restart the node', 'deploy.yml')
+        self.assertIn('[ "$status" = 65 ] || [ "$status" = 66 ] || exit 1\n', restart)
 
 
 if __name__ == '__main__':

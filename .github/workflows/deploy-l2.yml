@@ -6,7 +6,10 @@
 # with a private Unix admin socket. L2 reloads Caddy without a restart and
 # restores both config files after any validation/reload failure.
 # Exit-65 resets retain signed publisher state in archive/ and move only the
-# ledger/cache files into dated backups matched by glasscoins-prune.
+# ledger/cache files into dated backups matched by glasscoins-prune. Exit 66
+# is the node saying that state is of another consensus version: only then
+# does it go to the dated backup too, and the node starts a new network
+# under the same keys and scan start height (deploy/restart-l2-node.sh).
 # Remote shell payloads travel over literal stdin; secrets only through env
 # values and the private staged environment file. No secrets enter shell source.
 name: Deploy the validator-sequenced demo

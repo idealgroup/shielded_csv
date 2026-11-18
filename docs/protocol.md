@@ -278,14 +278,37 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = 0xc2 ‖ count u16 ‖ block ×count
-block = ordinal u64 ‖ publisher 32 ‖ n u16 ‖ sigil ×n ‖ root 32 ‖ sig 64
+batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ root 32 ‖ validator_sig 64)+
 ```
 
-Integers are little-endian, each sigil is in its 160-byte `canonical_bytes`
-form, and `sig` is the validator's root signature over `root`. The encoding is
-unique: at least one block, ordinals consecutive, every block non-empty,
-nothing trailing. A block's ordinal is also its height under this mode.
+Integers are little-endian. Each block is carried as a bundle in its
+[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher
+exactly as under L1 sequencing, with `len` its byte length. Block `i` has
+ordinal `first_ordinal + i`, which is also its height under this mode. `root`
+is the ledger root right after the block, and `validator_sig` is the
+validator's signature over the block as a whole:
+
+```
+H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+```
+
+(`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
+where `version` is the network's consensus version and `bundle_message` is
+the digest the publisher signed the bundle over. The version is there
+because a network is its consensus version: one restarted under a new
+version keeps its keys, marker and scan start height, so the batches of the
+network before it are in its scan range. Signed for another version, none of
+their blocks verifies, and a fresh ledger cannot take up the old history.
+Everything signed is in the batch, so a node verifies the signature as it
+reads a block, before it has the blocks ahead of it, and a copy of a block
+under another ordinal fails there
+([consensus](consensus.md#sequencing-modes)). That the root is the one the
+block produces is checked when the block is applied. The root costs 32 bytes
+a block. Without it the signature could not be checked until then, and the
+ordinal would be unauthenticated for exactly the blocks that have to wait.
+A block's sigils are in publication order (anchor, then nullifier), since a
+bundle requires it. The encoding is unique: at least one block, each bundle in its
+unique form, nothing trailing.
 
 ## Payment requests
 
@@ -427,8 +450,9 @@ than by the identifier changes nothing here; it is the spec's choice, where
 Consensus version 12 adds the typed opening and Lightning hash domain. The
 onchain commitment, withdrawal key and acknowledgement preimages are unchanged;
 the opening's wire and persistence encoding changes even for onchain claims.
-All services and wallets must agree on version 12, and older node directories
-are refused and re-synced. `Send`, account relations and sigil ingestion rules
+All services and wallets must agree on the consensus version (13 since
+[validator batches](#batches) changed), and older node directories are refused
+and re-synced. `Send`, account relations and sigil ingestion rules
 are unchanged: the recipient remains an opaque commitment. Lightning payouts
 still require the bridge's own ledger verification and L1 confirmation depth;
 an invoice does not make a preconfirmation sufficient for an irreversible payout.

@@ -11,7 +11,8 @@
 # same commit, always meets a node that speaks its format.
 #
 # If the restarted node does not come up because it exited with status 65
-# (its data directory cannot be resumed, say an older on-disk format), the job
+# (its data directory cannot be resumed, say an older on-disk format) or 66
+# (its publisher log is of another consensus version), the job
 # moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
 # the node once more from empty, except for the courier's directory, which is
 # moved back: mailboxes and account backups are not ledger data, and the
@@ -248,7 +249,11 @@ jobs:
             }
             systemctl restart glasscoins-node
             if ! healthy; then
-              [ "$(systemctl show -p ExecMainStatus --value glasscoins-node)" = 65 ] || exit 1
+              # 65 and 66 both mean this data cannot go on. Under L1
+              # sequencing the ledger is rebuilt from the chain, so the
+              # whole directory starts over for either.
+              status=$(systemctl show -p ExecMainStatus --value glasscoins-node)
+              [ "$status" = 65 ] || [ "$status" = 66 ] || exit 1
               backup=/var/lib/glasscoins/node.bak-$(date -u +%Y%m%dT%H%M%SZ)
               echo "node cannot resume its data; moving it to $backup and starting fresh"
               systemctl stop glasscoins-node

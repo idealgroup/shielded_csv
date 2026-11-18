@@ -1,20 +1,46 @@
-//! Rebuildable disk index of the durable publisher event log. Historical bodies
-//! stay in SQLite; normal startup reads only the log tail and queued sigils.
+//! Rebuildable index of the publisher event log: every bundle or batch
+//! published and, under validator sequencing, every block sequenced. A
+//! persisted publisher keeps it on disk beside the log, so historical bodies
+//! stay in SQLite and normal startup reads only the log tail; an ephemeral
+//! one keeps the same tables in memory.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 
-const WATCHED_QUERY: &str =
-    "SELECT bid,body,handles FROM batches WHERE ingested=0 OR on_chain=0 ORDER BY id";
+/// The most payloads one [`Index::watched`] call returns: the newest
+/// [`WATCHED_RECENT`], and a page of the older ones. A startup
+/// reconciliation over a rebuilt ledger disconnects every payload ever
+/// landed, and one that landed below the new scan start never lands again,
+/// so the set can stay large for good. A payload the DA layer really loses
+/// is a recent one, in flight or dropped by a reorganisation, so the newest
+/// are looked for every round; the older ones are paged through in id order,
+/// starting over after the last page, so each round's bodies and DA lookups
+/// are bounded and none is left unchecked.
+pub(super) const MAX_WATCHED: usize = 32;
+const WATCHED_RECENT: usize = MAX_WATCHED / 2;
+
+const WATCHED_RECENT_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE ingested=0 OR on_chain=0 ORDER BY id DESC LIMIT ?";
+const WATCHED_PAGE_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE (ingested=0 OR on_chain=0) AND id>? AND id<? ORDER BY id LIMIT ?";
 const CARRIED_QUERY: &str =
     "SELECT body FROM batches JOIN carriers ON carriers.batch=batches.id WHERE carriers.handle=?";
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?)";
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 3;
+const IN_FLIGHT_QUERY: &str =
+    "SELECT bid,body,handles FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0";
+// The same row without its body, for the check every flush round makes.
+const IS_IN_FLIGHT_QUERY: &str =
+    "SELECT EXISTS(SELECT 1 FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0)";
 
-pub(super) struct Index(Connection);
+const INDEX_FORMAT: u32 = 5;
+
+/// The connection, the sequencing mode, and the id [`Index::watched`] last
+/// paged to.
+pub(super) struct Index(Connection, Sequencing, std::cell::Cell<i64>);
+/// A sequenced block or batch in the log does not decode.
+const UNREADABLE_LOG: &str = "the publisher log holds a block or batch this version cannot read";
+
 fn io<T>(result: rusqlite::Result<T>) -> io::Result<T> {
     result.map_err(|e| io::Error::other(format!("publisher index: {e}")))
 }
@@ -44,30 +70,43 @@ fn carrier_key(handle: &impl Serialize) -> io::Result<String> {
 }
 
 impl Index {
-    pub fn open(dir: &Path) -> io::Result<Self> {
-        let mut db = io(Connection::open(dir.join("publisher-index.sqlite")))?;
+    /// The index in `dir`, or one in memory. The `batches` table holds every
+    /// payload published: batches, or bundles under L1 sequencing.
+    pub fn open(dir: Option<&Path>, sequencing: Sequencing) -> io::Result<Self> {
+        let mut db = io(match dir {
+            Some(dir) => Connection::open(dir.join("publisher-index.sqlite")),
+            None => Connection::open_in_memory(),
+        })?;
         let version: u32 = io(db.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
         let initialized: bool = io(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
             [],
             |r| r.get(0),
         ))?;
-        if (initialized && version != INDEX_FORMAT) || (!initialized && version != 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incompatible derived publisher index; retain bundles.jsonl and queue.bin, and rebuild only the index from that audit log (never discard the signed log or queue)",
-            ));
-        }
         io(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?;
-        if !initialized {
-            // Only create the current derived schema. Signed events and the
-            // pending queue remain the sources of truth, never migration inputs.
+        if !initialized || version != INDEX_FORMAT {
+            // Only create the current derived schema. An index of another
+            // format is emptied, never migrated: the caller rebuilds it from
+            // the log, which with the pending queue remains the source of
+            // truth and is not touched here.
             let tx = io(db.transaction())?;
+            let stale = {
+                let mut stmt = io(tx.prepare(
+                    "SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type='table'",
+                ))?;
+                let rows =
+                    io(stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
+                io(rows.collect::<rusqlite::Result<Vec<_>>>())?
+            };
+            for (kind, name) in stale {
+                let name = name.replace('"', "\"\"");
+                io(tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\"")))?;
+            }
             io(tx.execute_batch("CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
                 INSERT INTO progress VALUES (1,0);
                 CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
                 CREATE INDEX unposted ON blocks(batch,ordinal);
-                CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
                 CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
                 CREATE INDEX watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
                 CREATE INDEX landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;
@@ -75,7 +114,18 @@ impl Index {
             io(tx.pragma_update(None, "user_version", INDEX_FORMAT))?;
             io(tx.commit())?;
         }
-        Ok(Self(db))
+        Ok(Self(db, sequencing, std::cell::Cell::new(0)))
+    }
+    pub fn sequencing(&self) -> Sequencing {
+        self.1
+    }
+    /// Start a transaction for several [`Self::apply`] calls, so replaying a
+    /// long log syncs once; [`Self::commit`] ends it.
+    pub fn begin(&self) -> io::Result<()> {
+        io(self.0.execute_batch("BEGIN"))
+    }
+    pub fn commit(&self) -> io::Result<()> {
+        io(self.0.execute_batch("COMMIT"))
     }
     pub fn offset(&self) -> io::Result<u64> {
         io(self
@@ -87,13 +137,21 @@ impl Index {
         event: Event<H>,
         offset: u64,
     ) -> io::Result<()> {
-        let tx = io(self.0.transaction())?;
+        // A savepoint is a transaction of its own outside `begin`.
+        let tx = io(self.0.savepoint())?;
         match event {
+            // Checked when the log is opened; nothing to index.
+            Event::Version { .. } => {}
             Event::Sequenced { block } => {
+                if self.1 == Sequencing::L1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "L1 log contains a sequenced block",
+                    ));
+                }
                 let bytes =
                     hex::decode(block).map_err(|_| io::Error::other("bad logged block hex"))?;
-                let block =
-                    L2Block::decode(&bytes).ok_or_else(|| io::Error::other("bad logged block"))?;
+                let block = L2Block::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
                 let held: Option<Vec<u8>> = io(tx
                     .query_row(
                         "SELECT body FROM blocks WHERE ordinal=?",
@@ -111,42 +169,62 @@ impl Index {
                     "INSERT OR IGNORE INTO blocks(ordinal,body) VALUES (?,?)",
                     params![block.ordinal, bytes],
                 ))?;
-                for sigil in block.sigils {
-                    io(tx.execute(
-                        "INSERT OR IGNORE INTO sigils VALUES (?)",
-                        [sigil.canonical_bytes().as_slice()],
-                    ))?;
-                }
             }
             Event::Published { bytes } => {
-                let bytes =
-                    hex::decode(bytes).map_err(|_| io::Error::other("bad logged batch hex"))?;
-                let batch =
-                    Batch::decode(&bytes).ok_or_else(|| io::Error::other("bad logged batch"))?;
+                let bytes = hex::decode(bytes)
+                    .map_err(|_| io::Error::other("bad logged publication hex"))?;
                 let bid = hex::encode(hash_bytes(&bytes));
-                for block in batch.blocks {
-                    let held: Option<Vec<u8>> = io(tx
-                        .query_row(
-                            "SELECT body FROM blocks WHERE ordinal=?",
-                            [block.ordinal],
-                            |r| r.get(0),
-                        )
-                        .optional())?;
-                    if held.as_deref() != Some(block.encode().as_slice()) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "batch missing or conflicting sequenced record",
-                        ));
+                // A batch posts sequenced blocks; an L1 bundle stands alone.
+                if self.1 == Sequencing::Validator {
+                    let batch =
+                        Batch::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
+                    for block in batch.blocks {
+                        let held: Option<Vec<u8>> = io(tx
+                            .query_row(
+                                "SELECT body FROM blocks WHERE ordinal=?",
+                                [block.ordinal],
+                                |r| r.get(0),
+                            )
+                            .optional())?;
+                        let held = held.as_deref().and_then(L2Block::decode);
+                        if held.as_ref().map(CarriedBlock::from) != Some(block.clone()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "batch missing or conflicting sequenced record",
+                            ));
+                        }
+                        io(tx.execute(
+                            "UPDATE blocks SET batch=? WHERE ordinal=?",
+                            params![bid, block.ordinal],
+                        ))?;
                     }
-                    io(tx.execute(
-                        "UPDATE blocks SET batch=? WHERE ordinal=?",
-                        params![bid, block.ordinal],
-                    ))?;
                 }
-                io(tx.execute(
-                    "INSERT INTO batches(bid,body) VALUES (?,?)",
-                    params![bid, bytes],
-                ))?;
+                let held: Option<i64> = io(tx
+                    .query_row("SELECT id FROM batches WHERE bid=?", [&bid], |r| r.get(0))
+                    .optional())?;
+                match held {
+                    // Signing is deterministic, so the same sigils bundled
+                    // again are the same publication: it is the newest and in
+                    // flight again, and must travel in a new transaction.
+                    Some(id) => {
+                        let newest: i64 =
+                            io(tx.query_row("SELECT MAX(id)+1 FROM batches", [], |r| r.get(0)))?;
+                        io(tx.execute(
+                            "UPDATE batches SET id=?,ingested=0,handles='[]' WHERE id=?",
+                            params![newest, id],
+                        ))?;
+                        io(tx.execute(
+                            "UPDATE carriers SET batch=? WHERE batch=?",
+                            params![newest, id],
+                        ))?;
+                    }
+                    None => {
+                        io(tx.execute(
+                            "INSERT INTO batches(bid,body) VALUES (?,?)",
+                            params![bid, bytes],
+                        ))?;
+                    }
+                }
             }
             Event::Broadcast { bid, handle } => {
                 let held: Option<String> = io(tx
@@ -231,6 +309,17 @@ impl Index {
         io(tx.execute("UPDATE progress SET offset=?", [offset]))?;
         io(tx.commit())
     }
+    /// The bytes of every body held: blocks, and the payloads published.
+    #[cfg(test)]
+    pub fn body_bytes(&self) -> usize {
+        self.0
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(LENGTH(body)),0) FROM blocks)+(SELECT COALESCE(SUM(LENGTH(body)),0) FROM batches)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("publisher index size")
+    }
     pub fn count(&self) -> u64 {
         self.0
             .query_row("SELECT COALESCE(MAX(ordinal),0) FROM blocks", [], |r| {
@@ -248,24 +337,42 @@ impl Index {
             .expect("publisher block lookup");
         bytes.and_then(|bytes| L2Block::decode(&bytes))
     }
-    pub fn queued(&self, sigil: &Sigil) -> bool {
-        !self
-            .0
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sigils WHERE body=?)",
-                [sigil.canonical_bytes().as_slice()],
-                |r| r.get::<_, bool>(0),
-            )
-            .expect("publisher sigil lookup")
-    }
+    /// Whether a bundle is published and not yet ingested: only the newest
+    /// can be.
     pub fn in_flight(&self) -> bool {
         self.0
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM batches WHERE ingested=0)",
-                [],
-                |r| r.get(0),
-            )
+            .query_row(IS_IN_FLIGHT_QUERY, [], |r| r.get(0))
             .expect("publisher flight lookup")
+    }
+    /// The bundle in flight, as its bytes and handles.
+    pub fn in_flight_bundle<H: DeserializeOwned>(&self) -> Option<(Vec<u8>, Vec<H>)> {
+        self.0
+            .query_row(IN_FLIGHT_QUERY, [], |r| {
+                Ok((r.get(1)?, r.get::<_, String>(2)?))
+            })
+            .optional()
+            .expect("publisher flight lookup")
+            .map(|(body, handles)| (body, serde_json::from_str(&handles).expect("handles")))
+    }
+    /// The newest bundle published, as its bid and bytes.
+    pub fn newest(&self) -> Option<(String, Vec<u8>)> {
+        self.0
+            .query_row(
+                "SELECT bid,body FROM batches ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .expect("publisher newest lookup")
+    }
+    /// Set whether bundle `bid` is ingested without an event: on startup the
+    /// ledger, not the log, decides for the newest L1 bundle.
+    pub fn set_ingested(&self, bid: &str, ingested: bool) -> io::Result<()> {
+        io(self.0.execute(
+            "UPDATE batches SET ingested=? WHERE bid=?",
+            params![ingested, bid],
+        ))?;
+        Ok(())
     }
     pub fn unposted(&self) -> Vec<L2Block> {
         let mut stmt = self
@@ -273,15 +380,16 @@ impl Index {
             .prepare("SELECT body FROM blocks WHERE batch IS NULL ORDER BY ordinal LIMIT 2048")
             .expect("publisher unposted query");
         let mut blocks = Vec::new();
-        let mut bytes = 3;
+        let mut bytes = Batch::encoded_len::<L2Block>(&[]);
         let mut rows = stmt.query([]).expect("publisher unposted rows");
         while let Some(row) = rows.next().expect("publisher unposted read") {
             let body: Vec<u8> = row.get(0).expect("publisher unposted body");
-            if bytes + body.len() > MAX_BATCH_BYTES && !blocks.is_empty() {
+            let block = L2Block::decode(&body).expect("indexed block");
+            if bytes + block.carried_len() > MAX_BATCH_BYTES && !blocks.is_empty() {
                 break;
             }
-            bytes += body.len();
-            blocks.push(L2Block::decode(&body).expect("indexed block"));
+            bytes += block.carried_len();
+            blocks.push(block);
         }
         blocks
     }
@@ -332,28 +440,49 @@ impl Index {
         }
         page
     }
+    /// The payloads to look for on the DA layer, oldest first: the newest
+    /// [`WATCHED_RECENT`] of those not ingested or disconnected, the one in
+    /// flight among them, and the next page of the older ones. Successive
+    /// calls page through all the older ones and start over. At most
+    /// [`MAX_WATCHED`] in all.
     pub fn watched<H: DeserializeOwned>(&self) -> Vec<(Digest, Vec<u8>, Vec<H>)> {
-        let mut stmt = self
-            .0
-            .prepare(WATCHED_QUERY)
-            .expect("publisher watched query");
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .expect("watched rows")
-        .map(|row| {
-            let (bid, body, handles) = row.expect("watched row");
-            (
-                hex::decode(bid).expect("bid").try_into().expect("digest"),
-                body,
-                serde_json::from_str(&handles).expect("handles"),
-            )
-        })
-        .collect()
+        type Row = (i64, String, Vec<u8>, String);
+        let row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        };
+        let rows = |query: &str, parameters: &[i64]| -> Vec<Row> {
+            let mut stmt = self.0.prepare(query).expect("publisher watched query");
+            stmt.query_map(rusqlite::params_from_iter(parameters), row)
+                .expect("watched rows")
+                .map(|row| row.expect("watched row"))
+                .collect()
+        };
+        let mut recent = rows(WATCHED_RECENT_QUERY, &[WATCHED_RECENT as i64]);
+        recent.reverse();
+        let mut watched = Vec::new();
+        if recent.len() == WATCHED_RECENT {
+            let page = MAX_WATCHED - WATCHED_RECENT;
+            watched = rows(
+                WATCHED_PAGE_QUERY,
+                &[self.2.get(), recent[0].0, page as i64],
+            );
+            // A short page is the last one: start over next time.
+            self.2.set(match watched.last() {
+                Some(last) if watched.len() == page => last.0,
+                _ => 0,
+            });
+        }
+        watched.extend(recent);
+        watched
+            .into_iter()
+            .map(|(_, bid, body, handles)| {
+                (
+                    hex::decode(bid).expect("bid").try_into().expect("digest"),
+                    body,
+                    serde_json::from_str(&handles).expect("handles"),
+                )
+            })
+            .collect()
     }
     pub fn ingested(&self, bid: Digest) -> Option<bool> {
         self.0
@@ -391,7 +520,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glass-index-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let index = Index::open(&dir).unwrap();
+        let index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         let string_handle = "txid containing \\\"quotes\\\" and Unicode 硬币".to_string();
         let object_handle = MemoryHandle {
             height: 4,
@@ -427,9 +556,141 @@ mod tests {
             .collect()
     }
 
+    /// A reconciliation with no scan cursor disconnects every landed payload
+    /// at once, and those below the new scan start never land again. Each
+    /// round watches the newest, the one in flight among them, and one page
+    /// of the older ones; successive rounds reach every older payload.
     #[test]
-    fn incompatible_and_corrupt_indices_are_refused_without_mutating_any_state() {
-        for version in [0, 1, 2, 99] {
+    fn a_full_reconciliation_is_watched_a_bounded_page_at_a_time() {
+        let mut index = Index::open(None, Sequencing::L1).unwrap();
+        let page = MAX_WATCHED - WATCHED_RECENT;
+        let total = 2 * page + 5 + WATCHED_RECENT;
+        let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+        for i in 0..total {
+            let published = Event::<String>::Published {
+                bytes: hex::encode([i as u8]),
+            };
+            index.apply(published, 0).unwrap();
+            let landed = Event::<String>::Landed {
+                bid: bid(i),
+                height: i as u32,
+            };
+            index.apply(landed, 0).unwrap();
+            if i + 1 < total {
+                index
+                    .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                    .unwrap();
+            }
+        }
+        assert!(index.in_flight());
+        let bodies = |index: &Index| -> Vec<usize> {
+            index
+                .watched::<String>()
+                .into_iter()
+                .map(|(_, body, _)| body[0] as usize)
+                .collect()
+        };
+        assert_eq!(bodies(&index), [total - 1], "the one in flight");
+        assert_eq!(bodies(&index), [total - 1], "every round");
+        index
+            .apply(Event::<String>::Reconciled { through: None }, 0)
+            .unwrap();
+        let recent: Vec<usize> = (total - WATCHED_RECENT..total).collect();
+        let with_recent = |older: std::ops::Range<usize>| -> Vec<usize> {
+            older.chain(recent.iter().copied()).collect()
+        };
+        // Nothing lands again, and every older payload is still reached in
+        // turn, the newest beside each page.
+        for _ in 0..2 {
+            assert_eq!(bodies(&index), with_recent(0..page));
+            assert_eq!(bodies(&index), with_recent(page..2 * page));
+            assert_eq!(bodies(&index), with_recent(2 * page..2 * page + 5));
+        }
+        // The newest are looked for whichever page the older ones are on.
+        assert_eq!(bodies(&index), with_recent(0..page));
+        assert_eq!(bodies(&index), with_recent(page..2 * page));
+        // A payload that lands again leaves the pages.
+        let relanded = Event::<String>::Landed {
+            bid: bid(2 * page),
+            height: 0,
+        };
+        index.apply(relanded, 0).unwrap();
+        assert_eq!(bodies(&index), with_recent(2 * page + 1..2 * page + 5));
+    }
+
+    /// At an exact page boundary, wrapping must still watch the in-flight
+    /// payload even when no historical row remains after the cursor.
+    #[test]
+    fn in_flight_remains_watched_when_a_full_page_wraps() {
+        for total in [MAX_WATCHED, 2 * MAX_WATCHED] {
+            let mut index = Index::open(None, Sequencing::L1).unwrap();
+            let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+            for i in 0..total {
+                index
+                    .apply(
+                        Event::<String>::Published {
+                            bytes: hex::encode([i as u8]),
+                        },
+                        0,
+                    )
+                    .unwrap();
+                index
+                    .apply(
+                        Event::<String>::Landed {
+                            bid: bid(i),
+                            height: i as u32,
+                        },
+                        0,
+                    )
+                    .unwrap();
+                if i + 1 < total {
+                    index
+                        .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                        .unwrap();
+                }
+            }
+            index
+                .apply(Event::<String>::Reconciled { through: None }, 0)
+                .unwrap();
+            let newest = hash_bytes(&[(total - 1) as u8]);
+            for round in 0..6 {
+                let watched = index.watched::<String>();
+                assert_eq!(
+                    watched.iter().filter(|(bid, ..)| *bid == newest).count(),
+                    1,
+                    "round {round} with {total} active payloads must watch the in-flight payload once"
+                );
+                assert!(watched.len() <= MAX_WATCHED);
+            }
+        }
+    }
+
+    /// A logged block or batch that does not decode stops startup with the
+    /// operator's next step: the log is signed history, never skipped.
+    #[test]
+    fn an_unreadable_logged_block_or_batch_names_the_recovery() {
+        let mut index = Index::open(None, Sequencing::Validator).unwrap();
+        for event in [
+            Event::<String>::Sequenced { block: "00".into() },
+            Event::<String>::Published { bytes: "00".into() },
+        ] {
+            let error = index.apply(event, 0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error.to_string().contains("restore it from a backup"),
+                "{error}"
+            );
+        }
+        assert_eq!(index.count(), 0);
+        assert!(index.watched::<String>().is_empty());
+    }
+
+    /// The index is derived from the log: one of another format is emptied
+    /// for the caller to rebuild, one that is not SQLite at all is refused as
+    /// found, and neither touches the signed log or the queue.
+    #[test]
+    fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
+        for version in [0, 1, 2, 4, 99] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
             let queue = dir.join(QUEUE_FILE);
@@ -438,15 +699,28 @@ mod tests {
             let path = dir.join("publisher-index.sqlite");
             let db = Connection::open(&path).unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
+            // Whatever an unknown format holds goes with it.
+            db.execute_batch(
+                "CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
+                 CREATE VIEW newest AS SELECT MAX(id) FROM batches;
+                 UPDATE progress SET offset=7;",
+            )
+            .unwrap();
             drop(db);
-            let before = std::fs::read(&path).unwrap();
-            let error = Index::open(&dir)
-                .err()
-                .expect("incompatible cache must be refused");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("derived publisher index"));
-            assert!(error.to_string().contains("audit log"));
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
+            assert_eq!(index.offset().unwrap(), 0, "the whole log is replayed");
+            assert_eq!(index.body_bytes(), 0);
+            assert!(index.watched::<serde_json::Value>().is_empty());
+            let (format, objects): (u32, u32) = index
+                .0
+                .query_row(
+                    "SELECT (SELECT user_version FROM pragma_user_version),COUNT(*) FROM sqlite_master WHERE name IN ('sigils','newest')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((format, objects), (INDEX_FORMAT, 0));
+            drop(index);
             assert_eq!(
                 std::fs::read(&log).unwrap(),
                 b"signed audit log must survive"
@@ -455,8 +729,11 @@ mod tests {
                 std::fs::read(&queue).unwrap(),
                 b"pending signed state must survive"
             );
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(dir.join(format!("publisher-index.sqlite{suffix}")));
+            }
             std::fs::write(&path, b"corrupt cache").unwrap();
-            assert!(Index::open(&dir).is_err());
+            assert!(Index::open(Some(&dir), Sequencing::Validator).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"corrupt cache");
             assert_eq!(
                 std::fs::read(&log).unwrap(),
@@ -500,7 +777,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let mut index = Index::open(&dir).unwrap();
+        let mut index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         index
             .apply::<serde_json::Value>(
                 Event::Broadcast {
@@ -544,7 +821,7 @@ mod tests {
             "broadcast and lookup share canonical object keys"
         );
         drop(index);
-        let reopened = Index::open(&dir).unwrap();
+        let reopened = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         assert_eq!(reopened.carried(&second), Some(vec![4]));
         assert_eq!(reopened.carried(&right), Some(vec![4]));
         drop(reopened);
@@ -554,7 +831,7 @@ mod tests {
     #[test]
     fn production_hot_queries_use_carrier_active_and_landing_indexes() {
         let (dir, string_handle, _) = populated_index("query-plans");
-        let index = Index::open(&dir).unwrap();
+        let index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         // These constants are the exact SQL used by carried(), watched(), and
         // needs_reconcile(), so changing a production query changes this test.
         let carried = plan(
@@ -575,17 +852,21 @@ mod tests {
             "{carried:?}"
         );
         assert!(!carried.iter().any(|p| p.contains("SCAN")), "{carried:?}");
-        let watched = plan(&index.0, WATCHED_QUERY, []);
-        assert!(
-            watched
-                .iter()
-                .any(|p| p.contains("USING INDEX watched_active")),
-            "{watched:?}"
-        );
-        assert!(
-            !watched.iter().any(|p| p.contains("TEMP B-TREE")),
-            "{watched:?}"
-        );
+        for watched in [
+            plan(&index.0, WATCHED_RECENT_QUERY, [WATCHED_RECENT as i64]),
+            plan(&index.0, WATCHED_PAGE_QUERY, [0, i64::MAX, 16]),
+        ] {
+            assert!(
+                watched
+                    .iter()
+                    .any(|p| p.contains("USING INDEX watched_active")),
+                "{watched:?}"
+            );
+            assert!(
+                !watched.iter().any(|p| p.contains("TEMP B-TREE")),
+                "{watched:?}"
+            );
+        }
         let above = plan(&index.0, RECONCILE_ABOVE_QUERY, [10]);
         assert!(
             above
@@ -610,7 +891,7 @@ mod tests {
     #[test]
     fn out_of_order_landings_and_reconciliation_maintain_the_indexed_maximum() {
         let (dir, _, _) = populated_index("reconcile-max");
-        let mut index = Index::open(&dir).unwrap();
+        let mut index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         let bid = hex::encode([0; 32]);
         index
             .apply::<String>(
@@ -651,7 +932,7 @@ mod tests {
             "only batches losing known landings are watched"
         );
         drop(index);
-        let reopened = Index::open(&dir).unwrap();
+        let reopened = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         assert!(!reopened.needs_reconcile(None).unwrap());
         assert_eq!(reopened.offset().unwrap(), 4);
         drop(reopened);

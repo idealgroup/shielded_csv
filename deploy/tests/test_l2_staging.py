@@ -119,6 +119,17 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
                 self.assertEqual((courier / "backup").read_bytes(), b"encrypted backup")
             self.assertEqual((base / "backup-0/state.bin").read_bytes(), b"old format")
             self.assertFalse((ledger / "state.bin").exists())
+            # Only the mode the node's status 66 selects moves them, and no
+            # other word does.
+            refused = subprocess.run(["bash", str(ROOT / "deploy/rebuild-l2-ledger.sh"), str(ledger), str(base / "backup-x"), "everything"])
+            self.assertNotEqual(refused.returncode, 0)
+            for name, content in protected.items():
+                self.assertEqual((ledger / name).read_bytes(), content)
+            subprocess.run(["bash", str(ROOT / "deploy/rebuild-l2-ledger.sh"), str(ledger), str(base / "old-network"), "new-network"], check=True)
+            self.assertEqual(list(ledger.iterdir()), [])
+            for name, content in protected.items():
+                self.assertEqual((base / "old-network" / name).read_bytes(), content)
+            self.assertEqual((courier / "backup").read_bytes(), b"encrypted backup")
 
     def test_invalid_origin_fails_before_remote_staging(self):
         script = step_script("Copy the binary, config, units, app and keys")

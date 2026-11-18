@@ -269,7 +269,7 @@ impl Bundle {
 }
 
 /// The order a bundle's sigils are signed and published in.
-fn publication_order(sigil: &Sigil) -> (Digest, Nullifier) {
+pub(crate) fn publication_order(sigil: &Sigil) -> (Digest, Nullifier) {
     (sigil.anchor, sigil.nullifier())
 }
 
@@ -286,6 +286,12 @@ pub fn anchor_groups(sigils: &[Sigil]) -> impl Iterator<Item = &[Sigil]> {
     sigils
         .chunk_by(|a, b| a.anchor == b.anchor)
         .flat_map(|run| run.chunks(GROUP_MAX))
+}
+
+/// The length of [`encode_bundle`] for a bundle of `sigils`, in publication
+/// order.
+pub fn encoded_bundle_len(sigils: &[Sigil]) -> usize {
+    96 + anchor_groups(sigils).count() * 33 + sigils.len() * ENTRY_BYTES
 }
 
 /// Serialise a bundle for publication on the DA layer, each anchor written

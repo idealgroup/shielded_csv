@@ -114,6 +114,10 @@ pub(crate) mod tag {
     /// A Lightning withdrawal commitment to a canonical signed BOLT11
     /// invoice and a fresh salt (`claim::withdrawal`).
     pub const LIGHTNING_WITHDRAWAL: u8 = 0x12;
+    /// The message a validator's signature over a block it sequenced is
+    /// over: the consensus version, the block's ordinal, its bundle and
+    /// its root (`crate::validator`).
+    pub const BLOCK_MESSAGE: u8 = 0x13;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

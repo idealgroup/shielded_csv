@@ -7,6 +7,7 @@ use crate::account::AccountState;
 use crate::claim::sigil::{AccountStateCommitment, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
 use crate::ledger::StateRoot;
+use crate::ledger::batch::L2Block;
 use crate::resource::id::{ID, IDSeed, PrivateKey, PublicKey};
 use crate::validator::{AttestedRoot, ValidatorKey};
 use crate::vrpc::{FullVrpc, VrpcConfig};
@@ -195,6 +196,28 @@ pub fn publisher_key(byte: u8) -> PublisherKey {
 /// sigils ingested from it are attributed to.
 pub fn test_publisher() -> PublisherKey {
     publisher_key(0xbb)
+}
+
+/// `block` with its sigils replaced by `sigils`, signed as a bundle by
+/// [`test_publisher`] and signed again by [`test_validator`]: a different
+/// body at the same ordinal under the same root, as a validator signing a
+/// second block at an ordinal would make. Its signatures verify; its body
+/// does not produce its root.
+pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
+    let bundle = test_publisher().sign(sigils);
+    let signature = test_validator().sign_block(
+        crate::parameters::CONSENSUS_VERSION,
+        block.ordinal,
+        &bundle,
+        &block.root,
+    );
+    L2Block {
+        publisher: bundle.publisher,
+        sigils: bundle.sigils,
+        bundle_sig: bundle.sig,
+        signature,
+        ..block.clone()
+    }
 }
 
 /// A DA payload: `sigils` bundled and signed by [`test_publisher`]. The common

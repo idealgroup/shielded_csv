@@ -13,14 +13,74 @@
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
-use crate::claim::sigil::{Sigil, Signature, receipt_message};
+use crate::claim::sigil::{Bundle, Sigil, Signature, bundle_signing_message, receipt_message};
+use crate::hash::hash_bytes;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::Consensus;
-use crate::resource::id::PublicKey;
+use crate::resource::id::{PublicKey, tag};
 
 /// The BIP340 message a validator signs to attest `root`.
 fn signing_message(root: &StateRoot) -> Message {
     Message::from_digest(root.digest())
+}
+
+/// The BIP340 message a validator signs for a block it sequenced, under
+/// validator sequencing: the tagged hash
+///
+/// ```text
+/// H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 = 77 bytes
+/// ```
+///
+/// under [`tag::BLOCK_MESSAGE`], where `version` is the consensus version
+/// of the validator's network, `bundle_message` is the digest the block's
+/// publisher signed its bundle over ([`bundle_signing_message`]) and `root`
+/// is the ledger root right after the block. **Protocol format.**
+///
+/// It is the validator's whole statement about the block: its network, its
+/// place in the history, its sigils and their publisher, and the root they
+/// lead to. The version is there because a network is its consensus
+/// version: one restarted under a new version keeps its keys, marker and
+/// scan start height, so the batches of the network before it are in its
+/// scan range. Signed for another version, none of their blocks verifies,
+/// and a fresh ledger cannot take up the old history.
+/// Everything in it travels with the block in a batch, so a node checks the
+/// signature as it reads the block, before it has the blocks ahead of it.
+/// The ordinal a batch states is then the validator's word, not the
+/// poster's: a copy of a block under another ordinal fails here.
+///
+/// The same key signs roots and receipts. A root signature is over an MMR
+/// root, the `hash_bytes` of 41 bytes, and a receipt over the `hash_bytes`
+/// of 193; this message hashes 77 under a tag of its own, so none passes
+/// for another short of a hash collision.
+fn block_message(version: u32, ordinal: u64, bundle: &Bundle, root: &StateRoot) -> Message {
+    let mut preimage = [0u8; 77];
+    preimage[0] = tag::BLOCK_MESSAGE;
+    preimage[1..5].copy_from_slice(&version.to_le_bytes());
+    preimage[5..13].copy_from_slice(&ordinal.to_le_bytes());
+    preimage[13..45]
+        .copy_from_slice(bundle_signing_message(&bundle.publisher, &bundle.sigils).as_ref());
+    preimage[45..].copy_from_slice(&root.digest());
+    Message::from_digest(hash_bytes(&preimage))
+}
+
+/// Whether `signature` is `validator`'s over the block at `ordinal` holding
+/// `bundle` and reaching `root`, on a network of consensus version `version`
+/// ([`ValidatorKey::sign_block`]).
+pub fn verify_block(
+    validator: &XOnlyPublicKey,
+    version: u32,
+    ordinal: u64,
+    bundle: &Bundle,
+    root: &StateRoot,
+    signature: &schnorr::Signature,
+) -> bool {
+    SECP256K1
+        .verify_schnorr(
+            signature,
+            &block_message(version, ordinal, bundle, root),
+            validator,
+        )
+        .is_ok()
 }
 
 /// A validator's key for attesting [`StateRoot`]s (the permissioned iteration:
@@ -70,6 +130,20 @@ impl ValidatorKey {
     pub fn receipt(&self, sigil: &Sigil) -> Signature {
         let validator = PublicKey(self.public());
         Signature(SECP256K1.sign_schnorr_no_aux_rand(&receipt_message(&validator, sigil), &self.0))
+    }
+
+    /// Sign the block at `ordinal`, holding `bundle` and reaching `root`,
+    /// on a network of consensus version `version`.
+    /// The caller is the ledger that just sequenced it
+    /// ([`Ledger::sequence_block`]); tests sign blocks no ledger made.
+    pub(crate) fn sign_block(
+        &self,
+        version: u32,
+        ordinal: u64,
+        bundle: &Bundle,
+        root: &StateRoot,
+    ) -> schnorr::Signature {
+        SECP256K1.sign_schnorr_no_aux_rand(&block_message(version, ordinal, bundle, root), &self.0)
     }
 
     /// Sign `root`, producing a [`SignedRoot`] a client can trust out-of-band.
@@ -209,6 +283,67 @@ mod tests {
             &sigil(1),
             &Signature(signed.signature)
         ));
+    }
+
+    /// The block message is protocol format, so it is pinned. A block
+    /// signature verifies for one consensus version, ordinal, bundle and
+    /// root under one key, and is not a root signature.
+    #[test]
+    fn a_block_signature_binds_ordinal_bundle_and_root() {
+        use crate::testing::{publisher_key, test_publisher};
+        let key = validator_key(5);
+        let bundle = test_publisher().sign(vec![sigil(1), sigil(2)]);
+        let root = StateRoot([2; 32]);
+        let signature = key.sign_block(12, 7, &bundle, &root);
+        let verifies = |ordinal, bundle: &Bundle, root: &StateRoot| {
+            verify_block(&key.public(), 12, ordinal, bundle, root, &signature)
+        };
+        assert!(verifies(7, &bundle, &root));
+        // Another network's block: the same one under another version.
+        for version in [11, 13] {
+            assert!(!verify_block(
+                &key.public(),
+                version,
+                7,
+                &bundle,
+                &root,
+                &signature
+            ));
+        }
+        assert!(!verifies(8, &bundle, &root));
+        assert!(!verifies(u64::from(u32::MAX) - 1, &bundle, &root));
+        assert!(!verifies(7, &bundle, &StateRoot([4; 32])));
+        let fewer = test_publisher().sign(vec![sigil(1)]);
+        assert!(!verifies(7, &fewer, &root));
+        let other_publisher = publisher_key(9).sign(vec![sigil(1), sigil(2)]);
+        assert!(!verifies(7, &other_publisher, &root));
+        assert!(!verify_block(
+            &validator_key(6).public(),
+            12,
+            7,
+            &bundle,
+            &root,
+            &signature
+        ));
+        let as_root = SignedRoot {
+            root,
+            validator: key.public(),
+            signature,
+        };
+        assert!(!as_root.verify());
+
+        let mut preimage = vec![tag::BLOCK_MESSAGE];
+        preimage.extend_from_slice(&12u32.to_le_bytes());
+        preimage.extend_from_slice(&7u64.to_le_bytes());
+        preimage
+            .extend_from_slice(bundle_signing_message(&bundle.publisher, &bundle.sigils).as_ref());
+        preimage.extend_from_slice(&[2; 32]);
+        let message = block_message(12, 7, &bundle, &root);
+        assert_eq!(message.as_ref(), &hash_bytes(&preimage));
+        assert_eq!(
+            hex::encode(message.as_ref()),
+            "b207eb830e4fd1ffcb98a576e55c4761b6ea9103489c6e4d2c1095a99b91e865"
+        );
     }
 
     #[test]

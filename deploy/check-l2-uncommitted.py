@@ -7,9 +7,13 @@ check while it runs is only advisory: signed state may appear immediately after
 it. Never infer that an established network is disposable from an empty cache.
 
 The publisher's durable sources are bundles.jsonl and queue.bin (including
-incomplete temporary writes); any such file, any external courier data, or an
-unknown file pins identity. The publisher SQLite cache is rebuildable and is
-created before origin validation: only the known empty schema is admissible.
+incomplete temporary writes); a queue, a log holding any event, any external
+courier data, or an unknown file pins identity. The node writes the log's
+first line, naming its consensus version, when it first opens the directory:
+a log that is exactly that line records nothing signed and is admissible.
+The publisher SQLite cache is rebuildable and is created before origin
+validation: only the known empty schema is admissible, its log offset zero
+or the length of that one line.
 Ledger files may already hold genesis and a format-21 scan checkpoint before
 catch-up starts. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
@@ -20,6 +24,7 @@ created by the real node; run it when changing startup or storage formats.
 """
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import stat
@@ -45,14 +50,17 @@ INDEX_FILES = {
     'archive/publisher-index.sqlite-wal',
     'archive/publisher-index.sqlite-shm',
 }
-TABLES = {'progress', 'blocks', 'sigils', 'batches', 'carriers'}
+TABLES = {'progress', 'blocks', 'batches', 'carriers'}
+LOG = 'archive/bundles.jsonl'
+# The whole of a log no event has been written to.
+VERSION_LINE = re.compile(rb'\{"event":"version","consensus":[0-9]{1,10}\}\n')
 
 
 def regular_directory(path):
     return stat.S_ISDIR(path.lstat().st_mode)
 
 
-def empty_index(path):
+def empty_index(path, log_size):
     # SQLite may write SHM even on a read-only WAL connection. Read a private
     # copy instead, retaining the WAL so a committed block cannot be hidden.
     with tempfile.TemporaryDirectory(prefix='l2-index-check-') as temporary:
@@ -65,7 +73,7 @@ def empty_index(path):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() != (3,):
+            if db.execute('PRAGMA user_version').fetchone() != (5,):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False
@@ -74,7 +82,8 @@ def empty_index(path):
                 return False
             if any(kind not in {'table', 'index'} for kind, _ in objects):
                 return False
-            if db.execute('SELECT id,offset FROM progress').fetchall() != [(1, 0)]:
+            # Nothing applied, or only the log's version line.
+            if db.execute('SELECT id,offset FROM progress').fetchall() not in ([(1, 0)], [(1, log_size)]):
                 return False
             return all(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone() is None
                        for table in TABLES - {'progress'})
@@ -113,6 +122,7 @@ def replaceable(config_dir, node_dir):
     if not regular_directory(node_dir):
         return False
     present = set()
+    log_size = 0
     for path in state_paths(node_dir):
         relative = path.relative_to(node_dir).as_posix()
         mode = path.lstat().st_mode
@@ -134,12 +144,19 @@ def replaceable(config_dir, node_dir):
             with path.open('rb') as checkpoint:
                 if checkpoint.read(1) != bytes([21]):
                     return False
+        elif relative == LOG:
+            # Bounded read: the one admissible log is a single short line.
+            with path.open('rb') as log:
+                contents = log.read(256)
+            if not VERSION_LINE.fullmatch(contents):
+                return False
+            log_size = len(contents)
         elif relative not in INDEX_FILES:
             return False
     index = node_dir / 'archive/publisher-index.sqlite'
     if any(name in present for name in INDEX_FILES) and not index.exists():
         return False
-    return not index.exists() or empty_index(index)
+    return not index.exists() or empty_index(index, log_size)
 
 
 def main():

@@ -59,12 +59,37 @@ class Recovery(unittest.TestCase):
                     self.assertEqual((backups[0]/'state.bin').read_text(),'old ledger')
                 else: self.assertNotIn('stop',actions)
 
+    def test_only_status66_starts_a_new_network(self):
+        # A consensus version change: the ledger is refused, then the log.
+        for statuses in ['66','65,66']:
+            with self.subTest(statuses=statuses),tempfile.TemporaryDirectory() as tmp:
+                host,node,result=self.recovery(Path(tmp),statuses)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(list((node/'archive').iterdir()),[])
+                backups=sorted(node.parent.glob('node-l2.bak-20261112T000000Z.*'),key=lambda b:(b/'bundles.jsonl').exists())
+                self.assertEqual(len(backups),len(statuses.split(',')))
+                self.assertEqual((backups[-1]/'bundles.jsonl').read_text(),'signed unposted blocks')
+                self.assertEqual((backups[-1]/'queue.bin').read_text(),'signed pending sigil')
+                self.assertEqual((backups[0]/'state.bin').read_text(),'old ledger')
+                actions=[call[1] for call in host.read()['calls'] if call[0]=='systemctl']
+                self.assertEqual(actions.count('stop'),actions.count('start'))
+                self.assertIn('::warning title=The L2 demo started a new network::',result.stdout)
+
+    def test_no_status_is_handled_twice_and_signed_state_stays_otherwise(self):
+        for statuses,log_kept in [('65,65',True),('65,1',True),('66,66',False),('66,65',False),('65,66,65',False),('1',True)]:
+            with self.subTest(statuses=statuses),tempfile.TemporaryDirectory() as tmp:
+                host,node,result=self.recovery(Path(tmp),statuses)
+                self.assertEqual(result.returncode,1,result.stderr)
+                self.assertEqual((node/'archive/bundles.jsonl').exists(),log_kept)
+                self.assertEqual((node/'archive/queue.bin').exists(),log_kept)
+
     def test_reported_recovery_mutants_are_detected(self):
         original=(ROOT/'deploy/restart-l2-node.sh').read_text()
         for mutation,status in [
-            (original.replace('= 65 ] || exit 1','= 65 ] || true'),1),
+            (original.replace('    *) exit 1 ;;','    *) mode= ;;'),1),
             (original.replace('  systemctl stop "$unit"\n',''),65),
         ]:
+            self.assertNotEqual(mutation,original)
             with tempfile.TemporaryDirectory() as tmp:
                 host,node,result=self.recovery(Path(tmp),status,mutation)
                 # Each mutation violates a specific assertion of the test above.

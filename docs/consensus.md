@@ -239,16 +239,34 @@ config:
   a reveal transaction, whose witness contains the batch bytes. Under this mode
   `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
   replays blocks in ordinal order (`Ledger::apply_block`), skipping one it
-  already has and refusing one whose
-  root the pinned validator (`LedgerConfig::validator`, `[validator] pubkey`)
-  did not sign, whose publisher is not the pinned one, or that holds a sigil
-  the rules reject. It computes the resulting root before appending anything;
-  a body that does not reproduce the signed root is rejected without changing
-  the ledger or stopping the scan. A root signature alone does not authenticate
-  a separately supplied block body.
+  already has. A batch carries each block as its publisher's signed bundle,
+  the root after the block, and the validator's signature over the block (see
+  [batches](protocol.md#batches)). That signature is over the consensus
+  version, the block's ordinal, its bundle and its root. The node knows the
+  version and the rest travels with the block, so
+  the node checks it as it reads the block, against the pinned validator
+  (`LedgerConfig::validator`, `[validator] pubkey`). It also refuses a block
+  whose bundle the pinned publisher did not sign or that holds a sigil the
+  rules reject. It then computes the resulting root before appending
+  anything, and rejects the block unless that is the root the validator
+  signed. A rejected body leaves the ledger unchanged and does not stop the
+  scan. The signature authenticates one body at one ordinal: copied onto
+  another, it verifies for nothing.
 
   Blocks that arrive before their predecessors record their earliest DA source,
-  without retaining candidate bodies in an acceptance cache. Eligible blocks
+  without retaining candidate bodies in an acceptance cache. Their root cannot
+  be computed yet, but the validator's signature can be checked, and a block
+  is deferred only if it verifies. The ordinal a batch states is therefore
+  the validator's word, not the poster's. The DA layer is open: were the
+  ordinal not signed, anyone could copy a block off the chain into a batch of
+  their own under an ordinal the ledger never reaches. That copy would pass
+  every check available before its turn, be deferred, be deferred again on
+  each replay, and force a replay from its DA height after every later block,
+  with no end. Signed for its ordinal, the copy is rejected when it is read
+  and nothing is recorded. What can still be deferred is a block the
+  validator itself signed for a later ordinal, which waits for its
+  predecessors as intended; a validator that signs an ordinal it never
+  reaches stalls its own followers, as one that stops posting does. Eligible blocks
   are checked in payload order for the entire DA block before a deferred-source
   replay begins. A restart can trigger an extra scan pass but cannot put a
   cached candidate ahead of a later eligible candidate. This rule makes honest
@@ -286,12 +304,13 @@ sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
 and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
-separate commitment domain for amountless Lightning invoices; both modes now
-report version 12. Account relations and L1 commitment hashes are unchanged.
-Earlier-version
-data directories are refused (exit 65) and must be rebuilt; wallets and services
-must run matching versions. Existing MMR roots retain version 3's counted
-encoding; withdrawal hash domains are specified in
+separate commitment domain for amountless Lightning invoices; account relations
+and L1 commitment hashes are unchanged. Version 13 carries each
+validator-sequenced block in a batch as a signed bundle with its root, the
+validator signing the block as a whole; both modes now report version 13.
+Earlier-version data directories are refused (exit 65) and must be rebuilt;
+wallets and services must run matching versions. Existing MMR roots retain
+version 3's counted encoding; withdrawal hash domains are specified in
 [protocol formats](protocol.md#withdrawals).
 
 The consensus travels with every root a wallet relies on and every status:
@@ -581,31 +600,84 @@ recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bou
 
 ### Sequencer recovery, indexing and service limits
 
-A persisted validator-sequenced publisher keeps its signed block bodies,
-batches and exact sigils in `publisher-index.sqlite`, a transactional disk index
-of `bundles.jsonl`. Each applied event checkpoints its log offset atomically
+Both sequencing modes run one publishing pipeline over one record. Every
+publisher event is appended to `bundles.jsonl` and applied to an index of it
+with these tables: the payloads published (bundles under L1 sequencing,
+batches under validator sequencing) with their handles, landings and whether
+they were ingested, and, under validator sequencing, the signed block bodies
+with the batch that posted each. The flush loop, landing notes, reorganisation
+handling, carrier lookups and startup read that index in either mode.
+A persisted publisher keeps it in `publisher-index.sqlite`, a transactional
+disk index of `bundles.jsonl`; an ephemeral one keeps the same tables in
+memory. Each applied event checkpoints its log offset atomically
 with its index changes, after the audit log has been synced. Normal startup
-seeks to that offset and streams only subsequent complete events. It checks the
-ledger's tip against the indexed signed root, applies missing consecutive
-blocks, and reconciles only the bounded pending queue through indexed exact
-sigil lookups. A missing derived index is rebuilt by streaming the full event
-log. The derived SQLite cache accepts only schema 3; older or unknown schemas
-are refused without changing the cache, signed audit log or queue. An unreadable
-SQLite header also refuses startup. Stop the node before removing only `publisher-index.sqlite` and its SQLite WAL/SHM
+seeks to that offset and streams only subsequent complete events, applying
+them in one index transaction. A missing
+derived index is rebuilt by streaming the full event
+log. The derived SQLite cache is schema 5. The node itself empties a cache of
+any other schema, older or newer, and rebuilds it from the log the same way,
+so an upgrade needs no operator step; there are no migrations between cache
+schemas, and the signed audit log and queue are never changed by this. A file
+that is not a readable SQLite database is not treated as a cache: it refuses
+startup and is left as found. Stop the node before removing only
+`publisher-index.sqlite` and its SQLite WAL/SHM
 companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
 `queue.bin` and the audit log throughout; the cache cannot replace either.
-There are no migrations from older cache schemas. A rebuilt ledger still
-replays all missing signed blocks: rebuilding history necessarily costs work
-proportional to that history. An unterminated
+An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
-refuses startup. Keep the audit log and queue during any reset.
+refuses startup. Keep the audit log and queue during any reset, with the one
+exception below.
 
-Publisher mode owns the applicable storage and signing state: L1 publication
-history, an explicit validator setup phase, or a configured validator with
-either bounded volatile history or a durable index. Durable mode has no
-inactive memory history maps. A validator setup cannot admit transactions or
-persist before its pinned signing key is configured. The audit-log, queue and
-index encodings and their sync ordering remain unchanged.
+The log's first line names the consensus version it is written under
+(`{"event":"version","consensus":12}`). The publisher writes it when it
+first opens its data directory, before it admits anything, so a queue never
+stands beside a log that cannot say which version wrote it. A log
+records one network, and a binary of another consensus version cannot
+continue that network: its blocks and bundles are signed under other rules,
+so no replay of them can succeed. A publisher that finds another version in
+that line, or one of the events a log could start with before the line
+existed, whole and with every field of its type, refuses the log as such
+before it reads the queue or the index, so nothing is changed, and
+`glass node` exits with status 66. That status takes that evidence and
+nothing less, and it takes an empty ledger beside the log. A real change of
+version refuses the ledger first (status 65), and the ledger is rebuilt
+empty before the log is read; a ledger of the node's own version that holds
+blocks beside a log naming another version is no version change but damage
+to one of the two, as one flipped digit in the version line would be. A
+version line without a readable version, an old event with
+a field missing or malformed, an unknown event or anything else in the
+first line is damage too: like any damaged or unreadable log it exits 1 and is left for
+repair, because acting on 66 ends a network and a damaged header must not. So a supervisor that keeps the log through
+a status-65 ledger rebuild can act on 66 alone, by setting the log and the
+queue aside with the ledger and starting a new network. The ledger is opened
+before the log, so a consensus change usually shows as 65 first and 66 on
+the next start.
+
+Startup then brings the ledger, the log and the queue back in step. The modes
+differ only in what the ledger already holds. Under validator sequencing a
+block is in the ledger from the moment it is sequenced, so startup checks the
+ledger's tip against the indexed signed root and applies missing consecutive
+blocks. A rebuilt ledger still replays all missing signed blocks: rebuilding
+history necessarily costs work proportional to that history. Under L1
+sequencing a bundle reaches the ledger only when it is scanned back, so the
+ledger decides whether the newest bundle is still in flight, and the publisher
+keeps that bundle's sigils in memory to answer resubmissions and conflicts.
+In both modes the queue then loses every sigil whose nullifier the ledger
+already holds as spent, and under L1 sequencing those of the bundle in
+flight. The log is written before the queue file, so a crash in between
+leaves a block's or bundle's sigils in both; an older queue file can hold
+sigils ingested long before. Dropping them at startup means `POST /tx`
+answers such a sigil as already in the ledger and `/pending` does not list
+it, from the first request.
+
+Bundle signing is deterministic, so the same sigils bundled twice are the
+same bytes. The index treats a repeated publication as the same one: it is in
+flight again and is sent in a new transaction, like any bundle the DA layer
+has to carry once more.
+
+A validator setup cannot admit transactions or
+persist before its pinned signing key is configured. The audit-log and queue
+encodings and their sync ordering remain unchanged.
 
 Before applying a carried L2 block, a follower previews the post-expiry SMT root
 with a multiproof for only the changed keys. The same proof primitive used for
@@ -614,17 +686,29 @@ accepted nullifiers inserted. This leaves the live tree untouched while checking
 the signed root, without copying its complete uniqueness window for each
 candidate. A rejected body changes neither the tree nor append-only history.
 
-Historical bodies and publication metadata stay on disk rather than in the
-publisher's in-memory maps. SQLite has a bounded page cache. Explorer pages
+A persisted publisher's historical bodies and publication metadata stay on
+disk, in either mode. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
 most the requested count, releasing the publisher mutex between requests.
-Constructing and resending an active batch still reads its complete bytes.
+Constructing and resending an active batch still reads its complete bytes;
+the flush loop's check for a payload in flight reads no body. Each flush round
+looks on the DA layer for at most 32 payloads: the 16 newest that are not
+ingested or are disconnected, the one in flight among them, and a page of 16
+older ones. The next round takes the next page, and the round after the last
+starts over. A startup reconciliation over a rebuilt ledger disconnects every
+payload ever landed, and one that landed below the new scan start never lands
+again, so that set can stay large. A payload the DA layer really loses is a
+recent one, in flight or dropped by a reorganisation, so it is among the
+newest and noticed in the next round, while paging bounds each round's bodies
+and DA lookups and still checks every older payload in turn.
 Under validator sequencing, `/pending` reads only the first 100 queued
 nullifiers and the queue count. It does not load active or orphaned historical
 batch bodies, including after a ledger rebuild.
 Ephemeral validator publishers reserve space for every admitted queued sigil
-and stop accepting new work before their encoded signed-body history exceeds
-8 MiB. Further new submissions return `507 persistence-required`, an operator
+and stop accepting new work before the signed history their in-memory index
+retains exceeds 8 MiB. That history is each sequenced block's logged body and
+the batch that posts it, which carries the block a second time; the
+reservation assumes the largest encoding of both. Further new submissions return `507 persistence-required`, an operator
 action rather than a transient backlog. `WalletService::pay` retains the signed
 pending transaction and returns without retrying. The browser background
 cycle shares its retry pause
@@ -632,6 +716,8 @@ across tabs and reopen, surfaces the operator-action error, and allows an
 explicit retry of that same pending transaction. Already admitted work can still
 sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
+An ephemeral L1 publisher has no such cap: its bundles stay in the in-memory
+index for as long as the process runs.
 The index, audit log and history grow on disk. Watched-batch queries use a partial
 index containing only active batches, and carrier lookups use a unique serialized
 handle index. Startup reconciliation uses indexed landing-height metadata; none
@@ -643,8 +729,38 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 12 refuse
-older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 13 refuse
+older data. Version 13 changed the batch format to carry each block as a signed
+bundle with its root, under a validator signature over the whole block, and
+publisher logs written before it cannot be replayed. Such a log is recognised by its first line
+before anything is replayed, as above, and the node exits 66. A log of the
+node's own version that still holds a block or batch it cannot read, or a
+block its ledger refuses, stops the node with an error (status 1) rather than
+have signed history skipped, and changes nothing. That log should replay, so
+it is damaged and is restored from a backup; a refusal by the ledger has one
+more cause, which the error names first: a pinned publisher or validator key
+other than the one the log was signed with, corrected in the configuration.
+The validator-sequenced deploys
+keep `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
+rebuild; on status 66, and only then, they move both to the dated backup
+with the ledger and start the node again. That is a new network under the
+same keys, marker and scan start height: every coin of the old one is gone.
+The old network's batches are still on the DA layer in the new one's scan
+range. The validator signs each block over the consensus version
+([protocol](protocol.md#batches)), so none of them verifies under the new
+version whatever else the version changed, and the rescan rejects and skips
+them: the new ledger cannot take up the old history. Keeping the
+keys has a cost: a receipt and a signed root name no network, so the old
+network's still verify under the key the new one pins. A payment of the old
+network can therefore look preconfirmed to a wallet of the new one. It can
+get no further, because its sigil is not on the new ledger and no
+consistency proof joins an old root to a new one. A network that must rule
+this out starts under new keys, which is an operator's step and not the
+deploy's. The L1-sequenced demo, which starts its whole data directory over
+for status 65 or 66 under the same publisher key, has the same property for
+receipts. The publisher index is format 5, which indexes L1 bundles as well
+and no longer keeps a table of sequenced sigils; the node empties an older
+index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.
@@ -689,12 +805,14 @@ scan errors exit 1. The L2 deploy stops the node, confirms it is inactive, and
 rebuilds its shared `archive/` ledger in place while retaining `bundles.jsonl`
 and `queue.bin`. Other ledger and derived-index files move into a dated backup
 matched by the existing seven-day prune job. Courier data stays untouched.
-Startup also writes a durable landing-reconciliation event: claims beyond the
+In either sequencing mode startup also writes a durable landing-reconciliation event: claims beyond the
 checkpointed DA cursor are cleared, and a reset with no cursor clears every
 old landing. The original signed blocks and batches remain available and lost
 carriers are reposted byte-for-byte. This covers a crash after landing events
 were synced but before the ledger scan checkpoint, as well as exit-65 resets.
-An incompatible signed log refuses startup instead of being discarded.
+A damaged or unreadable signed log refuses startup instead of being
+discarded; only a log of another consensus version (status 66, above) is set
+aside by a deploy.
 The publisher replays its log into the rebuilt ledger and checkpoints it
 before the scan starts, so the scan resumes rather than seeding at the tip:
 from `scan_start_height` when one is set, as the L2 deployment's is, and
