@@ -12,3 +12,38 @@ pub(crate) fn publisher_code(error: &glass_wallet::service::Error) -> Option<&'s
         _ => None,
     }
 }
+
+/// A names-service failure as a fixed code (`namesCode`). A refusal maps
+/// only when its HTTP status and the service's error word are a pair the
+/// service documents (API.md, Names); any other refusal is `refused`, and a
+/// service that could not be reached is `unreachable`.
+pub(crate) fn names_code(error: &glass_wallet::service::Error) -> Option<&'static str> {
+    use glass_wallet::names::ClientError;
+    use glass_wallet::service::Error;
+    Some(match error {
+        Error::Names(ClientError::Http(_)) => "unreachable",
+        Error::Names(ClientError::Malformed) => "malformed",
+        Error::Names(ClientError::Refused { status, error }) => match (*status, error.as_str()) {
+            (503, "exhausted") => "exhausted",
+            (409, "bound") => "bound",
+            (404, "not_registered") => "not_registered",
+            (404, "code") => "code",
+            (410, "expired") => "expired",
+            (410, "taken_back") => "taken_back",
+            (409, "claimed") => "claimed",
+            (429, "full") => "full",
+            (400, "handle") => "handle",
+            (401, "signature") => "signature",
+            (403, "key") => "key",
+            _ => "refused",
+        },
+        Error::BadHandle => "handle",
+        Error::BadNameRequest(_) => "bad_bundle",
+        Error::NameKeyChanged { .. } => "key_changed",
+        Error::NoTipWaiting => "no_tip",
+        Error::TipRouteChanged { .. } => "route_changed",
+        Error::TipsLanding { .. } => "landing",
+        Error::EscrowsFull => "escrows_full",
+        _ => return None,
+    })
+}
