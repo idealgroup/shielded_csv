@@ -464,7 +464,7 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 |---|---|---|
 | 0 | version | `u8`, required, `0` |
 | 2 | address | 64 bytes, required: the public opening $Q\,\|\,b$ of the payee's diversified address, $Q$ x-only; the payer pays $\mathsf{H}_{\mathsf{addr}}(Q,b)$ |
-| 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 3 | courier | optional UTF-8 URL with no userinfo, query or fragment, `https` or, for a loopback host only, `http`: where the payer delivers [courier messages](#courier-messages) |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
 | 10 | signature | 64 bytes, required: BIP340 signature by the key $Q$ of the address in type 2 |
@@ -477,7 +477,7 @@ Requests may contain up to 1023 characters. Exceeding 90 characters slightly red
 
 A payer refuses a request for another network. A bare 32-byte address is not a request: it carries no address key, so the payer could neither check who made it nor encrypt the handoff. Parties share an address only as its public opening, in a request or a contact card.
 
-Without a courier, the payer delivers the coin proof directly.
+Without a courier, the payer delivers the coin proof directly. A payee that runs the courier it names, or names one unique to a payer, learns that payer’s network origin whenever it delivers.
 
 **Signed requests.** Every request is signed by the key $Q$ of the address it pays, over
 
@@ -1089,7 +1089,7 @@ An archival node retains historical sigils and the data required to serve older 
 
 **Courier**
 
-A courier holds [courier messages](#courier-messages) for addresses until their owners collect them, in one mailbox per address. Anyone may post to a mailbox; only the address’s owner may list, read or delete its contents. Every message is encrypted, so the courier learns only that data of some size was posted to an address at some time. It is trusted only to deliver what it holds.
+A courier holds [courier messages](#courier-messages) for addresses until their owners collect them, in one mailbox per address. Anyone holding an address’s public opening may post to its mailbox; only the address’s owner may list, read or delete its contents. Every message is encrypted, so the courier cannot read it. It does see each mailbox’s address and opening, the size and time of every post, read and delete, and every client’s network origin, from which it can link the addresses one wallet collects and the wallets that post to them (see [Security considerations](#security-considerations)). It is trusted only to deliver what it holds.
 
 <a id="parties"></a>
 
@@ -1152,45 +1152,55 @@ The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should deri
 
 #### Address keys
 
-The wallet derives each address’s key and blinding randomness from its seed and the address’s index, so recovery from seed restores every address together with its key. No two addresses share a key, so keys are as unlinkable as the addresses that commit to them. The wallet never uses an address key as a publication key.
+The wallet derives each address’s secret key $q$ as a domain-separated hash of its seed and the address’s index, and its blinding randomness $r$ likewise under another domain; $Q$ is the BIP340 x-only public key of $q$. Recovery from seed therefore restores every address together with its key. Since each $q$ is a hash of the seed, the openings of several addresses show no relation between them. The wallet never uses an address key as a publication key.
 
-One key serves two purposes, under distinct domain separation: BIP340 signatures, and elliptic-curve Diffie–Hellman (ECDH) on the point with even $y$ whose $x$-coordinate is $Q$. No circuit enforces either use; both are wallet and service rules.
+One key serves two purposes, under distinct domain separation: BIP340 signatures, and elliptic-curve Diffie–Hellman (ECDH) whose output is the $x$-coordinate of the shared point, the same for either point with that $x$-coordinate. No circuit enforces either use; both are wallet and service rules.
 
-A party verifying a signature or encrypting to an address learns $Q$ and $b$, which identify one address and nothing more.
+A party verifying a signature or encrypting to an address learns $Q$ and $b$, which identify one address and nothing of its account; a signature by $Q$ is transferable evidence that the address’s owner signed. $b$ is not secret: anyone can form $\mathsf{H}_{\mathsf{addr}}(Q',b)$ for a key $Q'$ of their own, an address whose coins the owner of $b$ could receive but whose messages go to the holder of $Q'$. A wallet therefore treats as its own only the addresses it issued, and never recognises one by $b$.
 
-**Mailbox access.** A wallet lists, reads or deletes the contents of its address’s mailbox at a [courier](#courier) with a request carrying the address’s public opening $(Q,b)$, a time $t$, and a BIP340 signature by $Q$ over
+**Mailbox access.** A wallet lists, reads or deletes the contents of its address’s mailbox at a [courier](#courier) with a request carrying the address’s public opening $(Q,b)$, a time $t$ in seconds, and a BIP340 signature by $Q$ over
 
 $$
-\mathsf{H}_{\mathsf{mbox}}(\mathsf{origin}\,\|\,\mathsf{method}\,\|\,\mathsf{path}\,\|\,t),
+\mathsf{H}_{\mathsf{mbox}}(\mathsf{origin}\,\|\,\mathsf{method}\,\|\,\mathsf{target}\,\|\,t),
 $$
 
-where $\mathsf{origin}$ is the courier’s origin and $\mathsf{method}$ and $\mathsf{path}$ are the request’s. The courier serves the request only if $\mathsf{H}_{\mathsf{addr}}(Q,b)$ is the mailbox’s address, the signature verifies, and $t$ is within five minutes of its own clock. It keeps no state for this: a copy replayed within the window repeats the same read, or the same deletion of the same entry, and serves nothing that the address’s owner was not already served. A wallet whose clock disagrees with the courier’s takes the courier’s reported time. Posting needs no signature, since payers may be anonymous.
+each field length-prefixed, where $\mathsf{origin}$ is the courier’s origin and $\mathsf{method}$ and $\mathsf{target}$ are the request’s method, path and query. The courier serves the request only if $\mathsf{H}_{\mathsf{addr}}(Q,b)$ is the mailbox’s address, the signature verifies, and $t$ is within five minutes of its own clock. It keeps no state for this: a copy replayed within the window repeats the same read, or the same deletion of the same entry, while a replayed list shows the mailbox as it then stands, so the courier encrypts every list response to $Q$ in [anonymous mode](#courier-messages). A wallet whose clock disagrees with the courier’s takes the courier’s reported time.
 
-**Contact cards.** A contact card is a signed request for any amount, on an address whose owner keeps it for that contact. A wallet has one public card, on its first address, for people it has not yet met. On first contact each side moves the other to a card of its own for that relationship, sent in a [contact update](#courier-messages), so that contacts cannot link one another through a shared card. A wallet names a sender only by the card of the contact whose key authenticated the message.
+A post carries the public opening of the address it is posted to, which the courier checks, and no signature, since payers may be anonymous; a bare address found elsewhere, such as in a deposit, does not suffice to post. The courier’s reply to a post does not say whether it already held the same message, which would tell the sender whether an earlier copy had been read and deleted.
+
+**Contact cards.** A contact card is a signed request for any amount on an address its owner keeps for one contact or, for the **public card** on the wallet’s first address, for people it has not yet met. A first message to a public card is an [introduction](#courier-messages); from then on each side gives the other a card of its own for that relationship, so that a card passed on does not identify the wallet’s other cards. Contacts who both hold the public card, or whom the wallet has both paid (see [Security considerations](#security-considerations)), can still link it, as can a courier unusual enough to identify the wallet. A wallet names a sender only by the card of the contact whose key authenticated the message.
 
 <a id="courier-messages"></a>
 
 #### Courier messages
 
-Everything a wallet sends through a courier is a **courier message**: a coin handoff, a payment request, the cancellation of a request, or a contact update. Each message is encrypted to the key $Q_R$ of the recipient’s address and posted to that address’s mailbox as
+Everything a wallet sends through a courier is a **courier message**: an introduction, a coin handoff, a payment request, the cancellation of a request, or a contact update. Each message is encrypted to the key $Q_R$ of the recipient’s address $\mathsf{addr}_R$ and posted to that address’s mailbox as
 
 $$
-E\,\|\,\mathsf{ct},
+E\,\|\,c\,\|\,\mathsf{ct}.
 $$
 
-where $E=e\cdot G$ for a fresh secret $e$ and $\mathsf{ct}$ is an AEAD ciphertext under a key derived by ECDH. The message’s kind, sender and contents are all inside $\mathsf{ct}$, so every message looks alike to the courier apart from its size. The construction follows HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) in two modes:
+The message’s kind, sender and contents are inside $\mathsf{ct}$; the courier sees only its size, which can reveal its kind. The construction follows HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)), which defines no secp256k1 KEM, so it is specified here:
 
-* **Anonymous** (base mode), for coin handoffs from a payer the payee need not know: the key is derived from $e\cdot Q_R$. Only the recipient can decrypt, and the message names no sender.
-* **Authenticated** (auth mode), between contacts: the key is derived from $e\cdot Q_R$ and $q_S\cdot Q_R$, where $q_S$ is the secret of the sender’s card key $Q_S$. A message that decrypts under a contact’s card key comes from that contact. The recipient cannot prove this to anyone else, and the courier cannot tell which contact, or whether any, sent it.
+* The sender draws a fresh secret $e$, and $E$ is the 32-byte x-only key of $e\cdot G$. A recipient refuses an $E$ that is not on the curve.
+* $\mathsf{dh}_1=x(e\cdot Q_R)=x(q_R\cdot E)$, and in authenticated mode $\mathsf{dh}_2=x(q_S\cdot Q_R)=x(q_R\cdot Q_S)$, where $x(\cdot)$ is the $x$-coordinate, so neither side tracks which point an x-only key stands for.
+* With the context $\mathsf{ctx}=\mathsf{mode}\,\|\,\mathsf{hrp}\,\|\,\mathsf{version}\,\|\,\mathsf{addr}_R\,\|\,E\,\|\,Q_R\,\|\,Q_S$, each field length-prefixed and $Q_S$ and $\mathsf{dh}_2$ empty in anonymous mode, the AEAD key is $k=\mathsf{H}_{\mathsf{key}}(\mathsf{ctx}\,\|\,\mathsf{dh}_1\,\|\,\mathsf{dh}_2)$ and the key commitment is $c=\mathsf{H}_{\mathsf{commit}}(\mathsf{ctx}\,\|\,\mathsf{dh}_1\,\|\,\mathsf{dh}_2)$, under distinct domains. $\mathsf{hrp}$ is the network’s request prefix.
+* $\mathsf{ct}$ is XChaCha20-Poly1305 under $k$ with an all-zero nonce, sound because each $k$ encrypts one message. A recipient checks $c$ before decrypting, so no ciphertext opens under two keys.
 
-The key derivation binds $E$, $Q_R$ and, in auth mode, $Q_S$. The recipient tries each mode, and in auth mode each contact’s card key, until one decrypts; the static part $q_R\cdot Q_S$ is fixed per contact and can be computed once. A mailbox on a card kept for one contact receives authenticated messages from that contact alone. Leaking a sender’s key reveals none of its past messages, since $e$ is discarded; leaking a recipient’s address key reveals every message sent to that address, and lets its holder forge authenticated messages to that address.
+There are two modes:
+
+* **Anonymous** (base mode), for introductions, coin handoffs and the courier’s list responses. Only the recipient can decrypt, and the envelope names no sender. A wallet refuses any other kind of message in this mode.
+* **Authenticated** (auth mode), between contacts, where $Q_S$ is a card key of the sender that the recipient holds. A recipient accepts a contact’s authenticated messages only on the mailbox of a card it gave that contact, and decrypts them only with that contact’s card keys; it never tries one contact’s key on another mailbox, so a contact cannot test whether some other address is the wallet’s. The envelope gives the recipient no transferable proof of who sent it, though a signed request or card inside remains provable as its signer’s. The courier cannot identify the sender’s key, but a mailbox kept for one contact, a message’s size and the poster’s network origin may identify the relationship.
+
+Leaking a sender’s key reveals none of the messages it sent, since $e$ is discarded. A card key is also the key its owner receives under, so its leak reveals what the contact sent to that card, and lets its holder forge messages to that card and replace the card with a contact update. Every key derives from the seed, so a leaked seed reveals every message the wallet received.
 
 The messages are:
 
+* **Introduction:** anonymous, to a public card: the sender’s card for the recipient. The recipient’s user decides whether to add the contact.
 * **Coin handoff:** the coin, membership evidence, $\pi_{\mathsf{prep}}$ and receipt, or the completed coin proof. A payer sends it anonymously, or authenticated when it chooses to tell a contact who paid.
 * **Request:** a signed [payment request](#invoices-and-payment-requests), authenticated, from one contact to another.
 * **Request cancellation:** names the hash of a request its sender sent earlier, which the recipient then no longer offers to pay.
-* **Contact update:** the sender’s complete current card for the recipient, including its courier, and the hash of the update it replaces. The recipient ignores an update it has already applied, or one whose predecessor it knows to be replaced, and otherwise applies it, even when it never received the predecessor. A wallet has one device, so its updates form a single chain, and the newest one is complete in itself; a mailbox entry expiring unread therefore loses nothing.
+* **Contact update:** the sender’s complete card for the recipient, including its courier, authenticated under the key of any card the sender has given the recipient. The recipient applies every update that authenticates, except one it has already applied, whose hash it keeps, and the card inside becomes the contact’s card; its user may also edit a contact by hand. A wallet restored from an old backup, or one whose card key leaked, therefore takes a contact back by sending a new update, as a holder of the leaked key can.
 
 #### Deposits
 
@@ -1237,6 +1247,8 @@ On privacy, the DA layer shows each sigil’s publication key, commitment and an
 
 The bridge learns the coin proof’s public fields; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 
+A [courier](#courier) cannot read courier messages, but sees every mailbox’s address and opening, the size and time of every post, read and delete, and every client’s network origin. A wallet collects all its addresses from its courier and keeps its backup there under one key, so the courier can link the wallet’s addresses, including the cards it keeps for each contact, and the wallets that post to them. An operator that also runs the publisher or a vRPC can tie a payment’s sigil to both its parties. Hiding this needs network-level anonymity, which this version does not provide. An anonymous coin handoff hides its sender only at the envelope: its coin proof’s $R$ and $N$ let a payee recognise every payment from one account, and one authenticated payment names all of them.
+
 ## Future work
 
 * Fork recovery and account migration between ledger histories.
@@ -1252,6 +1264,7 @@ The bridge learns the coin proof’s public fields; the payout reveals $s$ and $
 * Multisig via FROST.
 * Forward secrecy for recipients of courier messages, which needs interactive key ratchets.
 * Padding courier messages so that their sizes do not reveal their kinds.
+* Network-level anonymity towards couriers, so that a courier cannot link the addresses one client collects or posts to.
 * Limiting spam to mailboxes, which accept posts from anyone.
 * Proving ownership of an address in zero knowledge instead of revealing its public opening.
 * Wallets on several devices, whose contact updates could fork.
