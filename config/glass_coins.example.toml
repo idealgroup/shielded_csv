@@ -264,9 +264,12 @@ addr = "127.0.0.1:8140"
 # Public base URL: each provider sends users back to <url>/callback/<provider>,
 # the redirect URI its OAuth app must allow
 url = "http://127.0.0.1:8140"
-# The wallet app, where a sign-in returns with ?faucet=<outcome>. A login starts
+# The stable token issuer name defaults to url. When moving the public URL,
+# set issuer to the old URL so existing enrolments and tokens keep working.
+#issuer = "http://127.0.0.1:8140"
+# The faucet page, where a sign-in returns with ?faucet=<outcome>. A login starts
 # only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
-app = "http://127.0.0.1:3000/"
+app = "http://127.0.0.1:3000/faucet-page"
 # The faucet's directory: its keyfile, token secret and records of issued and
 # spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock

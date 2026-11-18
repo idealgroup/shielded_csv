@@ -107,9 +107,116 @@ Activity shows a withdrawal as Withdrawing ("Publishing the withdrawal" until it
 
 ## The faucet
 
-If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0 and is paid ₿ 5 by the faucet as it is made where there is also a [captcha](#captcha) (the welcome). The faucet is a contact, and asking it is an ask like any other (`client/src/faucet.jsx`, with the ask lifecycle in `client/src/use-faucet-asks.js` and reconciliation in `client/src/faucet-asks.js`). In Request's contacts mode it is a row of its own, first while it has something to pay ("Pays ₿ 5 to each new wallet", from the amounts its `/status` states) and last once it has not ("Welcomed yesterday"). Picking it shows no pad and no message, since what it pays is fixed: the amount, one line saying where the ask stands, and, while there is something to ask, Ask Faucet for the welcome and one "Ask with GitHub" button per configured sign-in. Once a welcome has been observed the pane has no button for it: there is nothing more to ask, and no separate button to recover a proof. Ask Faucet already recovers one, since the faucet answers a wallet it has paid by delivering that payment's proof again, which is what a wallet restored elsewhere needs. And a welcome ask the faucet took whose payment has not shown in Activity after three minutes (`STALLED` in `use-faucet-asks.js`) is asked again once by the wallet itself, through the same retry route, keeping its amount (a sign-in's ask is left to its own Retry, since its receiver is its own); the ask that replaces it is marked `auto` and is not asked again by itself. A recovery under way, however it began, offers Retry recovery. What it offers is discovered in the background and rechecked on reconnect or return to the page: sign-ins work without a captcha endpoint, a failed welcome capability check does not hide them, and a transient status failure keeps the sign-ins already known. Welcome availability does not depend on faucet balance or queue capacity, since an already-paid address may need proof recovery even when the faucet is empty.
+The faucet and social sign-in controls live on a separate page. Staging uses
+`https://dev-faucet.ideal.group/` with GitHub and X sign-ins. Main currently
+keeps automatic welcome coins only: its retry page is `/faucet-page` on the
+wallet origin. Request's Faucet contact and Activity's faucet Retry buttons
+open the configured page in a new tab, leaving the wallet open. The
+`faucet_page` entry in `client/network.json` selects that page; without it the
+wallet opens `/faucet-page` on its own origin, as local development does. The
+page is a separate build entry (`client/src/faucet-page.jsx`) that loads no
+wallet SDK and reads no keyfile. Where it has a host of its own (staging, and
+main once social login is enabled) the browser's origin boundary also keeps it
+from the wallet's stored keyfile, which matters because a provider sends users
+back to that page. On the wallet's own origin (main's welcomes-only mode, and
+local development) there is no such boundary: only the page's own code keeps
+it away from wallet storage, and no sign-in returns there. Direct visitors are
+told to open it from their wallet.
 
-The faucet pays sign-ins during a campaign of a fixed run of days ([claim tokens](../docs/wallet.md#faucet)), and its `/status` says when (`campaign`). A sign-in pays nothing itself. It is needed once, and the claims that follow need none. Asking with a provider records the ask and sends the faucet the wallet's token requests (`faucet_token_requests`, derived from the seed in the wallet; no address or payment request): one for a first token, good on any day of the campaign, and one for each day left after today. It then goes to the provider. Back from it (`?faucet=issued&provider=`), the ask goes on (`use-faucet-asks.js`): the app fetches the token responses (`POST <faucet>/tokens`), has the wallet complete them into tokens, checking each against the key the faucet published (`faucet_tokens`), keeps them, and redeems the first with the wallet's faucet request (`POST <faucet>/redeem`). The ask then stands as queued, like a welcome the faucet took, until its payment shows in Activity; to the user, signing in gets coins. The pane shows what the claim on offer pays, which is more for a sign-in's first (`first_amount`) than for a later day's (`amount`). On a later day the Faucet's pane has Claim today's coins, which redeems that day's token with no sign-in: an ask like the others, made by a button and never by opening the page. A first token the faucet could not pay stays to be claimed the same way, before any day's token. A provider used for this campaign is not offered again (signing in again would get the same tokens), other sign-ins are offered for a further claim, and when nothing is left the pane says to come back tomorrow and the Faucet leaves Request's contacts for the day. Outside the campaign, or when the faucet says today's places are taken (`places: 0`), no sign-in is offered and the pane says the faucet is not taking sign-ins now. A claim the faucet could not pay (empty, busy), or is still paying from an earlier try whose answer was lost (`pending`), fails the ask and keeps its token; one the faucet no longer knows (it started afresh) drops that sign-in's tokens so it is offered again. An account turned away is told why: it is claiming in another wallet (`claimed`), it was made after the faucet's cutoff date (`young&before=`), today's places are taken (`later`), every place is taken (`full`), or no campaign is running (`closed`). A reload while a returned sign-in is collecting its coins is carried on by the app itself on the next load: it fetches the tokens again and takes a claim its first try already made, or is still making, as made. Signing in again from the same wallet gets the same tokens.
+`faucet_wallet_origin` in the faucet page's built network configuration is the
+only wallet origin allowed to connect. Main and staging deployments set it
+from their own `DEPLOY_HOST`, so each faucet trusts its matching wallet.
+Without this setting, only the page's own origin is allowed for local use.
+A separately hosted custom wallet must set this field to its exact origin
+and rebuild the faucet page. The `wallet` URL fragment cannot grant trust:
+rejecting other openers prevents unrelated sites from starting social login
+with their own token requests through the trusted faucet page.
+
+The page exchanges presentation state and a fixed set of faucet actions with
+the wallet through `postMessage`, checking both the exact window and origin
+and a random session identifier. It receives no seed, keyfile, bearer token,
+wallet identity or receiving request. All preflight, browser locks, durable
+Activity updates, token completion and redemption still run in the original
+wallet tab. Keep that tab open: closing it disconnects the faucet page, and
+Faucet has to be opened again from the wallet. A reload of the wallet tab
+(as when a phone discards it in the background during a sign-in) reattaches
+to the faucet page still open, because the faucet page keeps posting to the
+window that opened it. For that, the wallet tab keeps a record in its own
+`sessionStorage` (`glass_faucet_tab`): the wallet scope, the session id, the
+pending sign-in's public routing ids (its ask id, attempt and wallet
+binding), and the ask id of the sign-in whose result this session already
+saved. None of it is secret. After a reload, the first message from the
+faucet page's origin carrying that session names the window to reattach to:
+the session travels only in the URL fragment of the page the wallet opened,
+so origin and session together identify that page. The returned sign-in is
+still checked against the wallet's own attempt marker before it is applied.
+The faucet page resends a result until the wallet acknowledges it, so if
+that acknowledgement is lost and the wallet tab then reloads, the saved id
+lets the wallet acknowledge the resent result again without redeeming it a
+second time. A sign-in still pending in the other tab is not failed by the
+wallet tab's own reload: while the record holds that attempt's sign-in (the
+same attempt and wallet binding as the tab's attempt marker), startup leaves
+the ask waiting and keeps the marker, so the result can still be taken when
+it arrives. Opening Faucet again starts a new session and drops the pending
+sign-in from the record; after that a reload with no result ends the ask as
+"Sign-in did not finish", and choosing the sign-in again replaces it at once.
+Replacing the wallet disconnects the old faucet page and removes its record,
+so another wallet cannot reattach to it.
+Automatic welcomes on wallet creation and the single automatic welcome retry
+remain in the wallet and do not try to open a tab without a user gesture.
+
+A provider button reserves a separate sign-in tab within the tap, then waits
+for the wallet's durable ask before navigating it to the faucet's login
+endpoint. This tab has no opener. After OAuth it returns to the faucet page
+and relays only the public outcome through a same-origin `BroadcastChannel`
+to the connected faucet tab, which forwards it to the wallet's saved attempt.
+This survives a provider isolating its browsing context and a reload of the
+connected faucet page. The callback query remains until the wallet saves and
+processes the result; a failed save stays retryable. The wallet answers the
+faucet page as soon as the outcome is saved, so the sign-in tab closes then,
+and fetching the claim tokens and redeeming the first claim go on in the
+wallet tab (the faucet can take up to about two minutes to pay), shown on the
+ask. Blocked tabs or missing browser coordination show guidance without
+submitting another ask. While a sign-in tab is open, the page's buttons stay
+busy; asking anyway says to finish or close that tab first. In the wallet,
+"Could not open Faucet" is shown only for a tab the browser blocked; an ask
+or returned sign-in that failed shows as "Faucet request failed".
+
+The reserved tab reads "Opening GitHub sign-in…" (or X) until it is navigated,
+since it has to open before the wallet has the login address. A sign-in that
+went through closes its tab once the wallet has saved the result. One the
+faucet turned away keeps its tab open with the reason ("GitHub sign-in did
+not go through: …") and says nothing was claimed, because a provider that
+has already authorised the app returns in about a second and a tab that
+closed by itself would leave nothing to read.
+
+The pane keeps one button for every sign-in the faucet offers and one for the
+welcome, and greys out those with nothing to press them for, so what is on
+offer does not move about between visits. A sign-in's button reads "Ask with
+GitHub" before it is used, "Claim today's GitHub coins" while that sign-in
+has coins to claim (each sign-in has its own, so two can be claimed one after
+the other), and "GitHub coins claimed today" greyed out once they are. It is
+also greyed out, still reading "Ask with GitHub", while the faucet is not
+taking sign-ins. The welcome's button is greyed out as "Welcome coins
+claimed" once the wallet has been welcomed. A claim names its sign-in to the
+wallet (`claims.tokens` says which sign-ins have a first or a day's token,
+`claims.covered` which are used); the wallet checks the name against its own
+kept tokens before asking. A Claim button's sign-in is used as named, and
+only that sign-in's token is redeemed, never another's: one with nothing to
+claim (claimed in another tab since the pane was drawn, say) is refused with
+a notice ("X has no coins to claim now") and no ask. Only a claim that names
+no sign-in takes the default one. The pane leaves out only a refusal that came
+back from a sign-in (the faucet's callback outcome, marked `refused` on the
+ask): the sign-in's own tab says why, and Activity keeps the row. A claim the
+faucet could not pay, or a sign-in that failed some other way (it did not
+finish, or the wallet could not go on with it), has no other place, so it is
+shown under its sign-in's name with "Not queued:" and the reason, as a
+welcome's refusal is under "Welcome".
+
+
+If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0 and is paid ₿ 5 by the faucet as it is made where there is also a [captcha](#captcha) (the welcome). The faucet is a contact, and asking it is an ask like any other (`client/src/faucet.jsx`, with the ask lifecycle in `client/src/use-faucet-asks.js` and reconciliation in `client/src/faucet-asks.js`). In Request's contacts mode it is a row of its own, first while it has something to pay ("Pays ₿ 5 to each new wallet", from the amounts its `/status` states) and last once it has not ("Welcomed yesterday"). Picking it opens the separate page, with no amount pad or message since what it pays is fixed: the amount, one line saying where the ask stands, and, while there is something to ask, Ask Faucet for the welcome and one "Ask with GitHub" button per configured sign-in. Once a welcome has been observed the pane has no button for it: there is nothing more to ask, and no separate button to recover a proof. Ask Faucet already recovers one, since the faucet answers a wallet it has paid by delivering that payment's proof again, which is what a wallet restored elsewhere needs. And a welcome ask the faucet took whose payment has not shown in Activity after three minutes (`STALLED` in `use-faucet-asks.js`) is asked again once by the wallet itself, through the same retry route, keeping its amount (a sign-in's ask is left to its own Retry, since its receiver is its own); the ask that replaces it is marked `auto` and is not asked again by itself. A recovery under way, however it began, offers Retry recovery. What it offers is discovered in the background and rechecked on reconnect or return to the page: sign-ins work without a captcha endpoint, a failed welcome capability check does not hide them, and a transient status failure keeps the sign-ins already known. Welcome availability does not depend on faucet balance or queue capacity, since an already-paid address may need proof recovery even when the faucet is empty.
+
+The faucet pays sign-ins during a campaign of a fixed run of days ([claim tokens](../docs/wallet.md#faucet)), and its `/status` says when (`campaign`). A sign-in pays nothing itself. It is needed once, and the claims that follow need none. Asking with a provider records the ask and sends the faucet the wallet's token requests (`faucet_token_requests`, derived from the seed in the wallet; no address or payment request): one for a first token, good on any day of the campaign, and one for each day left after today. The separate sign-in tab then goes to the provider. Back at the faucet page (`?faucet=issued&provider=`), its public outcome is relayed to the wallet and the ask goes on (`use-faucet-asks.js`): the app fetches the token responses (`POST <faucet>/tokens`), has the wallet complete them into tokens, checking each against the key the faucet published (`faucet_tokens`), keeps them, and redeems the first with the wallet's faucet request (`POST <faucet>/redeem`). The ask then stands as queued, like a welcome the faucet took, until its payment shows in Activity; to the user, signing in gets coins. The pane shows what the claim on offer pays, which is more for a sign-in's first (`first_amount`) than for a later day's (`amount`). On a later day the Faucet's pane names the provider in its claim button (for example, Claim today's GitHub coins). Each enrolled account has a separate daily claim; after one is claimed the button offers the next provider with a token for that day. It redeems that day's token with no sign-in: an ask like the others, made by a button and never by opening the page. A first token the faucet could not pay stays to be claimed the same way, before any day's token. A provider used for this campaign is not offered again (signing in again would get the same tokens), other sign-ins are offered for a further claim, and when nothing is left the pane says to come back tomorrow and the Faucet leaves Request's contacts for the day. Outside the campaign, or when the faucet says today's places are taken (`places: 0`), no sign-in is offered and the pane says the faucet is not taking sign-ins now. A claim the faucet could not pay (empty, busy), or is still paying from an earlier try whose answer was lost (`pending`), fails the ask and keeps its token; one the faucet no longer knows (it started afresh) drops that sign-in's tokens so it is offered again. An account turned away is told why: it is claiming in another wallet (`claimed`), it was made after the faucet's cutoff date (`young&before=`), today's places are taken (`later`), every place is taken (`full`), or no campaign is running (`closed`). A reload while a returned sign-in is collecting its coins is carried on by the app itself on the next load: it fetches the tokens again and takes a claim its first try already made, or is still making, as made. Signing in again from the same wallet gets the same tokens.
 
 The tokens are kept in this browser (`glass_faucet_tokens` in `localStorage`: the wallet's identity, the faucet's issuer name, and for each provider the campaign it signed in for, its unspent tokens, whether the first is spent and the last day claimed; and `glass_faucet_tokens_asked`, the day the faucet was last asked for a provider's tokens), not in the keyfile or its backup. They are bearer tokens for one claim each. A wallet restored in another browser gets them back without signing in, once it is open: once a day at most during the campaign after the faucet has answered (a request that got no answer is made again), for each provider it holds no tokens of, the app sends the faucet the wallet's token requests for every published key, which the faucet answers if they are a sign-in on record. That request, like the sign-in's, lets the faucet tie the browser's network address to the account's record; redemptions cannot be tied to either except by timing, and the first one follows its sign-in at once.
 
@@ -119,11 +226,11 @@ An admitted ask stays retryable in Activity and Request once submission finishes
 
 A dedicated Web Lock covers the actual preflight and HTTP submission across tabs. Another tab probes that lock, so it does not label a live welcome interrupted or replace its ask with another submission. The lock releases when submission ends or the page closes. If the Web Locks API is absent or incomplete, faucet submission is unavailable: the app shows guidance to use HTTPS and an up-to-date browser, hides Ask, Retry and Restart actions, and rejects attempts before preflight, saving an ask or making an HTTP request. Existing proof receipt and reconciliation still run. An unanswered sign-in can still be open at its provider after a supported submission releases the lock. The app does not call such a sign-in failed. When no submission is active it says the sign-in didn't finish and that asking again continues it, with the same Ask with button (there is no separate restart), including on returns through a typed address, bookmark, new tab or mobile handoff. An interrupted welcome offers Retry for the same saved request through the challenged `/welcome-retry` route. Neither action requires deleting the Activity row first.
 
-Faucet asks use the same wallet-scoped, serialized metadata transactions as contact requests. Submission and OAuth navigation wait for the durable row write; admission and return callbacks wait for their own saves. Each operation captures the wallet, network and replacement generation, so a late reply cannot mutate a replacement wallet or navigate it away. A successful welcome saves its wallet-scoped marker before removing the ask; a failed save leaves the row available for retry. Ordinary request-payment reconciliation skips faucet rows and history trimming retains them until their explicit settlement or removal.
+Faucet asks use the same wallet-scoped, serialized metadata transactions as contact requests. Submission and OAuth navigation wait for the durable row write; admission and return callbacks wait for their own saves. Each operation captures the wallet, network and replacement generation, so a late reply cannot mutate a replacement wallet or start a sign-in for it. A successful welcome saves its wallet-scoped marker before removing the ask; a failed save leaves the row available for retry. Ordinary request-payment reconciliation skips faucet rows and history trimming retains them until their explicit settlement or removal.
 
 The welcome marker is `{ address, created }` under the wallet-scoped `glass_faucet_welcome` key. It is saved under the wallet lock before removing a settled ask, retains the existing time only for the same faucet address, and hydrates across tabs and reloads. The global `glass_contacts` map keeps contact labels; its edits, deletions and stale-tab writes cannot alter welcome provenance. Legacy `welcomed` annotations in that contact map are not authoritative. Wallet replacement clears the owned marker with the other retired metadata, and network scopes keep their markers separate. This changes browser UI metadata only, without changing a keyfile or payment encoding. If the initial faucet-address lookup fails, a successful explicit ask refreshes the active address, contact label and welcome display without a reload; wallet-binding checks still reject stale lookups.
 
-Before leaving for sign-in, the wallet also saves the public ask, its attempt ID and its wallet/network/generation scope in that tab's `sessionStorage`. A callback (`?faucet=<outcome>`) updates only that attempt in the matching scope. Its public query remains in the address bar until the Activity update succeeds, so a failed storage write followed by reload can replay the same outcome without another sign-in or request. Successful handling removes only the callback parameters and preserves unrelated URL state. Before starting a replacement attempt, the app first saves any pending callback outcome through the same return processor. If that write fails, it keeps the original query and marker and stops the replacement; if the callback saves but the replacement row does not, the original row already records its correct result. The initial session marker is read once per mount rather than on each render. If its row was removed, the saved public ask restores a row for the outcome; without a matching saved ask, the outcome is shown as a notice. Opening another wallet tab does not itself fail an OAuth flow still running elsewhere. Errors before the ask can be written remain visible in Activity and the picked Faucet pane. A callback-save error also remains visible when another tab denies a new ask the submission lock. Only a new operation already saving that same outcome suppresses the older save error; a lock-contention notice cannot replace it.
+Before opening sign-in, the wallet also saves the public ask, its attempt ID and its wallet/network/generation scope in that tab's `sessionStorage`. The wallet's own tab never goes to a provider: a sign-in always opens in the faucet page's tab, and a provider ask that comes without the faucet page's navigation is refused ("Open Faucet to sign in.") before anything is written. A relayed callback (`?faucet=<outcome>` on the faucet page's callback tab) updates only that attempt in the matching scope, and is refused when this tab's marker names another attempt or wallet. Its public query remains in the callback tab until the Activity update succeeds, and the faucet page sends it again until then, so a failed storage write can be retried without another sign-in or request. Successful handling removes only the callback parameters and preserves unrelated URL state. The wallet also holds an outcome it could not save: before starting a replacement attempt, the app first saves it through the same return processor. If that write fails, it keeps the outcome and marker and stops the replacement; if the callback saves but the replacement row does not, the original row already records its correct result. The initial session marker is read once per mount rather than on each render. If its row was removed, the saved public ask restores a row for the outcome; if another ask has since taken its receiving address, the outcome is shown as a notice instead. Opening another wallet tab does not itself fail an OAuth flow still running elsewhere. Errors before the ask can be written remain visible in Activity and the picked Faucet pane. The wallet tab can still leave by its own links (Explorer, say); restored from the browser's back-forward cache it runs none of its startup, so it applies the same marker rules then as on a reload, and tries again to save an outcome it still holds, showing a callback-save error if that fails. A callback-save error also remains visible when another tab denies a new ask the submission lock. Only a new operation already saving that same outcome suppresses the older save error; a lock-contention notice cannot replace it.
 
 Each ask snapshots the wallet's full SDK history after opening, rather than the visible Activity cache. Activity caching remains limited to rendering. Settlement waits for a wallet-bound full SDK snapshot for asks that can still settle, including failed isolated sign-ins whose delayed payment may arrive. Ambiguous legacy provider asks without exact recovery targets do not trigger snapshots. That snapshot refreshes on receipt, incoming-mail, balance and wallet-reload events even when Activity's latest twenty rows do not change. Publication and backup events do not trigger that history refresh. Failed snapshot reads show a payment-check error and retry on focus or reconnect even when Activity is unchanged; success clears only that read's error. Background history failures preserve an existing faucet error, including a failed OAuth-result save. Dismissing a history error keeps the unchanged failure dismissed across wallet events and return retries, while a different failure can still appear. A successful snapshot, wallet replacement, or removal of the last settleable ask clears that dismissal. Coins keep their identity through preconfirmation and receipt, so an earlier payment already in SDK history cannot answer a later ask when Activity loads or changes rows. A new incoming payment settles an ordinary welcome ask; a sign-in payment settles its claim without marking the wallet welcomed. `redelivering` schedules recovery, not recipient credit. Its optional `payment_coins` lists every exact payout already made to the address; recovery waits until **all** those coin identities are credited. Already-held proofs count, but a completed daily claim cannot substitute for a different missing welcome proof. Successfully settling a welcome recovery records `welcomed` and preserves any existing welcome time. Legacy acceptances without a status or target identities, and `pending` replies without a target list, are acknowledged as accepted requests rather than left permanently pending; that acknowledgement does not confirm coin receipt.
 
@@ -201,7 +308,7 @@ cargo run -p glass-cli --bin glass -- node --config config/glass_coins.example.t
 cd web && npm start
 ```
 
-Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try the faucet locally, run `glass faucet --config <file>` with `[faucet] welcome_addr` set to a loopback listener (see [the example config](../config/glass_coins.example.toml)). Point the app server's `FAUCET_WELCOME_URL` at that listener's `/welcome`, and configure `"faucet": "<faucet URL>"` and `"captcha": "<app-server URL>/create"` in `client/network.json`. Rebuild the app after changing that file. No OAuth provider is needed for welcome submission. To offer login claims instead or as well, configure `[faucet.github]` or `[faucet.x]` with its provider's OAuth `client_id` and supply its secret in the config or `GLASS_FAUCET_<PROVIDER>_SECRET` environment variable. For a custom OAuth endpoint, set its `auth_url`, `token_url` and `userinfo_url` as described in the faucet config. Add the faucet URL to `client/network.json`; login claims need no `captcha` entry or app-server welcome listener. Configure the OAuth callback as `<faucet URL>/callback/<provider>`, and open the wallet on the faucet's site so the sign-in's same-site check accepts it.
+Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try the faucet locally, run `glass faucet --config <file>` with `[faucet] welcome_addr` set to a loopback listener (see [the example config](../config/glass_coins.example.toml)). Point the app server's `FAUCET_WELCOME_URL` at that listener's `/welcome`, and configure `"faucet": "<faucet URL>"` and `"captcha": "<app-server URL>/create"` in `client/network.json`. Rebuild the app after changing that file. No OAuth provider is needed for welcome submission. To offer login claims instead or as well, configure `[faucet.github]` or `[faucet.x]` with its provider's OAuth `client_id` and supply its secret in the config or `GLASS_FAUCET_<PROVIDER>_SECRET` environment variable. For a custom OAuth endpoint, set its `auth_url`, `token_url` and `userinfo_url` as described in the faucet config. Add the faucet URL to `client/network.json`; login claims need no `captcha` entry or app-server welcome listener. Configure the OAuth callback as `<faucet URL>/callback/<provider>`, `[faucet] app` as the faucet page URL (`http://127.0.0.1:3000/faucet-page` locally), and `faucet_page` in the wallet network configuration. The page and login endpoint must be on the same site so the login's same-site check accepts it; use `127.0.0.1` consistently instead of mixing it with `localhost`.
 
 ## Metrics
 
@@ -238,7 +345,92 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 ## Deploy
 
-[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). Where the host was once reached at another address (its bare IP address, before it had a name), the `DEPLOY_FORMER_HOST` variable has Caddy send that address's visitors on to the present one; a wallet saved in the browser under the old address does not come along, since storage is per origin, and is restored from its words. It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). Without `FAUCET_CAMPAIGN` it runs in welcomes-only mode: new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
+A merge to `main` automatically deploys both wallets and their faucet services.
+The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
+verifies their HTTPS endpoints, then calls the reusable staging workflow for
+dev-wallet and `dev-faucet.ideal.group` from the same commit. Main failure
+skips dev. Each network keeps its own configuration, keys, data and GitHub Environment; a
+shared source revision does not share ledger state. The parent concurrency
+lock serializes complete main-then-dev deployment pairs without cancelling a
+running deployment. Manual main-ref dispatch remains available for recovery.
+
+Main keeps automatic welcome payments and welcome retries, with its faucet API
+at the wallet's `/faucet` and its retry page at `/faucet-page`. Its workflow has
+`FAUCET_SOCIAL_ENABLED: "false"`: campaign/provider variables are ignored, no
+OAuth secrets are sent to the host, and the separate `faucet.ideal.group` Caddy
+site and HTTPS checks are omitted. The faucet wallet and host credentials are
+kept: a secrets file an earlier deploy installed stays in
+`/etc/glasscoins/faucet.env` and is still read by the faucet, but with no
+provider configured it has no sign-in to use them for.
+Staging keeps its own campaign and GitHub/X configuration independently.
+
+To activate main social login, change that single workflow line to
+`FAUCET_SOCIAL_ENABLED: "true"` and deploy. The existing `FAUCET_HOST`, campaign,
+client IDs and secrets supply the configuration; DNS and provider callbacks
+must already be ready as described below. The build renderer
+(`deploy/configure-main-faucet.py`) selects matching browser/server URLs and
+appends `deploy/faucet.caddy` only when enabled. The token issuer stays the
+same in both modes, and neither mode uses browser minting for new wallets.
+
+To try a change on staging before it merges, dispatch `Deploy staging` by hand
+from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. The run
+builds and deploys that ref to dev-wallet and `dev-faucet.ideal.group` under
+the `staging` Environment and its deployment lock, and does not touch the main
+site. Staging then runs that branch until the next merge to `main` deploys
+main's revision again. The `Deploy` workflow itself deploys only from `main`,
+so dispatching it from another branch deploys nothing.
+
+Previews and main's own staging deploy share one concurrency group, so two
+deploys never overlap on the staging host. GitHub keeps a single waiting run
+per group and cancels an older waiting one, so a preview dispatched while a
+merge's staging deploy is waiting cancels it: check Actions for a running
+`Deploy` before dispatching, and re-run the cancelled job if it happens.
+
+Main uses the demo host's existing server; dev uses the server selected by the
+`staging` Environment's `DEPLOY_HOST` (`dev-wallet.ideal.group` for the current
+installation). Each faucet DNS record must point at its corresponding wallet
+server. The legacy `validator-demo` / `deploy-l2.yml` network is separate and
+is not the dev-wallet deployment. No branch copying or manual second deploy
+is required for main and dev.
+
+Dev's existing independent faucet service remains in use; its network config
+sets `faucet` to `https://dev-faucet.ideal.group/faucet` and `faucet_page` to
+`https://dev-faucet.ideal.group/`. Only its public API and callback/page URLs
+move. Its token issuer keeps the old wallet-origin name, and its ledger,
+courier, bridge, campaign settings and server-side secrets stay in the staging
+configuration. The `L2_FAUCET_*` settings belong to the older L2 network and
+are not read by staging. GitHub and X must allow the dev callback URLs:
+
+- `https://dev-faucet.ideal.group/faucet/callback/github`
+- `https://dev-faucet.ideal.group/faucet/callback/x`
+
+The dev page and assets reach the existing app on loopback port 9550, and its
+API reaches the existing faucet on 9540. The welcome listener on 9541 stays
+private. Caddy obtains certificates after DNS is ready; HTTPS checks retry to
+allow first issuance. These changes do not change signing or persistence
+encodings, and do not establish protocol security.
+
+
+Before enabling main social login, point the DNS A/AAAA records for
+`faucet.ideal.group` (the `FAUCET_HOST` set once in `deploy.yml`'s `env`) at the
+demo server and allow HTTPS certificate issuance. Caddy serves the page,
+static assets and faucet API on that host, while the wallet remains on
+`DEPLOY_HOST`. Update the existing OAuth clients' callback allowlists:
+
+- GitHub: `https://faucet.ideal.group/faucet/callback/github`
+- X: `https://faucet.ideal.group/faucet/callback/x`
+
+The existing client IDs and secrets can stay. Update a provider's website or
+homepage URL to the faucet page if configured there. `[faucet] url` sets the
+new callback base, and `app` the page that receives its outcome. The deployed
+`issuer` explicitly keeps `https://DEPLOY_HOST/faucet`, the previous token
+name: changing it would change seed-derived requests and token challenges,
+breaking an existing campaign's enrolments and unspent tokens. This is a
+routing/configuration change; no token, signing, keyfile or ledger encoding
+changes. The old main-origin API route remains available for existing clients.
+
+
+[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). Where the host was once reached at another address (its bare IP address, before it had a name), the `DEPLOY_FORMER_HOST` variable has Caddy send that address's visitors on to the present one; a wallet saved in the browser under the old address does not come along, since storage is per origin, and is restored from its words. It sets `metrics` and `captcha` in the built `network.json` to the demo host's `/metrics` and `/create`. With `FAUCET_SOCIAL_ENABLED` false, `faucet` and `faucet_page` use that wallet host's `/faucet` and `/faucet-page`; with it true they use `https://faucet.ideal.group/faucet` and `https://faucet.ideal.group/`. The app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets when `FAUCET_SOCIAL_ENABLED` is true (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). With social login disabled, or without `FAUCET_CAMPAIGN`, it runs in welcomes-only mode: new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
 
 Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
 The main workflow installs and health-checks the app first, then installs,
@@ -344,7 +536,7 @@ installers must hold the same host lock and refuse changes while a recovery
 snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
-**Staging.** [A third workflow](../.github/workflows/deploy-staging.yml) rolls every push to `main` out to a staging site as well, so staging always runs main's binary and main's wallet. It is a network of its own (marker `d3a7`) whose configuration differs from the demo network's in three ways, all in [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml): the validator sequences it, the faucet runs a campaign with GitHub and X sign-ins, and a bridge pays [withdrawals](../docs/wallet.md#withdrawals) on Mutinynet behind a post gate. The gate looks posts up at a stand-in for X the site serves under `/x-standin/` ([`x-standin.mjs`](../deploy/staging/x-standin.mjs)), which answers for posts made on its own page and asks X for any other, so a withdrawal can be tried without posting anywhere. [`network-json.py`](../deploy/staging/network-json.py) writes the app's `network.json` from that config: the staging origin, the sequencing mode, and the validator, publisher and bridge keys the node runs with. The job runs on the runner labelled `chat-demo`, in the `staging` GitHub Environment, which holds `DEPLOY_HOST` (the site's host name), `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` and nothing else. The keys stay on the host, in `/etc/glass-faucet-test/node.env` (`GLASS_DA_SECRET`, `GLASS_VALIDATOR_SECRET`, `GLASS_BRIDGE_PAYOUT_SECRET`) and `/etc/glass-faucet-test/faucet.env` (the two OAuth client secrets), made there by hand; the job neither reads nor writes them, and fails before installing anything on a host without them, without the `glass-faucet-test` user, or whose Caddyfile does not import `/etc/caddy/conf.d/*.caddy`, where the site ([`site.caddy`](../deploy/staging/site.caddy)) is installed as a file of its own and put back as it was if Caddy refuses it. The ledger, the courier's data and the bridge's claim log are kept across deploys in `/var/lib/glass-faucet-test`; if the node exits with status 65 the job moves the ledger files to a dated backup there, keeping the signed-block log and the pending queue, and the node replays the network from `scan_start_height`. The faucet keeps its wallet and enrolment records under `/run`, so each deploy starts it with none: an account that signed in before a deploy can enrol again after it, from a new wallet, since a browser wallet that enrolled earlier still holds the old enrolment. Changing the campaign's dates or amounts, the gate's epoch or a client id is a change to the config file, deployed like any other.
+**Staging.** [The reusable dev workflow](../.github/workflows/deploy-staging.yml) is called automatically by the main deployment after it succeeds, so staging runs main's binary and main's wallet from the same source commit, with its own configuration. Only the main site is restricted to `main`: the `Deploy` workflow deploys from no other ref. `Deploy staging` runs for `main` when called that way, and can also be dispatched by hand from any ref to try a change before it merges, in which case staging runs that ref until the next merge to `main`. It is a network of its own (marker `d3a7`) whose configuration differs from the demo network's in three ways, all in [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml): the validator sequences it, the faucet runs a campaign with GitHub and X sign-ins, and a bridge pays [withdrawals](../docs/wallet.md#withdrawals) on Mutinynet behind a post gate. The gate looks posts up at a stand-in for X the site serves under `/x-standin/` ([`x-standin.mjs`](../deploy/staging/x-standin.mjs)), which answers for posts made on its own page and asks X for any other, so a withdrawal can be tried without posting anywhere. [`network-json.py`](../deploy/staging/network-json.py) writes the app's `network.json` from that config: the staging origin, the sequencing mode, and the validator, publisher and bridge keys the node runs with. The job runs on the runner labelled `chat-demo`, in the `staging` GitHub Environment, which holds `DEPLOY_HOST` (the site's host name), `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` and nothing else. The keys stay on the host, in `/etc/glass-faucet-test/node.env` (`GLASS_DA_SECRET`, `GLASS_VALIDATOR_SECRET`, `GLASS_BRIDGE_PAYOUT_SECRET`) and `/etc/glass-faucet-test/faucet.env` (the two OAuth client secrets), made there by hand; the job neither reads nor writes them, and fails before installing anything on a host without them, without the `glass-faucet-test` user, or whose Caddyfile does not import `/etc/caddy/conf.d/*.caddy`, where the site ([`site.caddy`](../deploy/staging/site.caddy)) is installed as a file of its own and put back as it was if Caddy refuses it. The ledger, the courier's data and the bridge's claim log are kept across deploys in `/var/lib/glass-faucet-test`; if the node exits with status 65 the job moves the ledger files to a dated backup there, keeping the signed-block log and the pending queue, and the node replays the network from `scan_start_height`. The faucet keeps its wallet and enrolment records under `/run`, so each deploy starts it with none: an account that signed in before a deploy can enrol again after it, from a new wallet, since a browser wallet that enrolled earlier still holds the old enrolment. Changing the campaign's dates or amounts, the gate's epoch or a client id is a change to the config file, deployed like any other.
 
 **The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
 

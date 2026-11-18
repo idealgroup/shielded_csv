@@ -1011,6 +1011,20 @@ days they missed and nothing else. The first token is what the app claims
 straight after the sign-in; it is not tied to that day so that a claim the
 faucet could not pay then (busy, or out of coins) is not lost.
 
+The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
+url` without trailing slashes. When moving its HTTP service, set `issuer` to
+the original name and change only `url` (the OAuth callback base) and `app`
+(the faucet page receiving the callback). Both `/status` and redemption use
+that stable issuer name. Existing seed-derived requests, recorded enrolments
+and token challenges then remain identical, without changing token bytes or
+persistence formats. Changing the issuer name during a campaign instead
+invalidates that compatibility.
+
+The web UI opens the separate faucet page from its wallet tab. It retains
+keys, claim tokens, receiving requests and durable ask state in the wallet;
+the faucet page relays only selected actions and public login outcomes. See
+[the web faucet](../web/README.md#the-faucet) for tab recovery and deployment.
+
 The tokens are Privacy Pass privately verifiable tokens
 ([RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type `0x0001`: the
 P-384 VOPRF of RFC 9497) through the `privacypass` crate, a pre-release
@@ -1142,7 +1156,11 @@ each login under way in memory
 (its `state`, the token requests and the PKCE verifier; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
 others short rather than locking everyone out) and sets the `state` as an
-HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It
+HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https.
+GitHub is sent `prompt=select_account`, so it shows its account picker and a
+browser signed in to one GitHub account, which GitHub would otherwise pass
+straight through, can choose another. X's authorization page documents no
+such parameter, so switching X accounts means signing out at X first. It
 exchanges the code, reads the account's stable id and creation date from
 the provider's user info (GitHub `id` and `created_at`, X `data.id` and
 `data.created_at`), puts the requests on record under the account's
@@ -1198,10 +1216,10 @@ payout and one for the payment. That limit ends the answer and not the
 claim, which runs on as it does when a client leaves.
 
 A sign-in spends the account's enrolment on the token requests it was started
-with, and a user already signed in
-at a provider that remembers their consent passes its login without a page
-to stop at, so two checks keep another site from spending a user's enrolment on
-its own wallet. The `state` cookie refuses a callback in another browser
+with, and a user already signed in at a provider that remembers their
+consent has little in the way: GitHub stops at its account picker, which one
+click passes, and X may pass the login with no page at all. So two checks
+keep another site from spending a user's enrolment on its own wallet. The `state` cookie refuses a callback in another browser
 than the one that started the login: an attacker cannot start a login for
 their requests and have a victim finish it. And `/login` refuses a browser
 whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
@@ -1211,7 +1229,10 @@ sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
 which is let through, nor with a page on the faucet's own site that starts a
 login for requests not its user's: the faucet never shows which wallet a
 login is for, and trusts the app to start one only with the requests of the
-wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+wallet it runs. The separate faucet page therefore accepts its opener only
+at the deployed `faucet_wallet_origin` (its own origin if unset), before any
+state or login message is processed. The fragment's claimed wallet origin
+must match that configuration; it does not establish trust. Locally, `localhost` and `127.0.0.1` are different sites, so
 the app has to be opened on the faucet's host.
 
 What the faucet keeps about users, until the campaign is over, is `issued.json` (for each account

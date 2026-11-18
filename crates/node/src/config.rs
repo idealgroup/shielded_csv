@@ -325,7 +325,10 @@ pub struct FaucetSection {
     /// The faucet's public base URL: each login provider sends the user back
     /// to `<url>/callback/<provider>`, which its OAuth app must allow.
     pub url: Option<String>,
-    /// The wallet app's URL, where a sign-in returns with its result.
+    /// Stable token issuer name. Defaults to `url`; keep the original name
+    /// when moving the HTTP service so existing enrolments and tokens work.
+    pub issuer: Option<String>,
+    /// The faucet page's URL, where a sign-in returns with its result.
     pub app: Option<String>,
     /// Directory holding the faucet's keyfile, token secret and records of
     /// issued and spent claim tokens (in `wallet/`), any older wallets it set aside, and its start-up lock.
@@ -647,13 +650,16 @@ mod tests {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_none(), "from faucet.env");
         }
-        assert!(
-            config
-                .faucet
-                .url
-                .as_deref()
-                .is_some_and(|url| url == "https://DEPLOY_HOST/faucet"),
-            "the deploy puts the host name in"
+        // The workflow substitutes FAUCET_HOST (its own env) and DEPLOY_HOST.
+        assert_eq!(
+            config.faucet.url.as_deref(),
+            Some("https://FAUCET_HOST/faucet")
+        );
+        assert_eq!(config.faucet.app.as_deref(), Some("https://FAUCET_HOST/"));
+        assert_eq!(
+            config.faucet.issuer.as_deref(),
+            Some("https://DEPLOY_HOST/faucet"),
+            "the token issuer remains stable across the HTTP origin move"
         );
 
         assert_eq!(config.bridge.enable, Some(true));

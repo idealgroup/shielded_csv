@@ -33,11 +33,13 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { GATED, askCreate, solve } from "./captcha.js";
-import { FaucetPane, faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
+import { GATED, WELCOME_RETRY, askCreate, solve } from "./captcha.js";
+import { faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
 import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
+import { useFaucetTab } from "./use-faucet-tab.js";
+import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { WITHDRAWAL_LABELS, WITHDRAWAL_MEMOS, claimWithdrawals, createWithdrawalTokens, isPostAddress, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalRefusal } from "./withdraw.js";
@@ -120,18 +122,6 @@ function formatUsdCentsEntryFromSats(sats, price) {
   if (!sats || !price) return "";
   const cents = Math.round((sats / 1e8) * price * 100);
   return cents ? String(cents) : "";
-}
-
-function timeAgo(dateStr) {
-  const seconds = Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000);
-  if (seconds < 60) return "just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} hr ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} days ago`;
-  return `${Math.floor(days / 30)} months ago`;
 }
 
 function uiError(error, fallback = "Something went wrong") {
@@ -2706,28 +2696,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
       <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
-          {view === "pad" && picked?.faucet ? (
-            <Slide key="faucet" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <FaucetPane
-                offers={faucet.offers}
-                notice={faucet.notice}
-                coordinationAvailable={faucet.coordinationAvailable}
-                asks={faucet.asks}
-                askedAgo={timeAgo}
-                welcomed={faucet.welcomed}
-                welcomedAgo={welcomedAgo}
-                busy={faucet.busy}
-                // The row in Activity says how the ask goes.
-                onWelcome={() => {
-                  faucet.onAsk();
-                  onAsk(null);
-                }}
-                onSignIn={(provider) => faucet.onAsk({ provider })}
-                onClaim={() => faucet.onAsk({ claim: true })}
-                claims={faucet.claims}
-              />
-            </Slide>
-          ) : view === "pad" ? (
+          {view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col pt-[58px]">
               {/* The message extends 46 px into this pane. Keep its room,
                   and scroll the pad beneath it on short screens. */}
@@ -2788,7 +2757,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
                 empty={named.length === 0}
                 faucet={faucetRow}
                 onPick={(c) => openPad(c)}
-                onPickFaucet={() => openPad({ faucet: true, name: "Faucet" })}
+                onPickFaucet={() => faucet.onOpen()}
                 onEdit={edit}
               />
             </Slide>
@@ -4343,10 +4312,15 @@ export function App() {
 
   // The faucet's ask stays on record until an actual payment answers it;
   // admission and proof recovery alone do not establish receipt.
-  const offers = useFaucetOffers();
-  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
+  const offers = useFaucetOffers(wallet.FAUCET, WELCOME_RETRY);
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
     offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
+  });
+  const faucetTab = useFaucetTab({
+    scope: faucetContext.token, onAsk: askFaucet, onReturn: returnToFaucet,
+    offers, asks: faucetAsks, welcomed, busy: faucetBusy,
+    coordinationAvailable: canCoordinateFaucet, claims: faucetClaims, notice: faucetNotice,
   });
 
   // The canonical address identifies the welcome and Send's Faucet contact.
@@ -4743,6 +4717,10 @@ export function App() {
   };
 
   const banners = [
+    faucetTab.error && (
+      <CollapsibleBanner key="faucet-tab" title={faucetTab.title} description={faucetTab.error}
+        onDismiss={faucetTab.dismiss} dismissLabel="Dismiss" />
+    ),
     faucetNotice && (
       <CollapsibleBanner key="faucet" title={faucetNotice.title} description={faucetNotice.description}
         onDismiss={dismissFaucetNotice} dismissLabel="Dismiss" />
@@ -4947,12 +4925,7 @@ export function App() {
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}
-                                  // A sign-in is chosen again on Request, where the faucet is.
-                                  onRetryFaucet={(entry) => {
-                                    if (!entry.provider) return askFaucet();
-                                    writeJson(REQUEST_MODE_KEY, "contacts");
-                                    selectTab("request");
-                                  }}
+                                  onRetryFaucet={() => faucetTab.open()}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -4978,7 +4951,7 @@ export function App() {
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}
                         onAsk={askContact}
-                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onAsk: askFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
+                        faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}
                     {tab === "send" && (

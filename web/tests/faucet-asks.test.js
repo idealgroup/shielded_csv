@@ -12,6 +12,7 @@ import { createRoot } from "react-dom/client";
 import { activityHistory } from "../client/src/activity.js";
 import * as helpers from "../client/src/faucet-asks.js";
 import * as attempts from "../client/src/faucet-attempts.js";
+import * as faucetTab from "../client/src/faucet-tab.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
@@ -25,14 +26,11 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 const code = transformSync(readFileSync(new URL("../client/src/use-faucet-asks.js", import.meta.url), "utf8"), { format: "cjs" }).code;
 const faucetCode = transformSync(readFileSync(new URL("../client/src/faucet.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs" }).code;
 
-// Each reload evaluates the actual callback reader against the same browser
-// URL. Clearing history only after a durable save must survive page teardown.
-function callbackPage(returnUrl) {
-  const location = Object.fromEntries(["href", "search", "pathname", "hash"].map(key => [key, null]));
-  for (const key of Object.keys(location)) Object.defineProperty(location, key, { get: () => new URL(returnUrl.href)[key] });
+// The actual callback reader, which the hook applies to what the faucet
+// page returns.
+function faucetModule() {
   const context = {
-    module: { exports: {} }, location, URL, URLSearchParams,
-    history: { replaceState: (_, __, href) => { returnUrl.href = new URL(href, returnUrl.href).href; } },
+    module: { exports: {} }, URL, URLSearchParams,
     require(name) {
       if (name === "react") return React;
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
@@ -149,7 +147,7 @@ function locksFor(storage) {
 
 // Run the production hook against the same wallet-scoped, asynchronous
 // transactions used by the app, with independent tab session/lifecycle state.
-async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null, returnUrl = null, submit = async () => "new", welcomed = null,
+async function harness({ rows = [], transfers = [], sdkTransfers, returned = null, submit = async () => "new", welcomed = null,
   storage: rawStorage = dom.window.localStorage, tabSession = session(), navigationType = "navigate", wallet = {}, offered = offers,
   failInitialWrite = false, deferActivation = false, locks = locksFor(rawStorage), owner = "wallet-a", network = ["test-chain", "publisher", "validator", "sequencer"],
   inspect = async () => { throw new Error("Faucet status is unavailable"); },
@@ -159,8 +157,15 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
   const priorFetch = globalThis.fetch;
   globalThis.fetch = api.fetch;
   const submitted = [], navigations = [], welcomeUpdates = [], inspected = [];
+  // The faucet page's sign-in: the login address it would open, after the
+  // ask is saved.
+  const navigate = (url) => {
+    const saved = storedRows(storage);
+    assert.equal(saved.find((entry) => entry.faucet)?.state, "asked", "the sign-in ask is persisted before its sign-in opens");
+    navigations.push(url);
+  };
   const walletListeners = new Set();
-  const faucetPage = returnUrl ? callbackPage(returnUrl) : { faucetOutcome: outcome, clearFaucetOutcome() {} };
+  const faucetPage = faucetModule();
   const tabWindow = new dom.window.EventTarget();
   const tabIdentity = {};
   if (!browserViews.has(rawStorage)) browserViews.set(rawStorage, new Set());
@@ -214,13 +219,21 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
     const scopedRows = rows.map(row => row.scope ? row : { ...row, scope: initialToken });
     storage.setItem("glass_requests", JSON.stringify(scopedRows));
     const marker = attempts.readFaucetAttempt(tabSession);
-    if (marker && !marker.scope && rows.some(row => row.attempt === marker.attempt)) {
+    // A fixture's marker belongs to this wallet when its row is here, or
+    // when the faucet page returns its sign-in (`returned`).
+    if (marker && !marker.scope && (returned || rows.some(row => row.attempt === marker.attempt))) {
       tabSession.setItem(attempts.FAUCET_ATTEMPT_KEY, JSON.stringify({ ...marker, scope: initialToken }));
     }
   }
   if (welcomed && rawStorage.getItem(physicalKey("glass_faucet_welcome")) === null) {
     storage.setItem("glass_faucet_welcome", JSON.stringify({ address, created: welcomed }));
   }
+  // `returned`: a sign-in's callback (its search) that the faucet page
+  // brings back once this tab has loaded. Until then the faucet tab record
+  // holds the sign-in, so this tab's startup leaves its marker to it.
+  const marker = returned ? attempts.readFaucetAttempt(tabSession) : null;
+  if (marker) tabSession.setItem(faucetTab.TAB_KEY, JSON.stringify({ scope: initialToken, session: "faucet-session",
+    login: { id: "faucet-login", attempt: marker.attempt, scope: marker.scope }, returned: null }));
   failWrite = failInitialWrite;
   // Timers run when a test says time has passed (`elapse`), not by the
   // clock: the hook's only one is the wait before a stalled ask is retried.
@@ -232,11 +245,6 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
     clearTimeout: (id) => { timers.delete(id); },
     navigator: { locks: locks?.forTab?.(tabIdentity) }, AbortController,
     performance: { getEntriesByType: () => [{ type: navigationType }] },
-    location: { assign: (url) => {
-      const saved = storedRows(storage);
-      assert.equal(saved.find((entry) => entry.faucet)?.state, "asked", "the sign-in ask is persisted before navigating away");
-      navigations.push(url);
-    } },
     require(name) {
       if (name === "react") return React;
       if (name === "react-dom") return { flushSync };
@@ -272,6 +280,8 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
       if (name === "./faucet.jsx") return faucetPage;
       if (name === "./faucet-asks.js") return helpers;
       if (name === "./faucet-attempts.js") return attempts;
+      if (name === "./faucet-providers.js") return faucetProviders;
+      if (name === "./faucet-tab.js") return faucetTab;
       if (name === "./request-history.js") return { keepRequestHistory };
       if (name.includes("get-coins")) return { inspectFaucetPayment: async (request, _url, solve) => {
         assert.equal(typeof solve, "function", "the hook must supply its existing captcha worker solver");
@@ -326,6 +336,17 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
   const root = createRoot(host);
   const render = async (history) => act(async () => { uiHistory = history; root.render(React.createElement(App, { history })); await tick(); });
   await render(transfers);
+  // The faucet page's bridge hands a sign-in's result to `onReturn` with
+  // the binding it was opened with, and clears its pending login once saved.
+  const returnTo = (search, binding = attempts.readFaucetAttempt(tabSession)) => {
+    const result = { error: null };
+    result.done = current.onReturn({ search, attempt: binding?.attempt, scope: binding?.scope }).then(() => {
+      if (tabSession.getItem(faucetTab.TAB_KEY)) tabSession.setItem(faucetTab.TAB_KEY, JSON.stringify({ ...JSON.parse(tabSession.getItem(faucetTab.TAB_KEY)), login: null }));
+    }, (error) => { result.error = error; });
+    return result;
+  };
+  const initialReturn = returned ? returnTo(returned, marker) : null;
+  if (initialReturn && !deferActivation) await act(async () => { await initialReturn.done; await tick(); });
   const close = async () => {
     if (!activeClosers.delete(close)) return;
     await act(async () => { root.unmount(); locks?.close?.(tabIdentity); await tick(); });
@@ -334,14 +355,23 @@ async function harness({ rows = [], transfers = [], sdkTransfers, outcome = null
   };
   activeClosers.add(close);
   return {
+    // Why the initial `returned` result was not taken, or null.
+    returnError: () => initialReturn?.error ?? null,
+    async returnTo(search, binding) {
+      const result = returnTo(search, binding);
+      await act(async () => { await result.done; await tick(); });
+      return result.error;
+    },
     state: () => current, submitted, navigations, welcomeUpdates, inspected, storage, rawStorage, tabSession, metadata,
     api, tokenStorage,
     async settle() { await act(async () => { await tick(); await tick(); await tick(); }); },
     context: () => boundContext,
-    async ask(options) { await act(async () => { await current.onAsk(options); await tick(); }); },
+    // Asks come from the faucet page's bridge, which hands every ask its
+    // `navigate`: a sign-in opens in that page's tab, never this one.
+    async ask(options) { await act(async () => { await current.onAsk({ navigate, ...options }); await tick(); }); },
     async beginAsk(options) {
       let pending;
-      await act(async () => { pending = current.onAsk(options); await tick(); });
+      await act(async () => { pending = current.onAsk({ navigate, ...options }); await tick(); });
       return { async finish() { await act(async () => { await pending; await tick(); }); } };
     },
     async history(history, fullHistory = history) { sdkHistory = fullHistory; await render(history); },
@@ -516,9 +546,9 @@ test("Back through the browser page cache restores an abandoned sign-in without 
   dom.window.localStorage.clear();
   const tabSession = session();
   const row = attempts.rememberFaucetAttempt(tabSession, { faucet: true, provider: "github", state: "asked", address, request, created: "2026-01-01T00:00:00.000Z", amount: 100, before: [] });
-  const app = await harness({ rows: [row], tabSession, outcome: { state: "failed", note: "Sign-in cancelled" } });
+  const app = await harness({ rows: [row], tabSession, returned: "?faucet=denied" });
   try {
-    assert.equal(app.state().ask.note, "Sign-in cancelled", "the callback takes precedence on the initial load");
+    assert.equal(app.state().ask.note, "Sign-in cancelled", "the returned callback is saved on its ask");
     await app.ask({ provider: "x" });
     assert.equal(app.state().ask.state, "asked");
     await app.pageshow(false);
@@ -536,11 +566,9 @@ test("a successful callback keeps its payment queued instead of interrupting the
   dom.window.localStorage.clear();
   const tabSession = session();
   const row = attempts.rememberFaucetAttempt(tabSession, { faucet: true, provider: "github", state: "asked", address, request, created: "2026-01-01T00:00:00.000Z", amount: 100, before: [] });
-  const app = await harness({
-    rows: [row], tabSession,
-    outcome: { state: "queued", note: "" },
-  });
+  const app = await harness({ rows: [row], tabSession, returned: "?faucet=issued&provider=github" });
   try {
+    await app.settle();
     assert.equal(app.state().ask.state, "queued");
     await app.pageshow(true);
     assert.equal(app.state().ask.state, "queued");
@@ -596,11 +624,18 @@ test("reload during welcome submission offers retry of the same request", async 
   } finally { await returned.close(); }
 });
 
-test("a callback with no saved ask remains visible as a notice", async () => {
+test("a callback whose ask is gone remains visible as a notice", async () => {
   dom.window.localStorage.clear();
-  const app = await harness({ outcome: { state: "failed", note: "The sign-in expired" } });
+  const tabSession = session();
+  const old = attempts.rememberFaucetAttempt(tabSession, { faucet: true, provider: "github", state: "asked", address, request,
+    created: "2026-01-01T00:00:00.000Z", amount: 100, before: [] });
+  // Another tab's newer ask for the same receiver replaced this tab's row.
+  const newer = { ...old, attempt: "newer-tab-attempt", created: "2026-01-02T00:00:00.000Z" };
+  const app = await harness({ rows: [newer], tabSession, returned: "?faucet=expired" });
   try {
-    assert.equal(app.state().ask, null);
+    assert.equal(app.returnError(), null);
+    assert.equal(app.state().ask.attempt, newer.attempt);
+    assert.equal(app.state().ask.state, "asked", "the newer ask is not given the older callback's result");
     assert.equal(app.state().notice.description, "The sign-in expired");
   } finally { await app.close(); }
 });
@@ -717,7 +752,7 @@ test("an older OAuth callback cannot overwrite another tab's newer ask", async (
   const second = await harness();
   await second.ask({ provider: "x" });
   const newer = storedRows(second.storage)[0];
-  const returned = await harness({ tabSession: oldSession, outcome: { state: "failed", note: "Sign-in cancelled" } });
+  const returned = await harness({ tabSession: oldSession, returned: "?faucet=denied" });
   try {
     assert.equal(returned.state().ask.attempt, newer.attempt);
     assert.equal(returned.state().ask.state, "asked");
@@ -1043,26 +1078,30 @@ test("a persisted accepted recovery is acknowledged once without hiding an unsav
       dom.window.localStorage.setItem(key, value);
     },
   };
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github" };
-  const returned = await harness({ storage, tabSession, returnUrl });
+  const returned = await harness({ storage, tabSession, returned: "?faucet=issued&provider=github" });
   try {
+    assert.match(returned.returnError()?.message ?? "", /quota/, "the faucet page is told the result was not saved");
+    // Restored from the back-forward cache, the tab tries the unsaved result again.
+    await returned.pageshow(true);
     const saveError = returned.state().notice;
     assert.equal(saveError?.error, true);
+    assert.match(saveError.description, /Could not save the faucet result/);
     blocked = false;
     await returned.reconnect("focus");
     assert.deepEqual(storedRows(returned.storage).map(entry => entry.attempt), [claim.attempt], "the old recovery is acknowledged after storage recovers");
     assert.deepEqual(returned.state().notice, saveError, "an informational acknowledgement cannot hide the unsaved callback error");
     assert.equal(returned.state().ask.state, "asked");
-    assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued");
     assert.equal(attempts.readFaucetAttempt(tabSession).attempt, claim.attempt);
     assert.deepEqual(returned.submitted, []);
   } finally { blocked = false; await returned.close(); }
-  const recovered = await harness({ storage, tabSession, returnUrl, navigationType: "reload" });
+  // The faucet page sends the result again to the reloaded wallet tab.
+  const recovered = await harness({ storage, tabSession, returned: "?faucet=issued&provider=github", navigationType: "reload" });
   try {
+    await recovered.settle();
+    assert.equal(recovered.returnError(), null);
     assert.equal(recovered.state().ask.attempt, claim.attempt);
     assert.equal(recovered.state().ask.state, "queued");
     assert.equal(recovered.state().notice, null);
-    assert.equal(new URL(returnUrl.href).searchParams.has("faucet"), false);
     assert.deepEqual(recovered.submitted, []);
   } finally { await recovered.close(); }
 });
@@ -1251,8 +1290,9 @@ test("an OAuth marker from another wallet or network cannot restore its request"
       faucet: true, provider: "github", state: "asked", address, request, amount: 100,
       created: "2026-01-01T00:00:00.000Z", before: [], scope,
     });
-    const app = await harness({ tabSession, outcome: { state: "queued", note: "" } });
+    const app = await harness({ tabSession, returned: "?faucet=issued&provider=github" });
     try {
+      assert.match(app.returnError()?.message ?? "", /earlier wallet/);
       assert.equal(app.state().ask, null);
       assert.equal(storedRows(app.storage).length, 0);
       assert.equal(app.welcomeUpdates.length, 0);
@@ -1291,9 +1331,12 @@ test("a failed background settlement cannot hide an unsaved OAuth result", async
   await started.close();
 
   let sdkHistory = [];
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github" };
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true, wallet: { getHistory: async () => ({ transfers: sdkHistory }) } });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", failInitialWrite: true, wallet: { getHistory: async () => ({ transfers: sdkHistory }) } });
   try {
+    assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
+    // Restored from the back-forward cache, the tab's retry fails too.
+    returned.failNextWrite();
+    await returned.pageshow(true);
     const saveError = returned.state().notice;
     assert.match(saveError.description, /Could not save the faucet result/);
     returned.failWelcomeWrites();
@@ -1301,7 +1344,6 @@ test("a failed background settlement cannot hide an unsaved OAuth result", async
     await returned.walletHistory(sdkHistory);
     assert.equal(storedRows(returned.storage).some(entry => entry.attempt === welcome.attempt), true, "the welcome settlement did fail");
     assert.deepEqual(returned.state().notice, saveError, "the settlement failure cannot replace the unsaved callback");
-    assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued");
     returned.failWelcomeWrites(false);
     await returned.walletHistory(sdkHistory);
     assert.equal(storedRows(returned.storage).some(entry => entry.attempt === welcome.attempt), false);
@@ -1350,11 +1392,16 @@ test("an OAuth return waits for the initial wallet context to activate", async (
     faucet: true, provider: "github", state: "asked", address, request,
     created: "2026-01-01T00:00:00.000Z", amount: 100, before: [],
   });
-  const app = await harness({ deferActivation: true, rows: [row], tabSession, outcome: { state: "queued", note: "" } });
+  const app = await harness({ deferActivation: true, rows: [row], tabSession, returned: "?faucet=issued&provider=github" });
   try {
+    await app.settle();
     assert.equal(app.state().ask, null, "inactive metadata must not hydrate a previous wallet's request");
+    assert.match(app.returnError()?.message ?? "", /earlier wallet/, "a result returned before the wallet opens is refused, to be sent again");
     assert.ok(attempts.readFaucetAttempt(tabSession), "the return marker must survive initial loading");
     await app.activate();
+    assert.equal(app.state().ask.state, "asked", "the sign-in is still pending in the faucet tab");
+    assert.equal(await app.returnTo("?faucet=issued&provider=github"), null);
+    await app.settle();
     assert.equal(app.state().ask.state, "queued");
     assert.equal(app.state().ask.attempt, row.attempt);
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
@@ -1382,7 +1429,7 @@ test("an already handled OAuth outcome does not reappear after wallet replacemen
     faucet: true, provider: "github", state: "asked", address, request,
     created: "2026-01-01T00:00:00.000Z", amount: 100, before: [],
   });
-  const app = await harness({ rows: [row], tabSession, outcome: { state: "failed", note: "Old wallet sign-in was cancelled" } });
+  const app = await harness({ rows: [row], tabSession, returned: "?faucet=denied" });
   try {
     assert.equal(app.state().ask.state, "failed");
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
@@ -1524,7 +1571,7 @@ test("a stale address lookup cannot replace the new wallet's active Faucet", asy
 
 
 for (const missingRow of [false, true]) {
-  test(`a paid OAuth callback survives a failed save and reload${missingRow ? " when its Activity row was removed" : ""}`, async () => {
+  test(`a paid OAuth callback survives a failed save and is taken when sent again${missingRow ? " when its Activity row was removed" : ""}`, async () => {
     dom.window.localStorage.clear();
     const started = await harness();
     await started.ask({ provider: "github" });
@@ -1533,25 +1580,25 @@ for (const missingRow of [false, true]) {
     await started.close();
     if (missingRow) started.storage.setItem("glass_requests", "[]");
 
-    const returnUrl = { href: "https://wallet.test/?keep=1&faucet=issued&provider=github#contacts" };
-    const failed = await harness({ tabSession, returnUrl, failInitialWrite: true });
-    assert.match(failed.state().notice.description, /Could not save the faucet result/);
+    const search = "?faucet=issued&provider=github";
+    const failed = await harness({ tabSession, returned: search, failInitialWrite: true });
+    assert.match(failed.returnError()?.message ?? "", /Could not save the faucet ask/, "the faucet page keeps the result to send again");
     assert.equal(failed.state().ask?.state ?? null, missingRow ? null : "asked");
     assert.equal(attempts.readFaucetAttempt(tabSession).attempt, marker.attempt);
-    assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued", "the unsaved outcome stays in browser history");
     await failed.close();
 
-    const returned = await harness({ tabSession, returnUrl, navigationType: "reload" });
+    const returned = await harness({ tabSession, returned: search, navigationType: "reload" });
+    await returned.settle();
+    assert.equal(returned.returnError(), null);
     assert.equal(returned.state().ask.state, "queued", "a reported paid callback is not an unfinished sign-in");
     assert.equal(returned.state().ask.attempt, marker.attempt);
     assert.equal(storedRows(returned.storage)[0].state, "queued");
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
-    assert.equal(returnUrl.href, "https://wallet.test/?keep=1#contacts", "only the consumed callback parameters are cleared");
     assert.deepEqual(returned.submitted, []);
     assert.deepEqual(returned.navigations, []);
     await returned.close();
 
-    const reloaded = await harness({ tabSession, returnUrl, navigationType: "reload" });
+    const reloaded = await harness({ tabSession, navigationType: "reload" });
     assert.equal(reloaded.state().ask.state, "queued", "the consumed callback cannot turn a later reload into interruption");
     assert.equal(reloaded.state().notice, null);
     assert.deepEqual(reloaded.submitted, []);
@@ -1571,9 +1618,8 @@ test("restarting after a failed callback save cannot replay the old paid outcome
   const oldAttempt = started.state().ask.attempt;
   await started.close();
 
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github&keep=1#contacts" };
   let historyUnavailable = false, inspectionUnavailable = true, sdkHistory = [];
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true, wallet: { getHistory: async () => {
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", failInitialWrite: true, wallet: { getHistory: async () => {
     if (historyUnavailable) throw new Error("Could not read wallet history");
     return { transfers: sdkHistory };
   } }, inspect: async () => {
@@ -1581,6 +1627,10 @@ test("restarting after a failed callback save cannot replay the old paid outcome
     return [coinId("welcome-coin"), coinId("missing-proof")];
   } });
   assert.equal(returned.state().ask.attempt, oldAttempt);
+  assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
+  // Restored from the back-forward cache, the tab's retry fails too.
+  returned.failNextWrite();
+  await returned.pageshow(true);
   assert.match(returned.state().notice.description, /Could not save the faucet result/);
   const saveError = returned.state().notice;
   historyUnavailable = true;
@@ -1599,7 +1649,6 @@ test("restarting after a failed callback save cannot replay the old paid outcome
   assert.equal(storedRows(returned.storage).find(entry => entry.attempt === queued.attempt).state, "recovering");
   assert.deepEqual(returned.state().notice, saveError, "a successful inspection cannot clear an unrelated save error");
   assert.equal(returned.state().ask.state, "asked");
-  assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued");
   assert.equal(attempts.readFaucetAttempt(tabSession).attempt, oldAttempt);
   assert.deepEqual(returned.submitted, []);
   assert.deepEqual(returned.navigations, []);
@@ -1608,11 +1657,11 @@ test("restarting after a failed callback save cannot replay the old paid outcome
   assert.notEqual(restarted.attempt, oldAttempt);
   assert.equal(restarted.state, "asked");
   assert.equal(restarted.provider, "x");
-  assert.equal(new URL(returnUrl.href).searchParams.has("faucet"), false, "an explicit restart consumes the older callback before leaving again");
+  assert.equal(storedRows(returned.storage).find(entry => entry.attempt === oldAttempt)?.state, "queued", "an explicit restart saves the older callback before its own sign-in");
   assert.equal(attempts.readFaucetAttempt(tabSession).attempt, restarted.attempt);
   await returned.close();
 
-  const reloaded = await harness({ tabSession, returnUrl, navigationType: "reload" });
+  const reloaded = await harness({ tabSession, navigationType: "reload" });
   assert.equal(reloaded.state().ask.attempt, restarted.attempt);
   assert.equal(reloaded.state().ask.state, "failed", "the unfinished new sign-in cannot inherit the older paid result");
   assert.match(reloaded.state().ask.note, /Sign-in did not finish/);
@@ -1628,8 +1677,8 @@ test("a superseded callback save failure cannot leak an error into the restarted
   const oldAttempt = started.state().ask.attempt;
   await started.close();
 
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github" };
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", failInitialWrite: true });
+  assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
   const release = returned.holdNextWrite();
   try {
     // Retry saving callback A, but keep that transaction waiting while the
@@ -1639,7 +1688,6 @@ test("a superseded callback save failure cannot leak an error into the restarted
     const pending = await returned.beginAsk({ provider: "x" });
     const waiting = attempts.readFaucetAttempt(tabSession);
     assert.equal(waiting.attempt, oldAttempt, "the pending replacement keeps the original return record");
-    assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued");
     assert.equal(returned.state().notice, null);
     assert.equal(returned.navigations.length, 0, "the new ask still waits for its durable write");
     release();
@@ -1651,7 +1699,6 @@ test("a superseded callback save failure cannot leak an error into the restarted
     assert.equal(returned.state().ask.state, "asked");
     assert.equal(returned.state().notice, null, "callback A's late save error belongs to the superseded attempt");
     assert.equal(attempts.readFaucetAttempt(tabSession).attempt, restarted.attempt);
-    assert.equal(new URL(returnUrl.href).searchParams.has("faucet"), false);
     assert.equal(returned.navigations.length, 1);
     assert.match(returned.navigations[0], /login\/x/);
   } finally { release(); await returned.close(); }
@@ -1665,16 +1712,15 @@ test("a failed replacement save preserves the earlier paid callback for reload",
   const original = attempts.readFaucetAttempt(tabSession);
   await started.close();
 
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github&keep=1#contacts" };
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true });
+  const search = "?faucet=issued&provider=github";
+  const returned = await harness({ tabSession, returned: search, failInitialWrite: true });
   assert.equal(returned.state().ask.attempt, original.attempt);
-  assert.match(returned.state().notice.description, /Could not save the faucet result/);
+  assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
   returned.failNextWrite();
   await returned.ask({ provider: "x" });
   assert.deepEqual(returned.navigations, [], "an unrecorded replacement cannot start OAuth");
   assert.deepEqual(returned.submitted, []);
   assert.equal(returned.state().ask.attempt, original.attempt, "the original row remains the durable active ask");
-  assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued", "the unsaved replacement cannot consume the original paid result");
   const remembered = attempts.readFaucetAttempt(tabSession);
   assert.equal(remembered?.attempt, original.attempt, "the earlier return record stays usable");
   assert.equal(remembered.scope, original.scope);
@@ -1682,12 +1728,14 @@ test("a failed replacement save preserves the earlier paid callback for reload",
   assert.equal(remembered.request, original.request);
   await returned.close();
 
-  const reloaded = await harness({ tabSession, returnUrl, navigationType: "reload" });
+  // The faucet page sends the unsaved result again to the reloaded tab.
+  const reloaded = await harness({ tabSession, returned: search, navigationType: "reload" });
+  await reloaded.settle();
+  assert.equal(reloaded.returnError(), null);
   assert.equal(reloaded.state().ask.attempt, original.attempt);
   assert.equal(reloaded.state().ask.provider, "github");
   assert.equal(reloaded.state().ask.state, "queued", "the original paid callback can still be saved after storage recovers");
   assert.equal(attempts.readFaucetAttempt(tabSession), null);
-  assert.equal(returnUrl.href, "https://wallet.test/?keep=1#contacts");
   assert.deepEqual(reloaded.submitted, []);
   assert.deepEqual(reloaded.navigations, []);
 });
@@ -1700,8 +1748,8 @@ test("a failed replacement after saving the previous callback retains its paid s
   const original = started.state().ask;
   await started.close();
 
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github&keep=1#contacts" };
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", failInitialWrite: true });
+  assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
   // The old callback can now be saved and its sign-in goes on to be paid
   // (three writes: the callback, its step, and the payment), but recording
   // the replacement fails.
@@ -1712,11 +1760,10 @@ test("a failed replacement after saving the previous callback retains its paid s
   assert.equal(returned.state().ask.state, "queued", "the prior paid result was saved before replacement was attempted");
   assert.deepEqual(returned.navigations, []);
   assert.deepEqual(returned.submitted, []);
-  assert.equal(returnUrl.href, "https://wallet.test/?keep=1#contacts", "a committed original outcome can be consumed");
   assert.equal(attempts.readFaucetAttempt(tabSession), null);
   await returned.close();
 
-  const reloaded = await harness({ tabSession, returnUrl, navigationType: "reload" });
+  const reloaded = await harness({ tabSession, navigationType: "reload" });
   assert.equal(reloaded.state().ask.attempt, original.attempt);
   assert.equal(reloaded.state().ask.state, "queued");
   assert.deepEqual(reloaded.navigations, []);
@@ -1745,8 +1792,8 @@ test("a denied faucet lock cannot hide a concurrent callback save failure", asyn
       }) };
     },
   };
-  const returnUrl = { href: "https://wallet.test/?faucet=issued&provider=github" };
-  const returned = await harness({ tabSession, returnUrl, failInitialWrite: true, locks });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", failInitialWrite: true, locks });
+  assert.match(returned.returnError()?.message ?? "", /Could not save the faucet ask/);
   const releaseWrite = returned.holdNextWrite();
   let releaseOtherTab;
   const otherTab = sharedLocks.forTab({}).request(attempts.FAUCET_SUBMISSION_LOCK, { ifAvailable: true },
@@ -1767,7 +1814,6 @@ test("a denied faucet lock cannot hide a concurrent callback save failure", asyn
       "lock contention cannot replace the save failure with an informational notice");
     assert.equal(returned.state().ask.attempt, original.attempt);
     assert.equal(attempts.readFaucetAttempt(tabSession).attempt, original.attempt);
-    assert.equal(new URL(returnUrl.href).searchParams.get("faucet"), "issued");
     assert.deepEqual(returned.navigations, []);
     assert.deepEqual(returned.submitted, []);
   } finally {
@@ -1789,7 +1835,7 @@ test("a delayed welcome settles its retained ask after a cancelled sign-in and r
   const tabSession = started.tabSession;
   await started.close();
 
-  const cancelled = await harness({ tabSession, returnUrl: { href: "https://wallet.test/?faucet=denied" } });
+  const cancelled = await harness({ tabSession, returned: "?faucet=denied" });
   assert.equal(cancelled.state().ask.attempt, claimAsk.attempt);
   assert.equal(cancelled.state().ask.state, "failed");
   assert.equal(storedRows(cancelled.storage).find(entry => entry.attempt === welcomeAsk.attempt).state, "queued");
@@ -1888,8 +1934,9 @@ test("a removed sign-in row can be restored by its callback alongside a retained
   started.storage.setItem("glass_requests", JSON.stringify(storedRows(started.storage).filter(entry => entry.attempt !== claimAsk.attempt)));
   await started.close();
 
-  const returned = await harness({ tabSession, outcome: { state: "queued", note: "" } });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github" });
   try {
+    await returned.settle();
     const rows = storedRows(returned.storage);
     assert.equal(rows.find(entry => entry.attempt === claimAsk.attempt)?.state, "queued");
     assert.equal(rows.find(entry => entry.attempt === welcomeAsk.attempt)?.state, "queued");
@@ -1964,8 +2011,9 @@ test("an older shared-address return marker cannot infer exclusive payment owner
   attempts.rememberFaucetAttempt(tabSession, storedRows(started.storage)[0], row.attempt);
   started.storage.setItem("glass_requests", "[]");
   await started.close();
-  const returned = await harness({ tabSession, outcome: { state: "queued", note: "" } });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github" });
   try {
+    await returned.settle();
     assert.equal(returned.state().ask.state, "queued", "the result is still recorded");
     await returned.history(received());
     assert.equal(returned.state().ask.attempt, row.attempt, "an unknown earlier payout cannot settle the restored shared-address claim");
@@ -1985,8 +2033,13 @@ test("a paid sign-in callback settles from full SDK history outside the Activity
     ...received(`newer-${i}`, i + 100)[0], counterparty: `other-address-${i}`,
   }));
   const fullHistory = [...newer, ...atAddress(received("paid-claim"), claim.address)];
-  const returned = await harness({ tabSession, outcome: { state: "queued", note: "" }, transfers: newer, sdkTransfers: fullHistory });
+  const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github", transfers: newer });
   try {
+    await returned.settle();
+    assert.equal(returned.returnError(), null);
+    assert.equal(returned.state().ask.state, "queued");
+    await returned.walletHistory(fullHistory);
+    await returned.settle();
     assert.equal(returned.state().ask, null, "a credited claim outside the latest 20 rows still answers its own ask");
     assert.equal(returned.state().welcomed, null);
     assert.deepEqual(returned.submitted, []);
@@ -2353,7 +2406,159 @@ function signedIn(provider, tabSession = session()) {
   });
   return { entry, tabSession };
 }
-const issued = (provider) => ({ state: "asked", note: "", step: "claiming", resume: provider });
+// What the faucet page returns from a sign-in that went through.
+const issuedSearch = (provider) => `?faucet=issued&provider=${provider}`;
+
+test("a separate faucet page resumes only the saved attempt and redeems in the wallet tab", async () => {
+  dom.window.localStorage.clear();
+  const recorded = [];
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded }) });
+  let binding, login;
+  try {
+    await app.ask({ provider: "github", navigate: (url, value) => { login = url; binding = value; } });
+    assert.equal(app.navigations.length, 0, "the wallet tab never navigates away");
+    assert.match(login, /login\/github\?tokens=/);
+    assert.equal(binding.attempt, app.state().ask.attempt);
+    const search = "?faucet=issued&provider=github";
+    await assert.rejects(app.state().onReturn({ ...binding, attempt: "old-attempt", search }), /earlier wallet/);
+    await assert.rejects(app.state().onReturn({ ...binding, search: "?faucet=issued&provider=x" }), /earlier wallet/);
+    assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
+    recorded.push("ask:github:3");
+    await act(async () => { await app.state().onReturn({ ...binding, search }); await tick(); });
+    assert.equal(app.state().ask.state, "queued");
+    assert.equal(app.state().ask.attempt, binding.attempt);
+    const redeemed = app.api.calls.filter(call => call.url.endsWith("/redeem"));
+    assert.deepEqual(redeemed.map(call => call.body), [{ token: "github-0", request: app.state().ask.request }]);
+    assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
+    assert.equal(app.state().welcomed, null, "token redemption is not proof receipt or a welcome");
+  } finally { await app.close(); }
+});
+
+test("a separate-page return is answered once its outcome is saved, and its claim goes on after", async () => {
+  dom.window.localStorage.clear();
+  const recorded = ["ask:github:3"];
+  const api = faucetApi({ recorded });
+  let releaseRedeem, redeeming;
+  const reached = new Promise(resolve => { redeeming = resolve; });
+  const gate = new Promise(resolve => { releaseRedeem = resolve; });
+  const fetch = api.fetch;
+  api.fetch = async (url, options) => {
+    if (url.endsWith("/redeem")) { redeeming(); await gate; }
+    return fetch(url, options);
+  };
+  const app = await harness({ offered: withTokens, api });
+  let binding;
+  try {
+    await app.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    let answered = false;
+    await act(async () => {
+      await app.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" });
+      answered = true;
+      await reached;
+    });
+    assert.equal(answered, true, "the return resolves while the claim waits at the faucet");
+    assert.equal(app.state().ask.state, "asked");
+    assert.equal(app.state().ask.step, "claiming");
+    assert.equal(app.state().busy, true, "the wallet still shows the claim under way");
+    await act(async () => { releaseRedeem(); for (let i = 0; i < 10; i++) await tick(); });
+    assert.equal(app.state().ask.state, "queued");
+    assert.equal(api.calls.filter(call => call.url.endsWith("/redeem")).length, 1);
+  } finally { releaseRedeem(); await app.close(); }
+});
+
+// The wallet tab reloads while the user is at the provider: its faucet tab
+// record (written by the faucet-tab controller) still holds the sign-in.
+const faucetTabRecord = (binding, login = { id: "login-a", attempt: binding.attempt, scope: binding.scope }) =>
+  JSON.stringify({ scope: binding.scope, session: "faucet-session", login, returned: null });
+
+test("a sign-in still pending in the faucet page survives the wallet tab's reload and its result is taken", async () => {
+  dom.window.localStorage.clear();
+  const first = await harness({ offered: withTokens });
+  let binding;
+  await first.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+  assert.equal(first.state().ask.state, "asked");
+  const tabSession = first.tabSession;
+  tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding));
+  await first.close();
+
+  const reloaded = await harness({ offered: withTokens, tabSession, navigationType: "reload" });
+  try {
+    await reloaded.settle();
+    assert.equal(reloaded.state().ask.state, "asked", "the wallet's own reload does not end a sign-in pending elsewhere");
+    assert.equal(reloaded.state().ask.attempt, binding.attempt);
+    assert.equal(attempts.readFaucetAttempt(tabSession)?.attempt, binding.attempt, "its marker is kept for the result");
+    assert.equal(reloaded.context().token, binding.scope, "the reloaded wallet has the binding's token");
+    await act(async () => { await reloaded.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" }); await tick(); });
+    await reloaded.settle();
+    assert.equal(reloaded.state().ask.state, "queued", "the result is accepted and the claim goes on");
+    assert.equal(reloaded.state().ask.attempt, binding.attempt);
+    assert.equal(reloaded.api.calls.filter(call => call.url.endsWith("/redeem")).length, 1);
+    assert.equal(attempts.readFaucetAttempt(tabSession), null);
+  } finally { await reloaded.close(); }
+});
+
+test("without a pending sign-in in the faucet tab record, a reload still ends the abandoned sign-in", async () => {
+  for (const record of ["none", "other-attempt", "no-login", "other-scope"]) {
+    dom.window.localStorage.clear();
+    const first = await harness({ offered: withTokens });
+    let binding;
+    await first.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    const tabSession = first.tabSession;
+    if (record === "other-attempt") tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding, { id: "login-a", attempt: "older-attempt", scope: binding.scope }));
+    if (record === "no-login") tabSession.setItem(faucetTab.TAB_KEY, faucetTabRecord(binding, null));
+    if (record === "other-scope") tabSession.setItem(faucetTab.TAB_KEY, JSON.stringify({ ...JSON.parse(faucetTabRecord(binding)), scope: "another-wallet" }));
+    await first.close();
+
+    const reloaded = await harness({ offered: withTokens, tabSession, navigationType: "reload" });
+    try {
+      await reloaded.settle();
+      assert.equal(reloaded.state().ask.state, "failed", record);
+      assert.match(reloaded.state().ask.note, /Sign-in did not finish/, record);
+      assert.equal(attempts.readFaucetAttempt(tabSession), null, `${record}: the marker is forgotten`);
+      await assert.rejects(reloaded.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" }), /earlier wallet/, record);
+    } finally { await reloaded.close(); }
+  }
+});
+
+test("a separate-page callback stays retryable after a failed durable save", async () => {
+  dom.window.localStorage.clear();
+  const app = await harness({ offered: withTokens });
+  let binding;
+  try {
+    await app.ask({ provider: "github", navigate: (_url, value) => { binding = value; } });
+    app.failNextWrite();
+    await act(async () => {
+      await assert.rejects(app.state().onReturn({ ...binding, search: "?faucet=denied" }), /save/i);
+      await tick();
+    });
+    assert.equal(attempts.readFaucetAttempt(app.tabSession).attempt, binding.attempt);
+    await act(async () => { await app.state().onReturn({ ...binding, search: "?faucet=denied" }); await tick(); });
+    assert.equal(app.state().ask.state, "failed");
+    assert.equal(app.state().ask.note, "Sign-in cancelled");
+    // Marked as the callback's refusal, so the pane leaves it to the faucet
+    // tab and Activity.
+    assert.equal(app.state().ask.refused, true);
+    assert.equal(storedRows(app.storage).find(row => row.attempt === binding.attempt).refused, true);
+    assert.notEqual(app.state().notice?.title, "Opening sign-in…");
+    assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
+    assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
+  } finally { await app.close(); }
+});
+
+test("a sign-in asked without the faucet page's navigation is reported and leaves nothing behind", async () => {
+  dom.window.localStorage.clear();
+  const app = await harness({ offered: withTokens });
+  try {
+    await app.ask({ provider: "github", navigate: undefined });
+    assert.equal(app.state().notice.description, "Open Faucet to sign in.");
+    assert.equal(app.state().notice.error, true);
+    assert.equal(app.state().ask, null, "no ask is written");
+    assert.equal(attempts.readFaucetAttempt(app.tabSession), null);
+    assert.equal(app.state().busy, false);
+    assert.deepEqual(app.navigations, []);
+    assert.equal(app.api.calls.some((call) => call.url.endsWith("/redeem")), false);
+  } finally { await app.close(); }
+});
 
 test("a sign-in sends the wallet's token requests and no payment request", async () => {
   dom.window.localStorage.clear();
@@ -2371,7 +2576,7 @@ test("a sign-in sends the wallet's token requests and no payment request", async
 test("back from a sign-in the ask goes on: its tokens are fetched and the first is redeemed", async () => {
   dom.window.localStorage.clear();
   const { entry, tabSession } = signedIn("github");
-  const app = await harness({ rows: [entry], tabSession, offered: withTokens, api: faucetApi({ recorded: ["ask:github:3"] }), outcome: issued("github") });
+  const app = await harness({ rows: [entry], tabSession, offered: withTokens, api: faucetApi({ recorded: ["ask:github:3"] }), returned: issuedSearch("github") });
   try {
     await app.settle();
     // The faucet has the ask once the first token is redeemed, as a queued
@@ -2385,7 +2590,7 @@ test("back from a sign-in the ask goes on: its tokens are fetched and the first 
     assert.ok(!("resume" in storedRows(app.storage)[0]));
     assert.equal(storedRows(app.storage)[0].step, null);
     // Tomorrow's token is kept; GitHub is not offered again meanwhile.
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
     await app.history(received("claim-coin", 9));
     await app.settle();
     assert.equal(app.state().ask, null, "the payment settles the ask");
@@ -2399,12 +2604,15 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
   let answer = [503, "empty"];
   const tokenStorage = session();
   const api = faucetApi({ recorded: ["ask:github:3"], redeem: () => answer });
-  const app = await harness({ rows: [entry], tabSession, tokenStorage, offered: withTokens, api, outcome: issued("github") });
+  const app = await harness({ rows: [entry], tabSession, tokenStorage, offered: withTokens, api, returned: issuedSearch("github") });
   try {
     await app.settle();
     assert.equal(app.state().ask.state, "failed");
     assert.match(app.state().ask.note, /too few coins/);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    // Not a sign-in's refusal: the pane shows why under the sign-in's name.
+    assert.notEqual(app.state().ask.refused, true);
+    assert.notEqual(storedRows(app.storage)[0].refused, true);
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
     // Claimed again from the pane: the sign-in's own ask, with no sign-in
     // and no navigation, for what a first claim pays.
     answer = [200, "paid"];
@@ -2414,7 +2622,7 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
     assert.deepEqual([ask.state, ask.provider, ask.claim, ask.amount], ["queued", "github", true, 800]);
     assert.deepEqual(app.navigations, []);
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
     // Nothing left today: a further claim says so and asks nothing.
     const calls = api.calls.length;
     await app.ask({ claim: true });
@@ -2423,18 +2631,75 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
   } finally { await app.close(); }
 });
 
+// A wallet holding a first token for GitHub only, fetched from what the
+// faucet has on record for it.
+async function claimableGitHub() {
+  dom.window.localStorage.clear();
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded: ["ask:github:3"] }) });
+  await app.settle();
+  assert.deepEqual(app.state().claims.tokens, { github: "first" });
+  return app;
+}
+const redeems = (app) => app.api.calls.filter((call) => call.url.endsWith("/redeem")).map((call) => call.body.token);
+
+test("a claim naming a sign-in with nothing to claim is refused, never paid with another's token", async () => {
+  const app = await claimableGitHub();
+  try {
+    const rows = storedRows(app.storage).length;
+    await app.ask({ claim: true, provider: "x" });
+    await app.settle();
+    assert.deepEqual(redeems(app), [], "GitHub's token is not spent for X's button");
+    assert.equal(storedRows(app.storage).length, rows, "no ask is written");
+    assert.equal(app.state().ask, null);
+    const { title, description, error } = app.state().notice;
+    assert.deepEqual([title, description, error], ["Nothing to claim today", "X has no coins to claim now. Check the Faucet again.", true]);
+    assert.deepEqual(app.state().claims.tokens, { github: "first" }, "the token is kept");
+  } finally { await app.close(); }
+});
+
+test("a claim naming a sign-in with a token redeems that sign-in's", async () => {
+  const app = await claimableGitHub();
+  try {
+    await app.ask({ claim: true, provider: "github" });
+    await app.settle();
+    assert.deepEqual(redeems(app), ["github-0"]);
+    const ask = app.state().ask;
+    assert.deepEqual([ask.state, ask.provider, ask.claim, ask.amount], ["queued", "github", true, 800]);
+  } finally { await app.close(); }
+});
+
+test("a claim naming no sign-in takes the default one's token", async () => {
+  const app = await claimableGitHub();
+  try {
+    await app.ask({ claim: true });
+    await app.settle();
+    assert.deepEqual(redeems(app), ["github-0"]);
+    assert.equal(app.state().ask.provider, "github");
+  } finally { await app.close(); }
+});
+
+// This tab's sign-in, whose row another tab's newer ask for the same
+// receiver has since replaced: its result returns to no ask of this tab's.
+function replacedSignIn() {
+  const { entry, tabSession } = signedIn("github");
+  return { tabSession, newer: { ...entry, attempt: "newer-tab-attempt" } };
+}
+
 test("a sign-in that returns to no ask of this tab's has its tokens fetched to claim from the Faucet", async () => {
   dom.window.localStorage.clear();
   // Earlier today, before the sign-in, the faucet had answered that it had
   // none of this wallet's tokens on record.
   const tokenStorage = session();
   createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today);
-  const app = await harness({ offered: withTokens, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), outcome: issued("github") });
+  const { tabSession, newer } = replacedSignIn();
+  const app = await harness({ rows: [newer], tabSession, offered: withTokens, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), returned: issuedSearch("github") });
   try {
     await app.settle();
-    assert.equal(app.state().ask, null);
+    assert.equal(app.returnError(), null);
+    assert.equal(app.state().ask.attempt, newer.attempt);
+    assert.equal(app.state().ask.state, "asked", "the newer ask is not claimed for by this sign-in");
     assert.equal(app.state().notice.title, "Signed in");
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/redeem")), [], "nothing is claimed without an ask");
   } finally { await app.close(); }
 });
@@ -2450,7 +2715,7 @@ test("a wallet opened after the page loads then fetches the tokens it has on rec
     await app.activate();
     await app.settle();
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")).map((call) => call.body.tokens), ["ask:github:3", "ask:x:3"]);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
   } finally { await app.close(); }
 });
 
@@ -2466,7 +2731,7 @@ test("a returned sign-in is not claimed with another wallet's tokens once the wa
   let open = "wallet-a";
   const asked = [];
   const tokenStorage = session();
-  const app = await harness({ rows: [entry], tabSession, tokenStorage, offered: offers, api, outcome: issued("github"), wallet: { faucetTokens: {
+  const app = await harness({ rows: [entry], tabSession, tokenStorage, offered: offers, api, returned: issuedSearch("github"), wallet: { faucetTokens: {
     owner: async () => open,
     requests: async (issuer, provider, keys) => { asked.push(open); return `ask:${provider}:${keys.length}`; },
     finish: async (issuer, provider, keys) => keys.map(({ day }) => ({ day, token: `${open}-${provider}-${day}` })),
@@ -2490,15 +2755,17 @@ test("a sign-in that returns before the faucet's status is known still has its t
   dom.window.localStorage.clear();
   const tokenStorage = session();
   createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today);
+  const { tabSession, newer } = replacedSignIn();
   // The page has only just loaded: what the faucet offers is not read yet.
-  const app = await harness({ offered: offers, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), outcome: issued("github") });
+  const app = await harness({ rows: [newer], tabSession, offered: offers, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), returned: issuedSearch("github") });
   try {
     await app.settle();
+    assert.equal(app.returnError(), null);
     assert.equal(app.state().notice.title, "Signed in");
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")), []);
     await app.offers(withTokens);
     await app.settle();
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
   } finally { await app.close(); }
 });
 
