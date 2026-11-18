@@ -94,7 +94,7 @@ export function createWalletDriver({
   // Both history snapshots and the failure they describe belong to this
   // wallet turn. An unrelated payment can run only after this evidence is
   // captured, and cannot turn this attempt's refusal into a made payment.
-  async function payItems(owner, items, beforePay) {
+  async function payItems(owner, items, beforePay, call = (wallet) => wallet.pay(items, 0)) {
     let outcome = "not-made";
     try {
       return await serialized(async () => {
@@ -103,7 +103,7 @@ export function createWalletDriver({
         const before = sentIds(wallet);
         outcome = "unknown";
         try {
-          const payment = await wallet.pay(items, 0);
+          const payment = await call(wallet);
           outcome = "made";
           return payment;
         } catch (error) {
@@ -176,7 +176,7 @@ export function createWalletDriver({
         emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
       }
     }
-    const couriers = couriersUsed();
+    const couriers = couriersUsed(w);
     if (couriers.length) {
       // Payments pending for this wallet and requests sent to it, the newest
       // request too, since the wallet keeps only so many.
@@ -242,6 +242,27 @@ export function createWalletDriver({
     return payment.ids.map(String);
   }
 
+  // A tip to an X handle (`GlassWallet.tip`): its kept bundle, or escrow,
+  // by the `route` the user confirmed (`"escrow"`, or `"registered"` with
+  // the `address` shown); the wallet refuses it (`route_changed`) if the
+  // handle resolves elsewhere now. Classified as any payment, in the same
+  // wallet turn.
+  async function tip(handle, sats, { beforePay, route, address = null } = {}) {
+    let owner, amount;
+    try {
+      owner = acting();
+      amount = Number(sats || 0);
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+      if (route !== "escrow" && !(route === "registered" && typeof address === "string")) {
+        throw new Error("a tip is paid by the route confirmed for it");
+      }
+    } catch (error) {
+      throw paymentFailure(error, "not-made");
+    }
+    return payItems(owner, [], beforePay, (wallet) =>
+      wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined));
+  }
+
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
   async function giveGift(sats, onSecret) {
@@ -288,5 +309,5 @@ export function createWalletDriver({
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
   }
 
-  return { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory };
+  return { serialized, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory };
 }

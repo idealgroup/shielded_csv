@@ -31,6 +31,7 @@ import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
+import { RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
@@ -60,12 +61,74 @@ try {
   if (chosen && "courier" in chosen) network.courier = chosen.courier;
 } catch {}
 
-function couriersUsed() {
+// The couriers chosen in this browser (`setCourier`), with the network's
+// own and the one new requests name now: the same for every wallet opened
+// here, as a courier chosen by hand is a choice of this browser's.
+function couriersChosen() {
   let used = [];
   try {
     used = JSON.parse(localStorage.getItem(COURIERS_KEY)) ?? [];
   } catch {}
-  return [...new Set([network.courier, DEFAULT_COURIER, ...used].filter(Boolean))];
+  return [...new Set([network.courier, DEFAULT_COURIER, ...(Array.isArray(used) ? used : [])].filter(Boolean))];
+}
+
+// The couriers a recovery found one wallet's own uploads named
+// (`names.recover`): tips paid to those uploads' addresses were delivered
+// there. They are that wallet's alone, never this browser's: pulling from
+// them for another wallet would show them every address it issued, and its
+// settings would show where the first one's tips went. So they are kept in
+// the wallet's own metadata (`RECOVERED_COURIERS_KEY`), at most
+// RECOVERED_COURIERS_KEPT, newest first, and, for a recovery whose couriers
+// could not be saved, in memory for the wallet's session alone
+// (`{ owner, epoch }`), dropped once another session is open.
+const RECOVERED_COURIERS_KEY = "glass_x_couriers";
+const RECOVERED_COURIERS_KEPT = 16;
+let recoveredHeld = { owner: null, epoch: null, couriers: [] };
+const courierUrl = (c) => typeof c === "string" && /^https?:\/\//.test(c);
+function recoveredCouriers(owner) {
+  if (!owner || owner !== metadata.identity) return [];
+  if (recoveredHeld.owner !== owner || recoveredHeld.epoch !== metadata.epoch) recoveredHeld = { owner: null, epoch: null, couriers: [] };
+  let saved = [];
+  try {
+    saved = JSON.parse(metadata.getItem(RECOVERED_COURIERS_KEY)) ?? [];
+  } catch {}
+  return [...(Array.isArray(saved) ? saved.filter(courierUrl) : []), ...recoveredHeld.couriers];
+}
+
+// Every courier a sync of the wallet `w` (the one open, by default) pulls
+// from: the ones chosen here and the ones its own recovery found.
+function couriersUsed(w = wallet) {
+  let owner = null;
+  try {
+    owner = w?.identity?.() ?? null;
+  } catch {}
+  return [...new Set([...couriersChosen(), ...recoveredCouriers(owner)])];
+}
+
+// Keep `couriers` (`recover_issued`: the couriers a restored wallet's
+// uploads named, each from a bundle its own key signed) among the couriers
+// the wallet session `view` (`{ owner, epoch }`) pulls from: held for that
+// session at once, then added to those saved with that wallet in its next
+// turn. Rejects when they cannot be saved there, or those saved cannot be
+// read, so the recovery that found them is not counted done and runs
+// again; they are pulled from for this session meanwhile.
+function rememberCouriers(view, couriers) {
+  const found = (Array.isArray(couriers) ? couriers : []).filter(courierUrl);
+  if (recoveredHeld.owner !== view.owner || recoveredHeld.epoch !== view.epoch) recoveredHeld = { owner: view.owner, epoch: view.epoch, couriers: [] };
+  recoveredHeld.couriers = [...new Set([...recoveredHeld.couriers, ...found])];
+  return metadata.bind(view.owner, view.epoch).transact((tx) => {
+    // A read that fails rejects, writing nothing: never taken for no
+    // couriers saved, which the write would then replace. Only a value
+    // that reads but is not a list (nothing in it can be kept) is.
+    const text = tx.getItem(RECOVERED_COURIERS_KEY);
+    let saved = [];
+    try {
+      saved = JSON.parse(text) ?? [];
+    } catch {}
+    if (!Array.isArray(saved)) saved = [];
+    if (found.every((c) => saved.includes(c))) return;
+    tx.setItem(RECOVERED_COURIERS_KEY, JSON.stringify([...new Set([...found, ...saved.filter(courierUrl)])].slice(0, RECOVERED_COURIERS_KEPT)));
+  });
 }
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
@@ -92,7 +155,7 @@ const publicationRetries = createPublicationRetries({
   storage: localStorage, network,
   changed: () => emitWalletEvent({ type: "publication_changed" }),
 });
-const { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
+const { serialized, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(),
@@ -137,8 +200,29 @@ const shared = new Promise((resolve, reject) => {
 });
 shared.catch(() => {});
 
-// A record kept there: the keyfile (`"latest"`) or the mark of an unused
-// wallet (`UNUSED`); `write` puts it, or with `null` deletes it.
+// The install marker: a random value, public, that every install (create,
+// restore from words or a file) writes afresh beside the keyfile and no
+// other save touches, so a tab that finds another than it last read knows
+// the wallet was installed again, even as the same wallet with the same
+// bytes (`metadata.activate`, `marker`). It is kept beside the keyfile in
+// both stores, in localStorage (`INSTALL_KEY`) and in the shared record
+// (`install`), and moves with the keyfile between them; a wallet stored
+// before markers has none (`null`) until its next install.
+const INSTALL_KEY = "glass_keyfile_install";
+
+function storedInstall() {
+  return localStorage.getItem(INSTALL_KEY);
+}
+
+function keepInstall(marker) {
+  if (marker === null) localStorage.removeItem(INSTALL_KEY);
+  else localStorage.setItem(INSTALL_KEY, marker);
+}
+
+// A record kept there: the keyfile (`"latest"`: `{ hex, seq, install }`,
+// one record, so one put shares a keyfile with its install marker) or the
+// mark of an unused wallet (`UNUSED`); `write` puts it, or with `null`
+// deletes it.
 function sharedRecord(key, write) {
   return shared.then(
     (db) =>
@@ -172,9 +256,12 @@ function locked(fn) {
   const body = async () => {
     const latest = await sharedRecord("latest").catch(() => undefined);
     let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
-    if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
+    // A record shared before markers has none.
+    const latestInstall = latest?.install ?? null;
+    if (latest && (latest.hex !== localStorage.getItem(KEYFILE_KEY) || latestInstall !== storedInstall())) {
       if (latest.seq > seq) {
         // Another tab saved since this one's localStorage last heard.
+        keepInstall(latestInstall);
         localStorage.setItem(KEYFILE_KEY, latest.hex);
         localStorage.setItem(SEQ_KEY, String((seq = latest.seq)));
       } else {
@@ -182,13 +269,14 @@ function locked(fn) {
         seq = Math.max(seq, latest.seq) + 1;
         localStorage.setItem(SEQ_KEY, String(seq));
         const hex = localStorage.getItem(KEYFILE_KEY);
-        if (hex !== null) await sharedRecord("latest", { hex, seq }).catch(() => {});
+        if (hex !== null) await sharedRecord("latest", { hex, seq, install: storedInstall() }).catch(() => {});
       }
     }
     const before = localStorage.getItem(KEYFILE_KEY);
+    const installBefore = storedInstall();
     if (wallet && before !== loaded) {
       const previous = wallet;
-      load(await previous.reopen());
+      load(await previous.reopen(), false, installBefore);
       previous.free();
       emitWalletEvent({ type: "wallet_reloaded" });
     }
@@ -196,19 +284,24 @@ function locked(fn) {
     // Metadata activation may have failed while this keyfile still opened.
     // Retry under the wallet lock, including after another tab changed only
     // the metadata generation or storage recovered without a keyfile change.
-    if (wallet) metadata.activate(wallet.identity());
+    // A replacement by another tab turns the wallet session over here, the
+    // reopen above (another identity) or this (an install marker other than
+    // the last this tab read), before the turn's own work.
+    if (wallet) metadata.activate(wallet.identity(), { marker: installBefore });
     try {
       return await fn();
     } finally {
       const now = localStorage.getItem(KEYFILE_KEY);
+      const installNow = storedInstall();
+      const changed = now !== before || installNow !== installBefore;
       loaded = now;
       // A wallet cleared and not made again is not shared: it would leave
       // the other tabs nothing to open.
-      if (now !== null && (now !== before || !latest)) {
+      if (now !== null && (changed || !latest)) {
         // Counted in localStorage first: should the share fail, the next
         // call finds this keyfile the newer one and shares it then.
-        if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
-        await sharedRecord("latest", { hex: now, seq }).catch(() => {});
+        if (changed) localStorage.setItem(SEQ_KEY, String((seq += 1)));
+        await sharedRecord("latest", { hex: now, seq, install: installNow }).catch(() => {});
       }
     }
   };
@@ -245,8 +338,12 @@ async function storedMnemonic() {
   return GlassWallet.stored_mnemonic() || "";
 }
 
-function load(instance) {
-  metadata.activate(instance.identity());
+// `installed`: opened, created or restored here, rather than reopened on a
+// keyfile another tab or call saved; it starts a new wallet session
+// (`metadata.epoch`) whatever the identity. `marker`: the install marker
+// stored with the keyfile `instance` was opened from.
+function load(instance, installed = false, marker = storedInstall()) {
+  metadata.activate(instance.identity(), { installed, marker });
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // The wasm defers each event to a microtask, which can run while the call
@@ -265,8 +362,31 @@ async function cleanupMetadata() {
 }
 
 function attach(instance) {
-  load(instance);
+  load(instance, true);
   startBackground();
+}
+
+// Install a wallet, in the wallet's turn: `replace` saves its keyfile (a
+// create, or a restore from words or a file). A new install marker is
+// written first, so the keyfile is never replaced under the marker before:
+// should the marker not be saved, nothing is installed. The lock keeps the
+// two from being read apart, and the turn shares them in one record. Should
+// the install fail with the keyfile unchanged, nothing was replaced, and the
+// marker before is put back; one that cleared or saved the keyfile keeps the
+// new marker.
+async function installing(replace) {
+  const keyfile = localStorage.getItem(KEYFILE_KEY);
+  const previous = storedInstall();
+  const marker = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem(INSTALL_KEY, marker);
+  try {
+    return await replace();
+  } catch (e) {
+    try {
+      if (localStorage.getItem(KEYFILE_KEY) === keyfile) keepInstall(previous);
+    } catch {}
+    throw e;
+  }
 }
 
 function forwardEvent(event) {
@@ -422,9 +542,11 @@ async function createFresh(ahead, mint) {
     });
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
-    GlassWallet.clear_keyfile();
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
-    const created = await GlassWallet.create(network);
+    const created = await installing(() => {
+      GlassWallet.clear_keyfile();
+      sessionStorage.removeItem(NEXT_REQUEST_KEY);
+      return GlassWallet.create(network);
+    });
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (mint && DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
@@ -454,22 +576,50 @@ function refusal(e) {
   return /holds a wallet already/.test(e.message) ? new Error("This browser holds a wallet already: reload to open it") : e;
 }
 
+// A wallet restored here, where the network has a names service, is asked
+// once which X handle it linked, if any (main.jsx, `RestoreHandle`): its
+// backup may predate uploads that gave senders addresses it no longer
+// counts. The question (tips.js, `RESTORE_KEY`) is saved in the restored
+// wallet's metadata, bound to its session as the restore installed it, so
+// another wallet installed before the write is not asked, and a reload
+// before it is answered asks again. Queued for the wallet's next turn, it
+// is awaited once the restore's own turn is over. A save that fails is not
+// dropped: the question is held here for that session (`heldAsk`), which
+// main.jsx shows as asked, saying it is not saved, and writes once storage
+// takes it. The question names the restore's install marker (tips.js,
+// `restoreAsked`), read as the restore installed it, so an answer saved by
+// an earlier restore of the same wallet does not settle it.
+let heldAsk = null;
+function askHandle() {
+  if (!network.names) return Promise.resolve();
+  const view = metadata.bind();
+  const question = restoreAsked(storedInstall());
+  return view.transact((tx) => tx.setItem(RESTORE_KEY, restoreSaved(question))).then(
+    () => { heldAsk = null; },
+    () => { heldAsk = { owner: view.owner, epoch: view.epoch, question }; },
+  );
+}
+const heldFor = (binding) => !!heldAsk && !!binding && heldAsk.owner === binding.owner && heldAsk.epoch === binding.epoch;
+
 // Restore the wallet `words` backed up at the courier, replacing the one in
 // this browser — on the login screen, the unused wallet made in the
 // background — once the backup is found.
 async function restoreWords(words) {
   await ensureReady();
-  return serialized(async () => {
+  let asking = null;
+  await serialized(async () => {
     const replace = await storedUnused();
-    await GlassWallet.restore(network, words, replace).catch((e) => {
+    await installing(() => GlassWallet.restore(network, words, replace)).catch((e) => {
       throw /no backup/.test(e.message) ? new Error("No backup found for these words") : refusal(e);
     });
     if (replace) await sharedRecord(UNUSED, null);
     milestone("backup_restored");
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
+    asking = askHandle();
     await issueAhead(wallet);
   });
+  await asking;
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
@@ -478,18 +628,21 @@ async function restoreWords(words) {
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
+  let asking = null;
   await serialized(async () => {
     const replace = await storedUnused();
     try {
-      GlassWallet.import_keyfile(bytes, replace);
+      await installing(() => GlassWallet.import_keyfile(bytes, replace));
     } catch (e) {
       throw refusal(e);
     }
     if (replace) await sharedRecord(UNUSED, null);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
+    asking = askHandle();
     await issueAhead(wallet);
   });
+  await asking;
   backups = true;
 }
 
@@ -714,8 +867,126 @@ const faucetTokens = {
 // operation is bound to the wallet it was begun for (`createWithdrawals`).
 const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
 
+// Tips to X handles through the network's names service (tips.js; docs/
+// wallet.md, Names and tips), where `network.json` names one (`names`):
+// without it `available` is false and nothing here is called. Every call
+// takes the wallet's turn; failures carry `namesCode` (crates/wallet-wasm).
+// Signed calls are dated by the clock `load` sets.
+//
+// Every call is bound to the wallet it was begun for, as payments are
+// (wallet-driver.js, `walletActedOn`) and withdrawals (`createWithdrawals`):
+// a turn can wait behind a restore in this tab or another, and a call begun
+// for one wallet must not register, claim, collect, top up, tip, take back
+// or cache a handle's bundle with another's keys. The binding is the
+// wallet's identity and session (`{ owner, epoch }`, as a `metadata.bind()`
+// view carries them), taken as the call is made, or earlier by the caller
+// (`names.as(binding)`) for work it began before then, such as a claim's
+// retry. In its turn the call is refused, before the wallet is asked
+// anything and so with no request to the service, unless the wallet
+// installed is that identity in the same session. The session
+// (`metadata.epoch`, kept in memory) turns over on every install, switch or
+// restore here, on another identity reopened, and on another tab's install,
+// which wrote a new install marker beside the keyfile (`INSTALL_KEY`)
+// whether or not the registry could be saved, so work begun in one session
+// does not resume in another even when the same wallet came back; and it
+// does not turn over for another revision of the same wallet, nor when
+// storage recovers for the wallet open throughout, so that work still goes
+// through. The refusal is the payments' (`walletReplaced`),
+// with `walletChanged` and words of its own.
+function walletChanged() {
+  return Object.assign(new Error("The wallet changed since this began, so nothing was done. Check the wallet shown and try again."), { walletReplaced: true, walletChanged: true });
+}
+
+function namesBoundTo(binding) {
+  const bound = () => binding ?? metadata.bind();
+  // In the wallet's turn, after `locked` has installed the latest keyfile
+  // and activated its metadata, and before anything else.
+  const check = (view) => {
+    const w = requireWallet();
+    if (typeof view?.owner !== "string" || !view.owner || w.identity() !== view.owner || metadata.epoch !== view.epoch) throw walletChanged();
+    return w;
+  };
+  const call = (fn) => (...args) => {
+    const view = bound();
+    return serialized(() => fn(check(view), ...args));
+  };
+  return {
+    available: !!network.names,
+    // The same calls, bound to `binding` (`{ owner, epoch }`, or a
+    // `metadata.bind()`) instead of the wallet installed when each is made;
+    // with none, every one is refused.
+    as: (binding) => namesBoundTo(binding ? { owner: binding.owner, epoch: binding.epoch } : { owner: null }),
+    // `{ courier, escrow_days, max_bundles, login }`.
+    status: call((w) => w.names_status()),
+    // Who `handle` names, keeping a registered one's bundle (`GlassWallet.resolve_handle`).
+    resolve: call((w, handle) => w.resolve_handle(String(handle))),
+    // Drop the bundle kept for a handle whose wallet changed.
+    forget: call((w, handle) => w.forget_handle(String(handle))),
+    // Pay a tip, classified as any payment (wallet-driver.js), its binding
+    // checked in the payment's own turn before anything is paid.
+    tip: (handle, sats, options = {}) => {
+      const view = bound();
+      return tip(handle, sats, { ...options, beforePay: () => { check(view); options.beforePay?.(); } });
+    },
+    // The escrowed tips, with their escrows' state: `{ tips }`. Every tip's
+    // handle is also in its payment's history (`tip`).
+    list: call((w) => ({ tips: w.tips() })),
+    // Final tips handed over, claims seen, take-backs finished and expired
+    // tips taken back.
+    refresh: call((w) => w.refresh_tips(0)),
+    // Takes back the one tip in `escrow` (hex, as `list` gives it), or with
+    // none every tip to the handle still in escrow.
+    takeBack: call((w, handle, escrow = null) => w.take_back(String(handle), escrow == null ? undefined : String(escrow), 0)),
+    // Where the X sign-in starts; it comes back with `#names=…`.
+    loginUrl: call((w) => w.name_login_url()),
+    register: call((w, code, replace = false) => w.register_name(String(code), !!replace)),
+    account: call((w, handle) => w.name_account(String(handle))),
+    topUp: call((w, handle, low) => w.top_up_bundles(String(handle), Number(low))),
+    // Takes up the addresses this wallet's uploads named, under any handle,
+    // from the hint the service keeps for its name key, and keeps the
+    // couriers those uploads named among the ones pulled from
+    // (`rememberCouriers`, with this wallet alone): whether it moved.
+    // Rejects, for the caller to try again, when the couriers cannot be
+    // kept.
+    recover: async () => {
+      const view = bound();
+      const recovered = await serialized(() => check(view).recover_issued());
+      await rememberCouriers(view, recovered?.couriers);
+      return !!recovered?.moved;
+    },
+    waitingTips: call((w, handle) => w.waiting_tips(String(handle))),
+    // Claims every waiting tip, after collecting earlier claims' payouts.
+    claimTips: call((w, handle) => w.claim_tips(String(handle))),
+    // The payouts the service keeps for this wallet's claims under a handle,
+    // linked to it or not any more, credited here and acknowledged a page at a
+    // time: `[{ escrow, address, coin, amount, state }]`.
+    collect: call((w, handle) => w.collect_payouts(String(handle))),
+    // The same under every handle, asked by the wallet's name key alone:
+    // `[{ escrow, handle, address, coin, amount, state }]`, `handle` the one each
+    // tip was claimed under.
+    collectOwed: call((w) => w.collect_owed()),
+    // Which of `coins` (payout coins, hex) this wallet holds, from its saved
+    // state as of this call: the latest keyfile any tab saved, so a payout
+    // another tab credited counts here too.
+    received: call((w, coins) => w.received_coins((Array.isArray(coins) ? coins : []).map(String))),
+    // The restore's question this page holds unsaved (`askHandle`) for the
+    // wallet session `binding` names (`{ owner, epoch }`, or a
+    // `metadata.bind()`): the question (tips.js, `restoreAsked`), else null;
+    // and forgetting it once that session's question is saved or answered.
+    heldAsk: (binding) => (heldFor(binding) ? heldAsk.question : null),
+    forgetAsk: (binding) => { if (heldFor(binding)) heldAsk = null; },
+    // The install marker of the wallet installed now (`INSTALL_KEY`), for
+    // the wallet session `binding` names while it is this tab's, else null:
+    // what a saved restore question must name to stand (tips.js,
+    // `restoreShown`).
+    install: (binding) => (binding && binding.owner === metadata.identity && binding.epoch === metadata.epoch ? storedInstall() : null),
+  };
+}
+const names = namesBoundTo(null);
+
 // The courier new requests name (`null`: none), the network's own, and
-// every courier chosen in this browser.
+// every courier the wallet open pulls from: those chosen in this browser
+// and those its own recovery found (`recoveredCouriers`).
 function courier() {
   return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
@@ -741,7 +1012,7 @@ function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
   network.courier = chosen;
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
-  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersChosen()));
   return ensureReady().then(() => {
     try {
       const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
@@ -852,6 +1123,7 @@ export {
   storedIsUnreadable,
   importProof,
   initialize,
+  names,
   parseRequest,
   claimGift,
   deliverPending,

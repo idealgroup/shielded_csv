@@ -3,7 +3,8 @@
 export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
 export const WALLET_METADATA_KEYS = Object.freeze([
   "glass_queued", "glass_requests", "glass_requested", "glass_dismissed",
-  "glass_contact_card", "glass_shown_request", FAUCET_WELCOME_KEY,
+  "glass_contact_card", "glass_shown_request", FAUCET_WELCOME_KEY, "glass_x_handle",
+  "glass_x_owed", "glass_x_restore", "glass_x_couriers",
 ]);
 const owned = new Set(WALLET_METADATA_KEYS);
 const PREFIX = "glass_wallet_metadata:v1:";
@@ -11,12 +12,33 @@ const PREFIX = "glass_wallet_metadata:v1:";
 // Activation, cleanup and mutations run under the SDK's wallet lock. The registry keeps
 // the last owner even when recording its replacement fails, so a reload can
 // resume cleanup. Its generation also invalidates bindings in other tabs.
+//
+// `epoch` counts, in this tab's memory alone, the wallet sessions it has
+// seen: it turns over whenever the wallet open here is installed (`activate`
+// with `installed`: opened, created, restored), replaced by another
+// identity, or found replaced by another tab, and for nothing else. Another
+// tab's replacement shows as an install marker (`marker`) other than the
+// one this tab last read: the caller keeps it beside the keyfile, writes it
+// with every install (and nothing else), and reads it with the keyfile in
+// every turn (client-wallet.js, `INSTALL_KEY`). So a session does not depend
+// on a registry write succeeding: a switch whose record could not be saved
+// still turns the epoch over, and the record written once storage recovers,
+// for the wallet open throughout, does not. A registry generation of the
+// wallet open other than the known one adopted (`recorded`) means another
+// identity was recorded in between, and turns the epoch over too; this
+// build's installs change the marker as well, so it only adds the
+// replacements a tab writing no marker recorded. A generation going from
+// unknown to known is not one.
 export function createWalletMetadata({ storage, scope, transact = null }) {
   const registryKey = PREFIX + "registry:" + JSON.stringify(scope);
   const physicalKey = (owner, key) => PREFIX + JSON.stringify([scope, owner, key]);
   let identity = null;
   let generation = null;
   let revision = 0;
+  let epoch = 0;
+  // The install marker as this tab last read it: a string, or `null` for
+  // none (a wallet stored before markers, until it is next installed).
+  let install = null;
   const legacy = new Set(WALLET_METADATA_KEYS);
   const listeners = new Set();
   const notify = () => {
@@ -37,8 +59,12 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     return saved;
   };
   const saveRegistry = registry => storage.setItem(registryKey, JSON.stringify(registry));
+  let recorded = false;
   const adopt = registry => {
-    if (generation !== registry.generation) { generation = registry.generation; revision++; }
+    if (generation !== registry.generation) {
+      if (generation !== null) recorded = true;
+      generation = registry.generation; revision++;
+    }
   };
   const reconcile = () => {
     let registry = readRegistry();
@@ -86,8 +112,11 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
       catch (error) { failures.push(error); }
     }
     if (identity !== null) {
+      recorded = false;
       try { failures.push(...clearRetired(reconcile()).failures); }
       catch (error) { failures.push(error); }
+      if (recorded) epoch++;
+      recorded = false;
     }
     // A successful read can recover UI hydration even when it required no
     // write. Revision changes only for an actual owner/generation transition.
@@ -95,11 +124,13 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     return { failures, retry: cleanup };
   };
   const assertKey = key => { if (!owned.has(key)) throw new Error("Not a wallet metadata key"); };
-  const bind = (owner = identity) => {
+  // `boundEpoch`: the session the binding belongs to, the current one by
+  // default; a fresh binding for an earlier session is refused throughout.
+  const bind = (owner = identity, boundEpoch = epoch) => {
     const boundRevision = revision;
     const boundGeneration = generation;
     const current = () => {
-      if (owner !== identity || boundRevision !== revision) throw new Error("Wallet changed; retry with the current wallet");
+      if (owner !== identity || boundRevision !== revision || boundEpoch !== epoch) throw new Error("Wallet changed; retry with the current wallet");
       if (owner === null) return;
       const registry = readRegistry();
       if (!registry || boundGeneration === null || registry.owner !== owner || registry.generation !== boundGeneration) {
@@ -115,6 +146,13 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     };
     const view = {
       token: JSON.stringify([scope, owner, boundGeneration]),
+      // The public identity and session (`epoch`) this binding was made
+      // for: work begun under it names them, and the wallet's turn refuses
+      // it once either differs (client-wallet.js, `names`). The registry
+      // generation guards this binding's own reads and writes.
+      owner,
+      epoch: boundEpoch,
+      generation: boundGeneration,
       getItem(key) { assertKey(key); current(); return owner === null ? null : storage.getItem(physicalKey(owner, key)); },
       setItem(key, value) { assertKey(key); writable(); storage.setItem(physicalKey(owner, key), value); },
       removeItem(key) { assertKey(key); writable(); storage.removeItem(physicalKey(owner, key)); },
@@ -137,19 +175,44 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     get identity() { return identity; },
     get revision() { return revision; },
     get generation() { return generation; },
+    get epoch() { return epoch; },
     owns: key => owned.has(key),
     isCurrent: owner => owner !== null && owner === identity,
     bind,
+    // What a page navigation can carry of the session open now (public
+    // values only), `{ owner, install }`, and whether the session open after
+    // the navigation is still that wallet with nothing installed in between,
+    // in any tab: the same identity under the same install marker. A mark
+    // without a marker (`install` missing) is no wallet's.
+    mark: () => ({ owner: identity, install }),
+    sameAs(mark) {
+      if (identity === null || mark?.owner !== identity) return false;
+      return (mark.install === null || typeof mark.install === "string") && mark.install === install;
+    },
     getItem: key => bind().getItem(key),
     setItem: (key, value) => bind().setItem(key, value),
     removeItem: key => bind().removeItem(key),
-    activate(owner) {
+    // `installed`: the wallet was opened, created or restored here, a new
+    // session even where its identity is the one open before. `marker`: the
+    // install marker read with the keyfile in this turn (omitted: not read,
+    // and so unchanged); another than the last one read is another tab's
+    // install, a new session too. Each activation begins one at most.
+    activate(owner, { installed = false, marker } = {}) {
       if (typeof owner !== "string" || !owner) throw new Error("Wallet identity is required");
       const before = revision;
-      if (owner !== identity) { identity = owner; generation = null; revision++; }
+      const beforeEpoch = epoch;
+      const switched = owner !== identity;
+      const reinstalled = installed || (marker !== undefined && marker !== install);
+      if (marker !== undefined) install = marker;
+      if (switched) { identity = owner; generation = null; revision++; }
+      // Bindings of the session before are retired with it.
+      if (reinstalled && !switched) revision++;
       let unblocked = false;
+      recorded = false;
       try { ({ unblocked } = clearRetired(reconcile())); } catch {}
-      if (revision !== before || unblocked) notify();
+      if (switched || reinstalled || recorded) epoch++;
+      recorded = false;
+      if (revision !== before || epoch !== beforeEpoch || unblocked) notify();
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     handlesStorageEvent(event, key) {

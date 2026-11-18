@@ -49,6 +49,8 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
       memo: transferProgress(t, receipt).memo,
       // A withdrawal: the script paid and where the bridge's claim stands.
       withdrawal: t.withdrawal ?? null,
+      // A tip: the X handle the payment tipped, recorded when it was paid.
+      tipHandle: t.tip ?? null,
     };
   });
   // Requests sent to this wallet, found in its mailboxes this session.

@@ -39,7 +39,7 @@ const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
 
-async function harness({ start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 } } = {}) {
@@ -50,10 +50,12 @@ async function harness({ start = {}, draft = { current: null }, isGiftSecret = (
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
   const wallet = {
-    metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
+    metadata: { owns: () => false, bind: () => ({ owner: "wallet-a", generation: 1 }) }, hasStoredWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
     withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    // Bound calls (`as`) are the same calls here: Send has one wallet.
+    ...(names ? { names: { available: true, ...names, as() { return this; } } } : {}),
   };
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -99,6 +101,7 @@ async function harness({ start = {}, draft = { current: null }, isGiftSecret = (
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       return {};
     },
@@ -1520,4 +1523,76 @@ test("Lightning address: the relayed invoice is checked here before withdrawing"
     bridge: "https://bridge.test", fetch: relay(), metadata: METADATA,
     parse: async () => { throw new Error("the Lightning invoice expires too soon"); },
   }), /expires too soon/, "the wallet's own invoice check still applies");
+});
+
+// Tips to X handles (web/README.md, Tips), where network.json names a names
+// service: `@handle` on Send asks who it names and pays it on its own.
+const tipNames = (answers, calls = []) => ({
+  calls,
+  resolve: async (handle) => {
+    calls.push(["resolve", handle]);
+    const answer = answers[handle];
+    if (answer instanceof Error) throw answer;
+    return answer;
+  },
+  forget: async (handle) => { calls.push(["forget", handle]); delete answers[handle].namesCode; answers[handle] = { registered: true, handle, address: "b".repeat(64) }; return true; },
+});
+
+test("Send: @handle of a registered wallet pays its kept address as a tip", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
+  const app = await harness({ names });
+  try {
+    await app.type("@Carol");
+    assert.deepEqual(names.calls, [["resolve", "carol"]]);
+    assert.match(app.host.textContent, /@carol/);
+    assert.match(app.host.textContent, /Their wallet/);
+    assert.doesNotMatch(app.host.textContent, /has no wallet yet/);
+    await app.click("5");
+    await app.click("Slide to send");
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 5, registered: true, address: "a".repeat(64), binding: { owner: "wallet-a", generation: 1 } } }]), "the tip names the wallet its route was read for");
+  } finally { await app.close(); }
+});
+
+test("Send: @handle with no wallet says where the tip waits, and pays escrow", async () => {
+  const names = tipNames({ dave: { registered: false, handle: "dave", address: null } });
+  const app = await harness({ names, start: { address: "@dave" } });
+  try {
+    assert.match(app.host.textContent, /@dave has no wallet yet\. They can claim this by signing in with X\. Until they do, you can take it back, and this network's tip service holds it\./);
+    await app.click("3");
+    await app.click("Add another payment");
+    assert.match(app.host.textContent, /A tip is made on its own/);
+    await app.click("Slide to send");
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "dave", amount: 3, registered: false, address: null, binding: { owner: "wallet-a", generation: 1 } } }]));
+  } finally { await app.close(); }
+});
+
+test("Send: a tip service refusal stays on the first step in its own words", async () => {
+  const names = tipNames({ carol: Object.assign(new Error("the names service refused (503): exhausted"), { namesCode: "exhausted" }) });
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.match(app.host.textContent, /@carol can't take tips right now/);
+    assert.equal(app.button("Slide to send"), undefined);
+  } finally { await app.close(); }
+});
+
+test("Send: a handle whose wallet changed is paid anew only once the user asks", async () => {
+  const names = tipNames({ carol: Object.assign(new Error("changed"), { namesCode: "key_changed" }) });
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.match(app.host.textContent, /@carol's wallet changed since you last tipped them/);
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "the kept address is not replaced by itself");
+    await app.click("Pay @carol's new wallet");
+    assert.deepEqual(names.calls, [["resolve", "carol"], ["forget", "carol"], ["resolve", "carol"]]);
+    assert.match(app.host.textContent, /Their wallet/);
+  } finally { await app.close(); }
+});
+
+test("Send: without a names service @handle is no payee, as before", async () => {
+  const app = await harness();
+  try {
+    await app.type("@carol");
+    assert.match(app.host.textContent, /Not a payment request/);
+  } finally { await app.close(); }
 });

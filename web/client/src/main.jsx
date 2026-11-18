@@ -43,9 +43,27 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { CLAIM_ROW_STATES, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, PAYOUT_CHECK_MS, payoutHandles, releases, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tipRevocable, tipState, topUpLow, typedHandle, unlinked, WALLET_CHANGED, coinsToCheck, withPayouts, withReceived } from "./tips.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
+// The network's names service, for tips to X handles, where network.json
+// names one; null otherwise, and then nothing of tips shows.
+const NAMES = wallet.names?.available ? wallet.names : null;
+// The X handle this wallet is linked to at the names service, kept with the
+// wallet's other browser metadata: the service is asked by handle.
+const NAME_KEY = "glass_x_handle";
+// The handles this wallet was linked to before, whose claims' payouts the
+// service may still list to it (`payoutHandles`): the sync collects them on.
+const OWED_KEY = "glass_x_owed";
+// Set in this tab while an X sign-in it started is under way, to the wallet
+// it was started for (`metadata.mark()`: `{ owner, install }`, its identity
+// and the install marker kept beside its keyfile, both public): the
+// sign-in's return (`#names=…`) is taken up at once only by the tab that
+// asked for it, and only for that wallet with nothing installed since, in
+// any tab (`metadata.sameAs`). The page's own session count does not
+// survive the navigation; the install marker does.
+const SIGN_IN_KEY = "glass_names_sign_in";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -99,6 +117,112 @@ function writeJson(key, value) {
       metadata.bind().transact((view) => view.setItem(key, JSON.stringify(value))).catch(() => {});
     } else localStorage.setItem(key, JSON.stringify(value));
   } catch {}
+}
+
+// A step refused because the wallet it was begun for is not the one
+// installed now, with the words the names calls' own refusal has.
+function walletChangedError(cause) {
+  return Object.assign(new Error(WALLET_CHANGED, { cause }), { walletReplaced: true, walletChanged: true });
+}
+
+// The tip handles `view` (a binding of the wallet's metadata, `bind()`)
+// holds, as `{ link, owed }` (tips.js, `tipHandles`); throws once the wallet
+// it was bound to is not the current one.
+function readTipHandles(view) {
+  return tipHandles(view.getItem(NAME_KEY), view.getItem(OWED_KEY));
+}
+
+// The one way the tip handles are changed: `change` (tips.js: `linkedTo`,
+// `unlinked`, `collecting`, `settled`) maps the pair as saved now, read
+// inside the wallet's metadata transaction, to the pair to save, so a value
+// read earlier, by this tab or another, is never written back. The
+// transaction is refused once `view`'s wallet is not the current one, so a
+// change always lands in the wallet it was decided for. The owed list is
+// written before the link: a handle is added to the owed list before the
+// link leaves it, and a failed write leaves every handle in one of the two.
+// Resolves the pair saved; rejects, changing nothing more, when the write
+// fails.
+function updateTipHandles(view, change) {
+  return view.transact((tx) => applyTipHandles(tx, change));
+}
+
+// `updateTipHandles`' change, inside a transaction `tx` already holds.
+function applyTipHandles(tx, change) {
+  const before = readTipHandles(tx);
+  const after = change(before);
+  if (after.owed !== before.owed) tx.setItem(OWED_KEY, JSON.stringify(after.owed));
+  if (after.link !== before.link) tx.setItem(NAME_KEY, JSON.stringify(after.link));
+  return after;
+}
+
+// The restored wallet's question about its X handle (tips.js,
+// `RESTORE_KEY`) that stands for the wallet session `view` (a binding of
+// the wallet's metadata) is bound to: of the question saved and the one
+// this page holds unsaved for that session (client-wallet.js, `heldAsk`:
+// the restore could not save it), the one `restoreShown` picks by install
+// marker, so an answer an earlier restore saved never settles a later
+// restore's question, and stands for nothing once the wallet was installed
+// again (`NAMES.install`, the marker installed now), whether or not this
+// page holds the later restore's question. The one place it is decided:
+// the question shown
+// (`shownRestore`), the sync's recovery (`finishRestore`) and every change
+// (`updateRestore`) read it here. Throws when the saved question cannot be
+// read, or once `view`'s wallet is not the current one: never read as none.
+function restoreFor(view) {
+  const held = NAMES?.heldAsk?.(view) ?? null;
+  const saved = restoreQuestion(view.getItem(RESTORE_KEY));
+  return { saved, held, shown: restoreShown(saved, held, NAMES?.install?.(view) ?? null) };
+}
+
+// The one way a restored wallet's question about its X handle is changed
+// once the restore asked it: `change`
+// (`restoreAnswered`, `restoreDone`, or none to write the question as it
+// is) maps the question as saved now, read inside the wallet's metadata
+// transaction, to the one to save (null: none), refused once `view`'s
+// wallet is not the current one, so an answer lands only in the wallet it
+// was given for. The question changed is the one that stands
+// (`restoreFor`): a question this page holds unsaved is changed unless
+// what is saved is the same restore's. Once a write goes through it is
+// held no more. `handles`, when given, changes the tip
+// handles in the same transaction (`applyTipHandles`), and only when the
+// question changes, written first: should that write fail, the question
+// stays, and the next sync does it all again. Resolves whether the
+// question changed.
+const sameQuestion = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+function updateRestore(view, change = (question) => question, handles = null) {
+  return view.transact((tx) => {
+    const { saved, held, shown: before } = restoreFor(tx);
+    const after = change(before);
+    const changed = !sameQuestion(after, before);
+    if (changed && handles) applyTipHandles(tx, handles);
+    if (!sameQuestion(after, saved)) {
+      if (after === null) tx.removeItem(RESTORE_KEY);
+      else tx.setItem(RESTORE_KEY, restoreSaved(after));
+    }
+    return { changed, held };
+  }).then(({ changed, held }) => {
+    if (held) NAMES.forgetAsk?.(view);
+    return changed;
+  });
+}
+
+// The restore's question for the wallet open, as `RestoreHandle` shows it
+// (`restoreFor`), and whether it is one this page holds unsaved. Display
+// only: where the saved question cannot be read, the one held is shown.
+function openRestore() {
+  try {
+    return restoreFor(metadata.bind());
+  } catch {
+    const held = NAMES?.heldAsk?.({ owner: metadata.identity, epoch: metadata.epoch }) ?? null;
+    return { saved: null, held, shown: held };
+  }
+}
+function shownRestore() {
+  return openRestore().shown;
+}
+function restoreUnsaved() {
+  const { held, shown } = openRestore();
+  return !!held && shown === held;
 }
 
 // What the wallet screen last showed: `{ balance, transfers, price }`.
@@ -295,6 +419,9 @@ function linkParam(url, key) {
 
 function protocolPayload() {
   if (payLinkRoom(location.href)) return location.href;
+  // A tip link, /#tip=@handle: Send opens with the handle filled in.
+  const tip = NAMES && tipFromLink(location.href, location.href);
+  if (tip) return `@${tip}`;
   const payload = linkParam(new URL(location.href), "pay");
   if (!payload) return null;
   try {
@@ -335,7 +462,8 @@ function contactUrl(request, name) {
 // a contact card.
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  const keys = ["pay", "pay-link", "contact", "gift"];
+  // A tip link, the claim link and the X sign-in's return, where tips are on.
+  const keys = ["pay", "pay-link", "contact", "gift", ...(NAMES ? FRAGMENT_KEYS : [])];
   const fragment = new URLSearchParams(url.hash.slice(1));
   const inFragment = keys.some((key) => fragment.has(key));
   if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
@@ -362,6 +490,7 @@ const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof 
 const settleWithdrawalTokens = (owner, gate) => settleTokens({ tokens: withdrawalTokens, owner, gate, used: (token) => wallet.withdrawals.used(owner, token), lock: tokenLock, held: tokenHeld });
 
 function historyDescription(tx) {
+  if (tx.tip?.status) return tipState(tx.tip);
   // The bridge will not take this claim's token and none is kept to try:
   // the row says what finishes it, and offers it.
   if (tx.withdrawal?.needsToken) return "A post on X is needed to finish this";
@@ -375,6 +504,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
+  if (tx.tip) return tipLabel(tx.tip);
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = contacts?.[tx.counterparty]?.name;
@@ -515,12 +645,31 @@ registerProtocolHandler();
 const giftLink = getGiftLink();
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
+// The claim link (`/#claim`) or the X sign-in coming back (`#names=…`),
+// where tips are on: the claim opens once a wallet is open, made here first
+// when there is none. Read before the address bar is cleared, and only a
+// sign-in this tab started is taken up without asking.
+let pendingClaim = null;
+if (NAMES) {
+  const returned = signInReturn(location.hash);
+  // `started`: the wallet the sign-in was begun for, a `metadata.mark()`
+  // (`signInWithX`), or null when this tab did not begin it.
+  let started = null;
+  try {
+    const mark = JSON.parse(sessionStorage.getItem(SIGN_IN_KEY));
+    if (mark && typeof mark.owner === "string") started = { owner: mark.owner, install: mark.install };
+  } catch {}
+  try { sessionStorage.removeItem(SIGN_IN_KEY); } catch {}
+  if (returned) pendingClaim = { returned, started };
+  else if (isClaimLink(location.hash)) pendingClaim = { start: true };
+}
 // Kept here until a wallet is open to take them.
 clearProtocolPayload();
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#contact=…`, `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
   if (protocolPayload() || contactFromLink(location.href) || giftFromLink(location.href)) location.reload();
+  else if (NAMES && (isClaimLink(location.hash) || signInReturn(location.hash))) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
@@ -532,15 +681,20 @@ const earlyCreate = earlyTap === "Create new wallet" && !GATED;
 // landing asks first (GiftLanding). Where Create waits for the server, a
 // gift's new wallet is not minted coins: the gift is what it gets.
 const freshGift = giftLink && !wallet.hasStoredWallet();
-const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
+// The claim link with no wallet here: one is made at once, without the
+// login, unless the wallet server may have to let it be made first
+// (`GATED`): then the login's Create, with its captcha, makes it, and the
+// claim follows.
+const claimCreate = !!pendingClaim && !giftLink && !earlyCreate && !GATED && !wallet.hasStoredWallet();
+const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || claimCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
-const cache = freshGift || earlyCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+const cache = freshGift || earlyCreate || claimCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
 let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
-else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
+else if (earlyCreate || claimCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued. Where
@@ -1352,6 +1506,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // means confirmation must hand the in-flight request to the sender.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
+  // A handle whose wallet changed since this wallet kept its address: the
+  // first step offers to pay the new one, once the user has checked.
+  // `{ handle, binding }`: the forget is made only for the wallet that read
+  // it (`binding`, as a resolved tip's below).
+  const [keyChanged, setKeyChanged] = useState(null);
   // A contact link opened, scanned or pasted, offered to the contacts to save.
   const [offer, setOffer] = useState(start.contact ?? null);
   const [contactOpen, setContactOpen] = useState(false);
@@ -1491,11 +1650,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 
   // Read what was typed, pasted or scanned: a payment link or a request.
   // One that reads moves on to the pad (true); one that does not stays on
-  // the first step with the reason (false).
-  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current } = {}) => {
+  // the first step with the reason (false). `within`: the wallet binding a
+  // handle is read again for (a refused tip's), instead of the one open now.
+  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current, within = null } = {}) => {
     dropPending();
     setReading(true);
     setRecipientError("");
+    setKeyChanged(null);
     setRequested(null);
     setStatus("");
     setSendError("");
@@ -1524,6 +1685,34 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       const arriving = awaitPaymentLink(link);
       watchLink(arriving, read, (message) => failRead(message, read, { clear: true }), source);
       return true;
+    }
+    // An X handle, `@handle` or a tip link: who it names is asked of the
+    // tip service, which keeps a registered handle's address in the wallet
+    // so the tip pays that one.
+    const handle = NAMES && !start.withdraw ? handleFromInput(value) ?? tipFromLink(value, location.href) : null;
+    if (handle) {
+      setAddress(`@${handle}`);
+      setRecipient(null);
+      let binding = null;
+      try {
+        // A tip link opens Send before the stored wallet has opened.
+        await opened;
+        if (read !== reads.current) return;
+        // The route is read for the wallet open now, and paid only by it
+        // (`binding`): if another is installed before the slide, even if
+        // this one comes back, the tip is refused unpaid.
+        binding = within ?? metadata.bind();
+        const found = await NAMES.as(binding).resolve(handle);
+        if (read !== reads.current) return;
+        setRecipient({ tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, binding });
+        setReading(false);
+        move("pad");
+        return true;
+      } catch (e) {
+        if (read !== reads.current) return;
+        if (e?.namesCode === "key_changed" && binding) setKeyChanged({ handle, binding });
+        return fail(namesErrorMessage(e, handle));
+      }
     }
     const card = contactFromLink(value);
     if (card) setOffer(card);
@@ -1745,6 +1934,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
     if (recipient?.withdraw && together) {
       setStatus("A withdrawal is made on its own");
+      shake();
+      return false;
+    }
+    if (recipient?.tip && together) {
+      setStatus("A tip is made on its own");
       shake();
       return false;
     }
@@ -2075,6 +2269,19 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       // the next slide confirms those; until it answers there is nothing
       // to slide for.
       if (payeeChanged && payment.withdraw?.metadata != null) resolve(payment.withdraw.to, { preserve: true });
+      // A tip refused because its handle resolves elsewhere now: the
+      // handle is read again, amount kept, and the pad shows where the tip
+      // goes now, under the alert, for the next slide to confirm. A read
+      // that fails (a wallet changed since its address was kept) goes to
+      // the first step as any read does. It is read for the wallet the tip
+      // was confirmed in, so it is refused if another is installed since.
+      if (payment.tip && failure?.routeChanged) {
+        const read = ++reads.current;
+        resolve(`@${payment.tip.handle}`, { preserve: true, read, within: payment.tip.binding }).then((shown) => {
+          // A fresh control, so no slide begun before the route showed sends it.
+          if (shown && read === reads.current) setConfirmation((value) => value + 1);
+        });
+      }
       setSendError(reason || "Could not send payment");
       setConfirmation((value) => value + 1);
     };
@@ -2136,12 +2343,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         }
         return dispatch(withdrawal());
       }
+      // The route shown is the route paid: the wallet refuses the tip if the
+      // handle resolves elsewhere by the time it goes.
+      if (recipient.tip) return dispatch({ tip: { handle: recipient.tip, amount: sats, registered: recipient.registered, address: recipient.registered ? recipient.tipAddress : null, binding: recipient.binding } });
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.waiting ? pending.current : address;
       return dispatch({ address: to, retryAddress: recipient.linkSource || address, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
     }
     const batch = withPad(true);
-    if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
+    if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw || p.recipient.tip)) {
       setStatus(batch.some((p) => p.pasted && !p.amount) ? "Choose an amount for each payment" : "Check each payment before sending");
       shake();
       return false;
@@ -2160,6 +2370,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // A listed payment's name: its contact's, or the address it pays.
   const label = (p) => {
     if (p.recipient?.link) return "Payment link";
+    if (p.recipient?.tip) return `@${p.recipient.tip}`;
     if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${p.recipient.lightning?.address ?? shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
     return (to && contacts[to]?.name) || shortAddress(to || p.address);
@@ -2170,6 +2381,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const details = (p) => {
     const request = p.recipient;
     if (request?.link && !request.address) return "Waiting for the request";
+    if (request?.tip) return request.registered ? `Their wallet · ${shortAddress(request.tipAddress)}` : "No wallet yet · held by the tip service";
     // A withdrawal is made on its own, so the bridge is the pad's.
     if (request?.withdraw) {
       if (bridge && request.lightning?.address) {
@@ -2321,6 +2533,22 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               {(recipientError || sendError) && (
                 <Collapse key={recipientError || sendError}>
                   <p role="alert" className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                  {keyChanged && recipientError && (
+                    <div className="pt-2">
+                      <PressDepth
+                        onClick={async () => {
+                          const { handle, binding } = keyChanged;
+                          setKeyChanged(null);
+                          // Refused if another wallet is installed: the
+                          // read again below then fails as any read does.
+                          await NAMES.as(binding).forget(handle).catch(() => {});
+                          resolve(`@${handle}`);
+                        }}
+                      >
+                        Pay @{keyChanged.handle}'s new wallet
+                      </PressDepth>
+                    </div>
+                  )}
                 </Collapse>
               )}
             </AnimatePresence>
@@ -2368,17 +2596,26 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
-            {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
-            <div inert={submitting || undefined}>
-              {/* What a Lightning address's service says the payment is
-                  for, in full: the slide confirms it, and its invoice must
-                  carry exactly these details. */}
-              {mode === "pad" && recipient?.lightning?.address && recipient.lightning.description && (
-                <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-snug">
-                  “{recipient.lightning.description}”
-                </p>
-              )}
-              {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
+            {/* The alert and the payee's notice take what the controls
+                leave, and scroll in it on a short screen: overflowing the
+                pane instead would push them, and the payee list's foot
+                (the spacer's bottom), up out of sight. */}
+            <div className="no-scrollbar min-h-0 overflow-y-auto">
+              {sendError && <p role="alert" className="pb-2 text-[12.5px] leading-snug text-red-600 dark:text-red-400">{sendError}</p>}
+              <div inert={submitting || undefined}>
+                {/* What a Lightning address's service says the payment is
+                    for, in full: the slide confirms it, and its invoice must
+                    carry exactly these details. */}
+                {mode === "pad" && recipient?.lightning?.address && recipient.lightning.description && (
+                  <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-snug">
+                    “{recipient.lightning.description}”
+                  </p>
+                )}
+                {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
+                {mode === "pad" && recipient?.tip && !recipient.registered && <p className="pb-2 text-[11px] leading-snug">{escrowNotice(recipient.tip)}</p>}
+              </div>
+            </div>
+            <div inert={submitting || undefined} className="shrink-0">
               <AmountLine
                 amount={amount}
                 price={price}
@@ -2484,7 +2721,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               )}
               <textarea
                 ref={typedField}
-                aria-label={wallet.withdrawals.available ? "Request or address" : "Payment request"}
+                aria-label={wallet.withdrawals.available ? "Request or address" : NAMES ? "Request or @handle" : "Payment request"}
                 aria-invalid={listErrors?.length ? true : undefined}
                 aria-describedby={listErrors?.length ? "send-list-help send-list-errors" : "send-list-help"}
                 autoComplete="off"
@@ -2747,7 +2984,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet }) {
+export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet, name = null }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -3113,7 +3350,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
             </Slide>
           ) : view === "settings" ? (
             <Slide key="settings" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <SettingsList courier={courier} onCourier={() => setView("courier")} />
+              <SettingsList courier={courier} onCourier={() => setView("courier")} name={name} />
             </Slide>
           ) : view === "courier" ? (
             <Slide key="courier" dir={turn} className="flex min-h-0 flex-1 flex-col">
@@ -3474,9 +3711,26 @@ function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFauc
 
 // Settings, a page of Request: the courier the requests name (a page
 // deeper), and Import, for the proof file a payer with no courier hands over.
-function SettingsList({ courier, onCourier }) {
+function SettingsList({ courier, onCourier, name }) {
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {name && (
+        <div className="border-b border-black dark:border-white">
+          <PressDepth depth={0} onClick={name.onOpen} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
+            <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+              <span className="flex items-center gap-2">
+                <Icon path={PERSON_ICON} className="size-[16px]" />
+                {name.handle ? "X handle" : "Link X handle"}
+              </span>
+              <span className="flex items-center gap-1 text-[12.5px] font-normal">
+                {name.handle ? `@${name.handle}` : ""}
+                <Icon path={CHEVRON_RIGHT_ICON} className="size-[14px]" />
+              </span>
+            </span>
+            <span className="w-full truncate text-[11.5px]">{name.handle ? "Tips to your handle come here: check for waiting ones" : "Sign in with X so tips to your handle come here"}</span>
+          </PressDepth>
+        </div>
+      )}
       <div className="border-b border-black dark:border-white">
         <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
           <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
@@ -3784,28 +4038,103 @@ function GiftLanding({ secret, onCreate }) {
 // The words stay in the grid while the modal closes, so it does not
 // collapse as it fades.
 function BackupWords() {
-  const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
-  // Focus starts on the words, not on × with a ring around it.
-  const shown = useRef(null);
-  const show = async () => {
-    await opened;
-    setWords((await wallet.storedMnemonic()).split(" "));
-    setOpen(true);
-  };
   return (
     <>
-      <BackupWordsButton onClick={show} />
+      <BackupWordsButton onClick={() => setOpen(true)} />
+      <BackupWordsModal open={open} onClose={() => setOpen(false)} />
+    </>
+  );
+}
+
+// The question a wallet restored here is asked once (tips.js,
+// `RESTORE_KEY`): the X handle it linked, typed with or without its `@` (`typedHandle`, refused here when it is not one), or
+// none. It has no ×: it is answered one way or the other, or, once an
+// answer could not be saved (`onAnswer` rejects with the words to show), put
+// off for this page with Not now (`onDefer`). `onAnswer` gets the handle,
+// lowercase, or null. `unsaved`: the question itself is held by this page,
+// not saved, which it says.
+function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState("");
+  // An answer could not be saved: Not now puts the question off for this
+  // page, which asks it again after a reload.
+  const [deferrable, setDeferrable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const answer = async (handle) => {
+    setBusy(true);
+    setError("");
+    try {
+      await onAnswer(handle);
+    } catch (e) {
+      setError(e?.message || RESTORE_SAVE_FAILED);
+      setDeferrable(true);
+    } finally { setBusy(false); }
+  };
+  const find = () => {
+    const handle = typedHandle(typed);
+    if (!handle) return setError(namesErrorMessage({ namesCode: "handle" }));
+    answer(handle);
+  };
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-[13px] leading-snug">If you linked an X handle to this wallet, enter it so tips sent to it are found again.</p>
+      {unsaved && <p className="text-[13px] leading-snug text-black/60 dark:text-white/60">{RESTORE_UNSAVED}</p>}
+      <form onSubmit={(event) => { event.preventDefault(); if (!busy) find(); }}>
+        <label className="flex h-10 items-center gap-1.5 rounded-[10px] border-2 border-black bg-white px-3 dark:border-white dark:bg-black">
+          <span className="text-[14px] font-semibold">@</span>
+          <input
+            aria-label="X handle"
+            value={typed}
+            onChange={(event) => { setError(""); setTyped(event.target.value); }}
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="go"
+            placeholder="handle"
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-black outline-none placeholder:text-black/40 dark:text-white dark:placeholder:text-white/40"
+          />
+        </label>
+      </form>
+      {error && <p role="alert" className="text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      <div className="flex gap-2">
+        <PressDepth onClick={find} disabled={busy}>Find my tips</PressDepth>
+        <PressDepth onClick={() => answer(null)} disabled={busy}>I didn't link one</PressDepth>
+        {deferrable && <PressDepth onClick={onDefer} disabled={busy}>Not now</PressDepth>}
+      </div>
+    </div>
+  );
+}
+
+// The backup words' modal, which Hold for backup opens, and the claim of
+// tips once they arrive (`ClaimTips`).
+function BackupWordsModal({ open, onClose }) {
+  const [words, setWords] = useState(null);
+  // Focus starts on the words, not on × with a ring around it.
+  const shown = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    (async () => {
+      await opened;
+      const read = (await wallet.storedMnemonic()).split(" ");
+      if (live) setWords(read);
+    })().catch(() => {});
+    return () => { live = false; };
+  }, [open]);
+  return (
+    <>
       <Modal
-        open={open}
-        onClose={() => setOpen(false)}
+        open={open && !!words}
+        onClose={onClose}
         initialFocusRef={shown}
         title="Your 12 backup words"
         description="These words restore this wallet from its encrypted backup. Anyone with them can spend it."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
-            <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
+            <PressDepth onClick={onClose}>Done</PressDepth>
           </>
         }
       >
@@ -3893,6 +4222,41 @@ function GiftButton({ secret, received, onRemove }) {
           Remove
         </PressDepth>
       </div>
+    </Popover>
+  );
+}
+
+// An escrowed tip's row button: a menu to take it back, so a stray tap does
+// not. While the tip's own payment is landing there is nothing to take back
+// yet, so the action is greyed and says why.
+function TakeBackButton({ handle, landing, onTakeBack }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover
+      label={`Tip to @${handle}`}
+      open={open}
+      onOpenChange={setOpen}
+      side="left"
+      className="p-2!"
+      trigger={
+        <PressDepth aria-label={`Tip to @${handle}`} className="h-8! w-8! px-0!">
+          <Icon path={RESEND_ICON} className="size-[14px]" />
+        </PressDepth>
+      }
+    >
+      <span className={`inline-flex ${landing ? "opacity-40" : ""}`}>
+        <PressDepth
+          disabled={landing}
+          onClick={() => {
+            setOpen(false);
+            onTakeBack();
+          }}
+          className="whitespace-nowrap"
+        >
+          Take back
+        </PressDepth>
+      </span>
+      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">The tip is still landing</p>}
     </Popover>
   );
 }
@@ -4117,10 +4481,109 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
   );
 }
 
+// The claim of tips sent to an X handle (`/#claim`, or Link X handle in
+// Request's settings): one Sign in with X, then the tips the service held
+// for the handle, each as it arrives, and the backup once they are in.
+// `state` is the claim's (`linkAndClaim` in tips.js) with `start`,
+// `opening` (on the way to X), `confirm` (a sign-in this tab did not start,
+// asked before it is linked) and `declined` besides; each state a claim
+// entered carries the wallet it was entered for (`session`).
+function ClaimTips({ state, onSignIn, onLink, onReplace, onDecline, onRetry, onBackup }) {
+  const { step, handle } = state;
+  const line = (text, role) => <p role={role} className={`text-[13px] leading-snug ${role === "alert" ? "text-red-600 dark:text-red-400" : ""}`}>{text}</p>;
+  const signIn = (label = "Sign in with X") => (
+    <PressDepth onClick={onSignIn} wrapperClassName="w-full" className="h-10! w-full">
+      {label}
+    </PressDepth>
+  );
+  return (
+    <div className="flex flex-col gap-3">
+      {step === "start" && (
+        <>
+          {line("Tips sent to your X handle wait at this network's tip service. Sign in with X to link your handle to this wallet and claim them.")}
+          {state.message && line(state.message, "alert")}
+          {signIn()}
+        </>
+      )}
+      {step === "opening" && line("Opening X…", "status")}
+      {step === "confirm" && (
+        <>
+          {line(`Signed in to X as @${handle}. Link @${handle} to this wallet and claim its tips?`)}
+          <div className="flex gap-2">
+            <PressDepth onClick={onLink}>Link to this wallet</PressDepth>
+            <PressDepth onClick={onDecline}>Not now</PressDepth>
+          </div>
+        </>
+      )}
+      {step === "linking" && line(`Linking @${handle}…`, "status")}
+      {step === "bound" && (
+        <>
+          {line(`@${handle} is linked to another wallet. Link it to this one instead? Tips will come here from now on.`)}
+          <div className="flex gap-2">
+            <PressDepth onClick={onReplace}>Link it here</PressDepth>
+            <PressDepth onClick={onDecline}>Not now</PressDepth>
+          </div>
+        </>
+      )}
+      {step === "declined" && line(handle ? `@${handle} stays linked as it was.` : "Nothing was linked.")}
+      {step === "changed" && line(state.message, "alert")}
+      {step === "claiming" && line(`Looking for tips to @${handle}…`, "status")}
+      {step === "claimed" && (
+        <>
+          <p className="text-[15px] font-semibold">{claimSummary(handle, state.rows, formatBtc)}</p>
+          {state.rows.length > 0 && (
+            <ul className="rounded-[12px] border border-black dark:border-white">
+              {state.rows.map((row) => (
+                <li key={row.escrow} className="flex items-center justify-between gap-3 border-b border-black px-3 py-2 last:border-b-0 dark:border-white">
+                  {closedClaimRow(row) ? (
+                    <span className="min-w-0 text-[14px] leading-snug">{closedClaimRow(row)}</span>
+                  ) : (
+                    <>
+                      <span className="min-w-0">
+                        <span className="block text-[14px] font-medium tabular-nums">{formatBtc(row.amount)}</span>
+                        {row.message && <span className="block text-[12px] leading-snug">{row.message}</span>}
+                      </span>
+                      <span className="shrink-0 text-[12px]">
+                        <Swap id={row.state}>{CLAIM_ROW_STATES[row.state] ?? row.state}</Swap>
+                      </span>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {claimLanded(state.rows) && (
+            <>
+              {line("Your tips are in this wallet. Back it up so you don't lose them.")}
+              <PressDepth onClick={onBackup} wrapperClassName="w-full" className="h-10! w-full">
+                Back up this wallet
+              </PressDepth>
+            </>
+          )}
+        </>
+      )}
+      {step === "failed" && (
+        <>
+          {line(state.message, "alert")}
+          {signIn("Try again")}
+        </>
+      )}
+      {step === "error" && (
+        <>
+          {line(state.message, "alert")}
+          <PressDepth onClick={onRetry} wrapperClassName="w-full" className="h-10! w-full">
+            Retry
+          </PressDepth>
+        </>
+      )}
+    </div>
+  );
+}
+
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onTakeBack }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -4184,6 +4647,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                         )}
                       </div>
                       {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
+                      {tx.tip && tipExpiry(tx.tip) && <div className="truncate text-[12px] text-black dark:text-white">{tipExpiry(tx.tip)}</div>}
                       <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
@@ -4195,6 +4659,8 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                       ) : (
                         tx.withdrawal?.needsToken ? (
                           <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
+                        ) : tipRevocable(tx.tip) ? (
+                          <TakeBackButton handle={tx.tip.handle} landing={tx.status === "PENDING"} onTakeBack={() => onTakeBack(tx.tip.handle, tx.tip.escrow)} />
                         ) : (
                           !incoming && !tx.withdrawal && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                         )
@@ -4222,7 +4688,7 @@ export function App() {
   const [metadataIdentity, setMetadataIdentity] = useState(() => metadata.identity);
   const [metadataRevision, setMetadataRevision] = useState(() => metadata.revision);
   const lastMetadataIdentity = useRef(metadata.identity);
-  const lastMetadataGeneration = useRef(metadata.generation);
+  const lastMetadataEpoch = useRef(metadata.epoch);
   const walletGeneration = useRef(0);
   const [walletFrameKey, setWalletFrameKey] = useState(0);
   const renderedGeneration = walletGeneration.current;
@@ -4434,16 +4900,18 @@ export function App() {
     const sync = () => {
       const owner = metadata.identity;
       const previous = lastMetadataIdentity.current;
-      const previousGeneration = lastMetadataGeneration.current;
-      const generationChanged = previousGeneration !== null && metadata.generation !== null && previousGeneration !== metadata.generation;
+      // A new wallet session (`metadata.epoch`): another wallet, or this
+      // one installed again, here or by another tab. Storage recovering for
+      // the wallet open throughout is not one.
+      const sessionChanged = lastMetadataEpoch.current !== metadata.epoch;
       lastMetadataIdentity.current = owner;
-      lastMetadataGeneration.current = metadata.generation;
+      lastMetadataEpoch.current = metadata.epoch;
       setMetadataIdentity(owner);
       setMetadataRevision(metadata.revision);
       // Same-owner cleanup notifications rehydrate the owned lists through
       // useStoredBy; they must not restore another wallet's display cache.
-      if (previous === owner && !generationChanged) return;
-      const switched = previous && (previous !== owner || generationChanged);
+      if (previous === owner && !sessionChanged) return;
+      const switched = previous && (previous !== owner || sessionChanged);
       const cached = switched ? {} : readJson(CACHE_KEY, {});
       setBalance(cached.balance ?? null);
       setTransfers(cached.transfers ?? []);
@@ -4462,6 +4930,16 @@ export function App() {
         setView({ tab: "activity", dir: 1 });
         setFailure(null);
         setMetadataFailures({});
+        // The claim and everything it offers (its Retry, Link, a code from
+        // a sign-in, the backup it asks for) belong to the wallet before,
+        // as do its tips' states and sync timings: a claim of that wallet
+        // still running is refused its next step and shows nothing.
+        setClaimView(null);
+        setClaimOpen(false);
+        setBackupOpen(false);
+        setBackupAsked(false);
+        setTipBook({ tips: [] });
+        tipsChecked.current = freshTipChecks();
       }
     };
     const unsubscribe = metadata.subscribe(sync);
@@ -4533,6 +5011,7 @@ export function App() {
       setBackupFailure(wallet.backupError());
       checkGifts();
       checkWithdrawals();
+      checkTips();
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
@@ -4553,10 +5032,374 @@ export function App() {
   // The withdrawals whose claim the bridge refused for its token with no
   // kept token left to try, by payment id: Activity offers to unlock.
   const [needingToken, setNeedingToken] = useState([]);
-  const shownTransfers = useMemo(
-    () => (needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers),
-    [transfers, needingToken],
-  );
+  // The escrowed tips this wallet sent (`GlassWallet.tips`), so Activity
+  // shows their state; every tip's label is its payment's own (`tipHandle`).
+  const [tipBook, setTipBook] = useState({ tips: [] });
+  const shownTransfers = useMemo(() => {
+    const marked = needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers;
+    return NAMES ? markTips(marked, tipBook.tips) : marked;
+  }, [transfers, needingToken, tipBook]);
+  // The X handle this wallet is linked to, if any (Request's settings).
+  const [linkedHandle, setLinkedHandle] = useState(() => (NAMES ? readJson(NAME_KEY, null) : null));
+  useStoredBy(NAME_KEY, setLinkedHandle, null);
+  // The question a wallet restored here is asked about its X handle, as
+  // saved for the wallet open (tips.js, `RESTORE_KEY`): `RestoreHandle`
+  // shows while it is open (`restoreOpen`).
+  const [restoreAsk, setRestoreAsk] = useState(() => (NAMES ? shownRestore() : null));
+  // Whether it is one this page holds unsaved (`restoreUnsaved`).
+  const [restoreHeld, setRestoreHeld] = useState(() => (NAMES ? restoreUnsaved() : false));
+  const showRestore = () => {
+    setRestoreAsk(shownRestore());
+    setRestoreHeld(restoreUnsaved());
+  };
+  useStoredBy(RESTORE_KEY, showRestore, null);
+  // The wallet generation whose question the user put off for this page
+  // (Not now, offered once an answer could not be saved): it is shown
+  // again after a reload.
+  const [restoreDeferred, setRestoreDeferred] = useState(null);
+  // Change this wallet's tip handles (`updateTipHandles`) in the wallet
+  // `view` is bound to, and show the link saved. Every write of them is
+  // made here, decided on the pair as saved: nothing about them is kept in
+  // memory to be written later, so a failed write is dropped, and made again
+  // only by whatever asks for it again (the next top-up, the claim's retry).
+  const changeTipHandles = async (view, change) => {
+    const saved = await updateTipHandles(view, change);
+    // The current wallet's, whichever that is by now.
+    setLinkedHandle(readJson(NAME_KEY, null));
+    return saved;
+  };
+  // The tips' sync, from the refresh: at most every TIP_CHECK_MS it has the
+  // wallet bring its escrowed tips up to date (`refresh_tips`: final tips
+  // handed to the service, claims, take-backs cut short, expired tips taken
+  // back) and collect the payouts the service keeps for this wallet's claims
+  // (`collect_payouts`) under the linked handle and under every handle
+  // linked to it before, until the service owes it none there; every
+  // TOP_UP_MS it tops the linked handle's bundles up when few are left
+  // unused. Collection also runs on the first refresh after a claim
+  // (`collectNow`), which credits the claim's handoffs, so the service is
+  // told at once; and, while a payout collected is still arriving
+  // (`arriving`: its coin pending its sigil, or its sweep not signed yet),
+  // on refreshes at most every PAYOUT_CHECK_MS, so the wallet event of its
+  // landing brings the acknowledgement within seconds.
+  // The wallet session open now, as work begun on it is bound to: the
+  // wallet's identity and session (`owner`, `epoch`: metadata.epoch, kept in
+  // memory), the names calls bound to them (client-wallet.js, `names.as`),
+  // whether it is still the session installed and shown (`current`: neither
+  // another wallet, nor this one again after another), and a binding of its
+  // metadata made when asked (`view()`), for the storage as it is then: one
+  // taken while the registry could not be saved stays unusable once it can,
+  // while the session goes on.
+  const walletSession = () => {
+    const owner = metadata.identity;
+    const epoch = metadata.epoch;
+    const generation = walletGeneration.current;
+    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner) && metadata.epoch === epoch;
+    return {
+      owner,
+      epoch,
+      view: () => metadata.bind(owner, epoch),
+      names: NAMES.as({ owner, epoch }),
+      current,
+    };
+  };
+  // A wallet installed in the tab starts these afresh (the switch, below),
+  // so a sync of the wallet before cannot time or skip the next one's.
+  const freshTipChecks = () => ({ checked: 0, collected: 0, toppedUp: 0, low: null, collectNow: false, arriving: false });
+  const tipsChecked = useRef(freshTipChecks());
+  // A wallet restored here whose user entered the X handle it linked
+  // (`RestoreHandle`), on each tips' check until it is done, across
+  // reloads: it takes up the addresses the wallet's uploads named, under
+  // any handle, from the hint the service keeps for its name key
+  // (`recover`), so it watches every address a sender may have been given
+  // for it though its backup predates the uploads, and collects every
+  // payout the service keeps for that key under any handle (`collectOwed`):
+  // this browser may not know a handle the wallet claimed under, and a
+  // payout to an address past the uploads' is found from its claim's hint.
+  // A handle with a payout still arriving is collected on as owed from
+  // then on. Only then is the handle
+  // typed asked about (`account`, signed by the key): the service alone
+  // says whether the key holds it. Held, it is linked, collected on and
+  // topped up as a claim's link is; not held (`key`, `not_registered`), it
+  // is collected on as owed until the service says nothing is owed there,
+  // and the user is told once. The question ends in the same transaction
+  // (`updateRestore`), so a failure anywhere leaves it for the next check,
+  // with nothing said.
+  const finishRestore = async (session) => {
+    const { view, names, current } = session;
+    try {
+      // The question that stands, as the page shows it: an earlier
+      // restore's owed recovery waits while a later one's question is open.
+      const handle = restoreOwed(restoreFor(view()).shown);
+      if (!handle) return;
+      await names.recover();
+      // Every payout the service keeps for this wallet's key, whatever
+      // handle its tip was claimed under: this browser may know none of
+      // them. One still arriving keeps its handle collected on.
+      const payouts = await names.collectOwed();
+      notePayouts(payouts, session);
+      const bound = await names.account(handle).then(() => true, (e) => {
+        if (releases(e)) return false;
+        throw e;
+      });
+      const done = await updateRestore(view(), (saved) => restoreDone(saved, handle), (saved) => restoredHandles(saved, handle, bound, payouts));
+      if (payouts.some((p) => p.state === "credited")) setTimeout(() => refreshRef.current?.(), 0);
+      if (!done || !current()) return;
+      setLinkedHandle(readJson(NAME_KEY, null));
+      showRestore();
+      if (!bound) {
+        setFailure({
+          key: Date.now(),
+          title: "X handle not linked",
+          detail: notLinkedMessage(handle),
+          actionLabel: "Link X handle",
+          action: () => { setFailure(null); openClaim(); },
+        });
+      }
+    } catch {}
+  };
+  // The restore's question answered for the wallet it was shown for
+  // (`shown`, the tab's wallet generation then): `handle` typed, or null
+  // for none. Refused, with nothing saved, once another wallet is
+  // installed. A save that fails leaves the question open and rejects with
+  // words to show (`RESTORE_SAVE_FAILED`): `RestoreHandle` then offers Not
+  // now, which puts the question off for this page.
+  const answerRestore = async (handle, shown) => {
+    let session = null;
+    try {
+      await opened;
+      if (shown !== walletGeneration.current) return;
+      session = walletSession();
+      await updateRestore(session.view(), (saved) => restoreAnswered(saved, handle));
+      if (!session.current()) return;
+      showRestore();
+      // Taken up on the next refresh, not a sync interval later.
+      if (handle) {
+        tipsChecked.current.checked = 0;
+        setTimeout(() => refreshRef.current?.(), 0);
+      }
+    } catch (e) {
+      // Another wallet installed meanwhile: its own question shows.
+      if (!session?.current() || e?.walletReplaced) return;
+      throw new Error(RESTORE_SAVE_FAILED, { cause: e });
+    }
+  };
+  const checkTips = async () => {
+    if (!NAMES) return;
+    try {
+      const now = Date.now();
+      // One wallet throughout: every read and write of its tip handles, and
+      // every call to the names service, is bound to the wallet this sync
+      // began for (`session`), and refused (ending the sync) once another
+      // is installed, even if this one comes back meanwhile.
+      const session = walletSession();
+      const { view, names, current } = session;
+      // A restore's question this page holds unsaved is written as soon as
+      // storage takes it, on every refresh until then.
+      if (NAMES.heldAsk?.(view())) {
+        await updateRestore(view()).catch(() => {});
+        if (current()) showRestore();
+      }
+      const asking = confirmReceived(session);
+      if (asking) await asking;
+      const checks = tipsChecked.current;
+      const due = now - checks.checked >= TIP_CHECK_MS;
+      const arrivingDue = checks.arriving && now - checks.collected >= PAYOUT_CHECK_MS;
+      if (due || checks.collectNow || arrivingDue) {
+        checks.collectNow = false;
+        checks.collected = now;
+        if (due) {
+          checks.checked = now;
+          await finishRestore(session);
+          const changes = await names.refresh();
+          // Activity shows a take-back's or a claim's change at once.
+          if (changes.some((c) => c.type !== "failed")) setTimeout(() => refreshRef.current?.(), 0);
+        }
+        const { link, owed } = readTipHandles(view());
+        let arriving = false;
+        for (const handle of payoutHandles(link, owed)) {
+          const payouts = await names.collect(handle).catch(async (e) => {
+            // Owed nothing there: that handle alone leaves the owed list,
+            // as saved when it is written (`settled`); kept if that fails.
+            if (releases(e)) await changeTipHandles(view(), (saved) => settled(saved, handle)).catch(() => {});
+            return [];
+          });
+          notePayouts(payouts, session);
+          if (payouts.some((p) => p.state === "arriving")) arriving = true;
+          // A payout credited: Activity and the claim show it at once.
+          if (payouts.some((p) => p.state === "credited")) setTimeout(() => refreshRef.current?.(), 0);
+        }
+        checks.arriving = arriving;
+      }
+      const book = await names.list();
+      if (current()) setTipBook((prev) => (JSON.stringify(prev) === JSON.stringify(book) ? prev : book));
+      const { link: handle } = readTipHandles(view());
+      if (handle && now - checks.toppedUp >= TOP_UP_MS) {
+        checks.toppedUp = now;
+        checks.low ??= topUpLow((await names.status()).max_bundles);
+        await names.topUp(handle, checks.low).catch(async (e) => {
+          // Another wallet holds the handle now, or none does: this one is
+          // linked there no more, and collects it as owed. The top-up says
+          // so only once this wallet has taken up the addresses its own
+          // uploads named; any other failure (the service out of reach,
+          // say) leaves the link as it is. If the unlink cannot be saved,
+          // the link stays, collected on, and the next top-up asks again.
+          if (e?.namesCode === "key" || e?.namesCode === "not_registered") {
+            await changeTipHandles(view(), (saved) => unlinked(saved, handle)).catch(() => {});
+          }
+        });
+      }
+    } catch {}
+  };
+  // Takes back the one tip a row shows, by its escrow, in the wallet whose
+  // row it is: refused, with nothing said, once another is installed.
+  const takeBackTip = async (handle, escrow) => {
+    const shown = walletGeneration.current;
+    let session = null;
+    try {
+      await opened;
+      if (shown !== walletGeneration.current) return;
+      session = walletSession();
+      await session.names.takeBack(handle, escrow);
+      if (session.current()) tipsChecked.current.checked = 0;
+    } catch (e) {
+      if (!session?.current() || e?.walletReplaced) return;
+      setFailure({
+        key: Date.now(),
+        title: `Could not take back the tip to @${handle}`,
+        detail: e?.giftCode === "AlreadySwept" ? "It was claimed, or taken back from another copy of this wallet." : e?.giftCode === "NothingToSweep" ? "The tip has not landed yet. Try again in a moment." : namesErrorMessage(e, handle),
+      });
+    }
+    refresh();
+  };
+
+  // The claim of tips to an X handle, as `ClaimTips` shows it (null:
+  // closed); kept after the modal closes while its tips arrive, so the
+  // backup is still asked for once they are in.
+  const [claimView, setClaimView] = useState(null);
+  const [claimOpen, setClaimOpen] = useState(false);
+  // The claim's rows move only by tips.js `claimRowAfter`. Besides the
+  // claim's own answers, two things move them, both for the wallet session
+  // the claim was made in: the payouts any collection of this tab finds
+  // (`collect_payouts`, `collect_owed`), and the wallet's own word on which
+  // of the rows' payout coins it holds (`received`). The wallet's saved
+  // state is shared by every tab, and each call reads the latest, so a
+  // payout another tab credited (and told the service, which then lists it
+  // no more) is still seen here. The wallet is asked on each refresh only
+  // while a row with a known coin is not confirmed: never once every row is
+  // settled. Never by a payment to the address a claim named, which another
+  // copy of the wallet may have issued too.
+  const claimViewRef = useRef(null);
+  claimViewRef.current = claimView;
+  const sameSession = (a, b) => !!a && !!b && a.owner === b.owner && a.epoch === b.epoch;
+  const moveClaimRows = (session, move) => {
+    if (!session.current()) return;
+    setClaimView((prev) => {
+      if (!prev?.rows || !sameSession(prev.session, session)) return prev;
+      const rows = move(prev.rows);
+      return rows === prev.rows ? prev : { ...prev, rows };
+    });
+  };
+  const notePayouts = (payouts, session) => moveClaimRows(session, (rows) => withPayouts(rows, payouts));
+  // Null, asking nothing, when no row needs it.
+  const confirmReceived = (session) => {
+    const shown = claimViewRef.current;
+    const coins = shown?.rows && sameSession(shown.session, session) ? coinsToCheck(shown.rows) : [];
+    if (!coins.length) return null;
+    return session.names.received(coins).then((held) => moveClaimRows(session, (rows) => withReceived(rows, held)), () => {});
+  };
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [backupAsked, setBackupAsked] = useState(false);
+  // The wallet's side of a claim (tips.js, `claim`), bound to the wallet it
+  // begins in (`session`): its handle is saved there (`keep`, through a
+  // binding of the wallet's metadata made as it saves) before anything is claimed, and nothing is saved, registered or claimed once
+  // another wallet is installed, the refusal saying so (`walletReplaced`)
+  // rather than blaming storage.
+  const namesSide = ({ view, names, current }) => NAMES && {
+    register: names.register,
+    keep: (handle, link) => changeTipHandles(view(), (saved) => (link ? linkedTo(saved, handle) : collecting(saved, handle))).catch((e) => {
+      if (!current()) throw walletChangedError(e);
+      throw e;
+    }),
+    topUp: async (handle) => names.topUp(handle, topUpLow((await names.status()).max_bundles)),
+    waitingTips: names.waitingTips,
+    claimTips: names.claimTips,
+  };
+  // The claim's states as `session`'s wallet enters them, each carrying it,
+  // so what a state offers next (Retry, Link, Link it here) acts for that
+  // wallet alone. A state entered once another wallet is installed is not
+  // shown: the switch has closed the claim (below).
+  const claimState = (session) => (state) => {
+    if (!session.current()) return;
+    // The claim credited the handoffs it was answered with: collect at
+    // once, so the service is told, rather than a sync interval later.
+    if (state.step === "claimed") {
+      tipsChecked.current.collectNow = true;
+      setTimeout(() => refreshRef.current?.(), 0);
+    }
+    setClaimView({ ...state, session });
+  };
+  // A claim begun on the wallet shown when it was asked for (`shown`, the
+  // tab's wallet generation then), or for `session`, a state's own.
+  const claimSessionFor = async (shown, session) => {
+    await opened;
+    if (session) return session.current() ? session : null;
+    return shown === walletGeneration.current ? walletSession() : null;
+  };
+  const linkClaim = async (code, handle, replace, session = null, shown = walletGeneration.current) => {
+    const bound = await claimSessionFor(shown, session);
+    if (!bound) return;
+    await linkAndClaim(namesSide(bound), { code, handle, replace }, claimState(bound));
+  };
+  // `link`: the handle is saved as linked, as when the save after its
+  // registration failed and the claim is retried.
+  const checkClaim = async (handle, link = false, session = null, shown = walletGeneration.current) => {
+    const bound = await claimSessionFor(shown, session);
+    if (!bound) return;
+    await claimTips(namesSide(bound), handle, claimState(bound), { linked: true, link });
+  };
+  const openClaim = () => {
+    setClaimOpen(true);
+    // The link as saved now: another tab may have changed it.
+    const handle = readJson(NAME_KEY, null);
+    if (handle) checkClaim(handle).catch(() => {});
+    else setClaimView({ step: "start" });
+  };
+  // The sign-in is marked with the wallet it was begun for (`metadata.mark()`,
+  // public values), so its return is linked straight away only to that
+  // wallet (the claim link's effect, below).
+  const signInWithX = async () => {
+    const shown = walletGeneration.current;
+    setClaimView({ step: "opening" });
+    let session = null;
+    try {
+      await opened;
+      if (shown !== walletGeneration.current) return;
+      session = walletSession();
+      const url = await session.names.loginUrl();
+      if (!session.current()) return;
+      try { sessionStorage.setItem(SIGN_IN_KEY, JSON.stringify(metadata.mark())); } catch {}
+      location.assign(url);
+    } catch (e) {
+      if (session && !session.current()) return;
+      setClaimView({ step: "start", message: namesErrorMessage(e) });
+    }
+  };
+  // Retry acts for the wallet the failed state was entered in, and only
+  // while it is still the one installed: otherwise the claim is closed.
+  const retryClaim = () => {
+    const state = claimView;
+    const session = state?.session ?? null;
+    if (session && !session.current()) {
+      setClaimView(null);
+      setClaimOpen(false);
+      return;
+    }
+    if (state?.retry?.code) linkClaim(state.retry.code, state.handle, state.retry.replace, session).catch(() => {});
+    else if (state?.handle) checkClaim(state.handle, !!state.retry?.link, session).catch(() => {});
+    else setClaimView({ step: "start" });
+  };
+  const shownClaim = claimView;
+  const claimArrived = !!shownClaim?.rows && claimLanded(shownClaim.rows);
   // After a post is claimed for a waiting withdrawal: claim it now.
   const claimAfterUnlock = () => {
     withdrawalsChecked.current = { checked: 0, retried: 0 };
@@ -4655,6 +5498,32 @@ export function App() {
     setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, link, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
+
+  // The claim link, or the X sign-in back: the claim opens over the wallet.
+  useEffect(() => {
+    if (screen !== "wallet" || !pendingClaim) return;
+    const intent = pendingClaim;
+    pendingClaim = null;
+    setClaimOpen(true);
+    if (intent.start) return setClaimView({ step: "start" });
+    const { returned, started } = intent;
+    if (returned.outcome !== "signed_in") return setClaimView({ step: "failed", outcome: returned.outcome, message: signInMessage(returned.outcome) });
+    const shown = walletGeneration.current;
+    (async () => {
+      const session = await claimSessionFor(shown, null);
+      if (!session) return;
+      // A sign-in this tab did not start (a link from elsewhere) is linked
+      // only once the user says so, to the wallet shown then (`session`).
+      if (!started) return setClaimView({ step: "confirm", handle: returned.handle, code: returned.code, session });
+      // One this tab started for another wallet (another was installed
+      // while X signed in) is not linked to this one: signing in again
+      // links the handle here.
+      if (started.owner !== session.owner || !metadata.sameAs(started)) {
+        return setClaimView({ step: "failed", outcome: "other_wallet", message: signInMessage("other_wallet") });
+      }
+      await linkClaim(returned.code, returned.handle, false, session);
+    })().catch(() => {});
+  }, [screen]);
 
   useEffect(() => {
     if (screen !== "wallet" || !(pendingProtocolPayment || pendingContact)) return;
@@ -4770,6 +5639,7 @@ export function App() {
     setFailure(null);
     const context = { holder, current, removed, beforePay, rejectRemoved, report };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
+      : payment.tip ? sendTip(payment.tip, context)
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
     operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
@@ -4919,6 +5789,64 @@ export function App() {
     if (current()) refresh();
   };
 
+  // A tip to an X handle: its kept address when the handle has a wallet,
+  // else escrow (`GlassWallet.tip`), by the route the user confirmed on the
+  // pad. If the handle resolves elsewhere now (it linked a wallet since,
+  // so the tip would no longer be revocable), nothing is paid
+  // (`route_changed`): a pad still open reads the handle again and shows
+  // where the tip goes now (`routeChanged`); once Send has closed, the
+  // failure's Check again opens it on the handle. Classified as any
+  // payment is.
+  // The tip is paid only by the wallet its route was read for (`binding`,
+  // the pad's): one installed since, even this one again after another,
+  // pays nothing and says nothing, as any payment begun for a replaced
+  // wallet (`walletReplaced`).
+  const sendTip = async ({ handle, amount, registered, address, binding }, { current, beforePay, report }) => {
+    let attempted = false;
+    try {
+      await opened;
+      if (!current()) return;
+      attempted = true;
+      await NAMES.as(binding).tip(handle, amount, { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
+      if (!current()) return;
+      tipsChecked.current.checked = 0;
+      refresh().then(() => current() && wallet.deliverPending());
+      return;
+    } catch (e) {
+      if (!current() || e?.walletReplaced) return;
+      const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
+      const title = `Tipping @${handle} ${formatBtc(amount)}`;
+      if (outcome === "made") {
+        report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
+        refresh();
+        return;
+      }
+      const landing = /not in the ledger yet/.test(e?.message);
+      const detail = e?.namesCode ? namesErrorMessage(e, handle) : uiError(e, "Could not send the tip");
+      if (outcome !== "not-made") {
+        report({ key: Date.now(), title: "Tip outcome unavailable", detail, actionLabel: "Refresh", action: () => current() && refresh() }, "unknown");
+      } else {
+        report({
+          key: Date.now(),
+          landing,
+          title: landing ? "Last payment still landing" : `${title} failed`,
+          detail: landing ? "" : detail,
+          // For a refusal that reaches Activity (Send closed before it
+          // came, or was left since), opening Send again resolves the
+          // handle afresh: the user sees where the tip goes now before
+          // confirming it.
+          actionLabel: e?.namesCode === "route_changed" ? "Check again" : "Retry",
+          action: () => {
+            if (!current()) return;
+            setFailure(null);
+            openSend(`@${handle}`, amount);
+          },
+        }, outcome, { routeChanged: e?.namesCode === "route_changed" });
+      }
+    }
+    if (current()) refresh();
+  };
+
   // Withdraw to a Bitcoin address or Lightning through the bridge, with the next kept
   // token the bridge will take (`withdrawWithTokens`). Once the coin is made
   // the token went with it (the wallet keeps it for the claim), so it stays
@@ -5061,7 +5989,7 @@ export function App() {
     }, () => {});
   };
   useEffect(() => {
-    if (earlyCreate) started(opened);
+    if (earlyCreate || claimCreate) started(opened);
   }, []);
 
   // The challenge to solve when the wallet server asks for a captcha (Login).
@@ -5085,6 +6013,8 @@ export function App() {
   // A wallet restored in place of the one shown: what was shown was that
   // other wallet's, and what it kept here too.
   const restored = (replaced) => {
+    // The restore asked about the wallet's X handle (client-wallet.js).
+    showRestore();
     setBalance(null);
     setTransfers([]);
     if (replaced) forget();
@@ -5106,6 +6036,16 @@ export function App() {
     faucetNotice && (
       <CollapsibleBanner key="faucet" title={faucetNotice.title} description={faucetNotice.description}
         onDismiss={dismissFaucetNotice} dismissLabel="Dismiss" />
+    ),
+    claimArrived && !claimOpen && !backupAsked && (
+      <CollapsibleBanner
+        key="tips-arrived"
+        title="Your tips arrived"
+        description="Back up this wallet so you don't lose them."
+        action={<PressDepth className="h-8!" onClick={() => { setBackupAsked(true); setBackupOpen(true); }}>Back up</PressDepth>}
+        onDismiss={() => setBackupAsked(true)}
+        dismissLabel="Dismiss"
+      />
     ),
     giftNotice && (
       <CollapsibleBanner
@@ -5308,6 +6248,7 @@ export function App() {
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}
                                   onRetryFaucet={() => faucetTab.open()}
+                                  onTakeBack={takeBackTip}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -5334,6 +6275,7 @@ export function App() {
                         onContact={updateContact}
                         onAsk={askContact}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
+                        name={NAMES ? { handle: linkedHandle, onOpen: openClaim } : null}
                       />
                     )}
                     {tab === "send" && (
@@ -5359,6 +6301,31 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
+            {NAMES && (
+              <Modal open={claimOpen && !!shownClaim} onClose={() => setClaimOpen(false)} title="Claim tips">
+                {shownClaim && (
+                  <ClaimTips
+                    state={shownClaim}
+                    onSignIn={signInWithX}
+                    onLink={() => linkClaim(shownClaim.code, shownClaim.handle, false, shownClaim.session).catch(() => {})}
+                    onReplace={() => linkClaim(shownClaim.code, shownClaim.handle, true, shownClaim.session).catch(() => {})}
+                    onDecline={() => setClaimView({ step: "declined", handle: shownClaim.handle })}
+                    onRetry={retryClaim}
+                    onBackup={() => {
+                      setClaimOpen(false);
+                      setBackupAsked(true);
+                      setBackupOpen(true);
+                    }}
+                  />
+                )}
+              </Modal>
+            )}
+            {NAMES && <BackupWordsModal open={backupOpen} onClose={() => setBackupOpen(false)} />}
+            {NAMES && (
+              <Modal open={restoreOpen(restoreAsk) && restoreDeferred !== renderedGeneration} onClose={() => {}} showClose={false} closeOnEscape={false} closeOnBackdrop={false} title="X handle">
+                <RestoreHandle key={renderedGeneration} unsaved={restoreHeld} onAnswer={(handle) => answerRestore(handle, renderedGeneration)} onDefer={() => setRestoreDeferred(renderedGeneration)} />
+              </Modal>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
