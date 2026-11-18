@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 16 Nov 2026*
+*Last revised: 18 Nov 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -154,7 +154,7 @@ Suppose Alice pays Bob. Alice creates a coin addressed to Bob and debits her pri
 1. The sender creates outgoing coins using $\mathsf{Send}$.
 2. The sender obtains exclusion evidence for its sigil, signs it to commit to its state, and constructs the prepared-sigil proof $\pi_{\mathsf{prep}}$.
 3. The sender submits the sigil and obtains a receipt (see [Preconfirmations](#preconfirmations)).
-4. The sender gives each recipient its coin, membership evidence, $\pi_{\mathsf{prep}}$ and the receipt.
+4. The sender gives each recipient its coin, membership evidence, $\pi_{\mathsf{prep}}$ and the receipt, encrypted to the recipient’s address key (see [Courier messages](#courier-messages)).
 5. The recipient verifies the handoff and receipt, checking that the coin is addressed to it. The incoming payment is now preconfirmed.
 6. Once the sigil is published, anyone with the handoff data can complete the coin proof using its publication proof.
 7. The recipient verifies the coin proof and credits the coin using $\mathsf{Receive}$.
@@ -467,8 +467,7 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 | 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
-| 9 | signer | optional 64 bytes: the public opening $Q\,\|\,b$ of the address whose key signed the request, when that is not the address in type 2 |
-| 11 | signature | optional 64 bytes: BIP340 signature by the signer’s address key |
+| 10 | signature | 64 bytes, required: BIP340 signature by the key $Q$ of the address in type 2 |
 
 Types appear in strictly increasing order, once each.
 
@@ -476,19 +475,19 @@ An unknown even type is refused and an unknown odd type skipped, so later versio
 
 Requests may contain up to 1023 characters. Exceeding 90 characters slightly reduces the checksum guarantees.
 
-A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo; such a request carries no address key, so nothing about it can be authenticated.
+A payer refuses a request for another network. A bare 32-byte address is not a request: it carries no address key, so the payer could neither check who made it nor encrypt the handoff. Parties share an address only as its public opening, in a request or a contact card.
 
 Without a courier, the payer delivers the coin proof directly.
 
-**Signed requests.** A request is signed by the key of its **signer address**: the address opened in type 9, or the request’s own address in type 2 when type 9 is absent. The signature is over
+**Signed requests.** Every request is signed by the key $Q$ of the address it pays, over
 
 $$
 \mathsf{H}_{\mathsf{req}}(s),
 $$
 
-where $\mathsf{H}_{\mathsf{req}}$ is a domain-separated hash and $s$ is the request’s lowercase bech32m text without the signature record. $s$ covers the network’s human-readable part and every other record as received, including unknown odd records. A request with type 9 but no signature is refused.
+where $\mathsf{H}_{\mathsf{req}}$ is a domain-separated hash and $s$ is the request’s lowercase bech32m text without the signature record. $s$ covers the network’s human-readable part and every other record as received, including unknown odd records. A request whose signature does not verify is refused.
 
-A signature that verifies shows that the owner of the signer address made the request, with exactly its fields: nobody can change the courier, amount or memo of a signed request, or the address it pays, without the signer’s key. Signing with the request’s own address key proves that the request comes from the payee. Signing with the key of another address, such as the one on a contact card, lets a payer recognise the sender while paying a fresh address. The signature vouches for the request, not for who owns the address in type 2, and every request signed under one signer address is linkable to it.
+The signature shows that the owner of the paid address made the request with exactly its fields: nobody can change its courier, amount or memo without that address’s key, so a party that learnt an address cannot send requests for it that route the handoff to a courier of its own. The signature names no sender. A request one contact sends another travels in an authenticated [courier message](#courier-messages), which proves its sender to the payer alone.
 
 #### Integer bounds
 
@@ -1086,6 +1085,12 @@ Its responses are verified by clients. No correctness assumption is placed on th
 
 An archival node retains historical sigils and the data required to serve older publication and exclusion proofs.
 
+<a id="courier"></a>
+
+**Courier**
+
+A courier holds [courier messages](#courier-messages) for addresses until their owners collect them, in one mailbox per address. Anyone may post to a mailbox; only the address’s owner may list, read or delete its contents. Every message is encrypted, so the courier learns only that data of some size was posted to an address at some time. It is trusted only to deliver what it holds.
+
 <a id="parties"></a>
 
 #### Trusted parties
@@ -1137,7 +1142,7 @@ The bridge has two deployment parameters:
 
 ### Wallet
 
-[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Address keys](#address-keys) covers how addresses and their keys are derived and used. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
+[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Address keys](#address-keys) covers how addresses and their keys are derived and used, and [Courier messages](#courier-messages) how wallets exchange encrypted messages through couriers. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
 
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
 
@@ -1149,12 +1154,43 @@ The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should deri
 
 The wallet derives each address’s key and blinding randomness from its seed and the address’s index, so recovery from seed restores every address together with its key. No two addresses share a key, so keys are as unlinkable as the addresses that commit to them. The wallet never uses an address key as a publication key.
 
-A signature by an address key is used where a party must show that it owns an address, and no circuit enforces these uses:
+One key serves two purposes, under distinct domain separation: BIP340 signatures, and elliptic-curve Diffie–Hellman (ECDH) on the point with even $y$ whose $x$-coordinate is $Q$. No circuit enforces either use; both are wallet and service rules.
 
-* **Mailbox access.** A service that holds data for an address, such as a courier, releases or deletes it only on a signature by the address’s key over a domain-separated message naming the service and a fresh challenge, checked against the public opening. Anyone may still post to an address.
-* **Signed requests** (see [Invoices and payment requests](#invoices-and-payment-requests)). A payer that saved a contact’s card names a request as that contact’s only when the request’s signer address is the card’s address. The key is bound to that address, so a party forwarding the card cannot substitute a key of its own and sign requests in the contact’s name.
+A party verifying a signature or encrypting to an address learns $Q$ and $b$, which identify one address and nothing more.
 
-A party verifying a signature learns $Q$ and $b$, which identify one address and nothing more.
+**Mailbox access.** A wallet lists, reads or deletes the contents of its address’s mailbox at a [courier](#courier) with a request carrying the address’s public opening $(Q,b)$, a time $t$, and a BIP340 signature by $Q$ over
+
+$$
+\mathsf{H}_{\mathsf{mbox}}(\mathsf{origin}\,\|\,\mathsf{method}\,\|\,\mathsf{path}\,\|\,t),
+$$
+
+where $\mathsf{origin}$ is the courier’s origin and $\mathsf{method}$ and $\mathsf{path}$ are the request’s. The courier serves the request only if $\mathsf{H}_{\mathsf{addr}}(Q,b)$ is the mailbox’s address, the signature verifies, and $t$ is within five minutes of its own clock. It keeps no state for this: a copy replayed within the window repeats the same read, or the same deletion of the same entry, and serves nothing that the address’s owner was not already served. A wallet whose clock disagrees with the courier’s takes the courier’s reported time. Posting needs no signature, since payers may be anonymous.
+
+**Contact cards.** A contact card is a signed request for any amount, on an address whose owner keeps it for that contact. A wallet has one public card, on its first address, for people it has not yet met. On first contact each side moves the other to a card of its own for that relationship, sent in a [contact update](#courier-messages), so that contacts cannot link one another through a shared card. A wallet names a sender only by the card of the contact whose key authenticated the message.
+
+<a id="courier-messages"></a>
+
+#### Courier messages
+
+Everything a wallet sends through a courier is a **courier message**: a coin handoff, a payment request, the cancellation of a request, or a contact update. Each message is encrypted to the key $Q_R$ of the recipient’s address and posted to that address’s mailbox as
+
+$$
+E\,\|\,\mathsf{ct},
+$$
+
+where $E=e\cdot G$ for a fresh secret $e$ and $\mathsf{ct}$ is an AEAD ciphertext under a key derived by ECDH. The message’s kind, sender and contents are all inside $\mathsf{ct}$, so every message looks alike to the courier apart from its size. The construction follows HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) in two modes:
+
+* **Anonymous** (base mode), for coin handoffs from a payer the payee need not know: the key is derived from $e\cdot Q_R$. Only the recipient can decrypt, and the message names no sender.
+* **Authenticated** (auth mode), between contacts: the key is derived from $e\cdot Q_R$ and $q_S\cdot Q_R$, where $q_S$ is the secret of the sender’s card key $Q_S$. A message that decrypts under a contact’s card key comes from that contact. The recipient cannot prove this to anyone else, and the courier cannot tell which contact, or whether any, sent it.
+
+The key derivation binds $E$, $Q_R$ and, in auth mode, $Q_S$. The recipient tries each mode, and in auth mode each contact’s card key, until one decrypts; the static part $q_R\cdot Q_S$ is fixed per contact and can be computed once. A mailbox on a card kept for one contact receives authenticated messages from that contact alone. Leaking a sender’s key reveals none of its past messages, since $e$ is discarded; leaking a recipient’s address key reveals every message sent to that address, and lets its holder forge authenticated messages to that address.
+
+The messages are:
+
+* **Coin handoff:** the coin, membership evidence, $\pi_{\mathsf{prep}}$ and receipt, or the completed coin proof. A payer sends it anonymously, or authenticated when it chooses to tell a contact who paid.
+* **Request:** a signed [payment request](#invoices-and-payment-requests), authenticated, from one contact to another.
+* **Request cancellation:** names the hash of a request its sender sent earlier, which the recipient then no longer offers to pay.
+* **Contact update:** the sender’s complete current card for the recipient, including its courier, and the hash of the update it replaces. The recipient ignores an update it has already applied, or one whose predecessor it knows to be replaced, and otherwise applies it, even when it never received the predecessor. A wallet has one device, so its updates form a single chain, and the newest one is complete in itself; a mailbox entry expiring unread therefore loses nothing.
 
 #### Deposits
 
@@ -1214,4 +1250,8 @@ The bridge learns the coin proof’s public fields; the payout reveals $s$ and $
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
 * Reducing sigils’ on-chain footprint through half aggregation and compact anchors.
 * Multisig via FROST.
-* Encrypting coin handoffs to the recipient, under a key its address commits to.
+* Forward secrecy for recipients of courier messages, which needs interactive key ratchets.
+* Padding courier messages so that their sizes do not reveal their kinds.
+* Limiting spam to mailboxes, which accept posts from anyone.
+* Proving ownership of an address in zero knowledge instead of revealing its public opening.
+* Wallets on several devices, whose contact updates could fork.
