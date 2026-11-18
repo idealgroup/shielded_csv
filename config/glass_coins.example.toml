@@ -316,7 +316,8 @@ data_dir = ".data/faucet"
 # The campaign: the days sign-ins and claims are taken on. An account that
 # signs in on one of them gets a first token, paid first_amount on any day of
 # the campaign, and one token for each day after its sign-in, paid amount on
-# its day. Required with a login provider. When the campaign is over the
+# its day. Required with a login provider, unless [names] is enabled (its
+# sign-ins need no campaign). When the campaign is over the
 # faucet deletes its token secret and its records of who enrolled.
 #campaign_start = "2026-12-01"
 #campaign_days = 14

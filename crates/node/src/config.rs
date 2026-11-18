@@ -370,7 +370,7 @@ pub struct FaucetSection {
     pub courier: Option<String>,
     /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
     /// are taken on the `campaign_days` from it. Required with a login
-    /// provider.
+    /// provider, unless `[names]` is enabled, whose sign-ins need none.
     pub campaign_start: Option<String>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
