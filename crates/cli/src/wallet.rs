@@ -24,6 +24,16 @@
 //! wallet history                                # every payment sent and coin received
 //! wallet mnemonic                               # the 12 backup words
 //! wallet status                                 # query the publisher
+//! wallet tip @handle 5                          # tip an X handle (its wallet, or escrow)
+//! wallet tips                                   # escrowed tips, after syncing them
+//! wallet tip-take-back @handle [--escrow E]     # sweep a waiting tip (or every one) back
+//! wallet tip-forget @handle                     # drop the address kept for a handle whose key changed
+//! wallet name login-url                         # where to sign in with X
+//! wallet name register --code C [--replace]     # bind the signed-in account, upload requests
+//! wallet name top-up @handle                    # keep its payment requests topped up
+//! wallet name status @handle                    # the name as the service holds it
+//! wallet name tips @handle                      # tips waiting for the name
+//! wallet name claim @handle                     # fetch earlier claims' payouts, claim the rest
 //! ```
 //!
 //! Proofs come from `--vrpc` and `--archive`, which anyone can run. The root
@@ -54,7 +64,7 @@ use glass_wallet::WithdrawalOutcome;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Handoff, Incoming, LedgerStateAdvance, Origin,
-    RatchetOutcome, Recipient,
+    PayoutState, RatchetOutcome, Recipient, TipChange, TipRoute, TipStatus,
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
@@ -351,6 +361,94 @@ enum Commands {
     Mnemonic,
     /// Query the publisher's status.
     Status,
+    /// Tip an X account: to its wallet when one has registered the handle at
+    /// the names service (`--names`), else into an escrow account of this
+    /// wallet's, one per tip, that the service holds — once the tip is final
+    /// and `tips` hands it over — until the handle's owner signs in and
+    /// claims it. A tip in escrow can be taken back (`tip-take-back`) until
+    /// it is claimed, and is taken back by `tips` once past its expiry.
+    Tip {
+        /// The handle, with or without `@`.
+        handle: String,
+        amount: u64,
+        /// Seconds to wait for the sigil's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Bring the escrowed tips up to date (hand the service each tip that
+    /// is final, with its coin proof, see which were claimed, take back
+    /// those past their expiry) and list them.
+    Tips {
+        /// Seconds to wait for a take-back's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Take back a tip to a handle still in escrow, once final: sweep it
+    /// back to this wallet and credit it. `--escrow` names the one tip (its
+    /// escrow, as `tips` lists it); without it, every tip to the handle
+    /// still in escrow is taken back.
+    TipTakeBack {
+        handle: String,
+        /// The tip's escrow address, hex, as `tips` lists it.
+        #[arg(long)]
+        escrow: Option<String>,
+        /// Seconds to wait for the sweep's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Forget the address kept for a registered handle: a tip to a handle
+    /// pays the bundle its first lookup gave this wallet, again and again,
+    /// and refuses when the service names another key for it since. Once
+    /// you trust the new key, forget the old address and tip again.
+    TipForget { handle: String },
+    /// This wallet's name at the names service: an X account bound to the
+    /// wallet's name key, and the tips waiting for it.
+    Name {
+        #[command(subcommand)]
+        command: NameCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum NameCommand {
+    /// Print the address to open in a browser to sign in with X. It names
+    /// no key: the address the sign-in ends at carries a one-time code
+    /// after its `#` (`code=`), which `name register --code` binds to this
+    /// wallet.
+    LoginUrl,
+    /// Bind the account a sign-in's code names to this wallet's name key,
+    /// then upload payment requests on fresh addresses, signed by that key,
+    /// for senders to be handed one each, and a reusable last-resort one.
+    Register {
+        /// The one-time code the sign-in ended with (ten minutes).
+        #[arg(long)]
+        code: String,
+        /// Replace the key the account is bound to, dropping its requests.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Top the name's payment requests up to the service's maximum.
+    TopUp { handle: String },
+    /// Take up the highest address this wallet's uploads named, under any
+    /// handle, from the hint the service keeps for its name key, pull from
+    /// each courier those uploads named other than this wallet's own, then
+    /// collect every payout the service keeps for that key, whatever handle
+    /// its tip was claimed under: what a wallet restored from a keyfile or
+    /// backup saved before an upload or a claim runs, so that it receives
+    /// tips paid to those addresses and the payouts of its claims.
+    /// `restore` does it once.
+    Recover,
+    /// The name as the service holds it: its X id and unused requests.
+    Status { handle: String },
+    /// The tips the service holds in escrow for the name, and the payouts
+    /// of this wallet's claims it still keeps.
+    Tips { handle: String },
+    /// Fetch and credit the payouts of this wallet's earlier claims, then
+    /// claim every tip waiting for the name. The service sweeps each to a
+    /// fresh address of this wallet's and keeps the payout for this wallet
+    /// until it is credited: run `name claim` again to collect one still
+    /// arriving.
+    Claim { handle: String },
 }
 
 /// Run a wallet command. `matches` are the wallet subcommand's own: `pay`
@@ -484,6 +582,63 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             history(&wallet);
             Ok(())
         }
+        Commands::Tip {
+            handle,
+            amount,
+            timeout,
+        } => tip(&mut wallet, &handle, amount, timeout).await,
+        Commands::Tips { timeout } => tips(&mut wallet, timeout).await,
+        Commands::TipTakeBack {
+            handle,
+            escrow,
+            timeout,
+        } => {
+            let escrow = escrow
+                .map(|hex| {
+                    hex::decode(hex.trim())
+                        .ok()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .map(glass_core::resource::id::Address)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("--escrow is an escrow address: 64 hex digits")
+                        })
+                })
+                .transpose()?;
+            let taken = wallet
+                .take_back(
+                    &handle,
+                    escrow,
+                    Duration::from_secs(timeout),
+                    tokio::time::sleep,
+                )
+                .await?;
+            for taken in taken {
+                println!(
+                    "took back {} from @{}'s escrow {}{}",
+                    taken.amount.0,
+                    taken.handle,
+                    hex::encode(taken.escrow.to_bytes()),
+                    if taken.credited {
+                        "; credited"
+                    } else {
+                        "; not landed yet: `tips` credits it once it has"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Commands::TipForget { handle } => {
+            let forgot = wallet.forget_handle(&handle).await?;
+            // As the wallet read it: `@carol` is printed `@carol`.
+            let handle = glass_wallet::names::normalise_handle(&handle).unwrap_or(handle);
+            if forgot {
+                println!("forgot the address kept for @{handle}: the next tip looks it up afresh");
+            } else {
+                println!("no address was kept for @{handle}");
+            }
+            Ok(())
+        }
+        Commands::Name { command } => name(&mut wallet, command).await,
         Commands::Mnemonic => match wallet.wallet().mnemonic() {
             Some(mnemonic) => {
                 println!("{mnemonic}");
@@ -498,6 +653,285 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         eprintln!("warning: the wallet's backup was not updated: {e}");
     }
     done
+}
+
+async fn tip(
+    wallet: &mut WalletService,
+    handle: &str,
+    amount: u64,
+    timeout: u64,
+) -> anyhow::Result<()> {
+    let tipped = wallet
+        .tip(
+            handle,
+            Value(amount),
+            // Nothing was shown before: where it went is printed after.
+            None,
+            Duration::from_secs(timeout),
+            tokio::time::sleep,
+        )
+        .await
+        .map_err(|e| match e {
+            Error::NameKeyChanged { handle } => anyhow::anyhow!(
+                "@{handle}'s key changed since this wallet last paid it: the names service now \
+                 names another wallet for the handle. Check with them; `tip-forget @{handle}` \
+                 then tips the new one"
+            ),
+            e => e.into(),
+        })?;
+    match &tipped.route {
+        TipRoute::Registered {
+            user_id,
+            key,
+            address,
+            last_resort,
+        } => {
+            println!(
+                "tipped @{} {amount}: their wallet (X id {user_id}, name key {}) at {}{}",
+                tipped.handle,
+                hex::encode(key.to_bytes()),
+                hex::encode(address.to_bytes()),
+                if *last_resort {
+                    " (their last-resort request: other senders may pay it too)"
+                } else {
+                    ""
+                }
+            );
+        }
+        TipRoute::Escrow {
+            address,
+            uploaded,
+            upload_error,
+            ..
+        } => {
+            println!(
+                "tipped @{} {amount} into escrow {}: @{} has no wallet yet, and can claim it \
+                 once they sign in; until then `tip-take-back @{}` takes it back",
+                tipped.handle,
+                hex::encode(address.to_bytes()),
+                tipped.handle,
+                tipped.handle
+            );
+            if !uploaded {
+                eprintln!(
+                    "the escrow is not with the names service yet ({}); `tips` hands it over",
+                    upload_error.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
+    }
+    for (id, delivered) in &tipped.paid.deliveries {
+        if let Err(e) = delivered {
+            eprintln!("payment {id}: delivery failed ({e}); `deliver {id}` to retry");
+        }
+    }
+    if tipped.paid.ratcheted.is_none() {
+        println!("published, not on the ledger after {timeout}s: run `ratchet` once it lands");
+    }
+    println!("  balance:   {}", wallet.balance().0);
+    Ok(())
+}
+
+async fn tips(wallet: &mut WalletService, timeout: u64) -> anyhow::Result<()> {
+    for change in wallet
+        .refresh_tips(Duration::from_secs(timeout), tokio::time::sleep)
+        .await
+    {
+        match change {
+            TipChange::Uploaded { handle, .. } => {
+                println!("handed the names service the escrow for @{handle}")
+            }
+            TipChange::Spent { handle, .. } => println!(
+                "your tip to @{handle} was claimed, or taken back by another copy of this wallet"
+            ),
+            TipChange::TakenBack(taken) => println!(
+                "took back {} from @{}'s escrow{}",
+                taken.amount.0,
+                taken.handle,
+                if taken.expired { " (expired)" } else { "" }
+            ),
+            TipChange::Failed { handle, error, .. } => {
+                eprintln!("tip to @{handle}: {error}; tried again next time")
+            }
+        }
+    }
+    let tips = wallet.tips();
+    if tips.is_empty() {
+        println!("no escrowed tips");
+    }
+    for tip in tips {
+        let status = match tip.status {
+            TipStatus::Landing => "landing (not with the names service yet)",
+            TipStatus::Waiting => "waiting",
+            TipStatus::Spent => "claimed, or taken back elsewhere",
+            TipStatus::TakenBack => "taken back",
+            TipStatus::Refunded => "expired, refunded",
+        };
+        print!(
+            "{:>4}  @{:<15} {:>10}  {status}",
+            tip.payment, tip.handle, tip.amount.0
+        );
+        match (tip.timestamp, tip.expires_at) {
+            (Some(at), Some(expires)) => print!("  (sent {at}, taken back at {expires})"),
+            (Some(at), None) => print!("  (sent {at})"),
+            _ => {}
+        }
+        println!("  escrow {}", hex::encode(tip.escrow.to_bytes()));
+    }
+    Ok(())
+}
+
+async fn name(wallet: &mut WalletService, command: NameCommand) -> anyhow::Result<()> {
+    match command {
+        NameCommand::LoginUrl => {
+            println!("{}", wallet.name_login_url().await?);
+            println!(
+                "then `name register --code <code>`, the `code=` after `#` in the address the \
+                 sign-in ends at"
+            );
+        }
+        NameCommand::Register { code, replace } => {
+            let registration = wallet
+                .register_name(&code, replace)
+                .await
+                .map_err(|e| match e {
+                    Error::Names(glass_wallet::names::ClientError::Refused {
+                        status: 409, ..
+                    }) => anyhow::anyhow!(
+                        "the account is bound to another wallet's key; `--replace` to bind it \
+                         to this one instead"
+                    ),
+                    e => e.into(),
+                })?;
+            println!("{} @{}", registration.outcome, registration.account.handle);
+            let status = wallet.names_status().await?;
+            let account = wallet
+                .top_up_bundles(&registration.account.handle, status.max_bundles)
+                .await?;
+            print_account(&account);
+        }
+        NameCommand::TopUp { handle } => {
+            let status = wallet.names_status().await?;
+            print_account(&wallet.top_up_bundles(&handle, status.max_bundles).await?);
+        }
+        NameCommand::Recover => {
+            let recovered = wallet.recover_issued().await?;
+            if recovered.moved {
+                println!("took up the addresses this wallet's uploads named");
+            } else {
+                println!("no addresses to take up");
+            }
+            pull_recovered(wallet, &recovered.couriers).await;
+            print_payouts(&wallet.collect_owed().await?);
+            println!("  balance:   {}", wallet.balance().0);
+        }
+        NameCommand::Status { handle } => print_account(&wallet.name_account(&handle).await?),
+        NameCommand::Tips { handle } => {
+            let tips = wallet.waiting_tips(&handle).await?;
+            if tips.is_empty() {
+                println!("no tips held for this name");
+            }
+            for tip in tips {
+                println!(
+                    "{}  {:>10}  {:?}  tipped {}  expires {}",
+                    tip.escrow, tip.amount, tip.state, tip.tipped_at, tip.expires_at
+                );
+                if let Some(payout) = tip.payout {
+                    println!(
+                        "    payout to {}: {}",
+                        payout.to,
+                        if payout.handoff.is_some() {
+                            "ready to collect (`name claim`)"
+                        } else {
+                            "not signed yet"
+                        }
+                    );
+                }
+            }
+        }
+        NameCommand::Claim { handle } => {
+            let claims = wallet.claim_tips(&handle).await?;
+            print_payouts(&claims.payouts);
+            if claims.attempts.is_empty() {
+                println!("no tips waiting");
+            }
+            for attempt in claims.attempts {
+                match attempt.result {
+                    Ok(claimed) => println!(
+                        "claimed {} from {}: `name claim` again collects it once it lands",
+                        claimed.amount, attempt.escrow
+                    ),
+                    Err(e) => eprintln!("could not claim {}: {e}", attempt.escrow),
+                }
+            }
+            println!("  balance:   {}", wallet.balance().0);
+        }
+    }
+    Ok(())
+}
+
+/// Pull from each courier this wallet's uploads named
+/// ([`WalletService::recover_issued`], each once), the one it names now
+/// included: tips paid to those uploads' addresses were delivered there,
+/// and the addresses just taken up were not pulled from yet, wherever they
+/// pointed. The wallet's own courier is put back after.
+async fn pull_recovered(wallet: &mut WalletService, couriers: &[String]) {
+    let own = wallet.network().courier.clone();
+    let mut pulled: Vec<&String> = Vec::new();
+    for courier in couriers {
+        if pulled.contains(&courier) {
+            continue;
+        }
+        pulled.push(courier);
+        wallet.set_courier(Some(courier.clone()));
+        match wallet.receive(Origin::Courier).await {
+            Ok(_) => println!(
+                "pulled from {courier}, a courier this wallet's uploads named: `name recover` \
+                 pulls from it again"
+            ),
+            Err(e) => eprintln!(
+                "could not pull from {courier}, a courier this wallet's uploads named ({e}); run \
+                 `name recover`"
+            ),
+        }
+    }
+    wallet.set_courier(own);
+}
+
+/// What collecting payouts did, one line each.
+fn print_payouts(payouts: &[glass_wallet::service::Payout]) {
+    for payout in payouts {
+        match &payout.state {
+            PayoutState::Credited { acknowledged: true } => println!(
+                "received {} from {} (@{})",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Credited {
+                acknowledged: false,
+            } => println!(
+                "received {} from {} (@{}); the names service has not confirmed it was told: \
+                 `name recover` tells it again",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Arriving => println!(
+                "{} from {} (@{}) is arriving: `name recover` collects it",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Failed(e) => eprintln!("could not collect {}: {e}", payout.escrow),
+        }
+    }
+}
+
+fn print_account(account: &glass_wallet::names::Account) {
+    println!("@{} (X id {})", account.handle, account.user_id);
+    println!(
+        "  requests:    {} unused of {}",
+        account.unused, account.max_bundles
+    );
+    println!(
+        "  last resort: {}",
+        if account.last_resort { "held" } else { "none" }
+    );
 }
 
 async fn init(
@@ -549,7 +983,7 @@ async fn restore(
 ) -> anyhow::Result<WalletService> {
     let mut words = String::new();
     std::io::stdin().read_line(&mut words)?;
-    let wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
+    let mut wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
         .await
         .map_err(|e| match e {
             Error::WalletExists(_) => {
@@ -559,6 +993,28 @@ async fn restore(
         })?;
     println!("wallet restored at {}", keyfile.display());
     println!("  identity: {}", hex::encode(wallet.wallet().identity()));
+    // The backup may predate an upload of bundles, or a claim: take up the
+    // addresses senders may have been given for this wallet, and collect
+    // the payouts the service keeps for its name key.
+    if wallet.network().names.is_some() {
+        match wallet.recover_issued().await {
+            Ok(recovered) => {
+                pull_recovered(&mut wallet, &recovered.couriers).await;
+                match wallet.collect_owed().await {
+                    Ok(payouts) => print_payouts(&payouts),
+                    Err(e) => eprintln!(
+                        "could not collect this wallet's payouts from the names service ({e}); \
+                         run `name recover`"
+                    ),
+                }
+            }
+            Err(e) => eprintln!(
+                "could not ask the names service for this wallet's addresses ({e}); run `name \
+                 recover`"
+            ),
+        }
+    }
+    // After the pulls above, so it counts the tips they brought in.
     println!("  balance:  {}", wallet.balance().0);
     Ok(wallet)
 }
