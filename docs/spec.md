@@ -135,7 +135,7 @@ An L2 block’s **ordinal** is its zero-based position in the ledger’s history
 
 Its **L1 confirmation height** is the height of the L1 block carrying it, where its sigils receive their first L1 confirmation (see [Confirmations](#confirmations)). The ledger leaf stores this L1 height under L1 sequencing and the ordinal under validator sequencing (see [Ledger accumulator](#ledger-accumulator)).
 
-The validator posts consecutive L2 blocks in a **batch**: one DA payload containing each block’s height, sigils and signed root. This mode does not bind an L2 block to the L1 state it was built against. Deposits and forced inclusion need that binding and remain future work.
+The validator posts consecutive L2 blocks in a **batch**: one DA payload carrying each block as a publisher-signed sigil bundle together with the ledger root after it. The validator signs each block as a whole: the consensus version, the block’s height, the digest of its bundle and its root. Binding the version means blocks of an earlier network restarted under the same keys do not verify on its successor. This mode does not bind an L2 block to the L1 state it was built against. Deposits and forced inclusion need that binding and remain future work.
 
 **Trust.** Until a batch reaches L1, the validator is the only source of its L2 blocks. Full nodes can verify root signatures but cannot independently check the roots. The protocol trusts the validator to make signed blocks available and to sign only one block at each height. It can:
 
@@ -1048,7 +1048,7 @@ A full node reads the DA layer and independently enforces the Shielded CSV conse
 * nullifier uniqueness within the $B$-block window; and
 * deposit extraction, recomputing each block’s deposit sigil directly from the L1 block.
 
-Under validator sequencing, it applies the L2 blocks the DA layer carries in batches, in height order. It checks each against the validator’s signed root for that height, and ignores bundles. It cannot check an L2 block that L1 does not yet carry.
+Under validator sequencing, it applies the L2 blocks the DA layer carries in batches, in height order. It verifies the validator’s signature over each block before using it, rejects a block whose sigils do not produce the root it carries, and ignores bundles posted outside batches. It cannot check an L2 block that L1 does not yet carry.
 
 It maintains the ledger accumulator and recent validation state. Historical proof-serving data may be pruned.
 
@@ -1080,7 +1080,7 @@ The following parties hold keys the protocol depends on (see [Security considera
 
 The validator enforces the consensus rules and signs ledger MMR roots. Light clients relying on these signatures trust it to enforce the rules, construct the accumulator correctly, and not equivocate. Under validator sequencing they also trust it to post every block it signs to the DA layer. These are safety assumptions in addition to the liveness assumption of non-censorship.
 
-Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block’s root. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. Ledger leaves still attribute each sigil to the key of the publisher it runs with.
+Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block, its root included. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. Ledger leaves still attribute each sigil to the key of the publisher it runs with.
 
 <a id="publisher"></a>
 
