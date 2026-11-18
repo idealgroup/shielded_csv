@@ -606,6 +606,9 @@ struct NetworkConfig {
     bridge_key: Option<String>,
     /// The Lightning payout service Lightning is paid through.
     lightning: Option<String>,
+    /// The names service X handles are tipped through (`<faucet>/names`).
+    #[serde(default)]
+    names: Option<String>,
 }
 
 fn parse_network(config: JsValue) -> Result<Network, JsValue> {
@@ -665,6 +668,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         bridge: config.bridge,
         bridge_key,
         lightning: config.lightning,
+        names: config.names,
     })
 }
 

@@ -47,6 +47,7 @@ use crate::message::{
     CourierMessage, DetachedHandoff, open_message_for, verifies_attribution, verifies_carried_card,
     verifies_introduction,
 };
+use crate::names;
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
@@ -85,6 +86,7 @@ use glass_core::resource::{
     id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
     value::Value,
 };
+use glass_core::transaction::Transaction;
 use glass_core::validator::AttestedRoot;
 use glass_core::vrpc::{InclusionResponse, InclusionStart, RangeNonInclusionResponse};
 use proofs::{Onto, Proofs, Sought};
@@ -224,6 +226,10 @@ pub struct Network {
     /// The Lightning payout REST endpoint, which pays Lightning for coins paid
     /// to it ([`WalletService::pay_lightning`]); `None` pays no Lightning.
     pub lightning: Option<String>,
+    /// The names service's base URL (`<faucet url>/names`): where X handles
+    /// are looked up and tipped ([`WalletService::tip`]); `None` tips no
+    /// handle.
+    pub names: Option<String>,
 }
 
 impl Network {
@@ -1033,6 +1039,60 @@ pub enum Error {
     /// Another copy swept the gift, on validator-attested inclusion evidence:
     /// either this copy never signed, or a different sigil spent its key.
     AlreadySwept,
+    /// The names service failed or refused.
+    Names(names::ClientError),
+    /// Not an X handle.
+    BadHandle,
+    /// Not an X account's numeric id: 1 to 32 ASCII digits.
+    BadAccount,
+    /// The names service answered for a registered handle with a bundle the
+    /// wallet will not pay.
+    BadNameRequest(&'static str),
+    /// No tip of this wallet's waits in escrow for the handle.
+    NoTipWaiting,
+    /// The names service now names another wallet for a handle than the
+    /// one whose bundle this wallet kept for it ([`crate::TipPayee`]):
+    /// another name key or X account, or none. The kept bundle is not
+    /// replaced until the caller forgets it
+    /// ([`WalletService::forget_handle`]).
+    NameKeyChanged {
+        handle: String,
+    },
+    /// The wallet keeps as many escrow records as it can
+    /// ([`crate::ESCROWS_KEPT`]) and none of them can be dropped: each is
+    /// open, being swept, or the latest of its handle.
+    EscrowsFull,
+    /// A take-back of an escrow account whose tip is not credited to it yet:
+    /// not finalised, so neither its kept proof nor the courier credits it.
+    /// Nothing was swept; try again once it lands.
+    TipsLanding {
+        handle: String,
+    },
+    /// The tip to `handle` was escrowed for the names service at `escrowed`
+    /// (an origin, [`crate::names::service_origin`]), and another is
+    /// configured now (`configured`, its origin; `None` when none is): its
+    /// escrow's secret goes to no other service, so nothing was sent. The
+    /// tip stays landing, and can be taken back; configured with that
+    /// service again, the wallet hands it over.
+    NamesServiceChanged {
+        handle: String,
+        escrowed: String,
+        configured: Option<String>,
+    },
+    /// Where a tip to the handle would go is not where the caller confirmed
+    /// ([`crate::service::ConfirmedRoute`]): nothing was paid.
+    TipRouteChanged {
+        handle: String,
+    },
+    /// A sigil signed and saved was held back from the publisher: what the
+    /// escrow account a take-back runs answers, so that the sender's backup
+    /// holds the signed sweep before it is submitted. `sigil` names the
+    /// signed transaction held ([`Submission::Only`]), the one an attempt
+    /// allowed it may send. A take-back returns it to a caller only when
+    /// its backups never caught up with the sweeps it signed.
+    SubmissionHeld {
+        sigil: Digest,
+    },
 }
 
 /// What a failed `pay`, `give` or `withdraw` did ([`Error::payment_outcome`]),
@@ -1300,6 +1360,48 @@ impl std::fmt::Display for Error {
                 "this gift's sweep is not signed: its destination is checked before it signs",
             ),
             Error::AlreadySwept => write!(f, "this gift was already received"),
+            Error::Names(e) => e.fmt(f),
+            Error::BadHandle => write!(f, "not an X handle: 1 to 15 letters, digits or _"),
+            Error::BadAccount => write!(f, "not an X account id: 1 to 32 digits"),
+            Error::BadNameRequest(why) => write!(f, "the names service's answer: {why}"),
+            Error::NoTipWaiting => write!(f, "no tip of this wallet's waits for that handle"),
+            Error::NameKeyChanged { handle } => write!(
+                f,
+                "@{handle}'s key changed: the names service no longer names the wallet this \
+                 wallet paid before for that handle"
+            ),
+            Error::EscrowsFull => write!(
+                f,
+                "this wallet keeps {} escrowed tips' records already and can drop none: take \
+                 some back, or wait for them to be claimed or expire",
+                crate::ESCROWS_KEPT
+            ),
+            Error::TipsLanding { handle } => write!(
+                f,
+                "the tip to @{handle} has not landed in its escrow account yet: nothing was \
+                 taken back; try again once it has"
+            ),
+            Error::NamesServiceChanged {
+                handle,
+                escrowed,
+                configured,
+            } => write!(
+                f,
+                "the tip to @{handle} was escrowed with the names service at {escrowed}, and {} \
+                 is configured now: nothing was sent to it. Configure {escrowed} again to hand \
+                 the tip over, or take it back",
+                configured.as_deref().unwrap_or("no names service")
+            ),
+            Error::TipRouteChanged { handle } => write!(
+                f,
+                "where a tip to @{handle} goes changed since it was confirmed: nothing was paid; \
+                 check the handle again"
+            ),
+            Error::SubmissionHeld { .. } => write!(
+                f,
+                "the signed sigil is saved and was held back from the publisher until a backup \
+                 holds it: try again"
+            ),
             Error::BadHandoff => write!(
                 f,
                 "this wallet cannot open the sealed coin handoff on this network"
@@ -1355,6 +1457,11 @@ impl From<bridge::ClientError> for Error {
         Error::Bridge(e)
     }
 }
+impl From<names::ClientError> for Error {
+    fn from(e: names::ClientError) -> Self {
+        Error::Names(e)
+    }
+}
 impl From<RequestError> for Error {
     fn from(e: RequestError) -> Self {
         Error::Request(e)
@@ -1391,6 +1498,13 @@ struct Committed {
     /// durable save saves first ([`WalletService::ensure_saved`]).
     durable: bool,
 }
+#[path = "tips.rs"]
+mod tips;
+use tips::Tipping;
+pub use tips::{
+    ClaimAttempt, Claims, ConfirmedRoute, Payout, PayoutState, Recovered, Resolved, TakenBack, Tip,
+    TipChange, TipRoute, TipStatus, Tipped,
+};
 
 /// Whether publication maintenance changed only retry metadata or a visible link.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1405,7 +1519,7 @@ pub struct WalletService<P: AccountProver = Mock> {
     wallet: Wallet<P>,
     network: Network,
     transport: SharedTransport,
-    storage: Box<dyn Storage>,
+    storage: Arc<dyn Storage>,
     clock: Option<SharedClock>,
     /// How far the couriers' clocks are ahead of this wallet's own, which
     /// courier clients keep up to date ([`CourierClient::with_clock`]).
@@ -1483,6 +1597,29 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// The most tiles asked for in one page of a lifetime range
     /// ([`Self::check_lifetime_uniqueness`]).
     range_page_tiles: NonZeroU32,
+    /// Which sigil [`Self::publish`] may submit once it is signed and saved
+    /// ([`Submission`]): held on the escrow account a take-back runs, whose
+    /// owner backs itself up first.
+    pub(crate) submission: Submission,
+}
+
+/// Which signed sigil [`WalletService::publish`] may hand the publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Submission {
+    /// Whichever it signs or resends: every wallet's own payments.
+    Any,
+    /// Only the transaction with this hash ([`sigil_id`]), none if `None`;
+    /// any other is saved and answered [`Error::SubmissionHeld`] with its
+    /// hash. What a take-back's escrow account runs under, allowed only
+    /// the sweep its owner's backup was just uploaded holding: a sweep
+    /// signed again (its anchor gone stale) is held for a backup of its own.
+    Only(Option<Digest>),
+}
+
+/// The hash a held sigil is named by: of the whole signed transaction, so a
+/// replacement signed over the same state is another.
+pub(crate) fn sigil_id(tx: &Transaction) -> Digest {
+    glass_core::hash::hash(glass_core::hash::Untagged, &[&tx.to_bytes()])
 }
 
 /// A payment handed to this wallet before its sigil landed: a
@@ -2070,7 +2207,7 @@ impl<P: AccountProver> WalletService<P> {
             wallet,
             network,
             transport,
-            storage,
+            storage: storage.into(),
             clock: default_clock(),
             courier_skew: Arc::default(),
             proofs_seen: ProofsSeen::default(),
@@ -2094,6 +2231,7 @@ impl<P: AccountProver> WalletService<P> {
             unsaved_sign: None,
             sign_in_doubt: None,
             range_page_tiles: NonZeroU32::new(RANGE_PAGE_TILES).expect("nonzero"),
+            submission: Submission::Any,
         }
     }
 
@@ -3148,7 +3286,9 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.sweep_with(Some(to), timeout, sleep).await
+        // Boxed: a sweep's state is large, and unboxed it would sit in every
+        // caller's future, which a test holds on its thread's stack.
+        Box::pin(self.sweep_with(Some(to), timeout, sleep, true)).await
     }
 
     /// Finish a sweep whose signature is saved, as [`Self::sweep`] does,
@@ -3164,15 +3304,18 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.sweep_with(None, timeout, sleep).await
+        Box::pin(self.sweep_with(None, timeout, sleep, true)).await
     }
 
-    /// [`Self::sweep`] to `to`; with none, [`Self::resume_sweep`].
+    /// [`Self::sweep`] to `to`; with none, [`Self::resume_sweep`]. A first
+    /// sweep pulls the courier only when `pull`: without it, the sweep pays
+    /// what is credited already ([`Self::sweep_credited`]).
     async fn sweep_with<S, F>(
         &mut self,
         to: Option<&PaymentRequest>,
         timeout: Duration,
         mut sleep: S,
+        pull: bool,
     ) -> Result<Swept, Error>
     where
         S: FnMut(Duration) -> F,
@@ -3198,7 +3341,14 @@ impl<P: AccountProver> WalletService<P> {
                 .any(|t| t.direction == Direction::Sent)
         };
         if !sent(self) {
-            self.receive_gift().await?;
+            if pull {
+                self.receive_gift().await?;
+            } else {
+                self.check_gift_unswept().await?;
+                if self.wallet.balance() == Value::default() {
+                    return Err(Error::NothingToSweep);
+                }
+            }
             let Some(to) = to else {
                 return Err(Error::GiftSweepUnsigned);
             };
@@ -3421,7 +3571,7 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.pay_inner(recipients, timeout, sleep, true).await
+        self.pay_inner(recipients, timeout, sleep, true, None).await
     }
 
     /// The failure `cause` of a payment whose coins are `ids`: named with
@@ -3447,10 +3597,15 @@ impl<P: AccountProver> WalletService<P> {
     /// ([`Error::PaymentAfterSpend`]), and the caller's background work
     /// calls [`Self::publish`].
     pub async fn pay_deferred(&mut self, recipients: Vec<Recipient>) -> Result<Paid, Error> {
-        self.pay_inner(recipients, Duration::ZERO, |_| async {}, false)
+        self.pay_inner(recipients, Duration::ZERO, |_| async {}, false, None)
             .await
     }
 
+    /// [`Self::pay`], or [`Self::pay_deferred`] with no `allow_uploads`;
+    /// `tip`, the X handle every payment made tips ([`Transfer::tip`]) and
+    /// the escrow record a tip opens, recorded with the coins, before they
+    /// are saved: a payment refused or unmade leaves neither.
+    ///
     /// A payment is recorded as under way with the save that holds its coins,
     /// and the record dropped once the attempt has returned, whatever it
     /// returned ([`crate::wallet::PaymentAttempt`]). A record still there when
@@ -3469,12 +3624,13 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         sleep: S,
         allow_uploads: bool,
+        tip: Option<Tipping<'_, P>>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.pay_recording(recipients, timeout, sleep, allow_uploads, |_| {})
+        self.pay_recording(recipients, timeout, sleep, allow_uploads, tip, |_| {})
             .await
     }
 
@@ -3492,6 +3648,7 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         sleep: S,
         allow_uploads: bool,
+        tip: Option<Tipping<'_, P>>,
         record: impl FnOnce(&mut Wallet<P>),
     ) -> Result<Paid, Error>
     where
@@ -3569,7 +3726,7 @@ impl<P: AccountProver> WalletService<P> {
         let paid = Box::pin(
             active
                 .0
-                .pay_attempt(recipients, timeout, sleep, allow_uploads),
+                .pay_attempt(recipients, timeout, sleep, allow_uploads, tip),
         )
         .await;
         match active.0.drop_payment_record_with(record).await {
@@ -3726,6 +3883,7 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         mut sleep: S,
         allow_uploads: bool,
+        tip: Option<Tipping<'_, P>>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
@@ -3847,6 +4005,13 @@ impl<P: AccountProver> WalletService<P> {
                 self.wallet.keep_note(coin, note.clone());
             }
             self.tombstone_paid(&recipient.to);
+            if let Some(tip) = &tip {
+                self.wallet.tip_transfer(id, tip.handle);
+                if !tip.apply(&mut self.wallet) {
+                    self.wallet = snapshot;
+                    return Err(Error::EscrowsFull);
+                }
+            }
             ids.push(id);
         }
         // Saved with the coins: a process stopped from here on leaves the
@@ -4442,6 +4607,7 @@ impl<P: AccountProver> WalletService<P> {
                 timeout.saturating_sub(waited),
                 sleep,
                 true,
+                None,
                 recorded,
             )
             .await;
@@ -5402,6 +5568,16 @@ impl<P: AccountProver> WalletService<P> {
             match replaced.take() {
                 Some(replaced) => self.persist_or_restore(replaced).await?,
                 None => self.persist().await?,
+            }
+            // Held back, saved, for an owner that backs itself up before
+            // the publisher has it (a take-back's escrow account), unless
+            // it is the very sigil that backup holds: a sigil signed again
+            // below, once its anchor went stale, is held here in turn.
+            if let Submission::Only(allowed) = self.submission {
+                let sigil = sigil_id(&tx);
+                if allowed != Some(sigil) {
+                    return Err(Error::SubmissionHeld { sigil });
+                }
             }
             // A sigil just signed goes to the backup before the publisher:
             // a wallet restored from a backup without it, once the publisher
@@ -8529,6 +8705,16 @@ impl<P: AccountProver> WalletService<P> {
         self.save_snapshot(&self.wallet.to_keyfile()).await
     }
 
+    /// Settle a payment in doubt ([`Self::settle`]) and save the wallet
+    /// unless storage holds it as it is ([`Self::save_changes`]): what every
+    /// names and tips call does first, so that a call retried after a failed
+    /// save saves the change it kept in memory before it reports anything
+    /// done, rather than find it made and skip it.
+    pub(crate) async fn save_settled(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        self.save_changes().await
+    }
+
     /// [`Self::persist`] a change just made to the wallet, which was
     /// `before` without it. If the save fails, the change is undone here as
     /// well, so this process does not go on from a balance or a coin that a
@@ -9477,6 +9663,7 @@ mod tests {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         let wallet = Wallet::generate_at_with_window(
             &mut rand::make_rng::<StdRng>(),
@@ -10299,7 +10486,7 @@ mod tests {
         let down = "http://127.0.0.1:1".to_string();
         let mut bob = service();
         let stored = Arc::new(MemoryStorage::new());
-        bob.storage = Box::new(Shared(stored.clone()));
+        bob.storage = Arc::new(Shared(stored.clone()));
         bob.network.courier = Some(url.clone());
         bob.collect_couriers = vec![down.clone()];
         // Bob's first address is his card for Alice, its mailbox holding an
@@ -10337,7 +10524,7 @@ mod tests {
             Arc::new(MemoryStorage::new()),
             Arc::new(AtomicBool::new(false)),
         );
-        bob.storage = Box::new(FailNextSave {
+        bob.storage = Arc::new(FailNextSave {
             stored: stored.clone(),
             fail: fail.clone(),
         });
@@ -10377,7 +10564,7 @@ mod tests {
             Arc::new(MemoryStorage::new()),
             Arc::new(AtomicBool::new(false)),
         );
-        bob.storage = Box::new(FailNextSave {
+        bob.storage = Arc::new(FailNextSave {
             stored: stored.clone(),
             fail: fail.clone(),
         });

@@ -133,6 +133,7 @@ impl Nodes {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         Self {
             da,

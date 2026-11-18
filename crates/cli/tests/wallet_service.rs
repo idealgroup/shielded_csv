@@ -153,6 +153,7 @@ impl Nodes {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         Self {
             da,
@@ -14299,6 +14300,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         bridge: None,
         bridge_key: None,
         lightning: None,
+        names: None,
     };
     let wallet = || async {
         WalletService::create(
@@ -18631,6 +18633,7 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
         bridge: None,
         bridge_key: None,
         lightning: None,
+        names: None,
     };
     let first = offline("5c05", 9);
     let (made, created) = WalletService::create(
@@ -18733,6 +18736,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
         bridge: None,
         bridge_key: None,
         lightning: None,
+        names: None,
     };
     for incomplete in [
         network(Sequencing::L1, None, None),

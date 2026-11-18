@@ -135,6 +135,11 @@ pub struct Transfer {
     /// or nobody had. Kept, not looked up again, since anyone can later send
     /// a request naming a mailbox paid before. `None` for a received coin.
     pub payee: Option<ContactId>,
+    /// For a sent payment that tipped an X handle, the handle (normalised,
+    /// [`crate::names::normalise_handle`]): recorded as the payment is made,
+    /// so it stays when the handle's kept bundle is forgotten, its key
+    /// changes or its escrow record is dropped.
+    pub tip: Option<String>,
 }
 
 impl Transfer {
@@ -153,6 +158,12 @@ impl Transfer {
             recipient: self.counterparty.0,
             amount: self.amount.0,
         }
+    }
+
+    /// The ID of the transfer's coin, what a receiver credits it under
+    /// ([`glass_core::claim::coin::Coin::id`]).
+    pub(crate) fn coin_id(&self) -> glass_core::claim::coin::CoinId {
+        self.coin_code().coin().id()
     }
 }
 

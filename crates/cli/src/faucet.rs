@@ -2202,6 +2202,7 @@ mod tests {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         let today = tokens::day_of(now());
         assert_eq!(day_of_date(&date(today)), Some(today));
@@ -2307,6 +2308,7 @@ mod tests {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         let section = FaucetSection {
             url: Some("http://127.0.0.1:1".into()),
@@ -2575,6 +2577,7 @@ mod tests {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         let section = FaucetSection {
             url: Some("http://127.0.0.1:1".into()),

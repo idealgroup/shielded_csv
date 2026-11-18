@@ -154,6 +154,11 @@ pub struct NetworkArgs {
     /// through. Defaults to `[lightning] addr`.
     #[arg(long)]
     lightning: Option<String>,
+    /// The names service's base URL, where `tip` looks X handles up.
+    /// Defaults to `[wallet] names`, else `[faucet] url` + `/names` when
+    /// `[names]` is enabled.
+    #[arg(long)]
+    names: Option<String>,
 }
 
 impl NetworkArgs {
@@ -208,6 +213,7 @@ impl NetworkArgs {
                 .map(|key| parse_key("--bridge-key", &key))
                 .transpose()?,
             lightning: self.lightning.or(file.wallet_lightning()),
+            names: self.names.or(file.wallet_names()),
         })
     }
 }
