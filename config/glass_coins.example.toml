@@ -335,7 +335,8 @@ data_dir = ".data/faucet"
 # The campaign: the days sign-ins and claims are taken on. An account that
 # signs in on one of them gets a first token, paid first_amount on any day of
 # the campaign, and one token for each day after its sign-in, paid amount on
-# its day. Required with a login provider. When the campaign is over the
+# its day. Required with a login provider, unless [names] is enabled (its
+# sign-ins need no campaign). When the campaign is over the
 # faucet deletes its token secret and its records of who enrolled.
 #campaign_start = "2026-12-01"
 #campaign_days = 14
@@ -413,8 +414,8 @@ data_dir = ".data/faucet"
 # (default 14). Each tip keeps the deadline quoted when it was taken: a
 # change applies to tips taken after it
 #escrow_days = 14
-# Unused payment requests (bundles) kept for one name (default 20)
-#max_bundles = 20
+# Unused pairwise payment requests kept for one name (default 50)
+#max_bundles = 50
 # Escrowed tips (one account each) waiting for one handle, and held or
 # claimed with a payout not yet acknowledged in all (defaults 100 and
 # 10000); past either a new one is refused, and its sender keeps the tip,

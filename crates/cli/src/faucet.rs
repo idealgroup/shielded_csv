@@ -43,6 +43,11 @@
 //! courier, which the same loop pulls from, so coins sent back are paid out
 //! again.
 //!
+//! With `[names] enable`, the faucet also serves the names service under
+//! `/names` ([`crate::names`]), whose sign-ins go through the faucet's X
+//! login and its callback, kept apart from campaign sign-ins: they take no
+//! enrolment and are not held to the campaign's rules.
+//!
 //! With `[faucet] welcome_addr`, the faucet also welcomes new wallets, on a
 //! listener of its own that binds only a loopback address, for the wallet
 //! app's server on the same host (web/server.js) and nothing public:
@@ -91,13 +96,15 @@ use glass_core::account::BalanceError;
 use glass_core::hash::Digest as MailboxDigest;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::value::Value;
-use glass_node::config::{Config, FaucetSection, ProviderSection};
+use glass_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
+use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Transfer, WalletError, WalletService};
 
+use crate::names::{Names, NamesOutcome};
 use crate::wallet::NetworkArgs;
 use privacypass::Nonce;
 use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Secret};
@@ -134,6 +141,19 @@ pub const WELCOME_BATCH: usize = 100;
 /// Bound optional recovery metadata without ever returning a partial target set.
 const MAX_PAYMENT_COINS: usize = 10_000;
 const COOKIE: &str = "glass_faucet_state";
+/// What a names sign-in's OAuth state starts with, ahead of its random
+/// part: a campaign sign-in's never does (its state is base64url, which has
+/// no `.`). It tells a callback that finds no login for its state (the
+/// cookie expired, or another browser's) which app to send the browser
+/// back to, the wallet's or the faucet's, and nothing else: both are
+/// configured, and the state chooses between them only.
+const NAMES_STATE: &str = "names.";
+/// What the state of a names sign-in the CLI started
+/// ([`NamesLoginQuery::cli`]) starts with instead: so that one whose login is
+/// gone still ends at a result page, not at the wallet app. Like
+/// [`NAMES_STATE`], it chooses only how a sign-in that issues no code says
+/// so; whether a code is shown on a page is the login's own record.
+const NAMES_CLI_STATE: &str = "names.cli.";
 /// The days a campaign runs, unless the config says.
 const CAMPAIGN_DAYS: u32 = 14;
 
@@ -149,6 +169,10 @@ struct Defaults {
     user_id: &'static str,
     /// Where it holds the day the account was made (RFC 3339).
     created: &'static str,
+    /// Where it holds the account's current handle.
+    handle: &'static str,
+    /// Where it holds the account's display name.
+    display_name: &'static str,
     /// X takes a confidential client's credentials only in a Basic header;
     /// GitHub only in the body.
     auth_type: AuthType,
@@ -165,6 +189,8 @@ const PROVIDERS: [Defaults; 2] = [
         scopes: &[],
         user_id: "/id",
         created: "/created_at",
+        handle: "/login",
+        display_name: "/name",
         auth_type: AuthType::RequestBody,
         // GitHub otherwise passes a browser signed in to an account that
         // already authorised the app straight back with that account, so
@@ -179,6 +205,8 @@ const PROVIDERS: [Defaults; 2] = [
         scopes: &["users.read", "tweet.read"],
         user_id: "/data/id",
         created: "/data/created_at",
+        handle: "/data/username",
+        display_name: "/data/name",
         auth_type: AuthType::BasicAuth,
         // X's authorization page documents no account-picker parameter.
         authorize_params: &[],
@@ -195,15 +223,19 @@ struct Provider {
     authorize_params: &'static [(&'static str, &'static str)],
     user_id: &'static str,
     created: &'static str,
+    handle: &'static str,
+    display_name: &'static str,
 }
 
 impl Provider {
     /// Its authorization page for a login with the PKCE `challenge`, and the
-    /// login's `state`.
-    fn authorize_url(&self, challenge: PkceCodeChallenge) -> (Url, CsrfToken) {
+    /// login's `state`: random, after `prefix` ([`NAMES_STATE`] for a names
+    /// sign-in, none for a campaign's).
+    fn authorize_url(&self, challenge: PkceCodeChallenge, prefix: &str) -> (Url, CsrfToken) {
+        let state = || CsrfToken::new(format!("{prefix}{}", CsrfToken::new_random().secret()));
         let mut request = self
             .client
-            .authorize_url(CsrfToken::new_random)
+            .authorize_url(state)
             .add_scopes(self.scopes.iter().map(|s| Scope::new(s.to_string())))
             .set_pkce_challenge(challenge);
         for (name, value) in self.authorize_params {
@@ -219,6 +251,10 @@ struct Account {
     id: String,
     /// The day (since the Unix epoch) it was made, if the provider said.
     created: Option<u32>,
+    /// Its current handle, if the provider said.
+    handle: Option<String>,
+    /// Its display name, if the provider said.
+    name: Option<String>,
 }
 
 /// The day, since the Unix epoch, of an RFC 3339 timestamp: its date, read
@@ -249,11 +285,25 @@ fn day_of_date(at: &str) -> Option<u32> {
 /// A login under way, by its `state`.
 struct Login {
     provider: &'static str,
-    /// The wallet's token requests, of a sign-in on `first`.
-    requests: Vec<u8>,
-    first: u32,
+    kind: LoginKind,
     verifier: PkceCodeVerifier,
     expires: Instant,
+}
+
+/// What a login was started for, which its callback finishes.
+enum LoginKind {
+    /// A campaign sign-in: the wallet's token requests, of a sign-in on
+    /// `first`. `names`: a wallet launched it and offers to link the X
+    /// account for tips ([`LoginQuery::names`]).
+    Faucet {
+        requests: Vec<u8>,
+        first: u32,
+        names: bool,
+    },
+    /// A names sign-in, verifying the account for a one-time code. `cli`:
+    /// the CLI started it ([`NamesLoginQuery::cli`]), and it ends at a page
+    /// showing the code ([`crate::names::cli_page`]), not at the app.
+    Names { cli: bool },
 }
 
 /// The logins under way, at most [`MAX_LOGINS`], each until it expires.
@@ -281,6 +331,26 @@ impl Logins {
     /// The login under `state`, once, if it has not expired.
     fn take(&mut self, state: &str, now: Instant) -> Option<Login> {
         self.0.remove(state).filter(|login| login.expires > now)
+    }
+}
+
+/// Which sign-in a callback's state says started it ([`NAMES_STATE`]),
+/// for choosing the app to go back to when no login is on record for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Started {
+    Names { cli: bool },
+    Faucet,
+}
+
+impl Started {
+    fn of(state: Option<&str>) -> Self {
+        if state.is_some_and(|state| state.starts_with(NAMES_STATE)) {
+            Started::Names {
+                cli: state.is_some_and(|state| state.starts_with(NAMES_CLI_STATE)),
+            }
+        } else {
+            Started::Faucet
+        }
     }
 }
 
@@ -387,6 +457,16 @@ pub enum Unwelcome {
     Empty,
     /// [`MAX_WELCOMES`] welcomes or proof-recovery addresses are queued already.
     Full,
+}
+
+/// Whether `request` names exactly `courier`, the one this process is
+/// configured with. A payment's coin goes to the courier its request names,
+/// from this process and again from its retries, so a request a stranger
+/// supplies is paid only through the configured courier: the faucet's
+/// claims and welcomes, and the names service's claims ([`crate::names`]).
+/// No other host is ever contacted on a request's word.
+pub(crate) fn delivers_to(request: &PaymentRequest, courier: &str) -> bool {
+    request.courier.as_deref() == Some(courier)
 }
 
 /// Retry state belonging to one explicit recovery request. Preparation
@@ -627,6 +707,10 @@ pub struct Faucet {
     enrolment: Enrolment,
     /// The faucet's stable name as a token issuer, independent of HTTP routing.
     issuer_name: String,
+    /// The origin of `[faucet] url`, under which the faucet serves its names
+    /// service (`/names`): what a names sign-in code it issues with a
+    /// campaign sign-in's return is labelled with ([`Self::back_faucet`]).
+    names_origin: Option<String>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
     /// The day an account must have been made before to sign in, and that
@@ -662,6 +746,8 @@ pub struct Faucet {
     app: Url,
     /// Whether the faucet is served over https, so its cookie is `Secure`.
     secure: bool,
+    /// The names service, when `[names]` is enabled.
+    names: Option<Arc<Names>>,
 }
 
 /// The token secret while the campaign is not over, and the keys published.
@@ -676,6 +762,34 @@ struct LoginQuery {
     tokens: String,
     /// The day of the sign-in.
     first: u32,
+    /// `1` when a wallet launched this visit and offers, once the sign-in
+    /// is admitted, to link the X account at the names service
+    /// ([`LoginKind::Faucet`]'s `names`). It grants nothing: it only has
+    /// the callback issue a names sign-in code, as the names service's own
+    /// sign-in would, which binds nothing until the wallet registers it.
+    #[serde(default)]
+    names: Option<String>,
+}
+
+/// `GET /names/login/x`'s query.
+#[derive(Deserialize)]
+struct NamesLoginQuery {
+    /// `1` when the CLI started the sign-in (`glass wallet name
+    /// login-url`): its callback answers with a result page of the names
+    /// service's own, which shows the command that registers the code
+    /// ([`crate::names::cli_page`]), instead of sending the browser to the
+    /// app. It grants nothing: the page is shown only to the browser that
+    /// started the sign-in and finished it at X, as the app would be.
+    #[serde(default)]
+    cli: Option<String>,
+}
+
+/// Where a login's callback leaves the browser.
+enum Back {
+    /// Sent on to this address, an app's.
+    To(String),
+    /// A names sign-in's result page ([`crate::names::cli_page`]).
+    Page(String),
 }
 
 #[derive(Deserialize)]
@@ -747,7 +861,30 @@ async fn wait_for_delivery(delivery_due: &Notify) {
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
     let network = args.network.network(&file)?;
-    let faucet = Arc::new(Faucet::open(network, &file.faucet).await?);
+    let names = file.names.enable.unwrap_or(false).then_some(&file.names);
+    // Directories other services may move or wipe: the names service's
+    // escrows must not be inside one, nor hold one.
+    let reserved: Vec<(&str, &std::path::Path)> = [
+        ("[publisher] data_dir", &file.publisher.data_dir),
+        ("[vrpc] data_dir", &file.vrpc.data_dir),
+        ("[archive] data_dir", &file.archive.data_dir),
+        ("[bridge] data_dir", &file.bridge.data_dir),
+        ("[courier] data_dir", &file.courier.data_dir),
+        ("[lightning] data_dir", &file.lightning.data_dir),
+    ]
+    .into_iter()
+    .filter_map(|(what, dir)| Some((what, dir.as_deref()?)))
+    .collect();
+    let faucet = Arc::new(Faucet::open_with_names(network, &file.faucet, names, &reserved).await?);
+    if let Some(names) = faucet.names() {
+        let names = names.clone();
+        tokio::spawn(async move {
+            loop {
+                names.poll().await;
+                tokio::time::sleep(crate::names::POLL).await;
+            }
+        });
+    }
     let settling = faucet.clone();
     tokio::spawn(async move {
         let mut poll = tokio::time::interval(POLL);
@@ -806,20 +943,27 @@ pub async fn serve_welcomes(listener: TcpListener, faucet: Arc<Faucet>) -> std::
 /// taken as long as the node's services allow, but a claim, which may wait
 /// for a payout to land: [`REDEEM_TIMEOUT`].
 pub fn router(faucet: Arc<Faucet>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/status", get(status))
         .route("/login/{provider}", get(login))
         .route("/callback/{provider}", get(callback))
-        .route("/tokens", post(issue))
+        .route("/tokens", post(issue));
+    if faucet.names.is_some() {
+        router = router.route("/names/login/{provider}", get(names_login));
+    }
+    let mut router = router
         // The routes above; the claim's own limit is on its route.
         .layer(glass_node::rpc::timeout())
         .route(
             "/redeem",
             post(redeem).layer(glass_node::rpc::timeout_after(REDEEM_TIMEOUT)),
         )
-        .layer(glass_node::rpc::cors())
-        .with_state(faucet)
+        .with_state(faucet.clone());
+    if let Some(names) = &faucet.names {
+        router = router.merge(crate::names::routes(names.clone()));
+    }
+    router.layer(glass_node::rpc::cors())
 }
 
 /// The welcome listener's routes, apart from [`router`]'s, which a proxy
@@ -836,6 +980,16 @@ impl Faucet {
     /// Open the faucet's wallet in `[faucet] data_dir`, or create it and mint
     /// it `total`, and the providers whose client id and secret are set.
     pub async fn open(network: Network, section: &FaucetSection) -> anyhow::Result<Self> {
+        Self::open_with_names(network, section, None, &[]).await
+    }
+
+    /// [`Self::open`], serving the names service `names` too.
+    pub async fn open_with_names(
+        network: Network,
+        section: &FaucetSection,
+        names: Option<&NamesSection>,
+        reserved: &[(&str, &std::path::Path)],
+    ) -> anyhow::Result<Self> {
         let url = section
             .url
             .as_deref()
@@ -882,11 +1036,28 @@ impl Faucet {
             "no login provider is configured: set client_id and client_secret in [faucet.github] \
              or [faucet.x], or welcome_addr"
         );
+        anyhow::ensure!(
+            names.is_none() || providers.iter().any(|p| p.name == "x"),
+            "[names] signs accounts in with X: set client_id and client_secret in [faucet.x]"
+        );
 
         let data_dir = section
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".data/faucet"));
+        // The names service's configuration is checked, its data directory
+        // against the faucet's own and every other service's, before the
+        // faucet creates, locks or sets aside anything: a refused
+        // configuration leaves every directory as it was.
+        let names = match names {
+            Some(names) => Some(Names::prepare(
+                names,
+                &[&[("the faucet's data_dir", data_dir.as_path())], reserved].concat(),
+                &app,
+                &courier,
+            )?),
+            None => None,
+        };
         // The wallet and its claims live in a subdirectory, so that setting
         // them aside and the lock stay inside `data_dir`: the faucet needs
         // write access to that directory only, not to its parent. The lock
@@ -924,10 +1095,21 @@ impl Faucet {
             None => None,
         };
         anyhow::ensure!(
-            providers.is_empty() || campaign.is_some(),
+            providers.is_empty() || campaign.is_some() || names.is_some(),
             "[faucet] campaign_start is required with a login provider: claims are paid during \
              a campaign"
         );
+        let names = match names {
+            Some(prepared) => Some(Arc::new(
+                Names::open_prepared(
+                    wallet.network().clone(),
+                    ReqwestTransport::shared(),
+                    prepared,
+                )
+                .await?,
+            )),
+            None => None,
+        };
         let cutoff = match &section.created_before {
             Some(date) => Some((
                 day_of_date(date)
@@ -991,15 +1173,15 @@ impl Faucet {
             welcome_amount.0 > 0,
             "[faucet] welcome_amount must be above 0"
         );
-        let names: Vec<_> = providers.iter().map(|p| p.name).collect();
+        let logins: Vec<_> = providers.iter().map(|p| p.name).collect();
         println!(
             "faucet: balance {}, {} a claim, logins {}, {}",
             wallet.balance().0,
             amount.0,
-            if names.is_empty() {
+            if logins.is_empty() {
                 "none".into()
             } else {
-                names.join(", ")
+                logins.join(", ")
             },
             match welcome_addr {
                 Some(_) => format!("{} a welcome", welcome_amount.0),
@@ -1026,6 +1208,7 @@ impl Faucet {
                 per_day: section.enrolments_per_day,
             },
             issuer_name: issuer_name.to_owned(),
+            names_origin: glass_wallet::names::service_origin(url),
             logins: Default::default(),
             providers,
             cutoff,
@@ -1055,7 +1238,13 @@ impl Faucet {
             request,
             app,
             secure: url.starts_with("https://"),
+            names,
         })
+    }
+
+    /// The names service, when it is served.
+    pub fn names(&self) -> Option<&Arc<Names>> {
+        self.names.as_ref()
     }
 
     fn provider(&self, name: &str) -> Option<&Provider> {
@@ -1180,34 +1369,263 @@ impl Faucet {
     /// it `amount`.
     fn payable(&self, request: &str, amount: Value) -> Option<PaymentRequest> {
         let request = PaymentRequest::parse(request, self.chain, self.network_id).ok()?;
-        (request.courier.as_deref() == Some(&self.courier)
-            && request.amount_to_pay(Some(amount)).is_ok())
-        .then_some(request)
+        (delivers_to(&request, &self.courier) && request.amount_to_pay(Some(amount)).is_ok())
+            .then_some(request)
     }
 
     /// Finish a login: the provider's answer to `state`, checked against the
     /// browser's `cookie`, then the account's token requests put on record.
     /// The account's id is used for its nullifier and kept nowhere.
-    async fn finish(&self, provider: &str, cookie: Option<&str>, query: CallbackQuery) -> Outcome {
-        let Some(state) = query.state.filter(|state| Some(state.as_str()) == cookie) else {
-            return Outcome::Expired;
+    ///
+    /// A login whose record is gone (expired, used, or another browser's)
+    /// goes back to the app the state says started it
+    /// ([`Self::back_unknown`]).
+    async fn finish(&self, provider: &str, cookie: Option<&str>, query: CallbackQuery) -> Back {
+        let started = Started::of(query.state.as_deref());
+        let Some(state) = query
+            .state
+            .clone()
+            .filter(|state| Some(state.as_str()) == cookie)
+        else {
+            return self.back_unknown(started, NamesOutcome::Expired, Outcome::Expired);
         };
         let Some(login) = self.logins.lock().unwrap().take(&state, Instant::now()) else {
-            return Outcome::Expired;
+            return self.back_unknown(started, NamesOutcome::Expired, Outcome::Expired);
         };
         let Some(provider) = self.provider(provider).filter(|p| p.name == login.provider) else {
-            return Outcome::Expired;
+            return match login.kind {
+                LoginKind::Names { cli } => self.back_names_for(cli, NamesOutcome::Expired, None),
+                LoginKind::Faucet { .. } => Back::To(self.back_url(Outcome::Expired)),
+            };
         };
+        match login.kind {
+            LoginKind::Faucet {
+                requests,
+                first,
+                names,
+            } => {
+                let (outcome, signed_in) = self
+                    .finish_faucet(provider, login.verifier, query, &requests, first, names)
+                    .await;
+                Back::To(self.back_faucet(outcome, signed_in.as_ref()))
+            }
+            LoginKind::Names { cli } => {
+                let (outcome, signed_in) = self.finish_names(provider, login.verifier, query).await;
+                self.back_names_for(cli, outcome, signed_in.as_ref())
+            }
+        }
+    }
+
+    fn back_url(&self, outcome: Outcome) -> String {
+        self.back(outcome)
+            .into_response()
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// [`Self::back_url`], with a names sign-in's return in the fragment
+    /// ([`crate::names::signed_in_fragment`]) when the sign-in issued one: the
+    /// faucet's page, which a wallet launched, offers it to that wallet.
+    /// In the fragment, so the one-time code never reaches the app's
+    /// server. With it, `service`: the origin of the names service that
+    /// issued the code, this faucet's own ([`Self::names_origin`]), which
+    /// the faucet page and the wallet compare with the names service they
+    /// are configured with before offering or sending the code. It is a
+    /// label to compare, never where anything is sent.
+    fn back_faucet(&self, outcome: Outcome, signed_in: Option<&crate::names::SignedIn>) -> String {
+        let back = self.back_url(outcome);
+        match (signed_in, Url::parse(&back)) {
+            (Some(signed_in), Ok(mut url)) => {
+                let mut fragment = crate::names::signed_in_fragment(signed_in);
+                if let Some(origin) = &self.names_origin {
+                    fragment.push('&');
+                    fragment.push_str(
+                        &oauth2::url::form_urlencoded::Serializer::new(String::new())
+                            .append_pair("service", origin)
+                            .finish(),
+                    );
+                }
+                url.set_fragment(Some(&fragment));
+                url.to_string()
+            }
+            _ => back,
+        }
+    }
+
+    /// Back from a login with no record to say what it was: to the wallet
+    /// app with `names` where its state says a names sign-in started it (a
+    /// result page saying so where it says the CLI started it), else to the
+    /// faucet's with `faucet`. Only the choice between the configured apps
+    /// and a page with no code is the state's.
+    fn back_unknown(&self, started: Started, names: NamesOutcome, faucet: Outcome) -> Back {
+        match started {
+            Started::Names { cli } => self.back_names_for(cli, names, None),
+            Started::Faucet => Back::To(self.back_url(faucet)),
+        }
+    }
+
+    /// Back from a names sign-in: to the app ([`Self::back_names`]), or,
+    /// for one the CLI started (`cli`), a result page of the names
+    /// service's own, which shows the command that registers the code
+    /// with this faucet's [`Self::names_origin`] as the issuing service
+    /// ([`crate::names::cli_page`]).
+    fn back_names_for(
+        &self,
+        cli: bool,
+        outcome: NamesOutcome,
+        signed_in: Option<&crate::names::SignedIn>,
+    ) -> Back {
+        match cli && self.names.is_some() {
+            true => Back::Page(crate::names::cli_page(
+                outcome,
+                signed_in,
+                self.names_origin.as_deref(),
+            )),
+            false => Back::To(self.back_names(outcome, signed_in)),
+        }
+    }
+
+    fn back_names(
+        &self,
+        outcome: NamesOutcome,
+        signed_in: Option<&crate::names::SignedIn>,
+    ) -> String {
+        match &self.names {
+            Some(names) => names.back(outcome, signed_in),
+            None => self.back_url(Outcome::Expired),
+        }
+    }
+
+    /// Finish a names sign-in: a one-time code for the verified X account
+    /// and its handle, which bind nothing until a wallet registers with the
+    /// code. No campaign rule applies and no enrolment is made or spent.
+    async fn finish_names(
+        &self,
+        provider: &Provider,
+        verifier: PkceCodeVerifier,
+        query: CallbackQuery,
+    ) -> (NamesOutcome, Option<crate::names::SignedIn>) {
         let (None, Some(code)) = (query.error, query.code) else {
-            return Outcome::Denied;
+            return (NamesOutcome::Denied, None);
         };
-        let account = match self.account(provider, code, login.verifier).await {
+        let Some(names) = &self.names else {
+            return (NamesOutcome::Expired, None);
+        };
+        let account = match self.account(provider, code, verifier).await {
+            Ok(account) => account,
+            Err(e) => {
+                eprintln!("names: {} login failed: {e:#}", provider.name);
+                return (NamesOutcome::Failed, None);
+            }
+        };
+        let Some(handle) = account.handle else {
+            eprintln!(
+                "names: the {} user info has no handle at {}",
+                provider.name, provider.handle
+            );
+            return (NamesOutcome::Failed, None);
+        };
+        let name = account.name.unwrap_or_default();
+        match names.signed_in(&account.id, &handle, &name).await {
+            Some(signed_in) => (NamesOutcome::SignedIn, Some(signed_in)),
+            None => (NamesOutcome::Failed, None),
+        }
+    }
+
+    /// Finish a campaign sign-in for the token `requests` of a sign-in on
+    /// `first`. With `names` (a wallet launched it, [`LoginQuery::names`]),
+    /// an X sign-in is X's word on who holds the account's handle, whatever
+    /// the campaign answers: as soon as X has verified the account it is
+    /// recorded, once, by [`Names::signed_in`], exactly as the names
+    /// service's own sign-in records it, so stale bindings are suspended
+    /// and superseded codes dropped even for a sign-in the campaign
+    /// declines. A suspension that cannot be saved is refused from memory
+    /// by the names service and changes nothing of the campaign's outcome;
+    /// it issues no code. The code issued is held back until the campaign
+    /// answers ([`Names::release`]): a sign-in the campaign admits gets it,
+    /// for the wallet to register with its own signature if its user says
+    /// yes, only if it is still current, as it is not once a newer sign-in
+    /// for the account or the handle has been recorded meanwhile; any other
+    /// outcome withdraws it. Nothing else of the campaign changes: the code
+    /// is no enrolment, and no enrolment is a code. None for any other
+    /// provider, without `[names]`, without `names`, or for a sign-in not
+    /// admitted.
+    async fn finish_faucet(
+        &self,
+        provider: &Provider,
+        verifier: PkceCodeVerifier,
+        query: CallbackQuery,
+        requests: &[u8],
+        first: u32,
+        names: bool,
+    ) -> (Outcome, Option<crate::names::SignedIn>) {
+        let (None, Some(code)) = (query.error, query.code) else {
+            return (Outcome::Denied, None);
+        };
+        let account = match self.account(provider, code, verifier).await {
             Ok(account) => account,
             Err(e) => {
                 eprintln!("faucet: {} login failed: {e:#}", provider.name);
-                return Outcome::Failed;
+                return (Outcome::Failed, None);
             }
         };
+        self.finish_faucet_for(provider, account, requests, first, names)
+            .await
+    }
+
+    /// [`Self::finish_faucet`] once `provider` has verified `account`.
+    async fn finish_faucet_for(
+        &self,
+        provider: &Provider,
+        account: Account,
+        requests: &[u8],
+        first: u32,
+        names: bool,
+    ) -> (Outcome, Option<crate::names::SignedIn>) {
+        let service = self
+            .names
+            .as_deref()
+            .filter(|_| names && provider.name == "x");
+        // X's word on the handle, recorded once, before the campaign
+        // answers. The campaign's outcome does not depend on it: a
+        // suspension that cannot be saved is refused from memory all the
+        // same, and only issues no code.
+        let signed_in = match (service, &account.handle) {
+            (Some(service), Some(handle)) => {
+                service
+                    .signed_in(
+                        &account.id,
+                        handle,
+                        account.name.as_deref().unwrap_or_default(),
+                    )
+                    .await
+            }
+            _ => None,
+        };
+        let outcome = self
+            .admit_account(provider, &account, requests, first)
+            .await;
+        let signed_in = match (service, signed_in) {
+            (Some(service), Some(signed_in)) => {
+                service.release(signed_in, matches!(outcome, Outcome::Issued { .. }))
+            }
+            _ => None,
+        };
+        (outcome, signed_in)
+    }
+
+    /// The campaign's answer to a sign-in `provider` verified for
+    /// `account`: too young for the campaign's cutoff, or [`Self::admit`].
+    async fn admit_account(
+        &self,
+        provider: &Provider,
+        account: &Account,
+        requests: &[u8],
+        first: u32,
+    ) -> Outcome {
         if let Some((cutoff, _)) = &self.cutoff {
             let Some(created) = account.created else {
                 eprintln!(
@@ -1220,8 +1638,7 @@ impl Faucet {
                 return Outcome::Young;
             }
         }
-        let user = account.id;
-        self.admit(provider.name, &user, &login.requests, login.first)
+        self.admit(provider.name, &account.id, requests, first)
             .await
     }
 
@@ -1294,7 +1711,20 @@ impl Faucet {
             .pointer(provider.created)
             .and_then(|at| at.as_str())
             .and_then(day_of_date);
-        Ok(Account { id, created })
+        let handle = info
+            .pointer(provider.handle)
+            .and_then(|handle| handle.as_str())
+            .map(str::to_owned);
+        let name = info
+            .pointer(provider.display_name)
+            .and_then(|name| name.as_str())
+            .map(str::to_owned);
+        Ok(Account {
+            id,
+            created,
+            handle,
+            name,
+        })
     }
 
     /// Spend `token` on a claim paying `request`: a first token pays
@@ -1923,6 +2353,8 @@ fn provider(
         authorize_params: defaults.authorize_params,
         user_id: defaults.user_id,
         created: defaults.created,
+        handle: defaults.handle,
+        display_name: defaults.display_name,
     }))
 }
 
@@ -2023,11 +2455,51 @@ async fn login(
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, state) = provider.authorize_url(challenge);
+    let (url, state) = provider.authorize_url(challenge, "");
     let login = Login {
         provider: provider.name,
-        requests,
-        first: query.first,
+        kind: LoginKind::Faucet {
+            requests,
+            first: query.first,
+            names: query.names.as_deref() == Some("1"),
+        },
+        verifier,
+        expires: Instant::now() + LOGIN_TTL,
+    };
+    let state = state.secret().clone();
+    let cookie = faucet.cookie(&state, LOGIN_TTL.as_secs());
+    faucet
+        .logins
+        .lock()
+        .unwrap()
+        .insert(state, login, Instant::now());
+    ([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response()
+}
+
+/// Start a names sign-in with `provider` (X). It names no key: the
+/// callback only verifies the account and hands back a one-time code, which
+/// a wallet then registers in a call signed by its name key, so a link
+/// another site or a message starts binds nothing. The login's state is set
+/// as a cookie, as for a campaign sign-in, so its callback finishes only in
+/// the browser that started it.
+async fn names_login(
+    State(faucet): State<Arc<Faucet>>,
+    Path(provider): Path<String>,
+    Query(query): Query<NamesLoginQuery>,
+) -> Response {
+    if faucet.names().is_none() {
+        return (StatusCode::NOT_FOUND, "no names service").into_response();
+    }
+    let Some(provider) = faucet.provider(&provider).filter(|p| p.name == "x") else {
+        return (StatusCode::NOT_FOUND, "no such login").into_response();
+    };
+    let cli = query.cli.as_deref() == Some("1");
+    let prefix = if cli { NAMES_CLI_STATE } else { NAMES_STATE };
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let (url, state) = provider.authorize_url(challenge, prefix);
+    let login = Login {
+        provider: provider.name,
+        kind: LoginKind::Names { cli },
         verifier,
         expires: Instant::now() + LOGIN_TTL,
     };
@@ -2086,13 +2558,34 @@ async fn callback(
     // In a task of its own, so a browser that leaves does not cancel the
     // login halfway through its record.
     let cookie = cookie.map(str::to_owned);
+    let started = Started::of(query.state.as_deref());
     let finishing = faucet.clone();
-    let outcome =
+    let back =
         tokio::spawn(async move { finishing.finish(&provider, cookie.as_deref(), query).await })
             .await
-            .unwrap_or(Outcome::Failed);
+            .unwrap_or_else(|_| {
+                faucet.back_unknown(started, NamesOutcome::Failed, Outcome::Failed)
+            });
     let clear = faucet.cookie("", 0);
-    ([(header::SET_COOKIE, clear)], faucet.back(outcome)).into_response()
+    match back {
+        Back::To(back) => ([(header::SET_COOKIE, clear)], Redirect::to(&back)).into_response(),
+        // Kept out of caches, sent as no referrer, framed by no other page,
+        // and read as nothing but the HTML it is.
+        Back::Page(page) => (
+            [
+                (header::SET_COOKIE, clear),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+                (header::REFERRER_POLICY, "no-referrer".to_owned()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    crate::names::CLI_PAGE_POLICY.to_owned(),
+                ),
+            ],
+            axum::response::Html(page),
+        )
+            .into_response(),
+    }
 }
 
 /// Answer token requests on record: `{ start, tokens }`, the day of the
@@ -2169,7 +2662,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (challenge, _) = PkceCodeChallenge::new_random_sha256();
-            let (url, _) = provider.authorize_url(challenge);
+            let (url, _) = provider.authorize_url(challenge, "");
             assert!(url.as_str().starts_with(defaults.auth_url));
             url.query_pairs()
                 .filter(|(key, _)| key == "prompt")
@@ -2240,6 +2733,102 @@ mod tests {
         assert!(faucet.secret(after).await.is_none());
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A wallet-launched X sign-in records X's word on the handle once, as
+    /// soon as X has verified the account, and releases its names code only
+    /// if no newer sign-in has contradicted that word by the time the
+    /// campaign admits it: here account 2 signs in as @h while account 1's
+    /// earlier sign-in as @h waits for its record. Account 1 gets no code,
+    /// and account 2's code is left to register.
+    #[tokio::test]
+    async fn a_faucet_sign_in_overtaken_while_admitted_releases_no_code() {
+        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        use glass_core::resource::id::IDSeed;
+        use glass_wallet::names::{REGISTER_HANDLE, Signed};
+        use std::future::Future;
+        let dir = std::env::temp_dir().join(format!("glass-overtaken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network = Network {
+            publisher: "http://127.0.0.1:1".into(),
+            courier: Some("http://127.0.0.1:1".into()),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
+            explorer: None,
+            bridge: None,
+            bridge_key: None,
+            lightning: None,
+            names: None,
+        };
+        let section = FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.join("faucet")),
+            total: Some(5),
+            campaign_start: Some(date(tokens::day_of(now()) - 1)),
+            x: ProviderSection {
+                client_id: Some("faucet".into()),
+                client_secret: Some("shh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let names_section = NamesSection {
+            enable: Some(true),
+            data_dir: Some(dir.join("names")),
+            ..Default::default()
+        };
+        let faucet = Faucet::open_with_names(network, &section, Some(&names_section), &[])
+            .await
+            .unwrap();
+        let names = faucet.names().unwrap().clone();
+        let x = faucet.provider("x").unwrap();
+        let account = |id: &str| Account {
+            id: id.into(),
+            created: Some(0),
+            handle: Some("h".into()),
+            name: Some(format!("account {id}")),
+        };
+
+        // Account 1's sign-in, verified by X, waits for the campaign's
+        // record, held as one being written holds it.
+        let recording = faucet.issuer.hold().await;
+        let older = faucet.finish_faucet_for(x, account("1"), b"requests", 0, true);
+        let mut older = std::pin::pin!(older);
+        let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(older.as_mut().poll(cx)));
+        assert!(polled.await.is_pending());
+        // Meanwhile X says @h is account 2.
+        let newer = names.signed_in("2", "h", "account 2").await.unwrap();
+        drop(recording);
+        let (outcome, signed_in) = older.await;
+        assert!(matches!(outcome, Outcome::Issued { .. }));
+        assert_eq!(signed_in, None);
+
+        // Account 2's code still registers; account 1 has none to bind @h.
+        let key = IDSeed([2; 32]).name_key("2");
+        let signed = Signed::new(
+            &key,
+            &glass_core::parameters::NetworkId::unbound(),
+            "register",
+            REGISTER_HANDLE,
+            names.now(),
+            &[&newer.code, "false", "2"],
+        );
+        names
+            .register(&signed, &newer.code, false, "2")
+            .await
+            .unwrap();
+        assert_eq!(names.key("h").await.unwrap().user_id, "2");
+        assert!(!names.holds_code_for("1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What the server on `addr` does with `sent`, and how long it took by
@@ -2764,8 +3353,11 @@ mod tests {
     fn login(provider: &'static str, expires: Instant) -> Login {
         Login {
             provider,
-            requests: Vec::new(),
-            first: 0,
+            kind: LoginKind::Faucet {
+                requests: Vec::new(),
+                first: 0,
+                names: false,
+            },
             verifier: PkceCodeVerifier::new("v".repeat(43)),
             expires,
         }

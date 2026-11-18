@@ -377,7 +377,7 @@ pub struct FaucetSection {
     pub courier: Option<String>,
     /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
     /// are taken on the `campaign_days` from it. Required with a login
-    /// provider.
+    /// provider, unless `[names]` is enabled, whose sign-ins need none.
     pub campaign_start: Option<String>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
@@ -464,7 +464,7 @@ pub struct NamesSection {
     /// Days after the service took it an escrowed tip can be claimed
     /// (default 14).
     pub escrow_days: Option<u32>,
-    /// Unused bundles kept for one name (default 20).
+    /// Unused pairwise bundles kept for one name (default 50).
     pub max_bundles: Option<u32>,
     /// Escrowed tips, one account each, waiting for one handle (default
     /// 100).
