@@ -197,6 +197,14 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   not evidence; with the demo publisher key, whose secret is public, anyone
   can sign one.
 
+## Tips to X handles: known limits
+
+- **The registrar is trusted at first use.** A names service supplies both a registered handle's payment request and the name key that verifies it, so it could divert a sender's first direct tip to a handle; later tips are checked against the key the sender pinned then ([names and tips](wallet.md#names-and-tips)).
+- **Diverged copies of one keyfile.** Two copies that each moved on conflict at backup; and pinned keys are a local cache that has no part in which backup wins, so a stale or diverged copy can replace a backup that held a pin, and a wallet restored from it accepts the handle's current key without the changed-key warning.
+- **Claim status in a second tab can lag.** A tab whose claim answer was lost may show a tip "Arriving" (or "Not claimed") after the balance already holds it, when another tab collected and acknowledged the payout before this tab listed it.
+- **Past payments show the handle's current picture and name.** Activity's tip rows and the Tip on X suggestions show the profile saved for the handle, which a later tip to a handle that changed owner replaces.
+- The other limits of uploads, hints, restores and recovery are listed in [wallet.md](wallet.md#names-and-tips) ("What this does not cover").
+
 ## Deliberate differences and unresolved work
 
 | Topic | Current implementation | Spec / next decision |

@@ -133,6 +133,10 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
 | request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
 | faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
+| escrow secret | `H(0x14 ‖ seed ‖ epoch_le ‖ handle)[..16]` | the gift secret of the escrow account the wallet opened `epoch`-th (counted across all handles) for a tip to an X handle ([names and tips](#names-and-tips)) |
+| names message | `H(0x15 ‖ statement)` | what the name key signs a names-service call over ([names and tips](#names-and-tips)) |
+| name key | `H(0x16 ‖ seed)` | the key a names service binds the wallet's X account to; signs its bundles and names calls ([names and tips](#names-and-tips)) |
+| payout hint mask | `H(0x17 ‖ seed ‖ address)[..4]` | masks the index of one of the wallet's addresses that a names service keeps for it — a claim's address, and the highest address a bundle upload names — carried as `index_le ⊕ mask` ([names and tips](#names-and-tips)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -664,6 +668,774 @@ no account state, so new requests are listed while a finalisation awaits its
 ratchet, while the same pull defers its credits.
 
 
+## Names and tips
+
+A wallet can tip an X account by its handle (`WalletService::tip`, `glass
+wallet tip @handle <amount>`), through a **names service** (`[names]`, served
+by `glass faucet` under `/names`; [API](../API.md#names)), found at
+`Network::names` (`[wallet] names`, `--names`, the browser config's `names`).
+The service has two roles.
+
+**Registrar.** A wallet registers in two steps, so that nothing in a link
+chooses the key. The X sign-in (`WalletService::name_login_url`, `GET
+/names/login/x`) names no key: it verifies the account and comes back to the
+service's app with a one-time code for it, and its handle, in the address's
+fragment (`#names=signed_in&code=…&handle=…`), which the browser never sends
+to the app's server. The wallet then
+sends that code in a call signed by its **name key**
+(`WalletService::register_name`, `glass wallet name register --code`), which
+binds the account — its numeric X id and current handle — to the key that
+signed. The name key is a derivation of its own, `H(0x16 ‖ seed)`
+(`Wallet::name_key`), not the contact key, so the key a lookup returns names
+the wallet to no one holding one of its contact cards. It signs bundles in the
+existing signed-request format, which any key can sign
+([signed requests](protocol.md#payment-requests)): nothing in the format is
+tied to the contact key but which key signs, and a payer checks a bundle
+against the name key its lookup returned. An account already bound to another
+key is refused (`409 bound`) unless the call asks to replace it, which drops
+the old key's bundles; a registration under a new handle moves the name, the
+registrar pinning the X id. A sign-in is X's word on who holds a handle at
+that moment, so a newer one supersedes the older codes it contradicts:
+every code still outstanding for the same account or for the same handle is
+dropped when a sign-in makes a new one. An older code therefore never moves
+a renamed account back to its old handle, nor takes that handle from the
+account that registered it since. A sign-in also suspends, before its code is
+handed out, every binding it shows stale: another account registered under
+its handle (X gave the handle away) and its own account's registration
+under another handle (it renamed). Their handle is cleared and the registry
+written first, so from then on, through a restart too, lookups and key
+queries answer those handles unregistered: a tip goes to escrow, and a
+sender's kept bundle is reported changed (`NameKeyChanged`) rather than
+paid. The suspended account keeps everything held by account or key (its
+bundles, its upload hint, its claimed payouts), and is active again under
+whichever handle its next registration names; the new binding is made only
+when the sign-in's code is registered, and a code that expires unredeemed
+leaves the handle unregistered. A sign-in whose suspension cannot be saved
+fails. The registration also keeps the
+account's display name as X's API gave it at that sign-in, bound to the
+X id: lookups and key queries return it (`name`) as the name of the account
+a handle's bundles pay. Every display name a remote party gives — X's API
+here, a names service's answer to a wallet — goes through one cleanup
+(`glass_wallet::names::display_name`): control characters and the invisible and
+direction-changing ones (zero-width spaces and marks, bidi embeddings,
+overrides and isolates, the byte-order mark) are dropped, at most 64
+characters kept, so a name cannot reorder or hide what is shown beside it.
+An account a service answers a wallet with (`register_name`,
+`name_account`, a top-up) is refused unless it names a handle, read as any
+handle is, and an X id of digits. The code is a bearer secret for ten minutes:
+whoever registers it first binds the account, and it reaches only the browser
+that signed in, at the app's address. The wallet then uploads a
+batch of **bundles** (`WalletService::top_up_bundles`, `glass wallet name
+register`, which follows the registration, or `name top-up`): payment requests on fresh diversified addresses, naming its
+courier and no amount, signed by the name key, and one reusable
+**last-resort** request. The service checks every signature against the bound
+key. The registry is written whole on every change, and a change is made to
+a copy and served only once it is written: one the service cannot save is
+refused (`503 storage`), seen by no later call, and never made permanent by
+a later save. A write can fail after its file has replaced the registry's
+(its directory then cannot be synced); the service then writes the registry
+as served back over it and reads the file back, and what the file holds is
+what it serves and answers: the change refused while the file holds the
+registry as it was, made (and answered so) only if writing it back failed
+and the file still holds the change. So the answer, what later calls see and
+what a restart reads agree (unless the file cannot even be read back, when
+the change is refused and a restart reads whatever the storage kept). Calls that change nothing (a lookup of a handle
+no wallet registered or answered with the last resort, a refused upload, a
+poll with nothing to drop) never copy the registry. A request's signature
+says who signed it, not what it is for, so the
+upload is itself a call signed by the name key (`bundles`, below) naming each
+bundle's role, and the service takes an address in one role only, once,
+across every name it holds: a pairwise bundle once handed out is never taken
+back as the last resort (which every later sender would be given), nor a
+last resort, current or replaced, as a pairwise bundle, and an address one
+name holds, in either role, is refused to every other (one wallet's name key
+may be bound under several accounts, and two copies of it could otherwise
+upload one address under two handles, each handing it out as pairwise). For
+this the service records every address it hands
+out as a pairwise bundle, and every last resort it replaces, for good:
+`used.bin` beside the registry, 32 bytes an address, appended and synced
+before the registry change that hands it out is written, so it names every
+address any answer has named (a crash between the two, or a registry
+write refused for storage, leaves an address recorded that was not yet
+handed out, which only stops it being uploaded again, or handed out: a
+lookup passes over, and drops, a bundle `used.bin` names, a last resort it
+names is not answered, `/names/account` counts neither, so the wallet
+uploads in their place, and an upload drops such bundles). Every registry written
+names how many records `used.bin` held then and their SHA-256 (`used`),
+appended under the same lock as every record, so the log on disk always
+starts with the records its registry names and may hold more (those of a
+write that never came); at start-up a `used.bin` that holds fewer, or
+others, is refused. An append cut short (a short write, a failed sync) is cut back to
+the last whole record, then and again before the next append if that
+failed too, and a torn tail is cut when the file is opened: every record
+starts on its 32-byte boundary, so none recorded whole is ever read back
+split. It is kept apart from the registry, which is rewritten whole, and
+grows only with what wallets upload: each address in it was uploaded by a
+bound name key in a signed call, and a lookup, unauthenticated, can only use
+up what a wallet uploaded (at most `max_bundles` held per name at once, a
+top-up adding at most 50), never add to it. A wallet uploads at most `names::MAX_TOP_UP` (50)
+pairwise bundles in one top-up, whatever `max_bundles` the service names, so
+a service's answer never makes it allocate and sign more in one call; the
+rest follow on later top-ups.
+
+Each upload also names the highest address it issued for it (the new last
+resort's if it has one, else its last pairwise bundle's) by that address's
+hint, `Wallet::payout_hint` (`issued` in the signed `bundles` call; an
+upload adding an address must name one); the service keeps it, with the
+address, for the key that signed — by name key, not under the handle or
+the account — and returns both in `/names/account` (`issued`, the bound
+key's) and `POST /names/issued` (the signing key's own), with the couriers
+the key's uploads named (`couriers`: for each, newest first, at most
+`names::ISSUED_COURIERS` (4), the last bundle uploaded naming it, a request
+the key signed; the service sees each bundle's courier anyway, in every
+lookup that hands it out). `top_up_bundles`
+first takes that up: when the hint unmasks to an index of this wallet's at
+that address (`Wallet::hinted_index`) beyond the addresses it has issued, it
+counts every address up to it issued and saves that, whether or not it then
+uploads. A wallet restored from a keyfile saved before an upload so watches
+every address the service may still hand a sender (its courier sync pulls
+each issued address), and its next upload names only addresses past them,
+never one a sender was given before. The service cannot read the hint, so
+it cannot tell which of two hints is higher; instead each upload names the
+hint it read (`previous`, signed), and the service takes it only while that
+is still the key's hint (`409 issued` otherwise). An upload issues past the
+hint it read, so the hint only ever moves to a higher address, whatever
+order two copies' uploads arrive in: the copy whose upload came second
+reads the account again, takes the new hint up, and uploads on fresh
+addresses (`top_up_bundles`, up to three uploads a call).
+
+**Recovering the uploaded range.** A wallet that ever uploaded addresses
+under its name key learns the highest of them again, eventually, whatever
+became of the handle, the binding, the network or its own storage in
+between:
+
+- The hint is kept by name key. A rekey (`replace`), the handle passing to
+  another X account, the account renaming, and the key being bound under
+  several accounts in turn leave it where it was. One wallet has one name
+  key and one address counter, so its uploads under any account draw on the
+  same addresses, and one hint per key, compared and set across all of them,
+  is the wallet's highest. `POST /names/issued` is signed as no handle
+  (`-`) and answers the signing key's own hint, or none: a restored wallet
+  need not know which handle it uploaded under.
+- `WalletService::recover_issued` reads it and takes it up, and returns
+  the couriers it names (`Recovered::couriers`), each read from a bundle
+  this wallet's own name key signed for this network (anything else is
+  passed over): tips to the addresses taken up were delivered there, which
+  need not be the courier the restored wallet's configuration names. `glass
+  wallet restore` runs it once, pulls from each of those couriers once, the
+  one it names now included (the addresses just taken up were never pulled
+  from, wherever they point), then collects by key (`collect_owed`, below),
+  warning if it cannot, and prints the balance after; `glass wallet name
+  recover` runs all three on demand. The web app keeps them with the
+  restored wallet alone, in its browser metadata (`glass_x_couriers`),
+  apart from the couriers chosen in the browser: every sync of that wallet
+  pulls from both, and no other wallet opened in the browser pulls from or
+  lists them, which would show those couriers its own addresses. The
+  couriers found are added to those saved, read first in the same
+  transaction: a recovery whose couriers cannot be saved there, or whose
+  saved couriers cannot be read (never taken for none, which the write
+  would replace), is not counted done and runs again (they are pulled from
+  for that wallet's session meanwhile). The web app runs them only for a wallet
+  restored in the browser (from its words or its file) whose user said
+  which X handle it linked: the linked handle is browser-only metadata,
+  which a restore in another browser does not bring, so where the network
+  has a names service the restore asks once, "If you linked an X handle to
+  this wallet, enter it so tips sent to it are found again.", with Find my
+  tips and I didn't link one. The question is saved in the restored
+  wallet's browser metadata (`glass_x_restore`) and asked again after a
+  reload until answered. It names the restore that asked it (the install
+  marker every install writes afresh), and so does its answer: an answer
+  settles only its own restore's question, never a later restore's of the
+  same wallet, and stands only while that restore's install marker is the
+  one installed: a tab that does not hold the later restore's question
+  (one that could not be saved is held only where the restore ran) does
+  not act on the earlier answer either. A question the restore cannot save is held by
+  the page for that wallet's session, shown with "This browser could not
+  save this question, so it is not asked again after you leave. Free some
+  browser storage.", and written by each refresh as soon as storage takes
+  it. An answer that cannot be saved leaves the question open and says "This
+  browser could not save your answer. Free some browser storage, then try
+  again.", with Not now, which puts the question off until the page is
+  loaded again. A handle entered (typed as on Tip on X: the field shows
+  what was typed or pasted, and it is read once, one leading `@` and the
+  space around it allowed and anything else — a second `@`, a space
+  inside, one too long — refused, never read as a shorter or other
+  handle) is saved as owed recovery. Every tip check (every 20 s at most)
+  goes by the question the page shows, decided in one place from the
+  question saved and the one held unsaved (`restoreFor` in main.jsx): an
+  earlier restore's owed recovery waits while a later restore's question
+  is open, saved or held. Owed, across reloads, it runs `recover_issued`
+  and then `collect_owed`
+  until both succeed, then asks the service whether the key holds that
+  handle (`/names/account`, signed by the key): held, and no handle linked
+  in the browser by the time the answer is saved, it is linked, collected
+  for and topped up as a claim's link is (a handle linked meanwhile, the
+  user's later choice, stays linked, and the typed one is collected on as
+  owed); not held (`403 key`,
+  `404 not_registered`), it is collected on only until the service says
+  the key is owed nothing there, and the user is told once that it is not
+  linked and can sign in with X to link it. Every handle `collect_owed`
+  found a payout not settled under (still arriving, or credited without the
+  service confirming its acknowledgement) is collected on the same way, so a
+  browser that never knew the handles the wallet claimed under brings
+  those payouts in too. The typed handle decides only which handle is
+  asked about. A wallet created in the browser, or one whose user answered
+  I didn't link one, never runs either on its own: a claim needs a linked
+  handle, which that user says there never was, and a wallet that never
+  used the names service does not show it its name key unasked.
+  `top_up_bundles` takes the bound key's hint up from `/names/account`
+  before every upload, and whichever of its calls is refused for the key
+  (`403 key`, `404 not_registered`) — the first account read, the upload,
+  or the account read again after `409 issued` — runs `recover_issued`
+  first, returning the refusal only once that succeeded and its failure
+  otherwise: a frontend that lets a handle go on that refusal (the web app
+  unlinks it) does so only once the hint is taken up, never on a
+  timeout.
+- A hint taken up counts only once it is saved: a save that fails undoes the
+  count in memory too, so the next attempt takes it up again rather than
+  find it taken. Where the failed save cannot be shown to have left storage
+  without it (storage cannot be read back), the count is kept in memory
+  and the wallet marked unsaved, and every names and tips call
+  (`resolve_handle`, `forget_handle`, `tip`, `take_back`, `refresh_tips`,
+  `top_up_bundles`, `recover_issued`, `collect_payouts`, `collect_owed`,
+  `claim_tips`) saves an unsaved wallet first (`save_unsaved`), failing if
+  it cannot: no retry reports success over a change storage may not hold.
+  The same holds for a payout's claim hint, for the addresses a top-up or
+  a claim issues before it names them, for a bundle `resolve_handle`
+  keeps (kept unsaved, it is saved by the next call, which then reuses it
+  rather than take another from the service), and for what a take-back's
+  escrow account saves into the sender's wallet. A top-up signs and
+  encodes its batch, and a claim its request, on the addresses next in
+  turn before issuing them, so one that can never be made (a courier too
+  long for a request, say) issues and saves no address.
+- Work saved before a step the service can refuse is reused, not made
+  again. A top-up keeps its batch pending in the keyfile (the addresses,
+  and the hint it was built against) until an upload naming it is taken:
+  refused (`503 storage`, say), or its answer lost, the next top-up, after
+  a restart too, uploads the same addresses again before it issues more,
+  as far as the key's hint shows none was taken since: all of them while
+  the hint is the one the batch was built against, those past it once it
+  has moved to one of this wallet's addresses (no upload names anything
+  past its own hint, and the hint only moves up), and none once it has
+  moved to one the wallet cannot read. Those passed over stay issued and
+  watched, and are never uploaded again. So refusals, however many, cost
+  one batch of addresses (at most 51), not one a retry. An upload refused
+  `409 used` (an address in it was handed out or replaced already, say by
+  a registry restored from before the upload beside a newer `used.bin`)
+  can never be taken: the batch is retired — its addresses stay issued and
+  watched, never uploaded again — and the next attempt, in the same call,
+  uploads fresh ones. A claim the service refused outright leaves its
+  address to the call's next claim, so a call's outright refusals cost one
+  address; a claim whose outcome is unknown keeps its address to itself
+  (below). A take-back keeps the refund address it issued in its record
+  (`Escrow::refund`), so an attempt that stops before signing leaves it to
+  the next rather than issue another.
+- At most `KEYS_KEPT` (8) hints are kept per X account, each counted against
+  the account its key's last upload was made under, the one uploaded there
+  longest ago going first. Only whoever signs in as that account can make
+  eight other keys upload under it; an account that later holds the handle
+  counts its own. The registry so holds at most eight hints for each account
+  it has bound.
+
+**What an answer leaves reusable.** For each names call the wallet keeps
+something for, its answer is taken as accepted, refused, or unknown, and
+only an outright refusal — one the service gives before it keeps anything
+of the call — lets the wallet use what the call named for anything else.
+An answer that says an address is spent retires it: never named again,
+still issued and watched. On anything else the same request is made again,
+or what it named is retired.
+
+| Call (what is kept) | 2xx | Refused outright | Address spent | 5xx, other words, timeout, transport error, answer lost |
+|---|---|---|---|---|
+| Bundle upload (`PendingUpload`) | Taken: those addresses leave the batch for good | `409 issued`, `400 hint`/`bundle`/`duplicate`/`too_many`/`handle`/`body`, `401 signature`, `403 key`, `404 not_registered`, `503 storage`: the same addresses uploaded again, in the same role (after `409 issued` only those past the key's new hint) | `409 used`: the whole batch retired; fresh addresses on the next attempt | Unknown: the batch is kept and uploaded again; an upload that was taken moved the key's hint, so the next one is `409 issued` and reuses only addresses past the hint |
+| Claim (its address, within one `claim_tips`) | Accepted: the address is that claim's alone | `400 hint`/`request`/`handle`/`body`, `401 signature`, `403 key`, `404 not_registered`/`escrow`, `409 claimed`, `410 expired`/`taken_back`: the address goes to the call's next claim | — | Unknown (`502 failed` and `503 storage` may come after the claim was recorded; the claim's timeout is a `503` with no body): the address is retired and the next claim takes a fresh one; a sweep to it is found from the listing |
+| Escrow hand-over (`Escrow::proof`, `uploaded`) | `uploaded` set | Every refusal leaves the record as it was, and the next refresh hands the same account over | — | The same: an upload made again is answered as the same escrow (`new: false`) |
+| `received` (nothing) | Settled | Not settled: acknowledged again by the next collection | — | The same |
+
+A take-back's refund address (`Escrow::refund`) is not a names call's: it
+is reused only by a take-back of the same escrow, and once that sweep is
+signed it is resumed, never signed again. Each bucket is bounded: a
+pending batch holds at most 51 addresses (`MAX_TOP_UP` + 1); a top-up
+retires at most one batch an attempt, `UPLOAD_ATTEMPTS` (3) a call; a
+claim costs at most one address, `MAX_CLAIMS` (100) a call, and outright
+refusals one address a call in all. The same claim made again is answered
+again by the service, so a claim could be retried rather than its address
+retired; the wallet retires it, since the listing finds the payout either
+way.
+
+What this does not cover: a hint pushed out by eight newer keys' uploads
+under the same account is gone, and a wallet restored from before its own
+uploads then watches only the addresses its keyfile counts; the service is
+trusted to keep and answer the hint, and one that withholds it or loses its
+data directory hides the range the same way; a CLI keyfile copied back from
+an older save takes it up only when `name recover` (or `name top-up` for a
+handle bound to it) is run; a wallet restored in the browser whose user
+answered I didn't link one (or put it off and never answered) does not
+take it up until a handle is linked again, which recovers through
+`top_up_bundles` (the claim tops up right after linking, and the tip check
+every 5 minutes while linked); a question the restore could not save and
+storage never took while the page was open is gone once it is closed;
+couriers of uploads pushed out of the hint (more than four) are not named;
+and entering a handle shows the service the
+wallet's name key, with the browser's address, on each recovery attempt
+until one succeeds, and then that key together with the handle entered.
+
+A lookup (`WalletService::lookup_handle`, unauthenticated) returns the X
+id, the name key and one bundle, recorded used and written out before it is
+answered. What is enforced: a **pairwise** bundle's address is handed to one
+lookup only, ever, and is never taken again in either role, for as long as
+the service's data directory lives. With no pairwise bundle left a lookup
+returns the wallet's **last-resort** request and says so (`last_resort`):
+that one address is shared by every lookup made while it is the one held,
+which may be many senders, and the sender is told. Once replaced it is
+never taken again, in either role. A sender that keeps a bundle (below) pays
+it again on every later tip: pairwise means one bundle per sender, not one
+payment per address.
+
+A sender **keeps the bundle it was given**: the design is pairwise, so the
+first lookup's bundle is that sender's standing address for the handle.
+`WalletService::resolve_handle` (what a frontend shows before paying, and
+what `tip` runs; `Resolved::Registered` carries the account's display name
+from the service's answer) looks a handle up only when this wallet keeps no bundle for
+it, checks the answer (signed by the name key the service named, naming a
+courier and no amount, the account's X id digits) and keeps it in the keyfile and backup (`TipPayee`:
+handle, X id, name key, request, and whether it was the last-resort one),
+at most 500, the one kept longest ago dropped first. The kept bundles are
+a plain local cache: they have no part in which of two copies' backups is
+the later (`Wallet::precedes`), so a copy that never saw a bundle, or
+forgot it, replaces a backup that kept it, and a wallet restored from that
+backup takes the handle's current key as a first lookup does, without the
+warning below (a known limit, [status](status.md)). Every later resolve and
+tip pays the kept bundle, asking the service only who the handle names now
+(`POST /names/key`, which hands out no bundle). If that is another key or
+account, or no one, the kept bundle is not replaced: the call fails with
+`Error::NameKeyChanged` ("this handle's key changed"), and only
+`WalletService::forget_handle` (`glass wallet tip-forget`), the user's
+decision, lets the next resolve look the handle up afresh. A kept
+last-resort bundle is reused as any other. `tip` pays a registered handle's
+kept bundle as an ordinary `pay`. Either way, the payment a tip makes records
+the handle it tipped in its history row (`Transfer::tip`, with the coin,
+before the payment is saved), so a frontend labels it a tip from the payment
+alone: forgetting the kept bundle, a later change of the handle's key, or a
+dropped escrow record leaves the label as it was, and the keyfile and backup
+restore it. The wallet keeps its bundles topped up by
+calling `top_up_bundles` when it syncs; it signs the batch first, then
+issues (and saves) the addresses with the batch kept pending, then
+uploads, reusing a batch no upload was taken for before it issues more
+(above).
+
+Calls a wallet makes as its name (`account`, `bundles`, `tips`, `claim`,
+`received`) carry a BIP340
+signature by the name key over `H(0x15 ‖ statement)`, the statement naming
+the call, the handle, the time and the call's arguments
+(`glass_wallet::names::statement`); the service takes it within 300 s of its
+clock. The tag keeps it apart from a request signature.
+
+**Escrow.** A handle with no registered wallet is tipped into an **escrow
+account**: a gift account ([Gifts](#gifts)) whose secret the sender derives
+from its own seed, the handle and an epoch (`Wallet::escrow_secret`, the
+table above), so the sender can always re-derive it. **Every tip into escrow
+opens an account of its own**, at the wallet's next epoch
+(`Wallet::next_escrow_epoch`: a count of the escrow accounts it has opened,
+for any handle, kept in the keyfile apart from the records, so it never goes
+back when records go): no account is ever
+paid twice, so an account's one coin is all any sweep of it moves, and an
+account's key, spent once by whichever sweep lands, never has to cover a
+coin that came after. `tip` pays the new account's address with a request
+naming the service's courier (`GET /names/status`), saving the escrow record
+(`Escrow` in the keyfile: handle, epoch, address, courier, tip time, expiry,
+whether the service holds it, state, the tip's coin proof) with the
+payment's coin, in the save that makes the payment — so a paid escrow's
+record is never lost, and a tip refused before it is paid (an insufficient
+balance, say) leaves none behind.
+
+**Hand-over.** The service takes an escrow account only funded, from the
+sender's proof. The ratchet that finalises the tip keeps its coin proof in
+the record (only the last finalisation proves a coin, and the courier keeps
+a coin for its TTL only), and the wallet then hands the service the secret
+with that proof (`POST /names/escrow`; `tip` itself when the payment is
+final within its timeout, else `refresh_tips`, which a frontend runs as it
+syncs). The service credits the proof to its own copy of the account,
+verifying it as the account verifies any coin proof, and answers success
+only once the account holds the coin: an upload it cannot credit yet (its
+proof services lag behind the tip, or are out of reach) is refused as
+retryable and leaves nothing claimable behind. Only that success marks the
+record handed over (`Escrow::uploaded`); a refusal, a lost answer or an
+upload never made leaves it as it was, its proof kept, and the next refresh
+hands it over again (an upload made again after a lost answer is answered
+as the same escrow). A proof is dropped only once its account is closed. No
+courier is involved: the payment's coin reaches the service's courier as
+any payment's does, but the service never pulls it. Until the service holds
+it a tip is **landing** (`TipStatus::Landing`): only its sender can move it.
+The service's answer names the expiry it honours claims to, `escrow_days`
+from when it took the account, which it keeps with the account: a later
+change of `escrow_days` moves no deadline already quoted, and an upload made
+again is answered with the same one. The record keeps the earlier of that
+and its own (`escrow_days` from the tip), so the wallet never waits on a
+deadline the service has passed. A tip still not handed over at its own expiry is
+refunded as any expired one.
+
+`tip` takes the route a frontend showed the user, if it showed one
+(`ConfirmedRoute`: escrow, or the address of the handle's kept bundle). A
+handle resolved anywhere else by the time the tip is paid — one that linked a
+wallet in between, so the tip would no longer be escrowed and revocable —
+pays nothing and fails with `Error::TipRouteChanged`, for the frontend to
+resolve and ask again. `glass wallet tip` shows nothing first and passes
+none; it prints where the tip went.
+
+**Claims and payouts.** The service keeps each account's keyfile under
+`[names] data_dir` (`FileStorage`, one per account), bound at the genesis
+root as a gift's is, its sweep its first and only spend. The handle's
+wallet, signed in as above, lists the tips held for it
+(`WalletService::waiting_tips`: amount, time, expiry and state per account,
+one per tip) and claims every waiting one in one `WalletService::claim_tips`
+(`glass wallet name claim`): one payment request per account, on a fresh
+address of the wallet's saved before the claim is sent (or the address of
+a claim the same call made that the service refused outright: a claim
+whose outcome is unknown may yet be swept to its address, which no other
+claim then names), naming the
+service's own courier, as the faucet requires of the requests it pays (the
+service delivers the sweep's coin there too, and retries from its poll, so
+no other host is contacted on a claimant's word). The claim also carries the
+address's **hint**, its index masked (`Wallet::payout_hint`: `index_le ⊕
+H(0x17 ‖ seed ‖ address)[..4]`, the table above), which the service keeps
+with the claim and lists back with its payout without learning the index. The service records the
+claim — the address and the name key that signed it — before it signs the
+sweep, sweeps the account's coin to it (`WalletService::sweep_credited`,
+which pulls no courier), and answers with the sweep's handoff once the
+publisher's receipt is held. An account is swept once: the same claim made
+again is answered again, any other is `409 claimed`.
+
+The payout is served by the service, not only through the courier: every
+listing (`POST /names/tips`) names, to the key that claimed it, each claimed
+account's payout — the address it pays, its coin, its handoff (the coin
+pending its sigil while the receipt is held and its whole proof once the
+service's copy has ratcheted on it, which the service's poll does every
+15 s) and the claim's hint — until that key says it is credited (`POST
+/names/received`, signed). The listing is served in **pages**: at most
+`names::TIPS_PAGE` (100) tips, in the order of their escrow addresses, ending
+before a tip that would take the page past `names::TIPS_PAGE_BYTES` (1 MiB;
+a tip that alone would is listed without its handoff), each page its own
+call signed over the escrow it starts after and naming the escrow the next
+starts after, so no number of payouts makes a listing larger than the 4 MiB
+a wallet reads. A page is answered from the service's book and its copies
+of the accounts alone: a listing looks nothing up and never waits for the
+accounts' lock, which a claim holds across its sweep and the poll across one
+account's lookups at a time, so a full page answers well inside a wallet's
+30 s request deadline however slow the proof services are, and a wallet
+always gets the page's `next` and moves on. What a lookup would have shown is
+found where it matters: an account its sender took back that the service
+has not seen is listed waiting until a claim of it finds the key spent
+(`410 taken_back`, recorded, and listed so from then on); a claimed
+account's sweep is finished by its claim and the poll, whose progress the
+next page reads from the account's keyfile. `WalletService::collect_payouts`, which `claim_tips` runs
+first and a frontend's sync runs for the handle linked to the wallet and
+every handle linked to it before, reads the pages in turn (at most 1 000 a
+call), receives each listed handoff as any handoff, and once a payout's coin
+is credited in the wallet, and so saved, tells the service — a page's
+payouts before the next page is read, in `received` calls of at most
+`names::MAX_RECEIVED` (1 000, the most the service takes in one) — which then
+drops the account's record and keyfile. A payout is reported settled
+(`PayoutState::Credited { acknowledged: true }`) only once the service
+answers that call; one whose acknowledgement failed is reported credited
+and not acknowledged, is still listed (and counted against the service's
+`max_escrows`), and is acknowledged again by the next collection, which a
+frontend keeps running for its handle until the service lets it go. A
+claim's answer, when it carries the sweep's handoff, and every listing of a
+payout name the sweep's coin (`ClaimAttempt::coin`, `Payout::coin`): once
+the service lists a payout no more (acknowledged by another copy or tab of
+the wallet, say), `Wallet::has_received` on that coin still tells whether it
+is in. A payout to an address the wallet
+has not issued (a wallet restored from a keyfile saved before its claim) is
+taken up from its hint: the wallet unmasks the index with the payout's
+address, checks the address is its own at that index, counts its addresses
+issued up to it and saves that before it receives the payout again — one
+derivation, however far ahead the address is. So the wallet keeps nothing about its claims: a claim whose answer
+is lost, refused, timed out or never sent, a restart at any point, a save
+that fails after the claim (the coin is credited again next time and only
+then acknowledged), or the claimant being away for any length of time
+leaves the payout listed until the wallet has it, and the escrow either
+waiting (claim it again, on another fresh address), claimed (its payout
+listed), or closed. A claim delayed in flight and verified after another
+claim of the same account finds it claimed; one verified first made the
+sweep the listing shows. A claimed account is listed only to the key that
+claimed it, so a listing grows only with the caller's own unacknowledged
+payouts: a wallet that replaced an earlier binding of the handle
+(`replace`) does not see accounts the earlier key claimed, and the earlier
+key can still list and acknowledge its own payouts (and nothing else),
+though the handle is no longer bound to it. So collection does not depend on
+the binding: `collect_payouts` and `name claim` for a handle bound to another
+wallet since still bring this wallet's payouts in, and once none is owed to
+its key there the service refuses the call (`403 key`, or `404
+not_registered`), which is how a frontend knows to stop asking (the key, no
+longer bound, can claim nothing new there).
+
+Nor does it depend on knowing the handle. `WalletService::collect_owed`
+asks as no handle (`-`, as `/names/issued` does): the service then lists
+the payouts the signing key claimed under every handle, each naming its
+handle, and nothing else (no waiting tip, no other key's claim), and takes
+acknowledgements signed the same way. A wallet restored where its handles
+are not known (a fresh browser, a CLI restore) so finds every payout owed
+to its key by the key alone, and one to an address past those its keyfile
+or the upload hint counts is taken up from the claim's hint as any.
+
+**Invariants.** The service holds:
+
+- an escrow record exists only for an account its copy has credited with
+  the tip's coin, from the sender's proof;
+- an account is swept at most once, to the first claim recorded, and the
+  claim is recorded before the sweep is signed;
+- a claimed account's record and keyfile, and so its payout, are kept until
+  the key that claimed it acknowledges the payout credited, however long
+  that takes, and only that key can make it go;
+- a record goes otherwise only once its keyfile can move nothing: an account
+  taken back by its sender a week after, an account held past its expiry a
+  week after that expiry;
+- an account's expiry is the one quoted to its sender when it was taken;
+- a pairwise bundle's address is handed out once, ever, and no address
+  handed out or replaced as the last resort is taken again in either role;
+  an address is held in one role by one name at a time, across all names,
+  and `used.bin`'s records stay whole through a short write or failed sync;
+- a key's upload hint only moves to a higher address, and is kept by key,
+  whatever becomes of the handles and accounts it was bound to, at most 8
+  per X account (above).
+
+The service also serves a listing in pages none larger than a wallet reads,
+each answered without a lookup or the accounts' lock (so within any
+wallet's request deadline), and a page's acknowledgements fit one
+`received` call.
+
+The claimant holds: nothing about its claims but the addresses it issued,
+each saved before a claim names it, and each claim's hint, which the
+service keeps for it; it acknowledges a payout only once its coin is
+credited and saved, and counts it settled only once the service confirms
+that; and it collects a handle's payouts for as long as the service lists
+its key any there, whoever the handle names now. A frontend
+that keeps the handles to collect on (the web app's linked and owed
+handles) saves a handle before it claims for it, and claims nothing when
+that save fails; changes both records only by a read-modify-write of the
+pair as saved, under one lock, bound to the wallet it was decided for; adds
+the handle a link leaves to the owed list before the link changes; takes a
+handle out of both only once the service owes its key nothing there; and
+collects right after a claim and again within seconds while a payout is
+arriving, so a credited payout is acknowledged promptly and no handle owed
+a payout drops out of its records. A payout to
+any address of its own, issued in its keyfile or not, is found from the
+hint at once.
+
+The sender holds: a tip is counted handed over only on the service's
+success, and its coin proof is kept until its account is closed (spent,
+taken back or refunded); a take-back's sweep, the escrow account's keyfile
+that proves its coin, is kept until that coin is credited in the sender's
+wallet, never only until a courier has it.
+
+The sender's wallet keeps, from the ratchet that finalised the tip, the
+tip's coin proof in its escrow record. A **take-back**
+(`WalletService::take_back`, `glass wallet tip-take-back`) names one tip by
+its escrow account (`Tip::escrow`; `--escrow`, which `glass wallet tips`
+lists), or, with none, every tip to the handle still in escrow — a
+frontend's row takes back its own tip alone. It re-derives the escrow
+account, credits it that proof (or, without one, whatever its courier still
+holds), and sweeps its coin to a fresh address of the sender's, issued once
+the tip is found credited to the account and saved with the signed sweep
+(and kept in the record, `Escrow::refund`, for the next attempt should
+this one stop before signing),
+in a request naming the escrow's courier (the one its record names, the
+service's): the refund is credited from the escrow account's own handoff,
+so the sender's own courier, or having none ("No courier"), does not
+matter, and a tip into escrow needs none at send time either. A take-back
+that finds the tip not credited yet issues no address. A tip not final yet is not credited to the account, and a
+take-back of it sweeps nothing and fails with `Error::TipsLanding`, the
+record left open. The escrow account's storage is its record in the
+sender's keyfile: every save it makes writes the account into the record
+and saves the sender's keyfile before it returns, so its signed sweep is in
+the sender's storage before the sweep is submitted, as `publish` orders it
+for any wallet. The record keeps the account without its seed
+(`Wallet::escrow_record`: what a backup holds of a wallet before it is
+sealed), and the sender derives the seed again from its own whenever it
+reopens the account (`Wallet::escrow_account`), so neither the sender's
+keyfile nor its backup holds an escrow account's seed. A keyfile or backup
+whose record keeps an escrow account that does not open (cut short, or
+another account's) is refused on load, never read as a record with no sweep,
+which a take-back would start afresh over; a take-back or refresh that
+cannot open a kept sweep fails and leaves its bytes as they are. A backup
+holding a signed sweep is replaced only by a copy that shows, on its own
+evidence, what became of that sweep: the same escrow account kept, saved as
+late or later; every coin the sweep paid credited (the refund is in); or
+that very sweep recorded as the one that lost (`Wallet::lost_sweeps`, and
+the record's `EscrowState::TakeBackLost`, recorded only when this copy's own
+resumed sweep found another sigil under the account's key). The lost
+sweeps' coins are kept apart from the escrow records, which go to make room
+for new tips, so that evidence outlives its record: at most 200
+(`LOST_SWEEPS_KEPT`), the oldest going first, so only a backup still holding
+a sweep that lost before 200 later ones did can no longer be replaced by
+this copy. A record merely closed, or gone, is not enough: a copy that only
+saw the escrow account's key spent cannot tell its own wallet's take-back
+from the handle's claim, so it never replaces the backup that holds the
+sweep or the refund it is owed (`Wallet::precedes`, [Backup and
+restore](#backup-and-restore)). A take-back cut short anywhere — a crash between signing
+and submitting included — resumes from that record: it resends the same
+sigil, never signs the account's key twice, and hands the coin over once
+the sweep is accepted again. The sweep's coin is credited to the sender
+from the escrow account's own handoff of it — pending its sigil at once,
+its proof once the sweep has landed and the account ratcheted — not left to
+the courier it is delivered to, and the record keeps the account's keyfile
+until the sender's wallet has credited that coin (`TakenBack::credited`): a
+sender away past its courier's retention still has its refund.
+`refresh_tips` finishes a take-back not credited yet, or cut short. One cut
+short after its sweep landed finds the saved account finished and completes
+there, crediting the coin if it is not in yet and reporting what the sweep
+paid, rather than sweep the empty account again. A record
+left by an attempt that stopped before signing is dropped and the take-back
+starts afresh.
+
+**Expiry.** `[names] escrow_days` (default 14, as set when the service
+took it: the deadline it quoted is kept with the account) after the service
+took an escrow account never claimed, the service refuses to sweep it (`410
+expired`), and the sender's wallet takes it back by itself:
+`WalletService::refresh_tips` takes back every open escrow past the expiry
+it recorded, handed over or not. It also hands the service each final tip
+not handed over yet, and records a tip **spent** (`EscrowState::Spent`)
+when its escrow account's first key is in the ledger, on evidence the
+pinned validator attests, without this wallet having spent it.
+`WalletService::tips` lists the escrowed tips — the sent payments to escrow
+addresses — with their handle, time, amount and status: landing, waiting,
+spent, taken back, or refunded (taken back past expiry).
+
+**What a sender knows.** Each closed state records only what this copy of
+the sending wallet has evidence for. Taken back or refunded: this copy's own
+sweep landed. Spent: the account's key is spent by a sweep this copy did
+not sign, which is either the handle's claim (the service's sweep) or a
+take-back by another copy of the same wallet: the ledger shows a key spent,
+not whose sweep spent it, so the wallet says neither (the web app shows
+"Claimed or taken back"; `glass wallet tips` "claimed, or taken back
+elsewhere"). Take-back lost (`EscrowState::TakeBackLost`, shown as spent):
+this copy's own signed sweep found another sigil under the key, which again
+may be the claim or another copy's take-back; the record names the sweep
+that lost. The service tells a sender nothing that tells these apart for
+good: a hand-over made again is answered alike for an account held and one
+claimed, `410 spent` covers a take-back and a claim already acknowledged,
+and `410 taken_back` follows only a claim that found the key spent, so the
+wallet goes by its own evidence alone.
+
+**Claim and take-back race.** Both are sweeps of the same account by two
+copies of it, signed under its first key. Whichever lands first wins; the
+other copy then finds that key spent and fails cleanly: the service answers
+the claim `410 taken_back`, lists the tip so with no payout, and the
+sender's take-back reports `Error::AlreadySwept` and records the tip spent,
+or, if it had signed a sweep itself, its take-back lost, naming that sweep.
+Until the winner lands, the loser may see `PublisherConflict`,
+which is not final. Escrow accounts and their tips are otherwise ordinary
+payments.
+
+**A second coin to an escrow address.** This wallet never pays an escrow
+address twice, and nothing promises anything for a coin someone pays to one
+by hand: the service credits an account from the one proof its sender
+hands over (another coin's proof is `409 funded`) and never pulls the
+courier, and a take-back credits its own tip's proof. Such a coin is never
+swept by either copy, and once the account's key is spent and its keyfiles
+are gone, it cannot be recovered.
+
+**Abuse bounds.** The service holds at most `[names]
+max_escrows_per_handle` (default 100) escrowed tips waiting for one handle,
+and `max_escrows` (default 10 000) in all, held or claimed with a payout not
+yet acknowledged: past either a new escrow is refused (`429 full`) and its
+sender, which keeps the tip and its proof, hands it over later or takes it
+back at its expiry. A tip is one account now, so these count tips: the
+per-handle bound lets 100 senders' tips wait for one handle at once (a
+handle's owner who signs in claims them all in one go), a hundredth of the
+total, so no one handle fills the service. A claimant that never
+acknowledges its payouts keeps them counted against `max_escrows` for good;
+at that bound the service takes no new escrows until its operator raises it.
+It keeps at most `max_bundles` (default 20) unused bundles per name, the
+upload hints of at most 8 keys per X account, and 32 bytes for every address it
+has handed out (above), which grows only as wallets upload. A
+wallet keeps at most 200 escrow records (the oldest closed one goes first,
+whatever its handle, never one being swept; epochs are counted apart, so a
+closed record is never kept for its epoch), so at most 200 tips open or
+being taken back at once: a tip that would need a 201st record when none
+can go is refused before anything is paid (`Error::EscrowsFull`), rather
+than save a keyfile the wallet would not load. It keeps the coins of at
+most 200 lost take-back sweeps apart from them (above), at most 500 kept
+bundles and 500 bundles let go of. One call of `claim_tips` claims at most
+`MAX_CLAIMS` (100) tips, each accepted one, and each whose outcome is
+unknown, on an address of its own, however many the service lists; the
+rest wait for the next call.
+
+**The service's data directory.** `[names] data_dir` holds three things
+that are only right together: the registry (`names.json`), `used.bin` and
+`escrow/` (the escrow accounts' keyfiles). The service starts only on a
+directory that is new or whole and consistent. New means no `names.json`, no address
+recorded in `used.bin` and nothing in `escrow/`: a first start writes
+`escrow/` and `used.bin`, then the registry, empty, last, so a first start
+cut short is new again, and a registry with nothing in it is still a
+registry. Whole means `names.json` reads, `used.bin` and `escrow/` are
+there (never created afresh beside a registry, which would let an address
+handed out be handed out again), and every escrow held or claimed has its
+keyfile; consistent, that `used.bin` starts with the records the registry
+names (`used`: their count and SHA-256). The order of writes makes every
+stop safe: an address is appended to `used.bin` and synced, then the
+registry naming it is written (atomically, by rename), then the answer is
+sent. A stop before the append finishes leaves a torn record, cut at the
+next start, beyond what the registry names; a stop after it and before the
+registry leaves `used.bin` longer than the registry names, which starts
+(the address was never answered, and is never handed out); a stop after
+the registry is the consistent state. None leaves the registry naming a
+record `used.bin` lacks, which is what a `used.bin` older than its
+registry (restored from another backup) looks like, and is refused. Only
+what is not there counts as absent: a directory or file start-up cannot
+read (permissions, say) is refused, saying to give the service's user
+access, never taken for empty. Anything else is refused at start-up,
+nothing changed, with what to do: restore `names.json`, `used.bin` and `escrow/` together from one
+backup, or move the whole directory aside to start afresh (the escrowed
+tips' senders then take them back with their own copies). The poll
+removes an escrow keyfile no record names (one credited by an upload
+whose record was not saved) only when it reads as an account that never
+signed a sweep; one that holds a sweep, or does not read, is kept and
+logged once, so no keyfile that may hold an unacknowledged payout is ever
+removed but by its claimant's `received`, and an upload that finds such a
+keyfile answers `410 spent` and leaves it. The directory must lie apart
+from every directory another component may move aside or wipe: the
+faucet's `data_dir` (its `wallet/` is set aside on a keyfile format
+change) and the `data_dir`s of `[publisher]`, `[vrpc]`, `[archive]`,
+`[bridge]` and `[courier]` in the same config. Each is compared where it
+resolves on the filesystem (absolute, symbolic links in the part that
+exists followed, `.` and `..` taken a component at a time), so neither
+lies inside the other however it is written (a path that cannot be
+resolved, a directory on it unreadable, is refused); otherwise the start is
+refused, naming both, and the operator sets `[names] data_dir` to a
+directory of its own. `glass faucet` checks all of this configuration
+(`Names::prepare`) before it creates, locks or sets aside anything of its
+own, so a refused one leaves every directory as it was.
+
+**Trust.** The service is trusted with what it holds, and this is a
+prototype on test funds:
+
+- An escrowed tip is in the **full custody** of the service until it is
+  claimed: whoever runs it can sweep every escrow account it holds, and
+  whoever reads its `data_dir` can too. The secret also leaves the sender's
+  wallet for the service's in the request body; neither side logs it.
+- A claimed tip's payout is in the service's hands until the claimant has
+  credited it: the service could withhold the handoff, though not spend the
+  coin, which is the claimant's once its sigil lands.
+- A tip is **revocable by its sender** until it is claimed: the sender derives
+  the secret from its seed and can take the tip back at any time, and does so
+  by itself once it expires. A claim is final only once its sweep lands.
+- The service learns, for escrowed tips, the handle, each tip's amount and
+  timing (it holds each account); for each lookup, the handle and when it was
+  asked, from where. It links a registered handle to its name key (a key
+  used for nothing else), and it can withhold, reorder or substitute
+  bundles — a sender checks only that a bundle is signed by the key the
+  service itself named.
+- The registrar's binding is as good as the X sign-in and the code's
+  delivery: the sign-in binds nothing by itself, its callback finishes only
+  in the browser that started it (the faucet's state cookie), and only a
+  wallet that presents the resulting one-time code under its own name key's
+  signature binds the account. The code travels in the fragment, so it
+  reaches neither the app's server nor its logs; whoever reads it within its
+  ten minutes (a script on the app's page, the browser's history) can
+  register it first.
+
 ## Backup and restore
 
 The account is backed up, encrypted, at a courier after every change, so the
@@ -703,7 +1475,13 @@ seed has one backup.
 stored bytes are the nonce and the ciphertext.
 
 **Upload.** Each save counts a revision. Account, ledger-state and link
-changes mark the backup due, as does the start of each session. An automatic
+changes mark the backup due, as does the start of each session. A change
+kept in memory after a save of it failed (`WalletService::save_unsaved`) is
+backed up by whichever save then writes it, a metadata-only save
+included, and a failed save that storage, read back, shows took the change
+marks the backup due as a successful one does. While such a change is
+unsaved, `back_up` saves it first and uploads nothing if that fails, so the
+backup is never ahead of the keyfile. An automatic
 cross-tab reload uses `WalletService::reopen`: if all wallet state except local
 lookup bookkeeping and revision matches the existing instance, it retains that
 session's backup state, including an upload still owed after a failure. A real
@@ -735,8 +1513,16 @@ to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
 recorded here, and its pending sigil, if it holds one, ratcheted on here or
 still pending here under the same key, as itself or re-signed at another
-anchor; only the ledger tells a re-sign from a diverging copy's own sigil), or opens under this seed but holds an older format (an older
-version's backup, `WalletError::OlderBackup`); anything else — a copy of the
+anchor; only the ledger tells a re-sign from a diverging copy's own sigil;
+no more escrow accounts opened; and every take-back sweep its escrow
+records hold signed accounted for here, on this copy's own evidence: kept as
+the same escrow account saved as late or later, or every coin it paid
+credited, or that sweep recorded as the one that lost, whether or not its
+record is still kept — never merely closed or gone, [Names and
+tips](#names-and-tips)), or opens
+under this seed but holds an older format (an older
+version's backup, `WalletError::OlderBackup`). Anything
+else — a copy of the
 wallet that moved on its own way, a copy holding a sigil under a key this
 wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
 can neither ratchet nor sign again), a newer format, or a backup of this
@@ -1662,7 +2448,11 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+Wallet keyfile and backup format 24 add the escrow records of tips to X
+handles, one per tip with its coin proof, the count of escrow accounts
+opened and the coins of lost take-back sweeps, the bundles kept for
+registered ones and the handle a sent payment tipped ([names and
+tips](#names-and-tips)); format 23 added typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an
@@ -1672,7 +2462,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags; older formats lack the combined recovery state. All formats
-through 22 are recognised as older from their format prefix and refused without
+through 23 are recognised as older from their format prefix and refused without
 migration. Keyfiles and encrypted backups use the same versioned account record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in

@@ -369,6 +369,12 @@ re-encodes the fields it read to check it (`PaymentRequest::signer`), so
 unknown odd records are not covered, and a signature over a stream that
 carried them does not verify. A valid signature only says the key's holder
 made the request; whose key it is comes from the card the payer saved.
+Nothing in the format ties it to the contact key but which key signs: a
+wallet's name key at a names service, `H(0x16 ‖ seed)`, signs the bundles it
+uploads there this way, and a payer checks a bundle against the name key the
+lookup returned; the wallet's calls to the service are signed over
+`H(0x15 ‖ statement)` instead
+([names and tips](wallet.md#names-and-tips)), a tag no request signature uses.
 Both fields are odd, so a parser that predates them skips them and reads
 the request they were added to; the encoding of a request without them is
 unchanged.
