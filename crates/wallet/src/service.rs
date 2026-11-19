@@ -703,6 +703,8 @@ pub enum Error {
     Io(std::io::Error),
     /// A gift secret that is not 32 hex digits.
     BadGift,
+    /// The supplied gift address differs from the one its secret derives on this network.
+    GiftAddressMismatch,
     /// The gift account holds no coin and has paid nothing out.
     NothingToSweep,
     /// Another copy swept the gift, on validator-attested inclusion evidence:
@@ -855,6 +857,10 @@ impl std::fmt::Display for Error {
             ),
             Error::Io(e) => write!(f, "handoff file: {e}"),
             Error::BadGift => write!(f, "a gift secret is 32 hex digits"),
+            Error::GiftAddressMismatch => write!(
+                f,
+                "the gift address does not match its secret on this network"
+            ),
             Error::NothingToSweep => write!(
                 f,
                 "the gift account holds no coin: its proof has not reached the courier yet"
@@ -1071,6 +1077,14 @@ impl Gift {
         let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         Ok(Wallet::from_mnemonic(&mut rng, &mnemonic, network.genesis()).on_network(network.id()))
+    }
+
+    fn checked_wallet(&self, network: &Network) -> Result<Wallet, Error> {
+        let wallet = Self::wallet(network, &self.secret)?;
+        if wallet.address() != self.address {
+            return Err(Error::GiftAddressMismatch);
+        }
+        Ok(wallet)
     }
 
     /// The request that pays the gift account, naming `courier` for its proof.
@@ -1471,6 +1485,7 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        gift.checked_wallet(&self.network)?;
         let recipient = Recipient {
             to: gift.request(self.network.chain, Some(courier)),
             amount: Some(amount),
@@ -1491,6 +1506,7 @@ impl WalletService {
     ) -> Result<Self, Error> {
         network.consensus.check_bounds()?;
         network.require_identity()?;
+        let derived = gift.checked_wallet(&network)?;
         if let Some(bytes) = storage.load().await? {
             let wallet = Wallet::from_keyfile(&bytes)?;
             if wallet.address() == gift.address {
@@ -1499,8 +1515,7 @@ impl WalletService {
             }
             return Err(Error::WalletExists(storage.describe()));
         }
-        let wallet = Gift::wallet(&network, &gift.secret)?;
-        let mut service = Self::new(wallet, network, transport, storage);
+        let mut service = Self::new(derived, network, transport, storage);
         service.persist().await?;
         Ok(service)
     }
@@ -1650,9 +1665,10 @@ impl WalletService {
         transport: SharedTransport,
         gift: &Gift,
     ) -> Result<GiftStatus, Error> {
+        let wallet = gift.checked_wallet(network)?;
         let proofs = Self::proofs_for(network, &transport)?;
         if let Some(proofs) = &proofs {
-            let first = Gift::wallet(network, &gift.secret)?.next_nullifier();
+            let first = wallet.next_nullifier();
             if Self::attested_inclusion(proofs, &first).await? {
                 return Ok(GiftStatus::Claimed);
             }

@@ -22,7 +22,7 @@ with `--summary-export`, and prints the node's RSS and fd peaks. Results land
 in `load/runs/<script>-<time>/` (`summary.json`, `k6.log`, `samples.csv`:
 `t,rss_kb,hwm_kb,fds,threads,courier_kb` every second, `node.log`). The
 request data is made once by `load_data` into `load/runs/data` from a fixed
-seed, so two runs send the same bytes. `load/runs` is not tracked.
+seed. The generator signs against the genesis root derived from the rendered node config. The profiler reuses complete fixture files when the genesis root, sigil count, CAS key and step counts, fill key count, and seed all match. It regenerates missing files and datasets with an older genesis-only stamp. `load/runs` is not tracked.
 
 ## Scripts
 

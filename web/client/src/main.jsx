@@ -415,16 +415,6 @@ function randomToken(bytes) {
   return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-// A gift link, /#gift=<secret>: the secret of a throwaway account the sender
-// paid, in the fragment so it reaches no server. Otherwise the gift this
-// browser was sweeping when it was closed, if a wallet is here to take it.
-function getGiftLink() {
-  const secret = giftFromLink(location.href);
-  if (secret) return { secret };
-  const [pending] = wallet.pendingGifts();
-  return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
-}
-
 // The link that hands out a gift.
 function giftUrl(secret) {
   return `${location.origin}${location.pathname}#gift=${secret}`;
@@ -512,7 +502,8 @@ function awaitPaymentLink({ secret }) {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-const giftLink = getGiftLink();
+const linkedGiftSecret = giftFromLink(location.href);
+const giftLink = linkedGiftSecret ? { secret: linkedGiftSecret } : null;
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
 // Kept here until a wallet is open to take them.
@@ -3639,10 +3630,14 @@ function useGift() {
   };
 
   useEffect(() => {
-    if (freshGift || !wallet.hasStoredWallet()) return;
-    const pending = new Set(wallet.pendingGifts());
-    if (giftLink) pending.add(giftLink.secret);
-    for (const secret of pending) take(secret);
+    if (freshGift || !opened || !wallet.hasStoredWallet()) return;
+    // Gift addresses are derived by WASM. Wait for the stored wallet to
+    // open before deciding which pending entries belong to this network.
+    opened.then(() => {
+      const pending = new Set(wallet.pendingGifts());
+      if (giftLink) pending.add(giftLink.secret);
+      for (const secret of pending) take(secret);
+    }, () => {});
   }, []);
 
   const create = () => {

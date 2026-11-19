@@ -78,7 +78,7 @@ pub struct WalletArgs {
 }
 
 /// The services a wallet talks to, over what the config file says.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct NetworkArgs {
     /// Publisher REST endpoint [default: http://127.0.0.1:8080].
     #[arg(long)]

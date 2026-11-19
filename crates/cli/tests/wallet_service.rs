@@ -2600,6 +2600,27 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         }
     };
     let gift = Gift::generate(&network);
+    let other = Network {
+        marker: "5c06".into(),
+        unbound_for_testing: false,
+        ..network.clone()
+    };
+    let foreign = Gift::from_secret(&other, &gift.secret).unwrap();
+    assert_ne!(foreign.address, gift.address);
+    let before = alice.wallet().to_keyfile();
+    assert!(matches!(
+        alice
+            .give(
+                &foreign,
+                courier.clone(),
+                Value(4),
+                Duration::ZERO,
+                lands(&nodes)
+            )
+            .await,
+        Err(Error::GiftAddressMismatch)
+    ));
+    assert!(before == alice.wallet().to_keyfile());
     // A courier accepts opaque posts from anyone. An older malformed entry
     // must not hide the actual gift proof that arrives behind it.
     let posted_at = std::time::SystemTime::now()

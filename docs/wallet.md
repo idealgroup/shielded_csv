@@ -516,7 +516,7 @@ that carries the account's secret.
   address is the gift's address; the account's first spend therefore proves its
   key unspent over the whole history, a longer range than a wallet bound at a
   recent root needs.
-- `WalletService::give(gift, courier, amount, ..)` pays that address with `pay`:
+- `WalletService::give(gift, courier, amount, ..)` checks that the gift secret derives its supplied address on the sender’s network before paying with `pay`:
   the coin goes to the courier, as it does for any payee (pending, right
   after the publisher's receipt, or as its proof), where the gift account
   pulls its address's mailbox. `gift_status` reports a pending coin `Ready`
@@ -564,8 +564,11 @@ that carries the account's secret.
   not a running publisher. The browser stops waiting after 15 minutes even if the service
   keeps reporting an unlanded sweep; opening the link again resumes the saved
   state. Recovery entries are kept separately per gift address, so completing
-  one claim cannot erase another; a reload resumes every pending claim. Older
-  single-gift recovery entries remain readable until that gift finishes.
+  one claim cannot erase another.
+  On reload the browser resumes only pending entries whose stored address
+  matches the gift secret on the active network. An older single-secret
+  entry can resume when its saved sweep account identifies that network.
+  Unidentified legacy entries stay in storage.
   Sweep requests explicitly name the network's default courier, even when the
   receiving wallet normally requests payment by file or uses another courier.
   A network with no default courier refuses a gift sweep before it starts.

@@ -20,6 +20,10 @@ export function createGiftClaims({
   const { serialized, requireWallet } = walletDriver;
   const claiming = new Map();
 
+  function pendingKey(secret) {
+    return PENDING_GIFT_PREFIX + glassWallet.gift_address(network, secret);
+  }
+
   function pendingGifts() {
     try {
       const secrets = [];
@@ -29,7 +33,7 @@ export function createGiftClaims({
         const key = storage.key(i);
         if (!key?.startsWith(PENDING_GIFT_PREFIX)) continue;
         const secret = storage.getItem(key);
-        if (isGiftSecret(secret)) secrets.push(secret);
+        if (isGiftSecret(secret) && key === pendingKey(secret)) secrets.push(secret);
       }
       return [...new Set(secrets)];
     } catch {
@@ -38,11 +42,15 @@ export function createGiftClaims({
   }
 
   function rememberGift(secret) {
-    storage.setItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(network, secret)}`, secret);
+    storage.setItem(pendingKey(secret), secret);
   }
 
   function forgetGift(secret) {
-    storage.removeItem(`${PENDING_GIFT_PREFIX}${glassWallet.gift_address(network, secret)}`);
+    storage.removeItem(pendingKey(secret));
+  }
+
+  function finishGift(secret) {
+    forgetGift(secret);
     if (storage.getItem(PENDING_GIFT_KEY) === secret) storage.removeItem(PENDING_GIFT_KEY);
   }
 
@@ -64,7 +72,10 @@ export function createGiftClaims({
   async function sweepGift(secret, onProgress) {
     await ensureReady();
     if (!defaultCourier) throw new Error("This network has no courier to receive a gift through");
-    rememberGift(secret);
+    // The legacy entry already holds the secret. Keep it until a confirmed
+    // outcome, even if this attempt times out on another network.
+    const legacy = storage.getItem(PENDING_GIFT_KEY) === secret;
+    if (!legacy) rememberGift(secret);
     const issued = takeRequest() ?? (await createInvoice()).encoded_invoice;
     const request = glassWallet.with_courier(network, issued, defaultCourier);
     // Tabs sweep one at a time: the account signs its state once, and a second
@@ -77,9 +88,15 @@ export function createGiftClaims({
         // Read under the gift lock: another tab may have started its sweep
         // while this one waited. Its saved keyfile must survive until credit.
         const resuming = storage.getItem(`glass_gift_${glassWallet.gift_address(network, secret)}`) !== null;
-        if (!resuming && (await giftStatus(secret).catch(() => null))?.status === "claimed") {
-          alreadyReceived = true;
-          return true;
+        if (!resuming) {
+          const status = (await giftStatus(secret).catch(() => null))?.status;
+          if (status === "claimed") {
+            alreadyReceived = true;
+            return true;
+          }
+          // Without a saved sweep, the legacy secret has no network label.
+          // Wait for a gift at this address before opening a sweep account.
+          if (legacy && status !== "ready") return false;
         }
         const result = await glassWallet.sweep_gift({ ...network, courier: defaultCourier }, secret, request, 120_000);
         if (!result.delivered) return false;
@@ -119,7 +136,7 @@ export function createGiftClaims({
         if (e?.publisherCode === "PersistenceRequired") throw e;
         if (e?.giftCode === "AlreadySwept") {
           try {
-            forgetGift(secret);
+            finishGift(secret);
           } catch {}
           return { alreadyReceived: true };
         }
@@ -133,7 +150,7 @@ export function createGiftClaims({
       await sleep(retryMs);
     }
     try {
-      forgetGift(secret);
+      finishGift(secret);
     } catch {}
     return { alreadyReceived };
   }

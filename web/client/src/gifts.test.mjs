@@ -138,14 +138,50 @@ test("a network without a courier fails before starting a sweep", async () => {
   assert.equal(calls, 0);
 });
 
-test("an older single pending gift survives alongside newer pending gifts", () => {
+test("a legacy gift interrupted before its first sweep keyfile resumes after reload", async () => {
   const stored = new Map([["glass_pending_gift", SECRET_A]]);
-  const context = giftContext({ stored });
-  context.rememberGift(SECRET_B);
-  context.forgetGift(SECRET_B);
-  assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
-  context.forgetGift(SECRET_A);
-  assert.deepEqual(Array.from(context.pendingGifts()), []);
+  const recovered = giftContext({ stored, sweep: async () => ({ delivered: true }) });
+  let checks = 0;
+  recovered.giftStatus = async () => {
+    checks++;
+    if (checks === 1) throw new Error("courier unavailable");
+    return { status: checks === 2 ? "not_ready" : "ready" };
+  };
+  recovered.rememberGift(SECRET_B);
+  const [legacy] = recovered.pendingGifts();
+  assert.equal(legacy, SECRET_A);
+  assert.deepEqual(await recovered.claimGift(legacy), { alreadyReceived: false });
+  assert.equal(checks, 3);
+  assert.deepEqual(giftContext({ stored }).pendingGifts(), [SECRET_B]);
+});
+
+test("an empty sweep cannot discard a legacy secret with no network label", async () => {
+  const stored = new Map([["glass_pending_gift", SECRET_A]]);
+  const context = giftContext({ stored, sweep: async () => {
+    throw Object.assign(new Error("empty"), { giftCode: "NothingToSweep" });
+  } });
+  await assert.rejects(context.claimGift(SECRET_A), /has not arrived/);
+  assert.deepEqual(giftContext({ stored }).pendingGifts(), [SECRET_A]);
+});
+
+test("a marker change preserves pending gifts for the original network", async () => {
+  const stored = new Map([["glass_pending_gift", SECRET_A], ["glass_gift_address-a", "saved sweep"]]);
+  const old = giftContext({ stored, sweep: async () => ({ delivered: true }) });
+  old.rememberGift(SECRET_B);
+  let sweepAttempts = 0;
+  const current = giftContext({ stored, sweep: async () => { sweepAttempts++; return { delivered: false }; } });
+  current.GlassWallet.gift_address = (_network, secret) => "new-" + secret;
+  current.giftStatus = async () => ({ status: "not_ready" });
+  assert.deepEqual(current.pendingGifts(), [SECRET_A]);
+  await assert.rejects(current.claimGift(SECRET_A), /still landing/);
+  assert.equal(sweepAttempts, 0);
+  current.rememberGift(SECRET_B);
+  current.forgetGift(SECRET_B);
+  assert.deepEqual(new Set(old.pendingGifts()), new Set([SECRET_A, SECRET_B]));
+  old.giftStatus = async () => ({ status: "claimed" });
+  assert.deepEqual(await old.claimGift(SECRET_A), { alreadyReceived: false });
+  assert.deepEqual(old.pendingGifts(), [SECRET_B]);
+  assert.deepEqual(current.pendingGifts(), []);
 });
 
 test("a gift is never paid if its secret cannot be stored", async () => {
@@ -197,7 +233,7 @@ test("a gift sweep never starts if its recovery entry cannot be saved", async ()
 
 test("pending recovery does not create or claim into an unchosen wallet", () => {
   const context = vm.createContext({
-    giftLink: null, freshGift: false,
+    giftLink: null, freshGift: false, opened: null,
     useState: () => [null, () => {}], useEffect: (effect) => effect(),
     wallet: {
       hasStoredWallet: () => false,
