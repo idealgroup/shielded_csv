@@ -99,7 +99,7 @@ const { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGi
   giftSecret: () => GlassWallet.gift_secret(),
   walletIdentity: () => metadata.identity,
 });
-const { pendingGifts, giftStatus, claimGift } = createGiftClaims({
+const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
   storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
   walletDriver: { serialized, requireWallet }, ensureReady, glassWallet: GlassWallet,
   takeRequest: takeIssuedRequest, createInvoice: createLightningInvoice,
@@ -684,6 +684,16 @@ async function discardPreviousNetworkWallet() {
   storedOtherNetwork = false;
 }
 
+// The address the gift `secret` names here, when this network shows the gift
+// was made on it (`locateGiven`): the wallet open here paid it, or its claim
+// is attested here. Else null.
+async function giftMadeHere(secret) {
+  await ensureReady();
+  return locateGiven(secret, (address) =>
+    serialized(() => requireWallet().history().some((t) => t.direction === "sent" && t.counterparty === address)),
+  );
+}
+
 async function getBalance() {
   const available = await serialized(() => Number(requireWallet().balance()));
   return { available, owned: available, incoming: 0 };
@@ -1074,8 +1084,11 @@ export {
   createWallet,
   faucetRequest,
   faucetTokens,
+  giftAddress,
+  giftMadeHere,
   giftStatus,
   giveGift,
+  givenHere,
   isGiftSecret,
   pendingGifts,
   restoreKeyfile,

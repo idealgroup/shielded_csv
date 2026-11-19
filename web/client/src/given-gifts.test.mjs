@@ -6,8 +6,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { createGivenGiftStore } from "./given-gifts.js";
 
 const main = fs.readFileSync(new URL("./main.jsx", import.meta.url), "utf8");
-const A = { secret: "01".repeat(16), amount: 4, created: new Date().toISOString() };
-const B = { secret: "02".repeat(16), amount: 7, created: new Date().toISOString() };
+// Each record carries the address its secret names on the network it was
+// made on; the fixture network's is `address-<secret>`.
+const addressHere = (secret) => `address-${secret}`;
+const A = { secret: "01".repeat(16), address: addressHere("01".repeat(16)), amount: 4, created: new Date().toISOString() };
+const B = { secret: "02".repeat(16), address: addressHere("02".repeat(16)), amount: 7, created: new Date().toISOString() };
 
 function memoryStorage() {
   const data = new Map();
@@ -19,6 +22,7 @@ function memoryStorage() {
 }
 
 function tab(storage, wallet) {
+  wallet = { giftAddress: addressHere, givenHere: (gift) => gift.address === addressHere(gift.secret), ...wallet };
   const store = createGivenGiftStore(storage);
   let state;
   const setState = (change) => { state = typeof change === "function" ? change(state) : change; };
@@ -172,4 +176,46 @@ test("obsolete positional markers never hide or relabel a shifted legacy gift", 
   assert.equal(gifts.length, 1);
   assert.equal(gifts[0].secret, B.secret);
   assert.equal(gifts[0].status, undefined);
+});
+
+test("a gift of another network is not asked for its status", async () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  // Made before a restart: its address is not the one its secret names here.
+  const old = store.add({ ...A, address: "address-on-the-previous-network" });
+  const here = store.add(B);
+  const asked = [];
+  const context = tab(storage, { giftStatus: async (secret) => { asked.push(secret); return { status: "ready" }; } });
+  await context.check();
+  assert.deepEqual(asked, [B.secret]);
+  const listed = store.list();
+  assert.equal(listed.find((g) => g.id === old.id).status, undefined);
+  assert.equal(listed.find((g) => g.id === here.id).status, "ready");
+});
+
+test("a record saved without its address is offered again once this network shows the gift was made here", async () => {
+  const storage = memoryStorage();
+  // Saved by the build before records carried the address: one gift this
+  // network shows was made here, one it shows nothing of.
+  const { address: _a, ...legacyA } = A;
+  const { address: _b, ...legacyB } = B;
+  storage.setItem("glass_gifts", JSON.stringify([legacyA]));
+  const store = createGivenGiftStore(storage);
+  const kept = store.add(legacyB);
+  const asked = [];
+  const context = tab(storage, {
+    giftMadeHere: async (secret) => (secret === A.secret ? addressHere(secret) : null),
+    giftStatus: async (secret) => { asked.push(secret); return { status: "ready" }; },
+  });
+  await context.check();
+  const listed = store.list();
+  const found = listed.find((g) => g.secret === A.secret);
+  assert.equal(found.address, addressHere(A.secret));
+  assert.equal(found.status, "ready");
+  // The other is not offered, nor asked for its status.
+  assert.equal(listed.find((g) => g.id === kept.id).address, undefined);
+  assert.deepEqual(asked, [A.secret]);
+  // Removed, it leaves nothing behind.
+  store.remove(found.id);
+  assert.equal([...Array(storage.length).keys()].map((i) => storage.key(i)).some((key) => key.endsWith(":address")), false);
 });

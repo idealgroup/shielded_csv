@@ -95,7 +95,12 @@ export function createGivenGiftStore(storage) {
           for (let i = 0; i < STATUSES.length; i++) {
             if (storage.getItem(`${keyFor(gift.id)}:${STATUSES[i]}`)) rank = Math.max(rank, i);
           }
-          return rank < 0 ? gift : { ...gift, status: STATUSES[rank] };
+          // A record saved before records carried the address its secret
+          // names on the network it was made on takes the one found for it
+          // there since (`locate`).
+          const located = typeof gift.address === "string" ? null : storage.getItem(`${keyFor(gift.id)}:address`);
+          const found = located ? { ...gift, address: located } : gift;
+          return rank < 0 ? found : { ...found, status: STATUSES[rank] };
         }).sort((a, b) => Date.parse(a.created) - Date.parse(b.created));
       } catch {
         return [];
@@ -119,11 +124,20 @@ export function createGivenGiftStore(storage) {
       storage.setItem(`${keyFor(id)}:${status}`, "1");
     },
 
+    // The record `id`, saved without an address, is of a gift found made
+    // on this network, at `address`: kept beside it, as a status is, and
+    // never written into the record.
+    locate(id, address) {
+      if (typeof address !== "string" || !address) return;
+      storage.setItem(`${keyFor(id)}:address`, address);
+    },
+
     remove(id) {
       const key = keyFor(id);
       storage.setItem(`${key}:removed`, "1");
       storage.removeItem(key);
       for (const status of STATUSES) storage.removeItem(`${key}:${status}`);
+      storage.removeItem(`${key}:address`);
     },
 
     handlesStorageEvent(event) {

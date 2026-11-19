@@ -529,7 +529,23 @@ that carries the account's secret.
   paying fails: a signed or submitted payment may exist despite an error, and
   a failed wallet-state read cannot prove otherwise. This can leave an
   unfunded gift entry, which the giver can remove explicitly. Each giver gift
-  is stored separately (`glass_given_gift:<id>`, with a random record id);
+  is stored separately (`glass_given_gift:<id>`, with a random record id),
+  with the address its secret names on the network it was made on. The same
+  secret names another address on every other network, so Activity offers a
+  gift's link, and asks for its status, only while the stored address is the
+  one the secret names on the active network. After a restart under another
+  identity an earlier gift keeps its row, to be removed, without a link.
+  Until the wallet's WASM has loaded the address cannot be derived, and the
+  row of a record that carries one offers nothing: neither its link, which
+  on another network would name an address nothing was paid to, nor Remove,
+  which would delete the secret of a gift that may be this network's. A
+  record saved before records carried the address gets one (a marker beside
+  it, `:address`) once the active network has verified the gift was made
+  there: the wallet open there, which is that network's, paid the address the
+  secret names there, or the gift's claim is attested there. A coin proof
+  waiting at the courier is not evidence: it is read before it is verified,
+  and the address, once saved, hides the link for good on the network the
+  gift was made on. Until then the record keeps its row without a link.
   status replies write only
   independent status markers, never a tab's cached list of secrets. Status
   markers advance monotonically even when replies arrive out of order.
@@ -567,8 +583,16 @@ that carries the account's secret.
   one claim cannot erase another.
   On reload the browser resumes only pending entries whose stored address
   matches the gift secret on the active network. An older single-secret
-  entry can resume when its saved sweep account identifies that network.
-  Unidentified legacy entries stay in storage.
+  entry names no network, so it is resumed on whichever network the page
+  runs, and never discarded short of a completed claim: it waits for a gift
+  at the address its secret names there before any sweep account is made.
+  When that wait runs out with the courier answering that nothing is there,
+  the entry is set aside for that network (the time, under the address) and
+  not resumed as the page opens for the next day; a courier that gave no
+  answer sets nothing aside. After the day the address is looked at again,
+  for a gift that landed late. Opening the gift's link tries it at once. An
+  entry whose sweep has saved its account there is never set aside: that
+  sweep found the gift, and every page opening resumes it.
   Sweep requests explicitly name the network's default courier, even when the
   receiving wallet normally requests payment by file or uses another courier.
   A network with no default courier refuses a gift sweep before it starts.

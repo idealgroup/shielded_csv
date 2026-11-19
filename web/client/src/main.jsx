@@ -377,7 +377,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = contacts?.[tx.counterparty]?.name;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
@@ -3913,9 +3913,19 @@ function QueuedButton({ landing, onResend, onRemove }) {
 }
 
 // A gift link's row button: copy the link again, or remove the row. Once the
-// gift is received the link is no more offered, only Remove.
-function GiftButton({ secret, received, onRemove }) {
+// gift is received the link is no more offered, only Remove; nor is the link
+// of a gift made on another network (`received` is set for both).
+function GiftButton({ secret, received, unverified, onRemove }) {
   const [open, setOpen] = useState(false);
+  // Whether the gift is this network's is not known yet (the wasm is
+  // loading): nothing is offered until it is.
+  if (unverified && !received) {
+    return (
+      <PressDepth aria-label="Gift link" disabled className="h-8! w-8! px-0!">
+        <Icon path={COPY_ICON} className="size-[14px]" />
+      </PressDepth>
+    );
+  }
   if (received) {
     return (
       <PressDepth aria-label="Remove" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -4185,15 +4195,26 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
     created: q.created,
     queued: q,
   }));
-  const given = [...gifts].reverse().map((g) => ({
-    id: `gift-${g.id}`,
-    direction: "OUTGOING",
-    amount: g.amount,
-    status: "GIFT",
-    created: g.created,
-    memo: g.status === "claimed" ? "" : "Not claimed yet. Copy the link to share it.",
-    gift: g,
-  }));
+  // A gift made on another network (before a restart of this one) keeps its
+  // row, to be removed, but its link is not offered: opened here it names
+  // another address than the one the gift was paid to.
+  // Before the wasm is in, where a gift was made cannot be told
+  // (`undefined`): its row offers neither its link, which on another network
+  // names an address nothing was paid to, nor Remove, which would delete
+  // the secret of a gift that may be this network's.
+  const given = [...gifts].reverse().map((g) => {
+    const here = wallet.givenHere(g);
+    return {
+      id: `gift-${g.id}`,
+      direction: "OUTGOING",
+      amount: g.amount,
+      status: "GIFT",
+      created: g.created,
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : "Not claimed yet. Copy the link to share it.",
+      gift: g,
+      giftHere: here,
+    };
+  });
   const rows = [...transfers];
   for (const row of [
     ...requests.map((entry) => ({
@@ -4247,7 +4268,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                       {tx.queued ? (
                         <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                       ) : tx.gift ? (
-                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed"} onRemove={() => onRemoveGift(tx.gift)} />
+                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed" || tx.giftHere === false} unverified={tx.giftHere === undefined} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
                         tx.withdrawal?.needsToken ? (
                           <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
@@ -4348,6 +4369,13 @@ export function App() {
   };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
+  // Which network a gift was made on is known once the wasm has loaded: its
+  // row is drawn again then.
+  useEffect(() => {
+    let live = true;
+    Promise.resolve(opened).catch(() => {}).then(() => live && syncGifts());
+    return () => void (live = false);
+  }, []);
   useEffect(() => {
     const sync = (event) => givenGiftStore.handlesStorageEvent(event) && syncGifts();
     addEventListener("storage", sync);
@@ -4586,6 +4614,21 @@ export function App() {
     giftsChecked.current = Date.now();
     for (const g of readGifts()) {
       if (g.status === "claimed" || Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS) continue;
+      // A record saved before records carried the address its gift was made
+      // at says nothing of its network: it is offered again once this
+      // network shows the gift was made here.
+      if (typeof g.address !== "string") {
+        try {
+          const address = await wallet.giftMadeHere(g.secret);
+          if (address) {
+            givenGiftStore.locate(g.id, address);
+            syncGifts();
+            g.address = address;
+          }
+        } catch {}
+      }
+      // A gift of another network has no status on this one.
+      if (!wallet.givenHere(g)) continue;
       try {
         const { status } = await wallet.giftStatus(g.secret);
         givenGiftStore.advance(g.id, status);
@@ -5186,7 +5229,9 @@ export function App() {
     // Unfunded attempts can be removed explicitly from Activity.
     const secret = await wallet.giveGift(amount, (fresh) => {
       // Persist this gift before paying. A storage error aborts the payment.
-      givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
+      // The address its secret names here marks the network it is made on:
+      // on another, the same link would name an address nothing was paid to.
+      givenGiftStore.add({ secret: fresh, address: wallet.giftAddress(fresh), amount, created: new Date().toISOString() });
       syncGifts();
     });
     refresh().then(() => wallet.deliverPending());
