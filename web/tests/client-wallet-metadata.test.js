@@ -15,7 +15,7 @@ const ownerC = "c".repeat(64);
 const scope = ["local", "publisher", "validator", "l1"];
 const fixtureWalletStates = new WeakMap();
 
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null } = {}) {
   let tail = Promise.resolve();
   let holding = false;
   const runLocked = (body) => {
@@ -35,11 +35,16 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const locks = [];
   const courierCalls = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
-  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map() });
+  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map() });
   const fixture = fixtureWalletStates.get(values);
+  // Whose wallet each keyfile text is; one not named is the wallet stored
+  // when it is first asked about.
+  const keyfileOwners = fixture.keyfileOwners;
+  if (values.has(KEYFILE) && !keyfileOwners.has(values.get(KEYFILE))) keyfileOwners.set(values.get(KEYFILE), currentOwner);
   const requestOwners = fixture.requestOwners;
   if (chosenCourier) values.set("glass_courier", JSON.stringify({ courier: chosenCourier }));
-  const session = new Map();
+  // `tabSession`: this tab's sessionStorage, which outlives a reload.
+  const session = tabSession ?? new Map();
   const storage = {
     get length() { return values.size; },
     key: index => [...values.keys()][index] ?? null,
@@ -67,6 +72,10 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       observed.push(identity);
     },
     subscribe() {}, free() {}, back_up: async () => {}, balance: () => 5,
+    send_request: async (to, request) => {
+      assert.equal(holding, true);
+      return { to, request };
+    },
     new_request: async () => {
       assert.ok(holding, "receiving addresses are issued under the wallet lock");
       if (requestFailure) { const error = requestFailure; requestFailure = null; throw error; }
@@ -79,8 +88,27 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => instance(current),
   });
+  // Whether the wasm is in: nothing of it can be called before.
+  let wasmIn = false;
   const GlassWallet = {
     exists: () => values.has(KEYFILE),
+    // The owner of the keyfile `stored`, when it is a wallet of this network.
+    keyfile_owner: (network, stored) => {
+      if (!wasmIn) throw new TypeError("wasm is not loaded");
+      if (previousNetwork) return undefined;
+      if (!keyfileOwners.has(stored)) keyfileOwners.set(stored, current);
+      return keyfileOwners.get(stored);
+    },
+    // The addresses the keyfile `stored` has issued, when it is a wallet of
+    // this network: every request its wallet issued, unless the test has
+    // said which (`keyfileAddresses`, by keyfile text).
+    keyfile_addresses: (network, stored) => {
+      if (!wasmIn) throw new TypeError("wasm is not loaded");
+      if (previousNetwork) return undefined;
+      if (fixture.keyfileAddresses?.has(stored)) return fixture.keyfileAddresses.get(stored);
+      const owner = keyfileOwners.get(stored) ?? current;
+      return [...requestOwners].filter(([, o]) => o === owner).map(([request]) => request);
+    },
     stored_mnemonic: () => "fixture words",
     // `previousNetwork`: the stored keyfile reads but was made on another
     // network, so it does not open.
@@ -130,7 +158,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return pending;
     } },
     require(name) {
-      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => {}, GlassWallet };
+      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
@@ -148,15 +176,26 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   vm.runInNewContext(code, context);
   return {
-    adapter: context.module.exports, observed, exported, storage, values, locks, courierCalls, requestOwners, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, requestOwners, metadataWrites, runLocked,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
     blockClaimReads(blocked) { claimReadsBlocked = blocked; },
     blockClaimWrites(blocked) { claimWritesBlocked = blocked; },
     failNextRequest(error = new Error("Could not save the issued address")) { requestFailure = error; },
+    // The addresses the keyfile text `stored` holds, as a file saved before
+    // others were issued would.
+    keyfileHolds(stored, addresses) { (fixture.keyfileAddresses ??= new Map()).set(stored, addresses); },
     receive(request) { fixture.history.set(current, [...(fixture.history.get(current) ?? []), { direction: "received", counterparty: request }]); },
     preconfirm(request) { fixture.incoming.set(current, [...(fixture.incoming.get(current) ?? []), { address: request }]); },
-    replaceInAnotherTab(identity) { current = identity; storage.setItem(KEYFILE, `fixture-keyfile-${identity[0]}`); },
+    replaceInAnotherTab(identity) { current = identity; keyfileOwners.set(`fixture-keyfile-${identity[0]}`, identity); storage.setItem(KEYFILE, `fixture-keyfile-${identity[0]}`); },
+    // Another tab replaced the wallet and shared its keyfile between tabs,
+    // and this tab's localStorage has not heard: it still reads the old one.
+    shareFromAnotherTab(identity) {
+      current = identity;
+      const hex = `fixture-keyfile-${identity[0]}-shared`;
+      keyfileOwners.set(hex, identity);
+      sharedDb.set("latest", { hex, seq: (sharedDb.get("latest")?.seq ?? 0) + 5 });
+    },
   };
 }
 
@@ -619,4 +658,190 @@ test("the revision recorded as saved is the one in the exported file", async () 
   assert.throws(() => adapter.askToDiscardPreviousNetworkWallet(), /wallet has changed/);
   await assert.rejects(adapter.discardPreviousNetworkWallet(), /wallet has changed/);
   assert.equal(values.get(KEYFILE), "fixture-keyfile-a-newer");
+});
+
+test("requests issued ahead are handed out only by the wallet that issued them", async () => {
+  const NEXT = "glass_next_request";
+  const kept = (session) => JSON.parse(session.get(NEXT));
+  // A tab opens wallet a and issues its requests ahead, under its identity.
+  const sharedDb = new Map();
+  const first = harness({ sharedDb });
+  await first.adapter.unlockStored();
+  const ofA = kept(first.session);
+  assert.equal(ofA.owner, ownerA);
+  assert.ok(ofA.requests.length > 0);
+  assert.ok(ofA.requests.every((request) => first.requestOwners.get(request) === ownerA));
+
+  // Another tab replaces the wallet with b and opens it. This tab's storage
+  // still holds the requests of a.
+  first.replaceInAnotherTab(ownerB);
+  const other = harness({ sharedValues: first.values, currentOwner: ownerB, sharedDb });
+  await other.adapter.unlockStored();
+
+  // Reloaded, and before it has opened the wallet, this tab hands out none
+  // of them, and drops them.
+  const reloaded = harness({ sharedValues: first.values, currentOwner: ownerB, tabSession: first.session, sharedDb });
+  assert.equal(await reloaded.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.has(NEXT), false);
+
+  // Nor once it has opened wallet b: what it then keeps and hands out is b's.
+  first.session.set(NEXT, JSON.stringify(ofA));
+  await reloaded.adapter.unlockStored();
+  const ofB = kept(first.session);
+  assert.equal(ofB.owner, ownerB);
+  assert.ok(ofB.requests.every((request) => reloaded.requestOwners.get(request) === ownerB));
+  const handed = await reloaded.adapter.takeIssuedRequest();
+  assert.equal(reloaded.requestOwners.get(handed), ownerB);
+
+  // Requests kept by a build that recorded no owner are dropped as well
+  // (once the request issued behind the one just handed out is kept).
+  await reloaded.adapter.createLightningInvoice();
+  first.session.set(NEXT, JSON.stringify({ requests: ofA.requests, courier: ofA.courier, chain: ofA.chain }));
+  assert.equal(await reloaded.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.has(NEXT), false);
+
+  // The same wallet's requests survive a reload, and are handed out before
+  // this tab has opened it, once its keyfile is read as that wallet's.
+  const againDb = new Map();
+  const again = harness({ sharedDb: againDb });
+  await again.adapter.unlockStored();
+  const own = kept(again.session).requests;
+  const same = harness({ sharedValues: again.values, tabSession: again.session, sharedDb: againDb });
+  assert.equal(await same.adapter.takeIssuedRequest(), own[0]);
+  // Two takers at once get two requests.
+  const both = await Promise.all([same.adapter.takeIssuedRequest(), same.adapter.takeIssuedRequest()]);
+  assert.deepEqual(both, [own[1], own[2]]);
+
+  // Where the copy shared between tabs cannot be read, the wallet stored
+  // cannot be told from a newer one there: nothing is handed out, and
+  // nothing is dropped.
+  const unreadDb = new Map();
+  const unread = harness({ sharedDb: unreadDb });
+  await unread.adapter.unlockStored();
+  const before = unread.session.get(NEXT);
+  unreadDb.failReads = 1;
+  assert.equal(await unread.adapter.takeIssuedRequest(), null);
+  assert.equal(unread.session.get(NEXT), before);
+  const next = kept(unread.session).requests[0];
+  assert.equal(await unread.adapter.takeIssuedRequest(), next);
+});
+
+test("a tab with a wallet open hands out no request of a wallet another tab has replaced", async () => {
+  const NEXT = "glass_next_request";
+  for (const heard of [true, false]) {
+    const sharedDb = new Map();
+    const open = harness({ sharedDb });
+    await open.adapter.unlockStored();
+    const ofA = JSON.parse(open.session.get(NEXT)).requests;
+    assert.ok(ofA.length > 1);
+
+    // Another tab saves the same wallet: its keyfile is other bytes, the
+    // wallet the same one, and its requests are still handed out.
+    open.values.set(KEYFILE, "fixture-keyfile-a-newer");
+    assert.equal(await open.adapter.takeIssuedRequest(), ofA[0]);
+
+    // Another tab replaces the wallet with b. Nothing has told this tab,
+    // which still has a open: the keyfile itself says whose it is. With
+    // `heard` the replacement shows in this tab's localStorage. Without, it
+    // is only in the copy shared between tabs, which is the newer, as the
+    // wallet's lock would find. Either way none of a's requests is handed
+    // out, and they are dropped.
+    // The other tab writes under the wallet's lock, as every tab does.
+    await open.runLocked(async () => (heard ? open.replaceInAnotherTab(ownerB) : open.shareFromAnotherTab(ownerB)));
+    assert.equal(open.adapter.metadata.identity, ownerA);
+    assert.equal(await open.adapter.takeIssuedRequest(), null);
+    assert.equal(open.session.has(NEXT), false);
+    assert.equal(await open.adapter.storedOwner(), ownerB);
+
+    // Its next wallet call opens b, whose requests it then issues and hands out.
+    await open.adapter.createLightningInvoice();
+    assert.equal(open.adapter.metadata.identity, ownerB);
+    const handed = await open.adapter.takeIssuedRequest();
+    assert.equal(open.requestOwners.get(handed), ownerB);
+  }
+});
+
+test("a request issued ahead and the owner it is shown for come from one check", async () => {
+  const sharedDb = new Map();
+  const open = harness({ sharedDb });
+  await open.adapter.unlockStored();
+  const ahead = JSON.parse(open.session.get("glass_next_request")).requests;
+
+  // The check reads the stored wallet once. Taking a request afterwards
+  // reads nothing more: with the shared copy unreadable, and with another
+  // wallet stored since, it still gives the request of the owner checked.
+  const check = await open.adapter.checkStored();
+  assert.equal(check.owner, ownerA);
+  await open.runLocked(async () => open.shareFromAnotherTab(ownerB));
+  sharedDb.failReads = 100;
+  const taken = check.take();
+  assert.equal(taken, ahead[0]);
+  assert.equal(open.requestOwners.get(taken), ownerA);
+  sharedDb.failReads = 0;
+
+  // The next check finds wallet b, and gives none of a's: nothing, or a
+  // request b has issued since.
+  const next = await open.adapter.checkStored();
+  assert.equal(next.owner, ownerB);
+  assert.notEqual(open.requestOwners.get(next.take()), ownerA);
+
+  // A check that could not tell the owner gives nothing to take.
+  sharedDb.failReads = 100;
+  const unknown = await open.adapter.checkStored();
+  assert.equal(unknown.owner, undefined);
+  assert.equal(unknown.take(), null);
+});
+
+test("no request of a wallet made before the network restarted is handed out", async () => {
+  const NEXT = "glass_next_request";
+  // A tab opens the wallet and issues its requests ahead.
+  const sharedDb = new Map();
+  const first = harness({ sharedDb });
+  await first.adapter.unlockStored();
+  const ofA = first.session.get(NEXT);
+  assert.ok(JSON.parse(ofA).requests.length > 0);
+
+  // The deployment restarts as another network: the same keyfile is stored,
+  // the same wallet with the same chain and courier, and its addresses are
+  // the abandoned network's. Reloaded, the tab hands out none of them
+  // before it tries to open the wallet, and drops them.
+  const restarted = harness({ sharedValues: first.values, tabSession: first.session, sharedDb, previousNetwork: true });
+  assert.equal(await restarted.adapter.storedOwner(), null);
+  assert.equal(await restarted.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.has(NEXT), false);
+
+  // Nor after the open has refused the keyfile.
+  first.session.set(NEXT, ofA);
+  await assert.rejects(restarted.adapter.unlockStored());
+  assert.equal(await restarted.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.has(NEXT), false);
+});
+test("a request issued ahead is not handed out once an older file of its wallet is stored", async () => {
+  const NEXT = "glass_next_request";
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const ahead = JSON.parse(app.session.get(NEXT)).requests;
+  assert.ok(ahead.length > 1);
+  // Another tab restores an older file of the same wallet: it holds only
+  // the first of these addresses.
+  app.keyfileHolds("fixture-keyfile-older", [ahead[0]]);
+  app.values.set(KEYFILE, "fixture-keyfile-older");
+  const check = await app.adapter.checkStored();
+  assert.equal(check.owner, ownerA);
+  assert.equal(check.holds(ahead[0]), true);
+  assert.equal(check.holds(ahead[1]), false);
+  // The one it holds is handed out; the others are dropped, not handed out.
+  assert.equal(check.take(), ahead[0]);
+  const kept = JSON.parse(app.session.get(NEXT) ?? "null");
+  assert.ok(!kept || kept.requests.every((request) => !ahead.slice(1).includes(request)));
+});
+
+test("contact asks send only receiving addresses held by the reconciled wallet", async () => {
+  const app = harness({ sharedDb: new Map() });
+  await app.adapter.unlockStored();
+  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
+  assert.deepEqual(await app.adapter.sendRequest("contact", request), { to: "contact", request });
+  app.shareFromAnotherTab(ownerB);
+  await assert.rejects(app.adapter.sendRequest("contact", request), { code: "RequestAddressMissing" });
 });

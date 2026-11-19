@@ -76,7 +76,7 @@ export function createGiftClaims({
     // outcome, even if this attempt times out on another network.
     const legacy = storage.getItem(PENDING_GIFT_KEY) === secret;
     if (!legacy) rememberGift(secret);
-    const issued = takeRequest() ?? (await createInvoice()).encoded_invoice;
+    const issued = (await takeRequest()) ?? (await createInvoice()).encoded_invoice;
     const request = glassWallet.with_courier(network, issued, defaultCourier);
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.

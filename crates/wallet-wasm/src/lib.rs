@@ -899,6 +899,47 @@ impl GlassWallet {
             .map(|bytes| Uint8Array::from(bytes.as_slice())))
     }
 
+    /// The identity (`identity`) of the wallet whose keyfile is `stored`, the
+    /// text of a keyfile entry as the caller read it, when that wallet was
+    /// made on `network`: one `open` would take. `null` for anything else: a
+    /// wallet of another network, a keyfile this version does not read, or
+    /// a `network` that is incomplete or has windows out of bounds. An unparseable `network` is an error.
+    /// Storage is not read and no wallet is opened. Another tab can replace
+    /// the stored wallet under one this tab has open, and a deployment can
+    /// restart as another network under a stored one: this tells whose
+    /// keyfile `stored` is, and that its addresses are this network's.
+    pub fn keyfile_owner(network: JsValue, stored: String) -> Result<Option<String>, JsValue> {
+        let network = parse_network(network)?;
+        Ok(hex::decode(stored)
+            .ok()
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .filter(|wallet| network.check(wallet).is_ok())
+            .map(|wallet| hex::encode(wallet.identity())))
+    }
+
+    /// The addresses the wallet whose keyfile is `stored` has issued (hex,
+    /// as `addresses` gives them), when that wallet was made on `network`;
+    /// `null` for anything `keyfile_owner` gives `null` for. Storage is not
+    /// read and no wallet is opened. An earlier keyfile of the same wallet,
+    /// restored from an older file, has the same identity but not every
+    /// address issued since: a request for one it lacks is not received
+    /// until the wallet issues that address again.
+    pub fn keyfile_addresses(
+        network: JsValue,
+        stored: String,
+    ) -> Result<Option<Vec<String>>, JsValue> {
+        let network = parse_network(network)?;
+        Ok(hex::decode(stored)
+            .ok()
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .filter(|wallet| network.check(wallet).is_ok())
+            .map(|wallet| {
+                (0..wallet.addresses_issued())
+                    .map(|i| hex::encode(wallet.address_at(i).to_bytes()))
+                    .collect()
+            }))
+    }
+
     /// Drop the stored wallet, so `create` can make a new one. The seed is
     /// gone with it unless the keyfile or mnemonic was backed up.
     pub fn clear_keyfile() -> Result<(), JsValue> {

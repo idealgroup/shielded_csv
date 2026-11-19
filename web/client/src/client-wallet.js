@@ -167,6 +167,24 @@ function storedUnused() {
   return sharedRecord(UNUSED).then(Boolean, () => false);
 }
 
+// Whether `latest`, the keyfile shared between tabs, is newer than `stored`,
+// this tab's localStorage copy at count `seq`: another tab saved it since
+// this tab's localStorage last heard.
+function sharedIsNewer(latest, stored, seq) {
+  return Boolean(latest) && latest.hex !== stored && latest.seq > seq;
+}
+
+// The keyfile the wallet's lock would open now: the newer of this tab's
+// localStorage copy and the one shared between tabs, as `locked` settles
+// them, without taking the lock or writing either. `null` when none is
+// stored. Throws when the shared copy cannot be read: it may be the newer.
+async function newestKeyfile() {
+  const latest = await sharedRecord("latest");
+  const stored = localStorage.getItem(KEYFILE_KEY);
+  const seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
+  return sharedIsNewer(latest, stored, seq) ? latest.hex : stored;
+}
+
 // Run `fn` holding the wallet's lock, on the latest keyfile: when another
 // tab has saved since, the wallet is opened again from what it saved first.
 function locked(fn) {
@@ -178,7 +196,7 @@ function locked(fn) {
     });
     let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
     if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
-      if (latest.seq > seq) {
+      if (sharedIsNewer(latest, localStorage.getItem(KEYFILE_KEY), seq)) {
         // Another tab saved since this one's localStorage last heard.
         localStorage.setItem(KEYFILE_KEY, latest.hex);
         localStorage.setItem(SEQ_KEY, String((seq = latest.seq)));
@@ -672,51 +690,154 @@ async function getBalance() {
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
-// tab's storage, so the Request screen shows one at once, even before the wasm has
-// loaded, and a new amount or message takes another at once even while the
-// wallet's queue is busy. Their addresses are issued and saved in the keyfile
-// like any other, so payments to them are received.
+// tab's storage, so the Request screen shows one without waiting on the
+// wallet's queue, and a new amount or message takes another even while that
+// queue is busy. Their addresses are issued and saved in the keyfile like any
+// other, so payments to them are received.
+//
+// They are kept with the identity of the wallet that issued them, and one is
+// handed out only once the wallet stored here is verified to be that wallet,
+// on this network (`storedOwner`). Another tab can replace the wallet (a
+// restore, or the removal of a previous network's wallet) under one this tab
+// has open, and before this tab's localStorage shows it; and a deployment can
+// restart as another network under a stored wallet, which then never opens.
+// An address of a replaced wallet, or of another network's, is one the
+// wallet here can never spend from. Requests kept under another owner, or
+// under none, are dropped.
 const AHEAD = 3;
 
-function issued() {
+// The last keyfile verified, and the owner it gave.
+let verified = { keyfile: null, owner: null };
+
+// The wallet whose requests may be handed out: the identity of the wallet
+// stored here, read from its keyfile and checked to be of this network. The
+// keyfile is the one the wallet's lock would open (`newestKeyfile`), so a
+// replacement another tab has shared counts before this tab's localStorage
+// shows it. `null` when no wallet is stored, or the one stored is of
+// another network or cannot be read; `undefined` when it cannot be told (the
+// wasm did not load, or the shared copy could not be read), and nothing is
+// to be handed out or dropped.
+async function storedOwner() {
+  return (await storedWallet()).owner;
+}
+
+// `storedOwner`'s owner, with the addresses the keyfile it was read from has
+// issued (`addresses`, a Set; null without an owner). The identity alone
+// does not tell an earlier keyfile of the same wallet, restored from an
+// older file, from the one that issued a request: an address issued since
+// that file was saved is not in it, and is not looked up until the wallet
+// issues it again.
+async function storedWallet() {
   try {
-    const { request, requests = [request], courier, chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
-    if (courier === network.courier && chain === network.chain) return requests.filter(Boolean);
-  } catch {}
-  return [];
+    await ensureReady();
+    const stored = await newestKeyfile();
+    if (stored === null) return { owner: null, addresses: null };
+    if (verified.keyfile !== stored) {
+      verified = { keyfile: stored, owner: GlassWallet.keyfile_owner(network, stored) ?? null };
+    }
+    const { owner } = verified;
+    // Read at each check from the same keyfile text the owner was read
+    // from, so the two come from one reading.
+    const addresses = owner ? new Set(GlassWallet.keyfile_addresses(network, stored) ?? []) : null;
+    return { owner, addresses };
+  } catch {
+    return { owner: undefined, addresses: null };
+  }
 }
 
-function keepIssued(requests) {
-  if (!requests.length) return sessionStorage.removeItem(NEXT_REQUEST_KEY);
-  sessionStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
+// The requests kept, with what they were kept under; `null` when none are.
+function keptRequests() {
+  try {
+    const { request, requests = [request], courier, chain, owner } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
+    return { requests: requests.filter(Boolean), courier, chain, owner };
+  } catch {
+    return null;
+  }
 }
 
+// The requests kept that the wallet `owner` issued, for the courier set now.
+// `owner` is the wallet verified to be here: the one open, inside a wallet
+// call, or `storedOwner`'s. Requests kept under another owner, under none or
+// for another chain are never to be handed out, and are dropped.
+function issued(owner) {
+  const kept = keptRequests();
+  if (!kept) return [];
+  if (typeof kept.owner !== "string" || kept.owner !== owner || kept.chain !== network.chain) {
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    return [];
+  }
+  return kept.courier === network.courier ? kept.requests : [];
+}
+
+// Keep `requests` as issued by the wallet `owner`.
+function keepIssued(requests, owner) {
+  if (!requests.length || typeof owner !== "string" || !owner) return sessionStorage.removeItem(NEXT_REQUEST_KEY);
+  sessionStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain, owner }));
+}
+
+// Inside a wallet call: `w` is the wallet the lock opened, of this network.
 async function issueRequest(w) {
   // Under the courier set now, should it have changed while this waited.
   const request = withCourier(await w.new_request(undefined, undefined));
-  keepIssued([...issued(), request]);
+  const owner = w.identity();
+  keepIssued([...issued(owner), request], owner);
 }
 
 // Issue requests ahead until there are `AHEAD`, inside a wallet call (as the
 // wallet opens, before the background cycle's calls queue up).
 async function issueAhead(w) {
-  for (let n = issued().length; n < AHEAD; n++) await issueRequest(w);
+  for (let n = issued(w.identity()).length; n < AHEAD; n++) await issueRequest(w);
 }
 
 // Issue requests ahead, in the wallet's queue, until there are `AHEAD`.
 function topUpIssued() {
-  for (let n = issued().length; n < AHEAD; n++) {
-    serialized(() => (issued().length < AHEAD ? issueRequest(requireWallet()) : undefined)).catch(() => {});
+  for (let n = keptRequests()?.requests.length ?? 0; n < AHEAD; n++) {
+    serialized(() => {
+      const w = requireWallet();
+      return issued(w.identity()).length < AHEAD ? issueRequest(w) : undefined;
+    }).catch(() => {});
   }
 }
 
-// A request issued ahead, handed out once; another is issued behind it.
-// `null` when none is stored yet: `createLightningInvoice` makes one then.
-function takeIssuedRequest() {
-  const [request = null, ...rest] = issued();
-  keepIssued(rest);
-  topUpIssued();
-  return request;
+// One check of the wallet stored here, and what it allows: `owner` as
+// `storedOwner` gives it; `holds(request)`, whether that keyfile has issued
+// the address `request` pays, so that a payment to it is received; and
+// `take()`, which hands out a request that owner issued ahead and that keyfile
+// holds, once, with another issued behind it (`null` when none is stored,
+// or the owner could not be told). Requests kept whose address the keyfile
+// does not hold, as after another tab restored an older file of the same
+// wallet, are dropped. Neither reads a keyfile again, so a request and the
+// owner it is shown for come from the same check: a caller that checked
+// twice could show one wallet's request as verified for another, replaced
+// between the two.
+async function checkStored() {
+  const { owner, addresses } = await storedWallet();
+  const holds = (request) => {
+    if (!addresses || typeof request !== "string" || !request) return false;
+    try {
+      return addresses.has(GlassWallet.parse_request(network, request).address);
+    } catch {
+      return false;
+    }
+  };
+  const take = () => {
+    if (owner === undefined) return null;
+    // Read and written back without a pause between: two takers get two.
+    const kept = issued(owner);
+    const held = kept.filter(holds);
+    const [request = null, ...rest] = held;
+    if (request !== null || held.length !== kept.length) keepIssued(rest, owner);
+    topUpIssued();
+    return request;
+  };
+  return { owner, holds, take };
+}
+
+// A request issued ahead, handed out once. `null` when none is stored yet,
+// or the wallet stored here is not verified to be the one that issued them:
+// `createLightningInvoice` makes one then, under the wallet's lock.
+async function takeIssuedRequest() {
+  return (await checkStored()).take();
 }
 
 // A payment request on a fresh diversified address, as an "invoice".
@@ -791,7 +912,7 @@ async function keptFaucetRequest() {
   // A kept request for another network does not parse.
   const address = request && (await parseRequest(request).catch(() => null))?.address;
   if (!address || !(await serialized(() => requireWallet().addresses())).includes(address)) {
-    request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+    request = (await takeIssuedRequest()) ?? (await createLightningInvoice()).encoded_invoice;
     localStorage.setItem(FAUCET_REQUEST_KEY, request);
   }
   return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
@@ -843,8 +964,10 @@ function setCourier(url) {
   if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
   return ensureReady().then(() => {
     try {
-      const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
-      if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
+      // Rewritten for whoever kept them: handing one out still waits on its
+      // owner being the wallet here.
+      const kept = keptRequests();
+      if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
     } catch {}
     serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
   });
@@ -853,9 +976,9 @@ function setCourier(url) {
 // A payment request for `amount` (none: any amount), with an optional note the payer sees, on
 // a fresh address of its own: a payment to that address answers it. The
 // request issued ahead takes them at once when there is one.
-function createRequest(amount, memo) {
-  const ahead = takeIssuedRequest();
-  if (ahead) return Promise.resolve(GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined));
+async function createRequest(amount, memo) {
+  const ahead = await takeIssuedRequest();
+  if (ahead) return GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined);
   return serialized(async () =>
     withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
   );
@@ -865,15 +988,28 @@ function createRequest(amount, memo) {
 // now or, with none, this network's, so requests sent to it arrive, and
 // carrying the key the requests this wallet sends are signed by. Every
 // courier chosen stays pulled from, so one an older card named still is.
+// An older restored keyfile may no longer hold the card's address.
 function contactRequest(request) {
-  return serialized(() => requireWallet().contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined));
+  return serialized(() => {
+    const w = requireWallet();
+    if (!w.addresses().includes(GlassWallet.parse_request(network, request).address)) return null;
+    return w.contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined);
+  });
 }
 
 // Ask a contact to pay `request`, signed by the key on this wallet's
 // contact card: posted to the courier the contact's request `to` names, in
 // its address's mailbox.
 function sendRequest(to, request) {
-  return serialized(() => requireWallet().send_request(to, request));
+  return serialized(() => {
+    const w = requireWallet();
+    if (!w.addresses().includes(GlassWallet.parse_request(network, request).address)) {
+      throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
+        code: "RequestAddressMissing",
+      });
+    }
+    return w.send_request(to, request);
+  });
 }
 
 // Hand the pending payment's coins to their payees' couriers, once the
@@ -966,6 +1102,8 @@ export {
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,
+  storedOwner,
+  checkStored,
   unlockStored,
   withdrawals,
 };

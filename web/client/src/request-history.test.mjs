@@ -236,6 +236,26 @@ test("a payment arriving before a lost response resolves the attempt without a d
   assert.equal(state.rows()[0].paid, 5);
 });
 
+test("a missing receiving address keeps earlier uncertain attempts and removes unsent asks", async () => {
+  const state = harness();
+  const reason = "The saved wallet no longer holds this request's receiving address";
+  const refuse = async () => { throw Object.assign(new Error(reason), { code: "RequestAddressMissing" }); };
+  state.wallet.sendRequest = refuse;
+  await assert.rejects(state.actions().ask(contact, 5, "hello"), { message: reason });
+  assert.deepEqual(state.rows(), []);
+
+  state.wallet.sendRequest = async () => { throw new TypeError("response lost"); };
+  await assert.rejects(state.actions().ask(contact, 5, "hello"), /Delivery unconfirmed/);
+  const earlier = state.rows()[0].request;
+
+  state.wallet.sendRequest = refuse;
+  await assert.rejects(state.actions().ask(contact, 5, "hello"), /earlier attempt is kept in Activity/);
+  assert.equal(state.rows().length, 1);
+  assert.equal(state.rows()[0].request, earlier);
+  assert.equal(state.rows()[0].delivery, "unconfirmed");
+  assert.equal(state.rows()[0].lastDeliveryError, reason);
+});
+
 for (const status of [400, 403, 404, 429, 507]) {
   test(`an explicit courier ${status} refusal preserves its reason without retaining a new attempt`, async () => {
     const before = fullHistory();

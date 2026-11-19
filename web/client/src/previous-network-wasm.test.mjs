@@ -50,6 +50,15 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
     wallets.push(made.wallet);
     const exported = made.wallet.export_keyfile();
     assert.equal(GlassWallet.stored_on_other_network(before), false, "made on this network");
+    // The stored keyfile says whose it is without being opened, and only on
+    // the network it was made on: what lets a tab hand out an address issued
+    // ahead only while the wallet stored is the one that issued it.
+    const keyfile = [...saved.values()].find((value) => GlassWallet.keyfile_owner(before, value) !== undefined);
+    assert.equal(GlassWallet.keyfile_owner(before, keyfile), made.wallet.identity());
+    assert.equal(GlassWallet.keyfile_owner(after, keyfile), undefined, "a wallet of another network has no owner here");
+    assert.equal(GlassWallet.keyfile_owner(before, "not hex"), undefined);
+    assert.equal(GlassWallet.keyfile_owner(before, "00ff"), undefined);
+    assert.equal(GlassWallet.keyfile_owner({ ...before, publisher_key: undefined }, keyfile), undefined, "an incomplete network verifies no wallet");
 
     // The deployment restarts under a new identity: the keyfile still reads.
     await assert.rejects(GlassWallet.open(after), "a wallet of another network must not open");
@@ -61,7 +70,8 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
     const unbounded = { ...before, max_anchor_age: 0 };
     await assert.rejects(GlassWallet.open(unbounded), "windows out of bounds must not open a wallet");
     assert.equal(GlassWallet.stored_on_other_network(unbounded), false);
-    assert.equal(GlassWallet.previous_network_keyfile(unbounded, saved.get("glass_wallet_keyfile")), undefined);
+    assert.equal(GlassWallet.previous_network_keyfile(unbounded, keyfile), undefined);
+    assert.equal(GlassWallet.keyfile_owner(unbounded, keyfile), undefined);
     assert.equal(GlassWallet.stored_mnemonic(), made.mnemonic);
 
     // The guard for a stored readable wallet stands: nothing replaces it
