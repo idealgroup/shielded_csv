@@ -23,7 +23,7 @@ class L2Staging(unittest.TestCase):
         """Run the workflow's render step from the repository root, with
         `runner` as RUNNER_TEMP; returns the result and the rendered path."""
         env = {**os.environ, "RUNNER_TEMP": str(runner), "L2_PUBLISHER_PUBKEY": "aa" * 32,
-               "L2_VALIDATOR_PUBKEY": "bb" * 32, "L2_SCAN_START_HEIGHT": "123456", **env}
+               "L2_VALIDATOR_PUBKEY": "b0" * 32, "L2_SCAN_START_HEIGHT": "123456", **env}
         result = subprocess.run(["bash", "-e", "-c", step_script("Render the node config")],
                                 cwd=ROOT, env=env, capture_output=True, text=True)
         return result, runner / "l2-config/glass_coins_l2.toml"
@@ -82,7 +82,7 @@ class L2Staging(unittest.TestCase):
             self.assertNotEqual(source["marker"], marker)
             self.assertEqual(built["marker"], marker)
             self.assertEqual(built["sequencing"], "validator")
-            self.assertEqual((built["publisher_key"], built["validator"]), ("aa" * 32, "bb" * 32))
+            self.assertEqual((built["publisher_key"], built["validator"]), ("aa" * 32, "b0" * 32))
             self.assertEqual((built["uniqueness_window"], built["max_anchor_age"]), (200, 100))
             self.assertEqual(built["chain"], "test")
             # Every network setting the app has is the rendered config's.
@@ -111,7 +111,7 @@ class L2Staging(unittest.TestCase):
             # setting is cleared; a value the script cannot read stops the
             # build instead of leaving the app on another network.
             toml = Path(tmp) / "node.toml"
-            pubkey = 'pubkey = "' + "bb" * 32 + '"\n[validator]\npubkey = "' + "cc" * 32 + '"\n'
+            pubkey = 'pubkey = "' + "b0" * 32 + '"\n[validator]\npubkey = "' + "c2" * 32 + '"\n'
             toml.write_text('marker = "ab12"  # ours\n[publisher]\nmarker = "ffff"\n' + pubkey)
             self.assertEqual(run(toml).returncode, 0)
             built = json.loads(client.read_text())
@@ -120,9 +120,9 @@ class L2Staging(unittest.TestCase):
             self.assertEqual(run(toml).returncode, 0)
             built = json.loads(client.read_text())
             self.assertEqual(built["marker"], "")
-            self.assertEqual(built["publisher_key"], "bb" * 32)
+            self.assertEqual(built["publisher_key"], "b0" * 32)
             for unknown in ['[publisher]\nenable = true\n', '[publisher]\npubkey = "L2_PUBLISHER_PUBKEY"\n']:
-                toml.write_text(unknown + '[validator]\npubkey = "' + "cc" * 32 + '"\n')
+                toml.write_text(unknown + '[validator]\npubkey = "' + "c2" * 32 + '"\n')
                 self.assertNotEqual(run(toml).returncode, 0, unknown)
             for unreadable in ["marker = 'ab12'\n", 'marker = "a"\nmarker = "b"\n', 'marker = 5\n']:
                 toml.write_text(unreadable + '[publisher]\n' + pubkey)
@@ -187,7 +187,7 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
                     "GLASS_DA_SECRET": "fixture-da-key",
                     "GLASS_PUBLISHER_SECRET": "fixture-publisher-key",
                     "GLASS_VALIDATOR_SECRET": "fixture-validator-key",
-                    "L2_PUBLISHER_PUBKEY": "11" * 32,
+                    "L2_PUBLISHER_PUBKEY": "12" * 32,
                     "L2_VALIDATOR_PUBKEY": "22" * 32,
                     "L2_SCAN_START_HEIGHT": "123456",
                 }
@@ -272,7 +272,7 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
             base = Path(tmp)
             (base / "template.toml").write_text((ROOT / "deploy/glass_coins_l2.toml").read_text()
                                                 .replace("scan_start_height = 0", "scan_start_height = 5"))
-            env = {**os.environ, "L2_PUBLISHER_PUBKEY": "aa" * 32, "L2_VALIDATOR_PUBKEY": "bb" * 32,
+            env = {**os.environ, "L2_PUBLISHER_PUBKEY": "aa" * 32, "L2_VALIDATOR_PUBKEY": "b0" * 32,
                    "L2_SCAN_START_HEIGHT": "7"}
             result = subprocess.run(["bash", str(script), str(base / "template.toml"), str(base / "out.toml")],
                                     env=env, capture_output=True, text=True)

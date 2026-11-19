@@ -19,7 +19,9 @@ The whole config must be in the subset node_config.py reads, and each of
 these settings in its plainest form; anything else stops the build instead
 of being guessed at or defaulted. So does a config without a `[publisher]`
 or `[validator] pubkey`, or one that is not a key: the node then pins the
-key of its secret, which the build does not have. A config with
+key of its secret, which the build does not have. A marker or a pinned key
+the node refuses at startup stops the build as well, before anything is
+installed. A config with
 placeholders for its keys (deploy/glass_coins_l2.toml) is rendered first
 (deploy/render-l2-node-config.sh), and the app built from the rendered file.
 """

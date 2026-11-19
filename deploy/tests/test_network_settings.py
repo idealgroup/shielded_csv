@@ -24,7 +24,7 @@ LOCAL = json.loads((ROOT / 'web/client/network.json').read_text())
 IDENTITY = ROOT / 'deploy/network-identity.py'
 STAGING = ROOT / 'deploy/staging/network-json.py'
 RENDER = ROOT / 'deploy/render-l2-node-config.sh'
-L2_KEYS = {'L2_PUBLISHER_PUBKEY': 'aa' * 32, 'L2_VALIDATOR_PUBKEY': 'bb' * 32}
+L2_KEYS = {'L2_PUBLISHER_PUBKEY': 'aa' * 32, 'L2_VALIDATOR_PUBKEY': 'b0' * 32}
 
 # (section, key, a plain value line's right-hand side) for every setting of
 # the network identity, and the validator key the wallet pins.
@@ -34,7 +34,7 @@ SETTINGS = [
     ('', 'max_anchor_age', '90'),
     ('', 'sequencing', '"validator"'),
     ('publisher', 'pubkey', '"' + 'c0' * 32 + '"'),
-    ('validator', 'pubkey', '"' + 'd0' * 32 + '"'),
+    ('validator', 'pubkey', '"' + 'd3' * 32 + '"'),
 ]
 
 
@@ -206,7 +206,7 @@ class Generators(unittest.TestCase):
 
     def test_settings_set_twice_or_tables_opened_twice_stop_the_build(self):
         for name, config in GENERATORS.items():
-            for edit in [lambda c: in_section(c, 'validator', 'pubkey = "' + 'd0' * 32 + '"'),
+            for edit in [lambda c: in_section(c, 'validator', 'pubkey = "' + 'd3' * 32 + '"'),
                          lambda c: in_section(c, '', 'marker = "ffff"'),
                          lambda c: c + '\n[validator]\nenable = true\n']:
                 with self.subTest(generator=name):
@@ -279,8 +279,37 @@ class Generators(unittest.TestCase):
                                                                f'sequencing = {bad}'))
                     self.assertNotEqual(result.returncode, 0)
 
+    def test_a_publisher_key_the_node_does_not_parse_stops_the_build(self):
+        for name, config in GENERATORS.items():
+            if name == 'l2':
+                continue  # its publisher key is rendered in, and checked there
+            for broken in ['ff' * 32, 'd0' * 32, '00' * 32]:
+                with self.subTest(generator=name, key=broken[:2]):
+                    edited = in_section(without(config, 'publisher', 'pubkey'), 'publisher', f'pubkey = "{broken}"')
+                    result, network = run_generator(name, edited)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('[publisher] pubkey', result.stderr)
+                    self.assertEqual(network['chain'], 'local')
+
+    def test_a_marker_the_node_refuses_stops_the_build(self):
+        # The node's rule: an even number of hex digits, at most 64, or none.
+        for name, config in GENERATORS.items():
+            set_marker = lambda value: in_section(without(config, '', 'marker'), '', f'marker = "{value}"')
+            for bad in ['xyz', '5c0', '5c0g', '0x5c05', ' 5c05', '5c' * 33]:
+                with self.subTest(generator=name, marker=bad):
+                    result, network = run_generator(name, set_marker(bad))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('marker', result.stderr)
+                    self.assertEqual(network['chain'], 'local')
+            # A valid marker keeps its case, which the network identity hashes.
+            for good in ['', '5C05', '5c' * 32]:
+                with self.subTest(generator=name, marker=good):
+                    result, network = run_generator(name, set_marker(good))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(network['marker'], good)
+
     def test_the_validator_key_is_the_configs_and_required(self):
-        custom = 'D0' * 32
+        custom = 'D3' * 32
         for name, config in GENERATORS.items():
             set_key = lambda c, line: in_section(without(c, 'validator', 'pubkey'), 'validator', line)
             with self.subTest(generator=name):
@@ -290,7 +319,11 @@ class Generators(unittest.TestCase):
                 self.assertNotEqual(network['validator'], LOCAL['validator'])
                 # The L2 render puts the publisher's key in place of its
                 # placeholder wherever it stands, so that one is a key there.
+                # 64 hex digits are not yet a key: the node parses an x-only
+                # key, and refuses an x at or above the field prime, or one
+                # no point on the curve has.
                 for broken in [None, 'pubkey = "d0d0"', 'pubkey = "L2_VALIDATOR_PUBKEY_OTHER"',
+                               'pubkey = "' + 'ff' * 32 + '"', 'pubkey = "' + 'd0' * 32 + '"',
                                *(['pubkey = "L2_PUBLISHER_PUBKEY"'] if name != 'l2' else [])]:
                     edited = without(config, 'validator', 'pubkey') if broken is None else set_key(config, broken)
                     result, network = run_generator(name, edited)

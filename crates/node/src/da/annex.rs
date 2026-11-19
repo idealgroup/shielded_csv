@@ -48,6 +48,7 @@ use ::bitcoin::{
     taproot::{ControlBlock, LeafVersion, TaprootBuilder},
     transaction::Version,
 };
+use glass_core::parameters::DA_MARKER_MAX_BYTES;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -190,7 +191,8 @@ pub struct AnnexDa {
 }
 
 impl AnnexDa {
-    /// `marker_prefix` is hex-encoded; empty disables mining. The network
+    /// `marker_prefix` is hex-encoded, at most a txid's
+    /// [`DA_MARKER_MAX_BYTES`]; empty disables mining. The network
     /// (Signet or Regtest) follows from the [`BitcoinNetwork`] variant.
     pub fn new(
         secret_key: SecretKey,
@@ -199,6 +201,9 @@ impl AnnexDa {
         carrier: Carrier,
     ) -> Result<Self, DaError> {
         let marker_prefix = hex::decode(marker_prefix).map_err(DaError::InvalidMarkerPrefix)?;
+        if marker_prefix.len() > DA_MARKER_MAX_BYTES {
+            return Err(DaError::MarkerPrefixTooLong(marker_prefix.len()));
+        }
         let kp = secp256k1::Keypair::from_secret_key(SECP256K1, &secret_key);
         let (xonly, _) = XOnlyPublicKey::from_keypair(&kp);
         Ok(Self {
@@ -679,6 +684,9 @@ impl NullifierDa for AnnexDa {
 pub enum DaError {
     InsufficientFunds,
     InvalidMarkerPrefix(hex::FromHexError),
+    /// The marker prefix has this many bytes, more than a txid: none could
+    /// start with it.
+    MarkerPrefixTooLong(usize),
     MarkerNotFound,
     /// Esplora URL is not `https://`.
     InsecureEsploraUrl,
@@ -710,6 +718,10 @@ impl core::fmt::Display for DaError {
         match self {
             Self::InsufficientFunds => write!(f, "no UTXOs with sufficient funds"),
             Self::InvalidMarkerPrefix(e) => write!(f, "invalid marker prefix hex: {e}"),
+            Self::MarkerPrefixTooLong(len) => write!(
+                f,
+                "marker prefix is {len} bytes; a txid has {DA_MARKER_MAX_BYTES}"
+            ),
             Self::MarkerNotFound => write!(
                 f,
                 "exhausted nSequence search without finding a txid matching marker prefix"
@@ -1429,6 +1441,26 @@ mod tests {
         let mut bare = da.build_annex_tx(b"x", fake_utxos(1)).expect("build");
         bare.input[0].witness = Witness::new();
         assert_eq!(extract_payload(&bare), None);
+    }
+
+    /// A marker is at most a txid long: a longer one matches no transaction.
+    #[test]
+    fn a_marker_longer_than_a_txid_is_refused() {
+        let da = |marker: &str| {
+            AnnexDa::new(
+                test_key(),
+                BitcoinNetwork::regtest(crate::da::network::RpcConfig::new(
+                    "http://127.0.0.1:18443",
+                )),
+                marker,
+                Carrier::Annex,
+            )
+        };
+        assert!(da(&"ab".repeat(32)).is_ok());
+        assert!(matches!(
+            da(&"ab".repeat(33)),
+            Err(DaError::MarkerPrefixTooLong(33))
+        ));
     }
 
     /// Mining yields a txid whose *displayed* hex starts with the marker, and

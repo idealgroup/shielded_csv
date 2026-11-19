@@ -37,6 +37,11 @@ _ASSIGNMENT = re.compile(rf"({_BARE}){_WS}={_WS}(.*)")
 _STRING = re.compile(r'"([^"\\]*)"')
 _INTEGER = re.compile(r"0|[1-9][0-9]*")
 _KEY = re.compile(r"[0-9a-fA-F]{64}")
+# The node's DA marker rule (`check_da_marker` in
+# crates/core/src/parameters.rs): whole bytes of hex, at most a txid's 32.
+_MARKER = re.compile(r"(?:[0-9a-fA-F]{2}){0,32}")
+# The prime of secp256k1's field.
+_FIELD = 2**256 - 2**32 - 977
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 
 # The largest value of the node's u32 settings.
@@ -171,23 +176,50 @@ def integer(config, section, key):
     return int(found[1])
 
 
+def _is_x_only_key(text):
+    """Whether `text` is an x-only secp256k1 public key as the node parses
+    one (`XOnlyPublicKey`): 32 bytes of hex that are the x coordinate of a
+    point on the curve y^2 = x^3 + 7. Most of the 64-digit strings that are
+    not keys fail here, as they do in the node at startup: x must be below
+    the field prime and x^3 + 7 must have a square root (Euler's criterion;
+    no point has y = 0)."""
+    if not _KEY.fullmatch(text):
+        return False
+    x = int(text, 16)
+    return x < _FIELD and pow((pow(x, 3, _FIELD) + 7) % _FIELD, (_FIELD - 1) // 2, _FIELD) == 1
+
+
 def _public_key(config, section):
     """The key `[section] pubkey` pins, lower-cased. Unset, or anything but
-    a key, stops the build: the node then pins a key the build cannot know."""
+    a key the node would take (`_is_x_only_key`), stops the build: the node
+    then pins a key the build cannot know, or does not start."""
     pubkey = setting(config, section, "pubkey")
     if pubkey is None:
         raise SystemExit(f"[{section}] pubkey is not set in the node config; "
                          f"the app cannot pin a {section} key the build does not know")
-    if _KEY.fullmatch(pubkey):
+    if _is_x_only_key(pubkey):
         return pubkey.lower()
     raise SystemExit(f"[{section}] pubkey in the node config is not a public key")
+
+
+def _marker(config):
+    """The node's DA marker, "" when unset. One the node would refuse at
+    startup stops the build: an empty string or an even number of hex
+    digits, at most 64. The case is kept: the network identity hashes the
+    marker as configured."""
+    marker = setting(config, "", "marker") or ""
+    if _MARKER.fullmatch(marker):
+        return marker
+    raise SystemExit("marker in the node config is not a DA marker the node runs under: "
+                     "it takes an even number of hex digits, at most 64, or none")
 
 
 def app_settings(config):
     """The network.json values `config` decides: {key: value}, where a value
     of None means the key is removed.
 
-    - The node's DA marker, "" when unset.
+    - The node's DA marker, "" when unset (`_marker`); the build fails on
+      one the node refuses at startup.
     - `uniqueness_window`, `max_anchor_age`: the node's, its own defaults
       (DEFAULT_UNIQUENESS_WINDOW, DEFAULT_MAX_ANCHOR_AGE) when unset; the
       build fails unless 1 <= max_anchor_age <= uniqueness_window, as the
@@ -196,7 +228,7 @@ def app_settings(config):
       sequencing (also the node's default) the key is absent, as in the
       checked-in local network.json.
     - `publisher_key`, `validator`: the `[publisher]` and `[validator]`
-      pubkeys (`_public_key`), each required: the wallet pins the
+      pubkeys (`_public_key`), each required and a key the node parses: the wallet pins the
       validator's to verify signed roots in either mode. The identity
       includes the validator key only under validator sequencing.
 
@@ -205,7 +237,7 @@ def app_settings(config):
     app built with another value of any of them takes none of its node's
     roots.
     """
-    values = {"marker": setting(config, "", "marker") or ""}
+    values = {"marker": _marker(config)}
     window = integer(config, "", "uniqueness_window")
     age = integer(config, "", "max_anchor_age")
     window = DEFAULT_UNIQUENESS_WINDOW if window is None else window

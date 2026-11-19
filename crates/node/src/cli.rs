@@ -444,6 +444,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
     let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
     consensus.check_bounds()?;
+    // Checked here for every DA backend, the in-memory one too: the marker
+    // is in the network identity whichever carries the data, and a wallet
+    // refuses one this rule does.
+    let marker = opts.marker.or(file.marker.clone()).unwrap_or_default();
+    glass_core::parameters::check_da_marker(&marker)?;
     let validator_enabled = file.validator.enable.unwrap_or(false);
     let validator_pubkey = match sequencing {
         Sequencing::L1 => None,
@@ -650,7 +655,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             .secret
             .or(file.secret)
             .or_else(|| std::env::var(DA_SECRET_ENV).ok()),
-        marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
+        marker: marker.leak(),
         unbound_for_testing: false,
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,
@@ -2496,6 +2501,48 @@ payout_secret = "{}"
             "[bridge] payout_secret requires a persistent data_dir"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A node refuses a DA marker its wallets would, on the in-memory DA
+    /// too, which reads no transaction for it: the marker is in the network
+    /// identity either way.
+    #[tokio::test]
+    async fn a_marker_no_wallet_would_take_is_refused_on_every_da() {
+        for (name, da, marker) in [
+            ("memory-odd", "memory", "5c0".to_string()),
+            ("memory-long", "memory", "5c".repeat(33)),
+            ("regtest-odd", "regtest", "5c0".to_string()),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "glass-node-marker-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                format!("da = \"{da}\"\nmarker = \"{marker}\"\n[publisher]\nenable = true\n"),
+            )
+            .unwrap();
+            let refused = run(NodeArgs {
+                config: Some(path.clone()),
+                da: None,
+                da_publish: None,
+                uniqueness_window: None,
+                max_anchor_age: None,
+                secret: None,
+                marker: None,
+                scan_start_height: None,
+                validator_secret: None,
+                sequencing: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                refused.starts_with("marker must be the network's DA txid marker"),
+                "{name}: {refused}"
+            );
+        }
     }
 
     /// Under validator sequencing the validator orders what the publisher

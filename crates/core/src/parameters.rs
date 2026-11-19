@@ -194,6 +194,46 @@ impl std::fmt::Display for Consensus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NetworkId(pub Digest);
 
+/// The most bytes a DA marker can have, the length of a Bitcoin txid: no
+/// txid starts with a longer one. It is configured as twice as many hex
+/// digits.
+pub const DA_MARKER_MAX_BYTES: usize = 32;
+
+/// Require `marker`, a DA marker as configured, to be one a network can run
+/// under: whole bytes of hex, in either case, at most
+/// [`DA_MARKER_MAX_BYTES`] of them; the empty marker is none. A node and a
+/// wallet both hash the marker as configured into the [`NetworkId`], so both
+/// apply this one rule, whichever DA backend the node runs: a marker only
+/// one of them took would give a network the other cannot join, and
+/// correcting it afterwards makes another network.
+pub fn check_da_marker(marker: &str) -> Result<(), InvalidDaMarker> {
+    if marker.len().is_multiple_of(2)
+        && marker.len() <= 2 * DA_MARKER_MAX_BYTES
+        && marker.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(())
+    } else {
+        Err(InvalidDaMarker)
+    }
+}
+
+/// A configured DA marker that [`check_da_marker`] refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDaMarker;
+
+impl std::fmt::Display for InvalidDaMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "marker must be the network's DA txid marker: an even number of hex digits, at \
+             most {}, or empty for none",
+            2 * DA_MARKER_MAX_BYTES
+        )
+    }
+}
+
+impl std::error::Error for InvalidDaMarker {}
+
 impl NetworkId {
     /// The identity of the network running `consensus` on the DA `marker`
     /// and accepting bundles from `publisher` (any key if `None`). Under
@@ -317,6 +357,17 @@ pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_da_marker_is_whole_bytes_of_hex_no_longer_than_a_txid() {
+        for marker in ["", "5c05", "5C05", &"ab".repeat(DA_MARKER_MAX_BYTES)] {
+            assert_eq!(check_da_marker(marker), Ok(()), "{marker:?}");
+        }
+        let too_long = "ab".repeat(DA_MARKER_MAX_BYTES + 1);
+        for marker in ["5c0", "5c0g", "0x5c05", " 5c05", "5c05 ", &too_long] {
+            assert_eq!(check_da_marker(marker), Err(InvalidDaMarker), "{marker:?}");
+        }
+    }
 
     #[test]
     fn the_max_anchor_age_may_reach_but_not_exceed_the_uniqueness_window() {

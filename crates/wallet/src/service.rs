@@ -62,7 +62,7 @@ use glass_core::ledger::{
     mmr::{MmrAccumulator, MmrConsistencyProof},
 };
 use glass_core::parameters::{
-    Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing,
+    Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing, check_da_marker,
 };
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::resource::{
@@ -174,10 +174,23 @@ impl Network {
     /// it could make and save an account there, and then be refused as
     /// another network's once the key is supplied. So a configured network
     /// is refused without them, before anything is made, opened or stored.
-    /// The unbound identity of tests needs neither.
+    /// So is one whose DA marker no node could run under
+    /// (not whole bytes of hex, or longer than a txid), for the same reason.
+    /// The unbound identity of tests needs none of this.
     pub fn require_identity(&self) -> Result<(), Error> {
         if self.unbound_for_testing {
             return Ok(());
+        }
+        // The marker is hashed as configured, case and all, but it has to be
+        // one a node can run: whole bytes of hex, no more of them than a
+        // txid has, the rule a node applies at startup. A wallet made under
+        // any other marker would be another network's once the marker is
+        // corrected.
+        if check_da_marker(&self.marker).is_err() {
+            return Err(Error::MissingConfig(
+                "marker must be the network's DA txid marker: an even number of hex digits, at \
+                 most 64, or empty for none",
+            ));
         }
         if self.publisher_key.is_none() {
             return Err(Error::MissingConfig(

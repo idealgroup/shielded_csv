@@ -371,6 +371,12 @@ directories and keyfiles written before are refused (the sidecar is format
 wallets are created anew. In both sequencing modes a wallet needs the
 network's `marker`, windows, sequencing mode and publisher key. Under
 validator sequencing it also needs the validator key to derive the identity.
+A wallet is not made, opened or restored without them, nor under a marker
+that is not whole bytes of hex, at most the 32 of a txid: made under `5c0`,
+it would be another network's once the marker is corrected. A node refuses
+the same markers at startup by the same rule (`check_da_marker`), on the
+in-memory DA as on Bitcoin. A valid marker keeps the case it is configured
+in, which the identity hashes.
 The CLI reads its settings from the shared config file, and the
 browser wallet from `network.json`, which each deploy workflow fills from the
 node config it deploys (`deploy/network-identity.py`,
@@ -379,7 +385,11 @@ the sequencing mode and the publisher and validator keys, with the node's
 defaults for a window the config leaves unset. Both read the config through
 `deploy/node_config.py`, which takes only plain `key = "value"` lines under
 bare `[section]` headers and stops the build on anything else in the file,
-so a setting written in an unsupported form stops the build. A wallet whose
+so a setting written in an unsupported form stops the build. It also stops
+on a value the node itself would refuse at startup: a marker that is not an
+even number of hex digits, at most 64, and a pinned key that is not an x-only
+secp256k1 key (64 hex digits are not one unless they are the x coordinate of
+a point on the curve). A wallet whose
 identity differs from the node's rejects its root signatures. A wallet configured for a network without
 its publisher key, or under validator sequencing without its validator key,
 would derive the identity of a network no node runs, so it is refused

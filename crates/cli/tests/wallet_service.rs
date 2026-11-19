@@ -7109,6 +7109,40 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
             Err(Error::MissingConfig(_))
         ));
     }
+    // Nor under a DA marker no node could run: the DA backend takes whole
+    // bytes of hex, at most the 32 of a txid. Made under `5c0`, the wallet
+    // would be refused as another network's once the marker is corrected to
+    // `5c05`.
+    let too_long = "5c".repeat(33);
+    for marker in ["5c0", "5c0g", "0x5c05", " 5c05", too_long.as_str()] {
+        let invalid = Network {
+            marker: marker.into(),
+            ..network(Sequencing::L1, Some(publisher), None)
+        };
+        let storage = Arc::new(MemoryStorage::new());
+        let made = WalletService::create(
+            invalid.clone(),
+            ReqwestTransport::shared(),
+            Box::new(SharedStorage(storage.clone())),
+        )
+        .await;
+        assert!(
+            matches!(made, Err(Error::MissingConfig(_))),
+            "made a wallet under the marker {marker:?}"
+        );
+        assert!(storage.load().await.unwrap().is_none(), "stored a wallet");
+    }
+    // A valid marker keeps the case it is configured in, which the identity
+    // hashes; the empty marker is valid too.
+    let cased = |marker: &str| Network {
+        marker: marker.into(),
+        ..network(Sequencing::L1, Some(publisher), None)
+    };
+    let txid_long = "5c".repeat(32);
+    for marker in ["", "5C05", "5c05", txid_long.as_str()] {
+        assert!(cased(marker).require_identity().is_ok(), "{marker:?}");
+    }
+    assert_ne!(cased("5C05").id(), cased("5c05").id());
     // With its keys each network makes a wallet, and the validator a wallet
     // names is part of the identity only under validator sequencing.
     let l1 = network(Sequencing::L1, Some(publisher), None);
