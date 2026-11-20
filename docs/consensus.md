@@ -663,7 +663,9 @@ blocks. A rebuilt ledger still replays all missing signed blocks: rebuilding
 history necessarily costs work proportional to that history. Under L1
 sequencing a bundle reaches the ledger only when it is scanned back, so the
 publisher logs each landing before the scan checkpoint and marks each L1
-bundle ingested afterwards. Startup first drops every landing above the
+bundle ingested afterwards. In both modes, two transactions carrying the
+same payload in one block produce two landing events and a single ingestion
+event when the payload first lands. Startup first drops every landing above the
 checkpoint’s scan cursor. An outstanding bundle with a landing left was
 scanned and checkpointed, so startup records its ingestion, including a
 bundle in which the ledger refused a sigil: that block is not scanned again,

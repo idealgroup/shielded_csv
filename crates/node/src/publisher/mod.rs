@@ -1066,6 +1066,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// whose ingestion can be recorded once the ledger commits the block.
     fn note_landings(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) -> Vec<Digest> {
         let mut landed = Vec::new();
+        let mut seen = HashSet::new();
         for payload in payloads {
             let bid = hash_bytes(payload.as_ref());
             let Some(ingested) = self.index.ingested(bid) else {
@@ -1075,7 +1076,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 bid: hex::encode(bid),
                 height,
             });
-            if !ingested {
+            if !ingested && seen.insert(bid) {
                 landed.push(bid);
             }
         }
@@ -1594,6 +1595,48 @@ mod tests {
         let first = publisher.da.payloads(handles[0].height).unwrap();
         assert_eq!(publisher.ingest_block(1, first).accepted, 1);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_carriers_log_each_landing_and_one_ingestion_per_payload() {
+        for mode in [Sequencing::L1, Sequencing::Validator] {
+            let dir = std::env::temp_dir().join(format!(
+                "glass-duplicate-carriers-{mode:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let da = MemoryDa::default();
+            let mut publisher = match mode {
+                Sequencing::L1 => l1_publisher(&da, &dir, &dir).unwrap(),
+                Sequencing::Validator => sequencing_publisher(&da, &dir, &dir),
+            };
+            let mut publish = |i| {
+                publisher.submit(sigil(i)).unwrap();
+                if mode == Sequencing::Validator {
+                    publisher.sequence().unwrap();
+                }
+                publisher.next_bundle().unwrap()
+            };
+            let (a, first) = publish(1);
+            let (b, second) = publish(2);
+            publisher
+                .commit_block(0, [1; 32], [&first, &second, &first])
+                .unwrap();
+            let mut landings = Vec::new();
+            let mut ingestions = Vec::new();
+            for line in std::fs::read_to_string(dir.join(LOG_FILE)).unwrap().lines() {
+                match serde_json::from_str::<Event<crate::da::memory::MemoryHandle>>(line).unwrap()
+                {
+                    Event::Landed { bid, .. } => landings.push(bid),
+                    Event::Ingested { bid } => ingestions.push(bid),
+                    _ => {}
+                }
+            }
+            assert_eq!(landings, [hex::encode(a), hex::encode(b), hex::encode(a)]);
+            assert_eq!(ingestions, [hex::encode(a), hex::encode(b)], "{mode:?}");
+            drop(publisher);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// A bundle in flight that the DA layer loses is published again, byte
