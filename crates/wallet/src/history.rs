@@ -105,6 +105,19 @@ pub struct Transfer {
     /// so it stays when the handle's kept bundle is forgotten, its key
     /// changes or its escrow record is dropped.
     pub tip: Option<String>,
+    /// For a payment of a tip list, the list's token and what it was paid
+    /// for, saved with its coins ([`TipBatch`]).
+    pub tip_batch: Option<TipBatch>,
+}
+
+/// The tip list a payment belongs to: the list's token, and a digest of the
+/// list as it was confirmed and paid (every row's handle and route, the
+/// address a direct tip pays, the amount, in order). Paying the token again
+/// returns the payments only for that very list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipBatch {
+    pub id: [u8; 16],
+    pub list: [u8; 32],
 }
 
 impl Transfer {

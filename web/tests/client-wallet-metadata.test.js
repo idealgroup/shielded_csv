@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
-import { createWalletMetadata } from "../client/src/wallet-metadata.js";
+import { createWalletMetadata, TIP_BATCH_KEY } from "../client/src/wallet-metadata.js";
 
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/client-wallet.js", import.meta.url), "utf8"), { loader: "js", format: "cjs" }).code;
@@ -118,6 +118,12 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     },
     addresses: () => [...requestOwners].filter(([, owner]) => owner === identity).map(([request]) => request),
     history: () => fixture.history.get(identity) ?? [],
+    tip_batch_ids: () => [],
+    tip_many: async (id, rows, amount) => {
+      assert.ok(lock.holding, "batch spending runs under the wallet lock");
+      nameCalls.push([identity, "tip_many", id, rows, amount]);
+      return [1];
+    },
     incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => instance(current),
     ...Object.fromEntries(NAME_CALLS.map(call => [call, async (...args) => {
@@ -169,11 +175,12 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
       if (name === "./gift-claims.js") return { createGiftClaims: () => ({}), isGiftSecret: () => false };
-      if (name === "./wallet-metadata.js") return { createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
+      if (name === "./wallet-metadata.js") return { TIP_BATCH_KEY, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-driver.js" && driver === "real") return require("../client/src/wallet-driver.js");
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
         return { serialized: fn => locked(fn), requireWallet: () => getWallet(), cycle: async () => {} };
@@ -596,6 +603,56 @@ for (const [name, start] of Object.entries(NAMES_CALLS)) {
     assert.equal(app.nameCalls[0][0], ownerB);
   });
 }
+
+test("a cancelled saved tip list cannot spend from another browser tab", async () => {
+  const first = harness({ driver: "real" });
+  await first.adapter.unlockStored();
+  const second = harness({ driver: "real", sharedValues: first.values, lock: first.lock });
+  await second.adapter.unlockStored();
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const later = { ...draft, id: "b".repeat(32) };
+  await first.adapter.names.saveTipBatch(draft);
+  await assert.rejects(second.adapter.names.saveTipBatch(later), /already saved/);
+  assert.deepEqual((await second.adapter.names.loadTipBatch()).draft, draft);
+  await first.adapter.names.clearTipBatch(draft.id, false);
+  await first.adapter.names.saveTipBatch(later);
+  await assert.rejects(second.adapter.names.sendTipBatch(draft), /list changed/);
+  assert.deepEqual(second.nameCalls, []);
+  assert.deepEqual(await second.adapter.names.sendTipBatch(later), [1]);
+  assert.deepEqual(second.nameCalls, [[ownerA, "tip_many", later.id, later.recipients, 5n]]);
+});
+
+// The App opens the list panel with the calls bound to the wallet shown
+// (`names.as(metadata.bind())`, which keeps only its identity and
+// session): every list call reads and writes that wallet's metadata.
+test("a tip list is saved, read, sent and cleared through the calls bound to the wallet shown", async () => {
+  const app = harness({ driver: "real" });
+  await app.adapter.unlockStored();
+  const names = app.adapter.names.as(app.adapter.metadata.bind());
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  assert.equal((await names.loadTipBatch()).draft, null);
+  await names.saveTipBatch(draft);
+  assert.deepEqual((await names.loadTipBatch()).draft, draft);
+  assert.deepEqual(await names.sendTipBatch(draft), [1]);
+  await names.clearTipBatch(draft.id, false);
+  assert.equal((await names.loadTipBatch()).draft, null);
+  // Bound to another session, each is refused before anything is read.
+  const stale = app.adapter.names.as({ owner: ownerA, epoch: -1 });
+  await assert.rejects(stale.loadTipBatch(), /wallet changed/i);
+  await assert.rejects(stale.saveTipBatch(draft), /wallet changed/i);
+});
+
+test("restoring the same wallet does not resume a tip list from its earlier installation", async () => {
+  const app = harness({ driver: "real" });
+  await app.adapter.unlockStored();
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  await app.adapter.names.saveTipBatch(draft);
+  assert.equal((await app.adapter.names.loadTipBatch()).resumable, true);
+  await app.restoreAs(ownerA);
+  assert.equal((await app.adapter.names.loadTipBatch()).resumable, false);
+  await assert.rejects(app.adapter.names.sendTipBatch(draft), /previous wallet installation/);
+  assert.deepEqual(app.nameCalls, []);
+});
 
 // Work begun under a binding (a claim's retry, a tip pad's route) is
 // refused once another wallet was installed, even after the first one

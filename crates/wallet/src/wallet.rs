@@ -253,7 +253,8 @@ impl std::fmt::Debug for Wallet {
 // epoch) and the coins of its take-back sweeps that lost
 // ([`Wallet::lost_sweeps`]), both kept apart from the records; the bundles
 // it keeps for registered handles ([`TipPayee`]); the handle a sent
-// payment tipped ([`Transfer::tip`]); the bundles a top-up issued that no
+// payment tipped ([`Transfer::tip`]) and the tip list it belongs to
+// ([`crate::history::TipBatch`]); the bundles a top-up issued that no
 // accepted upload named yet ([`PendingUpload`]); and each escrow's refund
 // address ([`Escrow::refund`]).
 // Format 23 adds typed Lightning withdrawal openings and pending payout state.
@@ -1143,6 +1144,7 @@ impl Wallet {
             courier: None,
             request_courier: None,
             tip: None,
+            tip_batch: None,
         });
         Ok(())
     }
@@ -1267,10 +1269,15 @@ impl Wallet {
 
     /// Record that the most recent transfer, a sent payment, tipped the X
     /// handle `handle` (normalised).
-    pub(crate) fn tip_last_transfer(&mut self, handle: &str) {
+    pub(crate) fn tip_last_transfer(
+        &mut self,
+        handle: &str,
+        batch: Option<crate::history::TipBatch>,
+    ) {
         if let Some(last) = self.history.last_mut() {
             debug_assert_eq!(last.direction, Direction::Sent);
             last.tip = Some(handle.to_owned());
+            last.tip_batch = batch;
         }
     }
 
@@ -1673,6 +1680,7 @@ impl Wallet {
             courier: None,
             request_courier: None,
             tip: None,
+            tip_batch: None,
         });
         Ok(coin)
     }
@@ -2089,7 +2097,19 @@ impl Wallet {
 
     /// Whether [`Self::add_escrow`] would take a new record.
     pub(crate) fn can_add_escrow(&self) -> bool {
-        self.escrows.len() < ESCROWS_KEPT || self.droppable_escrow().is_some()
+        self.escrow_capacity() != 0
+    }
+
+    /// How many new escrows fit, including slots reclaimable from closed records.
+    pub(crate) fn escrow_capacity(&self) -> usize {
+        let occupied = self
+            .escrows
+            .iter()
+            .filter(|e| e.state == EscrowState::Open || e.sweep.is_some())
+            .count();
+        ESCROWS_KEPT
+            .saturating_sub(occupied)
+            .min((u32::MAX - self.next_escrow_epoch()) as usize)
     }
 
     /// The epoch of the next escrow account this wallet opens: one past
@@ -3253,7 +3273,7 @@ mod tests {
         w.new_address();
         w.send(wallet(2).address(), Value(2)).unwrap();
         // A tip's handle is the payment's own, so the backup restores it.
-        w.tip_last_transfer("dave");
+        w.tip_last_transfer("dave", None);
         w.sign_on(&archive).unwrap();
         w.count_revision();
         assert_ne!(
@@ -5920,7 +5940,7 @@ mod tests {
         let mut w = wallet(1);
         w.mint(Value(5)).unwrap();
         w.send(wallet(2).address(), Value(2)).unwrap();
-        w.tip_last_transfer("dave");
+        w.tip_last_transfer("dave", None);
         let reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
         assert_eq!(
             reopened.last_transfer().unwrap().tip.as_deref(),
@@ -6027,6 +6047,7 @@ mod tests {
         }
         let address = wallet(3).new_address();
         let epoch = w.next_escrow_epoch();
+        assert_eq!(w.escrow_capacity(), 0);
         assert!(!w.can_add_escrow());
         assert!(!w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
         assert_eq!(w.escrows().len(), ESCROWS_KEPT);
@@ -6039,6 +6060,7 @@ mod tests {
         assert!(!w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
         // One closed with no sweep goes for a handle of any name.
         w.escrows_mut()[7].sweep = None;
+        assert_eq!(w.escrow_capacity(), 1);
         assert!(w.can_add_escrow());
         assert!(w.add_escrow(escrow("another", epoch, address, EscrowState::Open)));
         assert_eq!(w.escrows().len(), ESCROWS_KEPT);

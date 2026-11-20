@@ -674,6 +674,23 @@ A wallet can tip an X account by its handle (`WalletService::tip`, `glass
 wallet tip @handle <amount>`), through a **names service** (`[names]`, served
 by `glass faucet` under `/names`; [API](../API.md#names)), found at
 `Network::names` (`[wallet] names`, `--names`, the browser config's `names`).
+
+The browser also sends a confirmed list of up to 25 handles through
+`WalletService::tip_many`. It checks every confirmed route against the names
+service, verifies the total against the balance, and reserves distinct escrow
+epochs within the wallet's available record slots. It then uses the ordinary
+multi-recipient payment flow. Each transfer's handle, the batch's random
+token and any escrow records are saved with the coins before publication.
+Each payment records the token with a digest of the list as confirmed
+(every row's handle, route and the address a direct tip pays, the amount,
+in order: `TipBatch`), and repeating a saved batch returns the original
+payment IDs only for that very list; a changed list under the same token
+is refused (`BadTipBatch`) before any ID is returned. The wallet's
+publication and delivery cycle finishes those transfers independently of
+the browser's saved review. A changed or refused route leaves the batch
+unpaid. The batch token is local wallet history metadata and does not enter
+a coin, sigil or signed request.
+
 The service has two roles.
 
 **Registrar.** A wallet registers in two steps, so that nothing in a link
@@ -2483,8 +2500,8 @@ refusal, and the earlier payment may still arrive.
 Wallet keyfile and backup format 24 add the escrow records of tips to X
 handles, one per tip with its coin proof, the count of escrow accounts
 opened and the coins of lost take-back sweeps, the bundles kept for
-registered ones and the handle a sent payment tipped ([names and
-tips](#names-and-tips)); format 23 added typed Lightning withdrawal openings and
+registered ones, the handle a sent payment tipped and the tip list it
+belongs to ([names and tips](#names-and-tips)); format 23 added typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an

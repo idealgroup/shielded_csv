@@ -23,6 +23,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/main.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
+const tipBatchCode = transformSync(readFileSync(new URL("../client/src/tip-batch.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
 const faucetHookCode = transformSync(readFileSync(new URL("../client/src/use-faucet-asks.js", import.meta.url), "utf8"), { format: "cjs" }).code;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
@@ -213,7 +214,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
-        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"] }, children),
+        PressDepth: ({ children, onClick, disabled, className, type, ...props }) => React.createElement("button", { onClick, disabled, className, type: type ?? "button", "aria-label": props["aria-label"] }, children),
         usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, trailing, readOnly }) => React.createElement("label", null,
@@ -244,6 +245,12 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         WalletCorners: () => null, BackupWordsButton: () => null, ExplorerLink: () => null, WithdrawButton: () => null,
       };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./tip-batch.jsx") {
+        const batchContext = { ...context, module: { exports: {} } };
+        vm.runInNewContext(tipBatchCode, batchContext);
+        return batchContext.module.exports;
+      }
+      if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./request-history.js") return require("../client/src/request-history.js");
@@ -998,6 +1005,88 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.finishSendTransition();
     assert.equal(app.button("Slide to tip @erin"), undefined);
   } finally { await app.close(); }
+});
+
+test("real App: a pasted tip list needs a fresh review after a route change and recovers after reload", async () => {
+  let saved = null, paymentIds = [], sent = 0, sends = 0, linked = false, readFails = false;
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => handle === "alice" || (handle === "bob" && linked)
+      ? { handle, registered: true, address: (handle === "alice" ? "a" : "b").repeat(64) }
+      : { handle, registered: false, address: null },
+    batchLimits: async () => ({ balance: 100, escrows: 3 }),
+    loadTipBatch: async () => {
+      if (readFails) throw new Error("storage unavailable until reload");
+      return {
+        draft: saved, ids: paymentIds,
+        delivery: [
+          { payment: { proof_delivered: true } },
+          { payment: { handoff_delivered: true } },
+          { escrow: { status: "waiting", handle: "carol" } },
+        ],
+      };
+    },
+    saveTipBatch: async (draft) => { assert.equal(saved, null); saved = draft; },
+    clearTipBatch: async (id) => { assert.equal(saved.id, id); saved = null; },
+    sendTipBatch: async (draft) => {
+      sends++;
+      assert.equal(saved, draft, "save the confirmed intent before invoking payment");
+      assert.deepEqual(Array.from(draft.recipients, (r) => r.handle), ["alice", "bob", "carol"]);
+      if (!linked) {
+        linked = true;
+        throw Object.assign(new Error("changed"), { namesCode: "route_changed", tipHandle: "bob", paymentOutcome: "not-made" });
+      }
+      assert.equal(draft.recipients[1].route, "registered");
+      paymentIds = [10, 11, 12];
+      sent += 3;
+      readFails = true;
+      // The browser wrapper cannot establish the result in this turn.
+      throw Object.assign(new Error("response unavailable"), { paymentOutcome: "unknown" });
+    },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const openBatch = async (app) => {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.click("Tip on X");
+    await app.click("Paste a list");
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await openBatch(app);
+    await app.fill("X handles", "@Alice, @BOB\n@alice @carol @@invalid");
+    await app.fill("Sats per person", "7");
+    assert.match(app.host.textContent, /invalid entries.*@@invalid/);
+    assert.equal(app.button("Review tips").disabled, true);
+    await app.fill("X handles", "@Alice, @BOB\n@alice @carol");
+    await app.click("Review tips");
+    assert.match(app.host.textContent, /3 recipients · 21 sats total/);
+    assert.match(app.host.textContent, /1 direct · 2 claimable/);
+    assert.equal(sends, 0);
+    await app.click("Send tips");
+    assert.match(app.host.textContent, /@bob's tip route changed/);
+    assert.equal(app.button("Resume send").disabled, true);
+    assert.equal(sent, 0);
+    await app.click("Edit and review");
+    await app.click("Review tips");
+    assert.match(app.host.textContent, /2 direct · 1 claimable/);
+    await app.click("Send tips");
+    assert.match(app.host.textContent, /Resume this list to recover their payment status/);
+  } finally { await app.close(); }
+
+  readFails = false;
+  const reopened = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await openBatch(reopened);
+    assert.match(reopened.host.textContent, /The wallet created all 3 tips/);
+    assert.match(reopened.host.textContent, /Proof delivered/);
+    assert.match(reopened.host.textContent, /Pending handoff delivered/);
+    assert.match(reopened.host.textContent, /Waiting for @carol to claim/);
+    assert.equal(reopened.button("Resume send"), undefined);
+    await reopened.click("Refresh delivery");
+    assert.equal(sends, 2);
+    assert.equal(sent, 3);
+  } finally { await reopened.close(); }
 });
 
 // X profiles (web/README.md, Tips to X handles): the profile of a handle

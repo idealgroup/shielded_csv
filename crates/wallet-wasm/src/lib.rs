@@ -244,6 +244,11 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if let Some(code) = errors::names_code(&e) {
         let _ = js_sys::Reflect::set(&value, &"namesCode".into(), &code.into());
     }
+    if let glass_wallet::service::Error::TipRouteChanged { handle }
+    | glass_wallet::service::Error::NameKeyChanged { handle } = &e
+    {
+        let _ = js_sys::Reflect::set(&value, &"tipHandle".into(), &handle.as_str().into());
+    }
     value.into()
 }
 
@@ -260,6 +265,26 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
         let _ = js_sys::Reflect::set(&value, &"giftCode".into(), &code.into());
     }
     value
+}
+
+fn confirmed_tip_route(route: &str, address: Option<String>) -> Result<ConfirmedRoute, JsValue> {
+    Ok(match (route, address) {
+        ("escrow", None) => ConfirmedRoute::Escrow,
+        ("registered", Some(address)) => ConfirmedRoute::Registered {
+            address: glass_core::resource::id::Address(parse_hash32(&address)?),
+        },
+        _ => {
+            return Err(error(
+                "route is \"escrow\", or \"registered\" with the address shown",
+            ));
+        }
+    })
+}
+
+fn parse_tip_batch(id: &str) -> Result<[u8; 16], JsValue> {
+    let mut batch = [0; 16];
+    hex::decode_to_slice(id, &mut batch).map_err(error)?;
+    Ok(batch)
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -2123,17 +2148,7 @@ impl GlassWallet {
         route: String,
         address: Option<String>,
     ) -> Result<JsValue, JsValue> {
-        let confirmed = match (route.as_str(), address) {
-            ("escrow", None) => ConfirmedRoute::Escrow,
-            ("registered", Some(address)) => ConfirmedRoute::Registered {
-                address: glass_core::resource::id::Address(parse_hash32(&address)?),
-            },
-            _ => {
-                return Err(error(
-                    "route is \"escrow\", or \"registered\" with the address shown",
-                ));
-            }
-        };
+        let confirmed = confirmed_tip_route(&route, address)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
@@ -2185,6 +2200,52 @@ impl GlassWallet {
                 .map(|(id, delivered)| DeliveredView::new(id, delivered))
                 .collect(),
         })
+    }
+
+    /// Number of new claimable tips this wallet can hold.
+    pub fn escrow_capacity(&self) -> Result<usize, JsValue> {
+        Ok(self.service()?.escrow_capacity())
+    }
+
+    /// Payment IDs created by this tip batch, in recipient order.
+    pub fn tip_batch_ids(&self, id: String) -> Result<JsValue, JsValue> {
+        to_js(&self.service()?.tip_batch_ids(parse_tip_batch(&id)?))
+    }
+
+    /// Pay confirmed { handle, route, address? } entries on a single sigil.
+    /// Repeating a saved batch returns the original payment IDs.
+    pub async fn tip_many(
+        &self,
+        id: String,
+        recipients: JsValue,
+        amount: u64,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(serde::Deserialize)]
+        struct TipInput {
+            handle: String,
+            route: String,
+            address: Option<String>,
+        }
+        let batch = parse_tip_batch(&id)?;
+        let inputs: Vec<TipInput> = serde_wasm_bindgen::from_value(recipients).map_err(error)?;
+        let recipients = inputs
+            .into_iter()
+            .map(|input| {
+                Ok((
+                    input.handle,
+                    confirmed_tip_route(&input.route, input.address)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let ids = service
+            .borrow_mut()
+            .tip_many(batch, recipients, Value(amount))
+            .await
+            .map_err(service_error)?;
+        to_js(&ids)
     }
 
     /// Every escrowed tip, oldest first: `[{ payment, handle, escrow,

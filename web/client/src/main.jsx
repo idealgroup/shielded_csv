@@ -26,6 +26,7 @@ import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
+import { TipBatch } from "./tip-batch.jsx";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
 import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
@@ -1530,7 +1531,7 @@ function filterSendDraft(saved, keep) {
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked, tipped = [], profiles = {} }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "tip" (Tip on X, a handle typed with the
@@ -2692,6 +2693,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               error={recipientError}
               onBack={() => { setRecipientError(""); go("to"); }}
               onPick={(handle) => resolve(`@${handle}`, { from: "tip" })}
+              onTipBatch={onTipBatch}
             />
           </Slide>
         )}
@@ -2894,7 +2896,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 // `tipSuggestions`; read from this browser, nothing asked of a server as it
 // is typed), then the handle typed itself. Enter, or a row, checks it
 // (`onPick`, the handle lowercase).
-function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPick }) {
+function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPick, onTipBatch }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed);
   // Typed, and no handle (too long, or anything but letters, digits and
   // _ after one `@`): refused as it is, never cut down to one.
@@ -2926,6 +2928,7 @@ function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPic
           <Icon path={CHEVRON_LEFT_ICON} className="size-[16px]" />
         </PressDepth>
         <h2 className="text-[15px] font-bold">Tip on X</h2>
+        {onTipBatch && <span className="ml-auto"><TextAction icon={PASTE_ICON} onClick={onTipBatch}>Paste a list</TextAction></span>}
       </div>
       <form
         onSubmit={(event) => {
@@ -4929,6 +4932,8 @@ export function App() {
   const walletGeneration = useRef(0);
   const [walletFrameKey, setWalletFrameKey] = useState(0);
   const renderedGeneration = walletGeneration.current;
+  const [tipBatch, setTipBatch] = useState(null);
+  const activeTipBatch = tipBatch?.generation === renderedGeneration ? tipBatch.names : null;
   // Local taps take effect while their durable mutations wait behind SDK
   // traffic. Keep these changes separate from saved state so rehydration
   // cannot resurrect a pending removal, and failure can restore the row.
@@ -5173,6 +5178,7 @@ export function App() {
         // still running is refused its next step and shows nothing.
         setClaimView(null);
         setClaimOpen(false);
+        setTipBatch(null);
         setBackupOpen(false);
         setBackupAsked(false);
         setTipBook({ tips: [] });
@@ -6551,6 +6557,9 @@ export function App() {
                         onGiftLink={takeGift}
                         onDone={() => showTab("activity")}
                         onUnlocked={claimAfterUnlock}
+                        onTipBatch={NAMES?.batchAvailable && metadataIdentity ? () => {
+                          setTipBatch({ generation: renderedGeneration, names: NAMES.as(metadata.bind()) });
+                        } : null}
                         tipped={tipped}
                         profiles={xProfiles}
                       />
@@ -6559,6 +6568,17 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
+            {activeTipBatch && (
+              <Modal open onClose={() => setTipBatch(null)} title="Tip a list on X">
+                <TipBatch names={activeTipBatch}
+                  onPaid={() => {
+                    if (renderedGeneration !== walletGeneration.current) return;
+                    tipsChecked.current.checked = 0;
+                    refresh().then(() => renderedGeneration === walletGeneration.current && wallet.deliverPending());
+                  }}
+                  onActivity={() => { setTipBatch(null); showTab("activity"); }} />
+              </Modal>
+            )}
             {NAMES && (
               <Modal open={claimOpen && !!shownClaim} onClose={() => setClaimOpen(false)} title="Claim tips">
                 {shownClaim && (

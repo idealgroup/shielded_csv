@@ -263,6 +263,11 @@ export function createWalletDriver({
       wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined));
   }
 
+  function tipMany(batch, beforePay) {
+    return payItems(acting(), [], beforePay, (wallet) =>
+      wallet.tip_many(batch.id, batch.recipients, BigInt(batch.amount)));
+  }
+
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
   async function giveGift(sats, onSecret) {
@@ -309,5 +314,5 @@ export function createWalletDriver({
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
   }
 
-  return { serialized, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory };
+  return { serialized, requireWallet, cycle, retryPublication, pay, payMany, tip, tipMany, giveGift, getHistory };
 }

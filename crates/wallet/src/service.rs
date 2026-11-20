@@ -645,6 +645,8 @@ pub enum Error {
     /// ([`crate::ESCROWS_KEPT`]) and none of them can be dropped: each is
     /// open, being swept, or the latest of its handle.
     EscrowsFull,
+    /// The requested tip batch is invalid or its token already names a different batch.
+    BadTipBatch(&'static str),
     /// A take-back of an escrow account whose tip is not credited to it yet:
     /// not finalised, so neither its kept proof nor the courier credits it.
     /// Nothing was swept; try again once it lands.
@@ -810,6 +812,7 @@ impl std::fmt::Display for Error {
                 "@{handle}'s key changed: the names service no longer names the wallet this \
                  wallet paid before for that handle"
             ),
+            Error::BadTipBatch(reason) => write!(f, "invalid tip batch: {reason}"),
             Error::EscrowsFull => write!(
                 f,
                 "this wallet keeps {} escrowed tips' records already and can drop none: take \
@@ -907,8 +910,8 @@ impl From<InvalidWindowBounds> for Error {
 mod tips;
 use tips::Tipping;
 pub use tips::{
-    ClaimAttempt, Claims, ConfirmedRoute, Payout, PayoutState, Recovered, Resolved, TakenBack, Tip,
-    TipChange, TipRoute, TipStatus, Tipped,
+    ClaimAttempt, Claims, ConfirmedRoute, MAX_TIP_RECIPIENTS, Payout, PayoutState, Recovered,
+    Resolved, TakenBack, Tip, TipChange, TipRoute, TipStatus, Tipped,
 };
 
 /// The proof services, and the validator that attests the roots their
@@ -1797,16 +1800,15 @@ impl WalletService {
     }
 
     /// [`Self::pay`], or [`Self::pay_deferred`] with no `allow_uploads`;
-    /// `tip`, the X handle every payment made tips ([`Transfer::tip`]) and
-    /// the escrow record a tip opens, recorded with the coins, before they
-    /// are saved: a payment refused or unmade leaves neither.
+    /// When present, `tips` supplies the metadata for each recipient in
+    /// order. It is saved with the coins, including any escrow records.
     async fn pay_inner<S, F>(
         &mut self,
         recipients: Vec<Recipient>,
         timeout: Duration,
         mut sleep: S,
         allow_uploads: bool,
-        tip: Option<Tipping<'_>>,
+        tips: Option<&[Tipping<'_>]>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
@@ -1887,7 +1889,9 @@ impl WalletService {
 
         let snapshot = self.wallet.clone();
         let mut ids = Vec::with_capacity(planned.len());
-        for (recipient, (amount, destination)) in recipients.iter().zip(&planned) {
+        for (index, (recipient, (amount, destination))) in
+            recipients.iter().zip(&planned).enumerate()
+        {
             let courier = match destination {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
@@ -1901,8 +1905,9 @@ impl WalletService {
                 self.wallet = snapshot;
                 return Err(e);
             }
-            if let Some(tip) = &tip {
-                self.wallet.tip_last_transfer(tip.handle);
+            if let Some(tips) = tips {
+                let tip = &tips[index];
+                self.wallet.tip_last_transfer(tip.handle, tip.batch);
                 if !tip.apply(&mut self.wallet) {
                     self.wallet = snapshot;
                     return Err(Error::EscrowsFull);
