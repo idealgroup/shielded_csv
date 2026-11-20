@@ -47,6 +47,8 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], linkWatches = [], linkTimers = new Map(), navigationTimers = new Map();
   let scanner, done = 0;
+  // Each render's onUnlocked, so a check can answer after Back.
+  const checks = [];
   const wallet = {
     metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret: () => false,
@@ -70,7 +72,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
     ResizeObserver: class { observe() {} disconnect() {} },
     TestScanner: props => { scanner = props; return React.createElement("section", { "data-scanning": true }, "Scanning", React.createElement("button", { onClick: props.onBack }, "Scanner back")); },
     TestGiftQr: ({ onBack }) => React.createElement("button", { onClick: onBack }, "Gift back"),
-    TestUnlock: () => React.createElement("section", null, "Unlock form"),
+    TestUnlock: ({ onUnlocked }) => { checks.push(onUnlocked); return React.createElement("section", null, "Unlock form", React.createElement("button", { onClick: onUnlocked }, "Post checked")); },
     require(name) {
       if (name === "react") return React;
       if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
@@ -117,6 +119,9 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
   });
   return {
     host, sent, gifts, wallet, draft, done: () => done,
+    async postChecked() { assert.ok(checks.length, "unlock step shown"); await this.settle(() => checks.at(-1)()); },
+    checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
+    lastCheck() { assert.ok(checks.length, "unlock step shown"); return checks.at(-1); },
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
@@ -667,6 +672,111 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     assert.equal(app.done(), 1);
   } finally { await app.close(); }
 });
+
+const gated = { ...bridge, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" };
+const gatedWithdrawal = (options = {}) => harness({
+  start: { withdraw: true, address: "bc1-target", amount: 5 },
+  withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: async () => gated },
+  ...options,
+});
+
+test("Send: a withdrawal waiting on the post goes out once the post is checked", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    assert.equal(app.sent.length, 0, "no token yet, so nothing is sent");
+    await app.click("Post checked");
+    assert.equal(app.sent.length, 1, "the slide already asked for it: no second slide");
+    assert.equal(app.sent[0].withdraw.to, "bc1-target");
+    assert.equal(app.sent[0].withdraw.amount, 5);
+    assert.deepEqual(app.sent[0].withdraw.gate, gated.gate);
+    await app.postChecked();
+    assert.equal(app.sent.length, 1, "a second answer cannot send it again");
+  } finally { await app.close(); }
+});
+
+test("Send: Back from the post step drops the withdrawal its check would send", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    await app.click("Back");
+    await app.click("1");
+    await app.postChecked();
+    assert.equal(app.sent.length, 0, "the check answering after Back sends nothing");
+    assert.ok(app.button("Slide to withdraw"), "the pad stays, with its new amount to slide");
+  } finally { await app.close(); }
+});
+
+test("Send: overlapping post checks send the withdrawal once", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    await app.settle(() => { app.checkAnswers(); app.checkAnswers(); });
+    assert.equal(app.sent.length, 1, "both answer before React commits the first: only one sends");
+  } finally { await app.close(); }
+});
+
+test("Send: a post check answering after Send closes sends nothing", async () => {
+  const app = await gatedWithdrawal();
+  await app.click("Slide to withdraw");
+  await app.close();
+  await act(async () => { app.checkAnswers(); await tick(); });
+  assert.equal(app.sent.length, 0);
+});
+
+test("Send: a check from an abandoned post step does not send the next slide's withdrawal", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    const abandoned = app.lastCheck();
+    await app.click("Back");
+    await app.click("1");
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    await app.settle(abandoned);
+    assert.equal(app.sent.length, 0, "the earlier step's answer leaves the new one waiting");
+    assert.match(app.host.textContent, /Unlock form/);
+    await app.postChecked();
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].withdraw.amount, 51);
+  } finally { await app.close(); }
+});
+
+test("Send: a Lightning invoice that expires during the post check returns to the first step", async () => {
+  const invoice = lightningInvoice("lntbs1amountless");
+  const app = await gatedWithdrawal({
+    start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
+    withdrawals: { available: true, invoice: async () => invoice, status: async () => ({ ...lightningBridge, gate: gated.gate, post_code: "CODE" }) },
+  });
+  try {
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    invoice.expires_at = Math.floor(Date.now() / 1000) - 1;
+    await app.click("Post checked");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /expired\. Paste a new one/);
+    assert.ok(app.button("Paste"), "a new invoice can be pasted from here");
+  } finally { await app.close(); }
+});
+
+for (const when of ["at once", "after the handoff"]) {
+  test(`Send: a withdrawal refused ${when} after the post check shows why on the pad`, async () => {
+    let refuse;
+    const app = await gatedWithdrawal({ onSend: (payment, onRejected) => {
+      if (when === "at once") return { accepted: false, reason: "Bridge refused" };
+      refuse = onRejected;
+      return { accepted: true };
+    } });
+    try {
+      await app.click("Slide to withdraw");
+      await app.click("Post checked");
+      if (refuse) await app.settle(() => refuse("Bridge refused"));
+      assert.match(app.host.textContent, /Bridge refused/);
+      assert.ok(app.button("Slide to withdraw"), "on the pad, to slide again");
+    } finally { await app.close(); }
+  });
+}
 
 test("Send: amountless Lightning withdrawal uses the chosen amount and existing confirmation handoff", async () => {
   const app = await harness({

@@ -1274,6 +1274,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // unlocks withdrawals), and the side the view it brought came in from.
   const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
   const { mode, side } = view;
+  // The withdrawal waiting on the post step, as an attempt of its own
+  // (each slide that opens the step makes a new one): claimed,
+  // synchronously, by the first check of that attempt to answer, and
+  // dropped by any navigation or by Send leaving, so no later answer, and
+  // no answer from an earlier attempt, can send it.
+  const awaitingPost = useRef(start.unlock ? {} : null);
   const move = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
   // Navigation abandons the read that belonged to the previous view.
   const cancelRead = () => {
@@ -1283,6 +1289,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   };
   const go = (next) => {
     cancelRead();
+    awaitingPost.current = null;
     if (mode === "gift" || next === "gift") {
       amount.set(0);
       setAddress("");
@@ -1360,9 +1367,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   useEffect(() => {
     if (!present) {
       if (attempt.current) attempt.current.closed = true;
+      awaitingPost.current = null;
       cancelRead();
     }
   }, [present]);
+  useEffect(() => () => { awaitingPost.current = null; }, []);
 
   // Accepting the handoff starts the short transition to Activity. The
   // wallet operation and a payment link's wait continue in App, rather
@@ -1854,6 +1863,30 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     return true;
   };
 
+  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
+
+  // The post checked. Read through a ref when the check answers, so it
+  // sees Send as it is then. Only the first answer while the withdrawal
+  // still waits acts: after Back, Send closing, or an earlier answer, it
+  // does nothing more (the tokens are kept for the next slide).
+  const unlocked = useRef(null);
+  const unlockFor = (attempt) => () => unlocked.current(attempt);
+  unlocked.current = (attempt) => {
+    if (!attempt || awaitingPost.current !== attempt) return;
+    awaitingPost.current = null;
+    // For a waiting withdrawal there is nothing more to do here: Activity
+    // claims it with the new token.
+    if (start.unlock) {
+      onUnlocked?.();
+      return onDone();
+    }
+    // The withdrawal the slide asked for goes out with the token just
+    // earned, with no second slide. From the pad, where a refusal's reason
+    // shows; an invoice that expired meanwhile moves on to the first step.
+    go("pad");
+    if (ready(false)) dispatch(withdrawal());
+  };
+
   const confirm = () => {
     if (submitting) return false;
     // Called by a control since replaced: its payee and amount are stale.
@@ -1865,9 +1898,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         // with none kept, the post that earns them comes first.
         if (bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
           go("unlock");
+          awaitingPost.current = {};
           return false;
         }
-        return dispatch({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
+        return dispatch(withdrawal());
       }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.waiting ? pending.current : address;
@@ -1962,7 +1996,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               mode === "scan"
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
                 : mode === "unlock"
-                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
+                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]
                   : mode === "gift"
                     ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
                     : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
@@ -2068,19 +2102,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         )}
         {mode === "unlock" && bridge?.gate && (
           <Slide key="unlock" dir={side} className="flex flex-1 flex-col">
-            <UnlockWithdrawals
-              bridge={bridge}
-              onUnlocked={() => {
-                // For a waiting withdrawal there is nothing more to do
-                // here: Activity claims it with the new token.
-                if (start.unlock) {
-                  onUnlocked?.();
-                  return onDone();
-                }
-                setStatus(`Unlocked: ${withdrawalTokens.left(bridge.owner, bridge.gate)} withdrawals`);
-                go("pad");
-              }}
-            />
+            {/* Its checks answer for the attempt it was opened for. */}
+            <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} />
           </Slide>
         )}
         {mode === "unlock" && !bridge?.gate && (
