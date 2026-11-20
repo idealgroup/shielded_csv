@@ -1309,6 +1309,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // The contact being edited, {} for a new one, or null for the card.
   const [editing, setEditing] = useState(null);
   const nameField = useRef(null);
+  const typedField = useRef(null);
   // Older wallet addresses retain their Activity labels, but only this
   // wallet's Faucet belongs among its contacts.
   const listedContacts = withoutRetiredFaucets(contacts, faucetAddress);
@@ -1625,7 +1626,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setTyping(true);
   };
 
+  // A withdrawal's Paste opens the field to paste into, focused in the
+  // tap so iOS raises the keyboard and its paste menu: an address or
+  // invoice is pasted by hand, not read from the clipboard behind a
+  // permission prompt.
   const paste = async () => {
+    if (start.withdraw) {
+      flushSync(() => enter());
+      typedField.current?.focus({ preventScroll: true });
+      return;
+    }
     const read = ++reads.current;
     dropPending();
     setReading(true);
@@ -2144,7 +2154,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           <MyContact onBack={() => setContactOpen(false)} />
         )}
       </Modal>
-      <Modal open={typing} onClose={() => setTyping(false)} title={start.withdraw ? "Bitcoin address or Lightning invoice" : "Payment request"}>
+      <Modal open={typing} onClose={() => setTyping(false)} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin address or Lightning invoice" : "Payment request"}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -2155,7 +2165,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           className="flex flex-col gap-2"
         >
           {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
-          <FloatingLabelInput label={start.withdraw ? "Bitcoin address or Lightning invoice" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} autoComplete="off" hintRow={false} />
+          <FloatingLabelInput label={start.withdraw ? "Bitcoin address or Lightning invoice" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
           <PressDepth type="submit" wrapperClassName="self-end">
             Done
           </PressDepth>

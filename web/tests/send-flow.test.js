@@ -83,7 +83,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"] }, children) };
-      if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange }) => React.createElement("input", { "aria-label": label, value, onChange: event => onChange(event.target.value) }) };
+      if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       if (name.includes("modal")) return { Modal: ({ open, children }) => open ? React.createElement("section", null, children) : null };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
       if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
@@ -626,6 +626,25 @@ test("Send: invalid clipboard entry keeps the reason for correcting its prefille
     assert.match(app.host.textContent, /Not a payment request/, "automatic correction keeps the failure that just opened the field");
     await app.fill("alice");
     assert.doesNotMatch(app.host.textContent, /Not a payment request/, "editing the request retires the error for its old value");
+  } finally { await app.close(); }
+});
+
+test("Send: a withdrawal's Paste opens the focused field without reading the clipboard", async () => {
+  let reads = 0;
+  const app = await harness({
+    start: { withdraw: true },
+    clipboard: async () => { reads++; return "bc1-target"; },
+    withdrawals: { available: true, isAddress: async value => value === "bc1-target" },
+  });
+  try {
+    await app.click("Paste");
+    assert.equal(reads, 0, "the clipboard is left to the field's own paste");
+    const input = app.host.querySelector("input");
+    assert.ok(input, "the address field opens at once");
+    assert.equal(input.value, "");
+    assert.ok(document.activeElement === input, "focused in the tap, so the keyboard and its paste menu come up");
+    await app.fill("bc1-target"); await app.click("Done");
+    assert.ok(app.button("Slide to withdraw"));
   } finally { await app.close(); }
 });
 
