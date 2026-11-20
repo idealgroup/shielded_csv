@@ -428,6 +428,34 @@ return `422` with a reason. This pre-spend check reserves nothing: admission che
 again and atomically reserves the payment hash for the accepted claim. Use each
 invoice once, even though it contains no amount.
 
+#### Lightning addresses
+
+While Lightning is enabled, the bridge resolves Lightning addresses (LUD-16,
+`name@domain`) through their LNURL-pay service (LUD-06) for wallets that
+cannot ask it themselves: a browser reads a service only when its CORS
+headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin`
+twice, which browsers reject. Both routes reserve and record nothing, log
+nothing, and answer `422` with a reason as text when Lightning is disabled or
+the address does not resolve (the service's own LUD-06 `reason` is passed on,
+control characters removed, at most 200 characters).
+
+| Route | Returns |
+|---|---|
+| `GET /lightning/address/{address}` | `{ address, min_msat, max_msat, metadata }`: the address lower-cased, the least and greatest amount the service takes in millisatoshis, and its metadata verbatim (an invoice's description hash commits to its SHA-256). The callback stays with the bridge. |
+| `GET /lightning/address/{address}/invoice/{sats}` | `{ invoice, metadata }`: an invoice of exactly `sats` from the service, after the bridge's value policy, the service's bounds, the invoice's signature, network, ten minutes of lifetime, amount (it must name exactly `sats`) and description hash (when it has one, of the metadata), then everything `POST /lightning/check` checks. A wallet withdraws to it as to a pasted invoice and should check it again. Sent with `Cache-Control: no-store`: an invoice is single-use, and a shared cache must never hand one to two wallets. |
+
+What the bridge fetches is confined (`crates/node/src/lnurl.rs`), so the
+routes cannot reach anything but a public LNURL-pay service: HTTPS on the
+default port, a domain name with a letters-only last label (never an IP
+literal) whose addresses are all public (a name resolving to any loopback,
+private, link-local, shared, reserved or documentation address is refused
+outright; an IPv6 address must be global unicast, `2000::/3` outside its
+special-purpose blocks, so site-local and unique-local are refused too; and
+the connection uses the addresses checked), no redirects or proxies, the pay request only at `/.well-known/lnurlp/{name}` and its
+callback only on that domain or a subdomain of it, bodies up to 64 KiB and
+10 s timeouts. Anyone can still make the bridge send those two GETs to such
+a service; they are not rate-limited.
+
 The binary claim carries a typed `Lightning { invoice, salt }` opening, with the
 canonical signed invoice committed under hash domain `0x12`. Its coin leaf binds
 the chosen amount. The normal handoff, pinned receipt, own-ledger verification,

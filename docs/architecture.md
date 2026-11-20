@@ -149,7 +149,9 @@ style. The ledger takes the most capable shape any enabled role needs:
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
   Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
   BOLT11 invoices, and ones naming exactly the coin's amount, through a
-  separately funded LND node on the same Bitcoin chain.
+  separately funded LND node on the same Bitcoin chain. While it is enabled,
+  `crates/node/src/lnurl.rs` resolves Lightning addresses for browser wallets
+  ([API](../API.md#lightning-addresses)) under SSRF limits.
   The coin's value is the amount received, with capped routing fees sponsored by
   the bridge. Finalised Lightning claims stay pending until LND's success
   evidence verifies; a durable intent and lookup by payment hash preserve

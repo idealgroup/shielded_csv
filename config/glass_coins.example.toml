@@ -221,7 +221,9 @@ data_dir = ".data/bridge"
 
 # Optional real Lightning payouts from a dedicated LND node on the same
 # Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
-# and chooses the exact sats to receive; this bridge sponsors routing fees.
+# and chooses the exact sats to receive (or an invoice naming them, as a
+# Lightning address gives through GET /lightning/address/…, which this bridge
+# then serves); this bridge sponsors routing fees.
 # Needs persistent data_dir. Keep LND's identity AND payment database: recovery
 # looks up the original payment hash, so deleting payment history is unsafe.
 # LND is checked against the DA backend's current block at startup, including
