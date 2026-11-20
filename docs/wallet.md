@@ -2262,8 +2262,9 @@ registration also keeps the
 account's display name as X's API gave it at that sign-in, bound to the
 X id: lookups and key queries return it (`name`) as the name of the account
 a handle's bundles pay. Every display name a remote party gives — X's API
-here, a names service's answer to a wallet — goes through one cleanup
-(`glass_wallet::names::display_name`): control characters and the invisible and
+here, a profile page's preview, a names service's answer to a wallet — goes
+through one cleanup (`glass_wallet::names::display_name`, and the web app's
+`displayName`): control characters and the invisible and
 direction-changing ones (zero-width spaces and marks, bidi embeddings,
 overrides and isolates, the byte-order mark) are dropped, at most 64
 characters kept, so a name cannot reorder or hide what is shown beside it.
@@ -3215,6 +3216,37 @@ prototype on test funds:
   reaches neither the app's server nor its logs; whoever reads it within its
   ten minutes (a script on the app's page, the browser's history) can
   register it first.
+
+**X profiles.** With `[names] profiles` set (staging: `https://x.com`), the
+service also answers who a handle's X account appears to be: its display
+name, its handle in X's case and its picture (`GET /names/profile/<handle>`
+and `…/picture`, [API.md](../API.md#names); `crates/cli/src/profiles.rs`), so
+a sender sees whose handle they are tipping before the slide. It uses no X
+API: it fetches the public profile page logged out and reads its
+link-preview tags (`og:title`, `og:image`), as a link preview does, with a
+User-Agent that says so. Those tags are not a contract and may change or
+vanish at any time; the lookup then answers `unavailable` and the wallet tips
+the bare handle, so tipping never depends on it. The service makes every
+request to X and relays the picture, so the sender's browser never reaches
+X; the service learns which handle is looked up, as it already does from
+every tip's lookup. A name and a picture are display only and prove nothing
+about who holds the handle: the handle is the identity a tip pays and a
+claim must sign in as. That holds for a tip into escrow, which whoever
+holds the handle claims. A registered handle's bundles pay the account the
+handle was bound to when it signed in, which may since have renamed and
+left the handle to someone else whom X's live profile would show: a
+frontend shows a registered handle with the display name the registrar
+keeps for that account (`Resolved::Registered`'s `name`, bound to the X id)
+and no picture, never the handle's live profile, and still refuses a
+handle X says does not exist. To keep the service from being turned on X or on
+anything else: the handle is checked before any request, pages come only
+from the configured base and pictures only from `pbs.twimg.com` over https
+(no redirect followed), bodies are capped (1 MiB a page, 512 KiB a picture,
+JPEG, PNG, GIF or WebP only), answers are cached in memory for a day (10
+minutes for an account X says does not exist, 2 000 handles at most),
+concurrent lookups of one handle share a fetch, and at most 30 pages are
+fetched a minute in all. Nothing is written to disk. Unset, the lookup is
+off and answers `503 unavailable`.
 
 ## Backup and restore
 

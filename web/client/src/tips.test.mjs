@@ -471,39 +471,153 @@ test("a claim refused for a changed wallet says so, retries nothing and goes no 
   assert.match(signInMessage("other_wallet"), /another wallet, so nothing was linked/);
 });
 
-import { tippedHandles, tipSuggestions } from "./tips.js";
+import { displayName, lookupProfile, noXAccount, pictureUrl, PROFILE_UNCHECKED, PROFILES_KEPT, profileUrl, rememberProfile, savedProfile, tippedHandles, tipProfile, tipProfiles, tipSuggestions } from "./tips.js";
+
+const answering = (status, body) => async (url, init) => {
+  answering.last = { url, init };
+  return { status, ok: status >= 200 && status < 300, json: async () => { if (body instanceof Error) throw body; return body; } };
+};
+
+test("a profile is looked up at the tip service, never at X, and read into three outcomes", async () => {
+  const base = "https://faucet.test/faucet/names/";
+  assert.equal(profileUrl(base, "carol"), "https://faucet.test/faucet/names/profile/carol");
+  assert.equal(pictureUrl(base, "carol"), "https://faucet.test/faucet/names/profile/carol/picture");
+
+  const found = await lookupProfile(base, "carol", { fetch: answering(200, { handle: "CaRol", name: "Carol & co", picture: true }) });
+  assert.deepEqual(found, { state: "found", handle: "CaRol", name: "Carol & co", picture: "https://faucet.test/faucet/names/profile/carol/picture" });
+  assert.equal(answering.last.url, "https://faucet.test/faucet/names/profile/carol");
+  assert.equal(answering.last.init.credentials, "omit");
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: answering(200, { handle: "carol", name: "C", picture: false }) }),
+    { state: "found", handle: "carol", name: "C", picture: null });
+
+  assert.deepEqual(await lookupProfile(base, "ghost", { fetch: answering(404, { error: "not_found" }) }), { state: "missing", handle: "ghost" });
+  const unavailable = { state: "unavailable", handle: "carol" };
+  // A service without the route: its 404 says nothing about X.
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: answering(404, new SyntaxError("not JSON")) }), unavailable);
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: answering(503, { error: "unavailable" }) }), unavailable);
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: async () => { throw new TypeError("offline"); } }), unavailable);
+  // An answer about another handle, or one that is not a handle, is not taken.
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: answering(200, { handle: "mallory", name: "M", picture: true }) }), unavailable);
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: answering(200, { handle: "car ol", name: "M" }) }), unavailable);
+  // Off: no service, or no handle.
+  assert.deepEqual(await lookupProfile(null, "carol", { fetch: answering(200, {}) }), unavailable);
+  assert.deepEqual(await lookupProfile(base, "no!", { fetch: answering(200, {}) }), { state: "unavailable", handle: "no!" });
+  // No answer in time.
+  const slow = (url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+  assert.deepEqual(await lookupProfile(base, "carol", { fetch: slow, timeoutMs: 5 }), unavailable);
+
+  assert.equal(noXAccount("ghost"), "No X account called @ghost");
+  assert.equal(PROFILE_UNCHECKED, "Not checked against X. Make sure the handle is right.");
+});
+
+test("a profile's name, however it comes, loses controls and direction overrides", async () => {
+  const base = "https://faucet.test/faucet/names/";
+  const evil = "\u202eCa\u200brol\u2066\u200f\ufeff\n";
+  const found = await lookupProfile(base, "carol", { fetch: answering(200, { handle: "carol", name: evil, picture: false }) });
+  assert.equal(found.name, "Carol");
+  assert.equal(tipProfile({ registered: true, handle: "carol", name: evil }, null).name, "Carol");
+  assert.equal(savedProfile(rememberProfile({}, { state: "found", handle: "carol", name: evil }), "carol").name, "Carol");
+  assert.equal(savedProfile(tipProfiles(JSON.stringify({ carol: { handle: "carol", name: evil, picture: false, at: 1 } })), "carol").name, "Carol");
+  assert.equal(displayName("é".repeat(70)), "é".repeat(64), "at most 64 characters");
+});
+
+// A profiles object as a plain one, for comparing: they have no prototype.
+const plain = (profiles) => ({ ...profiles });
+
+test("the profiles kept are read strictly and changed only by rememberProfile", () => {
+  assert.deepEqual(plain(tipProfiles(null)), {});
+  assert.deepEqual(plain(tipProfiles("not json")), {});
+  assert.deepEqual(plain(tipProfiles("[1]")), {});
+  const saved = JSON.stringify({
+    carol: { handle: "CaRol", name: "Carol", picture: true, at: 5 },
+    Bob: { handle: "Bob", name: "Bob", picture: true, at: 1 },
+    dave: { handle: "mallory", name: "M", picture: true, at: 1 },
+    erin: { handle: "erin", name: 3 },
+  });
+  assert.deepEqual(plain(tipProfiles(saved)), { carol: { handle: "CaRol", name: "Carol", picture: true, at: 5 } });
+
+  const none = {};
+  const one = rememberProfile(none, { state: "found", handle: "CaRol", name: "Carol", picture: "https://x/p" }, 10);
+  assert.deepEqual(plain(one), { carol: { handle: "CaRol", name: "Carol", picture: true, at: 10 } });
+  assert.equal(none, rememberProfile(none, { state: "missing", handle: "ghost" }, 11), "only a found or registered profile is kept");
+  assert.equal(none, rememberProfile(none, { state: "unavailable", handle: "dave" }, 11));
+  assert.equal(one, rememberProfile(one, { state: "found", handle: "CaRol", name: "Carol", picture: "https://x/p" }, 20), "unchanged: not written again");
+  const renamed = rememberProfile(one, { state: "found", handle: "carol", name: "Carol B", picture: null }, 30);
+  assert.deepEqual(plain(renamed), { carol: { handle: "carol", name: "Carol B", picture: false, at: 30 } });
+
+  let many = {};
+  for (let i = 0; i < PROFILES_KEPT + 3; i++) many = rememberProfile(many, { state: "found", handle: `h${i}`, name: "", picture: null }, i);
+  assert.equal(Object.keys(many).length, PROFILES_KEPT);
+  assert.equal(many.h0, undefined, "the oldest go first");
+  assert.ok(many[`h${PROFILES_KEPT + 2}`]);
+});
+
+test("profiles keyed by any handle, __proto__ and constructor included, are kept and read as their own", () => {
+  let profiles = tipProfiles(null);
+  assert.equal(savedProfile(profiles, "constructor"), undefined, "nothing inherited reads as a saved profile");
+  assert.deepEqual(tipSuggestions(["constructor"], profiles, "con").rows, [{ handle: "constructor", shown: "constructor", name: "", picture: false }]);
+  profiles = rememberProfile(profiles, { state: "found", handle: "__proto__", name: "Proto", picture: null }, 1);
+  profiles = rememberProfile(profiles, { state: "found", handle: "Constructor", name: "Builder", picture: "https://x/p" }, 2);
+  // Saved as JSON and read back, as the browser keeps them.
+  const reread = tipProfiles(JSON.stringify(profiles));
+  assert.deepEqual(Object.keys(reread).sort(), ["__proto__", "constructor"]);
+  assert.equal(savedProfile(reread, "__proto__").name, "Proto");
+  assert.deepEqual(tippedHandles([], reread), ["constructor", "__proto__"]);
+  assert.deepEqual(tipSuggestions(["__proto__", "constructor"], reread, "").rows.map((r) => r.name), ["Proto", "Builder"]);
+  assert.equal(Object.getPrototypeOf(reread), null);
+});
+
+test("a registered handle shows the account its address pays, never the handle's live profile", () => {
+  const live = { state: "found", handle: "CaRol", name: "Whoever holds @carol now", picture: "https://names.test/profile/carol/picture" };
+  assert.deepEqual(tipProfile({ registered: true, handle: "carol", name: "Carol (registered)" }, live), { state: "registered", handle: "carol", name: "Carol (registered)", picture: null });
+  assert.deepEqual(tipProfile({ registered: true, handle: "carol" }, live), { state: "registered", handle: "carol", name: "", picture: null });
+  // Escrowed, the tip goes to whoever holds the handle: its live profile.
+  assert.equal(tipProfile({ registered: false, handle: "carol" }, live), live);
+  assert.deepEqual(tipProfile({ registered: false, handle: "dave" }, live), { state: "unavailable", handle: "dave" }, "another handle's profile is not this one's");
+  assert.deepEqual(tipProfile({ registered: false, handle: "carol" }, { state: "unavailable", handle: "carol" }), { state: "unavailable", handle: "carol" });
+  // A handle X has no account for is not paid either way.
+  for (const registered of [true, false]) {
+    assert.deepEqual(tipProfile({ registered, handle: "ghost", name: "G" }, { state: "missing", handle: "ghost" }), { state: "missing", handle: "ghost" });
+  }
+  // A registered name is kept as the handle's, with no picture.
+  const kept = rememberProfile(tipProfiles(null), tipProfile({ registered: true, handle: "carol", name: "Carol (registered)" }, live), 1);
+  assert.deepEqual(plain(kept), { carol: { handle: "carol", name: "Carol (registered)", picture: false, at: 1 } });
+});
 
 test("Tip on X suggests the handles tipped before by prefix, any case, and the handle typed", () => {
   const transfers = [
     { direction: "OUTGOING", tip: { handle: "carmen" } },
     { direction: "INCOMING" },
     { direction: "OUTGOING", tip: { handle: "bob" } },
-    { direction: "OUTGOING", tip: { handle: "CarL" } },
     { direction: "OUTGOING", tip: { handle: "carmen" } },
   ];
-  const handles = tippedHandles(transfers);
+  const profiles = { carl: { handle: "Carl", name: "Carl", picture: true, at: 9 }, carmen: { handle: "CarMen", name: "Carmen M", picture: false, at: 1 } };
+  const handles = tippedHandles(transfers, profiles);
   assert.deepEqual(handles, ["carmen", "bob", "carl"]);
 
-  assert.deepEqual(tipSuggestions(handles, "@CAR"), {
-    rows: [{ handle: "carmen" }, { handle: "carl" }],
+  assert.deepEqual(tipSuggestions(handles, profiles, "@CAR"), {
+    rows: [
+      { handle: "carmen", shown: "CarMen", name: "Carmen M", picture: false },
+      { handle: "carl", shown: "Carl", name: "Carl", picture: true },
+    ],
     typed: "car",
   });
-  assert.deepEqual(tipSuggestions(handles, "bo"), { rows: [{ handle: "bob" }], typed: "bo" });
-  assert.deepEqual(tipSuggestions(handles, "zed"), { rows: [], typed: "zed" });
-  assert.deepEqual(tipSuggestions(handles, "a-b"), { rows: [], typed: null });
-  assert.deepEqual(tipSuggestions(handles, "").typed, null);
-  assert.equal(tipSuggestions(handles, "").rows.length, 3, "an empty field lists the handles tipped");
-  assert.equal(tipSuggestions(handles, "", 2).rows.length, 2);
+  assert.deepEqual(tipSuggestions(handles, profiles, "bo"), { rows: [{ handle: "bob", shown: "bob", name: "", picture: false }], typed: "bo" });
+  assert.deepEqual(tipSuggestions(handles, profiles, "zed"), { rows: [], typed: "zed" });
+  assert.deepEqual(tipSuggestions(handles, profiles, "a-b"), { rows: [], typed: null });
+  assert.deepEqual(tipSuggestions(handles, profiles, "").typed, null);
+  assert.equal(tipSuggestions(handles, profiles, "").rows.length, 3, "an empty field lists the handles tipped");
+  assert.equal(tipSuggestions(handles, profiles, "", 2).rows.length, 2);
   // The handle typed is read whole: one too long is no handle, never the
   // first 15 of it.
-  assert.equal(tipSuggestions(handles, "@abcdefghijklmno").typed, "abcdefghijklmno");
-  assert.equal(tipSuggestions(handles, "abcdefghijklmnop").typed, null);
+  assert.equal(tipSuggestions(handles, profiles, "@abcdefghijklmno").typed, "abcdefghijklmno");
+  assert.equal(tipSuggestions(handles, profiles, "abcdefghijklmnop").typed, null);
   // The field's text is read once, as typed: what it offers to tip is the
   // handle the validator reads, or none.
   for (const typed of ["@@car", "@ car", "car men", "@car@"]) {
-    assert.deepEqual(tipSuggestions(handles, typed), { rows: [], typed: null }, typed);
+    assert.deepEqual(tipSuggestions(handles, profiles, typed), { rows: [], typed: null }, typed);
   }
-  assert.equal(tipSuggestions(handles, " @Carmen ").typed, "carmen");
+  assert.equal(tipSuggestions(handles, profiles, " @Carmen ").typed, "carmen");
 });
 
 // A restored wallet's question about its X handle (web/README.md, Tips).

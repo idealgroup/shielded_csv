@@ -18,7 +18,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
-import { keptView, ownerOf, sameView } from "./wallet-view.js";
+import { isView, keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
@@ -59,7 +59,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, PAYOUT_CHECK_MS, receivedTipLabel, releases, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
+import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, PROFILE_UNCHECKED, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -73,6 +73,10 @@ const NAME_KEY = "glass_x_handle";
 // The entries this wallet was linked to before, whose claims' payouts the
 // service may still list to it (`payoutEntries`): the sync collects them on.
 const OWED_KEY = "glass_x_owed";
+// The X profiles of the handles this wallet tipped, display only (tips.js,
+// `tipProfiles`): their names and whether the tip service had a picture.
+// Saved when a tip is sent, and read for Send's suggestions and Activity.
+const PROFILES_KEY = "glass_x_profiles";
 // Set in this tab while an X sign-in it started is under way, to the wallet
 // it was started for (`view`: its view token, wallet-view.js, public values
 // that name its identity and its keyfile's instance) and the origin of the
@@ -181,6 +185,21 @@ function readTipHandles(view) {
 function savedTipHandles() {
   const text = (key, fallback) => JSON.stringify(readJson(key, fallback));
   return tipHandles(text(NAME_KEY, []), text(OWED_KEY, []));
+}
+
+// Save `profile` (a found lookup, tips.js) as a tipped handle's in the
+// wallet `view` names (its view token, wallet-view.js), decided on the
+// profiles as saved then (`rememberProfile`), in that wallet's turn: refused
+// once that wallet is not the one open (another identity, or another copy of
+// it), so a profile looked up for one wallet is never written into another.
+// Resolves the profiles saved.
+function saveTipProfile(view, profile) {
+  return metadata.bind(view.identity).transact((tx) => {
+    const before = tipProfiles(tx.getItem(PROFILES_KEY));
+    const after = rememberProfile(before, profile);
+    if (after !== before) tx.setItem(PROFILES_KEY, JSON.stringify(after));
+    return after;
+  }, view);
 }
 
 // The one way the tip handles are changed: `change` (tips.js: `linkedTo`,
@@ -887,6 +906,30 @@ function XLogo({ className = "size-[14px]" }) {
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
       <path d={X_LOGO} />
     </svg>
+  );
+}
+
+// A tip recipient's round picture, as the tip service relays it (`src`), or
+// a neutral one where there is none or it does not load; `badge` puts the X
+// mark at its corner.
+function TipAvatar({ src, size = 36, badge = false }) {
+  const [failed, setFailed] = useState(null);
+  const shown = src && failed !== src;
+  return (
+    <span className="relative inline-block shrink-0" style={{ width: size, height: size }}>
+      {shown ? (
+        <img src={src} alt="" width={size} height={size} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(src)} className="size-full rounded-full border border-black bg-white object-cover dark:border-white dark:bg-black" />
+      ) : (
+        <span data-avatar="neutral" className="grid size-full place-items-center rounded-full border border-black bg-white dark:border-white dark:bg-black">
+          <Icon path={PERSON_ICON} className="size-[60%]" />
+        </span>
+      )}
+      {badge && (
+        <span className="absolute -bottom-0.5 -right-0.5 grid size-[15px] place-items-center rounded-full border border-white bg-black text-white dark:border-black dark:bg-white dark:text-black">
+          <XLogo className="size-[8px]" />
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -1731,6 +1774,12 @@ const RAILS = {
 const QUOTE_SETTLE_MS = 350;
 // A mode's place in Send, so a change of mode slides forward (from the
 // right) or back.
+// A checked tip's handle as Tip on X shows it: in X's case once its
+// profile is found, else as typed, lowercase.
+function shownHandle(recipient) {
+  return recipient?.profile?.state === "found" ? recipient.profile.handle : recipient?.tip;
+}
+
 const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
 
 // Filtering a draft keeps its selected survivor, or the next surviving
@@ -1773,7 +1822,7 @@ function undecideSendDraft(saved) {
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, tipped = [] }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -2197,13 +2246,19 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     // the handle in its field and the keypad's amount. Who it names is
     // asked of the tip service, which keeps a registered handle's address
     // in the wallet so the tip pays that one. A tip is made on its own, not
-    // among payments kept.
+    // among payments kept. Beside it, once, the X account's preview
+    // (`profile`, tips.js `lookupProfile`, which never rejects): a handle X
+    // says does not exist is shown and not paid; one that could not be
+    // checked is shown bare and can be. A registered handle shows the
+    // account its address pays, by the name the tip service keeps with the
+    // binding, not the handle's live profile (tips.js `tipProfile`).
     const handle = NAMES && !start.withdraw ? handleFromInput(value) ?? tipFromLink(value, location.href) : null;
     if (handle) {
       if (many) return fail("A tip is made on its own");
       setAddress("");
       setRecipient(null);
       showTip(handle);
+      const looking = Promise.resolve(NAMES.profile?.(handle)).catch(() => null);
       let view = null;
       try {
         // A tip link opens Send before the stored wallet has opened, and
@@ -2222,7 +2277,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         // tip is refused unpaid (`walletChanged`).
         const found = await NAMES.as(view).resolve(handle);
         if (read !== reads.current) return;
-        const route = { tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, tipView: view };
+        const live = (await looking) ?? { state: "unavailable", handle };
+        if (read !== reads.current) return;
+        const profile = tipProfile(found, live);
+        const route = { tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, tipView: view, profile };
         setTipTo(route);
         setReading(false);
         return route;
@@ -2894,15 +2952,19 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // A tip of `amount` to `route`, as the tip service read it. The route
   // shown is the route paid: the wallet refuses the tip if the handle
   // resolves elsewhere by the time it goes. It is paid in the wallet whose
-  // view the route was read under (`tipView`).
+  // view the route was read under (`tipView`). A handle X says has no
+  // account is never tipped.
   const tipRoute = (route, amount) => {
-    if (!present || submitting || replaced || giftKind !== "tip" || !route) return false;
+    if (!present || submitting || replaced || giftKind !== "tip" || !route || route.profile?.state === "missing") return false;
     if (!amount || exceeds(amount)) {
       setSendError(!amount ? "Choose an amount" : "Not enough balance");
       shake();
       return false;
     }
-    return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView } });
+    // Its profile goes with it, kept for the suggestions and Activity once
+    // the wallet has made the payment (`sendTip`).
+    const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
+    return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
   };
   // Called once a read lands, after renders that read began under: the
   // tip is checked against Send as it is then, not as it was.
@@ -2922,12 +2984,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // Read `handle` (after `before`, if given, as a forget is) and tip the
   // keypad's amount, as it is now, to the route the read gives, unless the
-  // read fails or is cancelled or superseded first (the handle edited, the
-  // switch turned, Gift closed, another read begun): then nothing is sent.
-  // An amount the tip could not be made for is refused before anything is
-  // asked. The keypad is locked from here until the tip goes or the read
-  // ends (`tipLocked`), so the amount tipped is the amount shown when the
-  // handle was entered.
+  // read fails, X has no such account, or the read is cancelled or
+  // superseded first (the handle edited, the switch turned, Gift closed,
+  // another read begun): then nothing is sent. An amount the tip could
+  // not be made for is refused before anything is asked. The keypad is
+  // locked from here until the tip goes or the read ends (`tipLocked`), so
+  // the amount tipped is the amount shown when the handle was entered.
   const tipAfterRead = (handle, options = {}, before = null) => {
     if (!present || submitting || replaced) return false;
     const tipped = sats;
@@ -3619,6 +3681,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                       typed={tipTyped}
                       onType={typeTip}
                       tipped={tipped}
+                      profiles={profiles}
                       reading={reading}
                       error={tipError}
                       to={tipTo}
@@ -3934,17 +3997,21 @@ function GiftSwitch({ kind, onSwitch, disabled }) {
 // there, or, once a route shows (`to`), the tip goes to that route. Before
 // a route shows, up to three handles this wallet tipped before that start
 // with what is typed (tips.js `tipSuggestions`; read from this browser,
-// nothing asked of a server as it is typed); one tapped is asked about
-// and shown (`onCheck`), not tipped. A handle too long, or with anything
-// but letters, digits and _ after one `@`, is refused as it is, never cut
-// down to one. Tip is disabled while a read runs, while a tip is sending
-// (`sending`, when it reads Sending) and once Send's wallet is replaced
-// (`blocked`). Its lines are small: the keypad shares the card.
-function TipRow({ fieldRef, typed, onType, tipped, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, sending, blocked, disabled }) {
-  const { rows, typed: handle } = tipSuggestions(tipped, typed, 3);
+// nothing asked of a server as it is typed), with their pictures; one
+// tapped is asked about and shown (`onCheck`), not tipped. A handle
+// too long, or with anything but letters, digits and _ after one `@`, is
+// refused as it is, never cut down to one. Who a checked handle is shows
+// as its X account was seen (`to.profile`, display only), and a handle X
+// says does not exist is refused (Tip is disabled). Tip is disabled too
+// while a read runs, while a tip is sending (`sending`, when it reads
+// Sending) and once Send's wallet is replaced (`blocked`). Its lines are
+// small: the keypad shares the card.
+function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, sending, blocked, disabled }) {
+  const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed, 3);
   const notHandle = String(typed ?? "").trim() !== "" && !handle;
   const chips = !to && !reading && !error && !notHandle ? rows.filter((r) => r.handle !== handle) : [];
-  const tipOff = !handle || reading || sending || blocked;
+  const missing = to?.profile?.state === "missing";
+  const tipOff = !handle || reading || sending || blocked || missing;
   return (
     <div inert={disabled || undefined} className="flex flex-col gap-1">
       <form
@@ -3988,12 +4055,22 @@ function TipRow({ fieldRef, typed, onType, tipped, reading, error, to, keyChange
           )}
         </div>
       )}
-      {to && (
-        <div className="flex flex-col px-1 text-[11.5px] leading-snug">
-          {/* Who Tip tips. */}
-          <p className="truncate text-[12px]">@{to.tip}</p>
-          <p>{to.registered ? `Their wallet · ${shortAddress(to.tipAddress)}` : "No wallet yet · held by the tip service"}</p>
+      {missing && <p role="alert" className="px-1 text-[12px] font-semibold leading-snug">{noXAccount(to.tip)}</p>}
+      {to && !missing && (
+        <div className="flex flex-col gap-0.5 px-1 text-[11.5px] leading-snug">
+          <div className="flex min-w-0 items-center gap-2">
+            <TipAvatar src={to.profile?.picture ?? null} size={24} badge />
+            <div className="min-w-0 flex-1">
+              {/* Who Tip tips: the account's name, then its handle. */}
+              <p className="truncate text-[12px]">
+                {to.profile?.name && <span className="font-semibold">{to.profile.name} </span>}
+                @{shownHandle(to)}
+              </p>
+              <p className="truncate">{to.registered ? `Their wallet · ${shortAddress(to.tipAddress)}` : "No wallet yet · held by the tip service"}</p>
+            </div>
+          </div>
           {!to.registered && <p>{escrowNotice()}</p>}
+          {to.profile?.state === "unavailable" && <p>{PROFILE_UNCHECKED}</p>}
         </div>
       )}
       {chips.length > 0 && (
@@ -4002,12 +4079,13 @@ function TipRow({ fieldRef, typed, onType, tipped, reading, error, to, keyChange
             <PressDepth
               key={r.handle}
               depth={0}
-              aria-label={`Tip @${r.handle}`}
+              aria-label={`Tip ${r.name ? `${r.name}, ` : ""}@${r.shown}`}
               onClick={() => onCheck(r.handle)}
               wrapperClassName="min-w-0"
-              className="h-6! w-full rounded-full! px-2! text-[12px]! font-normal!"
+              className="h-6! w-full justify-start! gap-1! rounded-full! pl-0.5! pr-2! text-[12px]! font-normal!"
             >
-              <span className="truncate">@{r.handle}</span>
+              <TipAvatar src={r.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(r.handle) : null} size={18} />
+              <span className="truncate">@{r.shown}</span>
             </PressDepth>
           ))}
         </div>
@@ -5635,7 +5713,7 @@ function NameForm({ current, field, onSave, onDone }) {
 // row can be paid at once. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
 // below the history's edge.
-function HistoryRow({ ref, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide }) {
+function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide }) {
   const li = useRef(null);
   const setRef = (el) => {
     li.current = el;
@@ -5646,6 +5724,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
   const expandable = Boolean(actions || sideActions || notes);
   const content = (
     <>
+      {avatar}
       <div className="min-w-0 flex-1">
         <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
         <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
@@ -6114,7 +6193,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack }) {
+function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -6331,6 +6410,15 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
               <HistoryRow
                 key={tx.id}
                 {...common}
+                // A tip: its recipient's picture, kept as the tip service
+                // relays it, with the X mark; neutral where none is known.
+                avatar={tx.tip && (
+                  <TipAvatar
+                    src={savedProfile(profiles, String(tx.tip.handle).toLowerCase())?.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(String(tx.tip.handle).toLowerCase()) : null}
+                    size={34}
+                    badge
+                  />
+                )}
                 label={tx.queued ? "Queued payment" : undefined}
                 title={<Swap id={label}>{label}</Swap>}
                 meta={[tx.created && timeAgo(tx.created), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
@@ -7074,8 +7162,21 @@ export function App() {
   // (Not now, offered once an answer could not be saved): it is shown
   // again after a reload.
   const [restoreDeferred, setRestoreDeferred] = useState(null);
-  // The handles this wallet tipped, for Send's suggestions.
-  const tipped = useMemo(() => (NAMES ? tippedHandles(shownTransfers) : []), [shownTransfers]);
+  // The profiles of the handles this wallet tipped (`PROFILES_KEY`), as
+  // saved: Send's suggestions and Activity's pictures.
+  const [savedProfiles, setSavedProfiles] = useState(() => (NAMES ? readJson(PROFILES_KEY, {}) : {}));
+  useStoredBy(PROFILES_KEY, setSavedProfiles, {});
+  const xProfiles = useMemo(() => tipProfiles(savedProfiles), [savedProfiles]);
+  const tipped = useMemo(() => (NAMES ? tippedHandles(shownTransfers, xProfiles) : []), [shownTransfers, xProfiles]);
+  // A tip made: its handle's profile kept in the wallet it was read for
+  // (`view`), and shown if that is still the wallet open. Kept only once
+  // the wallet says the payment was made, so a tip that failed unpaid
+  // leaves no suggestion. Best effort: a profile not saved only leaves the
+  // handle without its name.
+  const keepTipProfile = (view, profile) => {
+    if (!isView(view)) return;
+    saveTipProfile(view, profile).then(() => setSavedProfiles(readJson(PROFILES_KEY, {})), () => {});
+  };
   // Change this wallet's tip handles (`updateTipHandles`) in the wallet
   // `view` is bound to, and show the link saved. Every write of them is
   // made here, decided on the pair as saved: nothing about them is kept in
@@ -8341,13 +8442,15 @@ export function App() {
   // the pad's): another copy installed since pays nothing and says
   // nothing, as any payment refused in a wallet changed since its review
   // (`walletChanged`).
-  const sendTip = async ({ handle, amount, registered, address }, { current, beforePay, report, view }) => {
+  const sendTip = async ({ handle, amount, registered, address, profile }, { current, beforePay, report, view }) => {
+    const made = () => profile && keepTipProfile(view, profile);
     let attempted = false;
     try {
       await opened;
       if (!current()) return;
       attempted = true;
       await NAMES.as(view).tip(handle, amount, { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
+      made();
       if (!current()) return;
       tipsChecked.current.checked = 0;
       refresh().then(() => current() && wallet.deliverPending());
@@ -8357,6 +8460,7 @@ export function App() {
       const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
       const title = `Tipping @${handle} ${formatBtc(amount)}`;
       if (outcome === "made") {
+        made();
         report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
@@ -8929,6 +9033,7 @@ export function App() {
       onDone={() => { setActivityView("history"); showTab("activity"); }}
       onUnlocked={claimAfterUnlock}
       tipped={tipped}
+      profiles={xProfiles}
     />
   );
 
@@ -9147,6 +9252,7 @@ export function App() {
                                   coordinationAvailable={canCoordinateFaucet}
                                   onRetryFaucet={openFaucet}
                                   onTakeBack={takeBackTip}
+                                  profiles={xProfiles}
                                 />
                               ) : (
                                 <NoTransactions />

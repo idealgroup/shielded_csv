@@ -32,7 +32,7 @@ import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createLightning } from "./lightning.js";
-import { namesOrigin, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
+import { lookupProfile, namesOrigin, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
 import { createAppData, ownedBy } from "./app-data.js";
@@ -2061,6 +2061,12 @@ const names = {
   // The keyfile instance of the wallet `view` names (wallet-view.js): what
   // a saved restore question must name to stand (tips.js, `restoreShown`).
   install: (view) => (isView(view) ? view.instance : null),
+  // The X account's preview, `handle` lowercase (tips.js, `lookupProfile`):
+  // a plain request to the service, no wallet's turn and nothing signed,
+  // since it names nothing of this wallet. Never rejects.
+  profile: (handle) => lookupProfile(network.names, String(handle)),
+  // Where the service relays the account's picture.
+  pictureUrl: (handle) => pictureUrl(network.names, String(handle)),
 };
 
 // The courier new requests name (`null`: none), the network's own, and

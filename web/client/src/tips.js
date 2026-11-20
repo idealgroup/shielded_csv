@@ -1004,29 +1004,170 @@ export function faucetAfterLink(state, { faucet, status, providers = [], claims,
     && Boolean(claims) && !claims.enrolled && !claims.claimable && asks.length === 0;
 }
 
+// X profiles (web/README.md, Tips to X handles): the display name, the
+// handle in X's case and the picture of a handle's X account, which the tip
+// service reads from the link-preview tags of X's public profile page and
+// relays (`GET <names>/profile/<handle>`, its picture at `…/picture`), so
+// this browser never reaches X. They are display only: the handle stays the
+// identity, and a name or picture proves nothing about who holds it.
+
+// The service's profile of `handle` (lowercase) and its picture.
+export function profileUrl(base, handle) {
+  return `${String(base).replace(/\/+$/, "")}/profile/${encodeURIComponent(handle)}`;
+}
+export function pictureUrl(base, handle) {
+  return `${profileUrl(base, handle)}/picture`;
+}
+
+// The longest display name kept; X's own limit is 50 characters.
+const NAME_CHARS = 64;
+
+// A display name as a remote party gave it (the tip service's profile or
+// lookup, or one saved from either), for showing: control characters and
+// the invisible and direction-changing ones dropped, as the service and the
+// wallet drop them (glass_wallet::names::display_name), so a name cannot
+// reorder or hide what is shown beside it; at most NAME_CHARS characters.
+const HIDDEN = /[\p{Cc}\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu;
+export function displayName(name) {
+  return Array.from(String(name ?? "").replace(HIDDEN, "")).slice(0, NAME_CHARS).join("");
+}
+
+// One lookup of `handle` (lowercase) at the names service `base`, as Send's
+// check makes it: `{ state: "found", handle, name, picture }` (`handle` in
+// X's case, `picture` its relay URL or null), `{ state: "missing", handle }`
+// when the service says X has no such account, or `{ state: "unavailable",
+// handle }` for anything else: the lookup off, X out of reach, an answer
+// that does not read, or none within `timeoutMs`. A tip can still be sent
+// then; only `missing` stops one.
+export async function lookupProfile(base, handle, { fetch: get = globalThis.fetch, timeoutMs = 8000 } = {}) {
+  const unavailable = { state: "unavailable", handle };
+  if (!base || !HANDLE.test(String(handle ?? "")) || typeof get !== "function") return unavailable;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = setTimeout(() => controller?.abort(), timeoutMs);
+  try {
+    const response = await get(profileUrl(base, handle), { signal: controller?.signal, credentials: "omit" });
+    const body = await response.json().catch(() => null);
+    // Only the service's own word: a 404 from a service without this route
+    // says nothing about X.
+    if (response.status === 404 && body?.error === "not_found") return { state: "missing", handle };
+    if (!response.ok || typeof body?.handle !== "string" || body.handle.toLowerCase() !== handle || !HANDLE.test(body.handle)) return unavailable;
+    return {
+      state: "found",
+      handle: body.handle,
+      name: typeof body.name === "string" ? displayName(body.name) : "",
+      picture: body.picture === true ? pictureUrl(base, handle) : null,
+    };
+  } catch {
+    return unavailable;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The X account the tip pad shows for a handle, from its route `found`
+// (`resolve`: `{ registered, handle, name }`) and its live profile `live`
+// (`lookupProfile`). An escrowed tip goes to whoever holds the handle when
+// they claim it, so the handle's live profile is theirs. A registered
+// handle's address pays the account the handle was bound to when that
+// account signed in, which may no longer hold the handle on X: the pad shows
+// that account's own name, as the tip service keeps it with the binding (by
+// X id, `{ state: "registered", handle, name, picture: null }`), never the
+// live profile of whoever holds the handle now. A handle X says does not
+// exist (`missing`) is not paid either way.
+export function tipProfile(found, live) {
+  const handle = found?.handle;
+  if (live?.state === "missing") return { state: "missing", handle };
+  if (!found?.registered) return live?.state === "found" && live.handle?.toLowerCase() === handle ? live : { state: "unavailable", handle };
+  return { state: "registered", handle, name: typeof found.name === "string" ? displayName(found.name) : "", picture: null };
+}
+
+// The words for a handle X says does not exist, and for one that could not
+// be checked.
+export function noXAccount(handle) {
+  return `No X account called @${handle}`;
+}
+export const PROFILE_UNCHECKED = "Not checked against X. Make sure the handle is right.";
+
+// The most profiles a wallet keeps in this browser; past it the oldest go.
+export const PROFILES_KEPT = 200;
+
+// The profiles of tipped handles a wallet keeps in this browser (`{ [handle
+// lowercase]: { handle, name, picture, at } }`, `picture` whether the service
+// had one, `at` when it was saved, ms), from the saved value as read (JSON
+// text, an object, or null). Anything that does not read as one is left out.
+//
+// Profiles are keyed by handle, and `__proto__` and `constructor` are
+// handles too: every profiles object here has no prototype, and is read
+// through `savedProfile`, so no handle is ever read as, or written to,
+// something an object inherits.
+export function tipProfiles(saved) {
+  let value = saved;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { value = null; }
+  }
+  const profiles = Object.create(null);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return profiles;
+  for (const [key, p] of Object.entries(value)) {
+    if (!HANDLE.test(key) || key !== key.toLowerCase() || !p || typeof p !== "object") continue;
+    if (typeof p.handle !== "string" || p.handle.toLowerCase() !== key || typeof p.name !== "string") continue;
+    profiles[key] = { handle: p.handle, name: displayName(p.name), picture: p.picture === true, at: Number.isFinite(p.at) ? p.at : 0 };
+  }
+  return profiles;
+}
+
+// The profile saved for `handle` (lowercase), if any: an own entry only.
+export function savedProfile(profiles, handle) {
+  return profiles && Object.hasOwn(profiles, handle) ? profiles[handle] : undefined;
+}
+
+// The profiles with `profile` (a found lookup, `lookupProfile`, or a
+// registered account's name, `tipProfile`) saved as a tipped handle's, at
+// `now` (ms), keeping the newest PROFILES_KEPT. Returns `profiles` itself
+// when nothing it shows changes, so an unchanged profile is not written
+// again; anything else changes nothing.
+export function rememberProfile(profiles, profile, now = Date.now()) {
+  if ((profile?.state !== "found" && profile?.state !== "registered") || typeof profile.handle !== "string" || !HANDLE.test(profile.handle)) return profiles;
+  const key = profile.handle.toLowerCase();
+  const next = { handle: profile.handle, name: displayName(profile.name), picture: !!profile.picture, at: now };
+  const before = savedProfile(profiles, key);
+  if (before && before.handle === next.handle && before.name === next.name && before.picture === next.picture) return profiles;
+  const kept = Object.entries(profiles).filter(([k]) => k !== key);
+  kept.push([key, next]);
+  kept.sort(([, a], [, b]) => b.at - a.at);
+  const result = Object.create(null);
+  for (const [k, v] of kept.slice(0, PROFILES_KEPT)) result[k] = v;
+  return result;
+}
+
 // The handles this wallet has tipped, newest first, each once (lowercase):
-// from Activity's transfers as `markTips` marks them.
-export function tippedHandles(transfers) {
+// from Activity's transfers as `markTips` marks them, then any other with a
+// saved profile, newest saved first.
+export function tippedHandles(transfers, profiles = {}) {
   const handles = [];
   for (const tx of Array.isArray(transfers) ? transfers : []) {
     const handle = tx?.tip?.handle;
     if (typeof handle === "string" && HANDLE.test(handle)) handles.push(handle.toLowerCase());
   }
-  return [...new Set(handles)];
+  const saved = Object.entries(profiles).sort(([, a], [, b]) => b.at - a.at).map(([key]) => key);
+  return [...new Set([...handles, ...saved])];
 }
 
 // What the Tip on X field suggests for `typed`, the field's text as typed
 // or pasted: `rows`, the tipped handles (`tippedHandles`) starting with it
 // (its one leading `@` and the space around it aside), any case, at most
-// `limit`, each `{ handle }`; and `typed`, the handle the text is
-// (`normaliseHandle`, read once), which the field's Check checks, or
-// null. Nothing here is asked of any server.
-export function tipSuggestions(handles, typed, limit = 5) {
+// `limit`, each `{ handle, shown, name, picture }` (`shown` in X's case
+// where a profile is saved, `picture` whether it has one); and `typed`, the
+// handle the text is (`normaliseHandle`, read once), which the field's
+// Check checks, or null. Nothing here is asked of any server.
+export function tipSuggestions(handles, profiles, typed, limit = 5) {
   const raw = String(typed ?? "").trim();
   const prefix = (raw.startsWith("@") ? raw.slice(1) : raw).toLowerCase();
   const rows = (prefix && !/^[A-Za-z0-9_]*$/.test(prefix) ? [] : handles)
     .filter((h) => h.startsWith(prefix))
     .slice(0, limit)
-    .map((h) => ({ handle: h }));
+    .map((h) => {
+      const p = savedProfile(profiles, h);
+      return { handle: h, shown: p?.handle ?? h, name: p?.name ?? "", picture: !!p?.picture };
+    });
   return { rows, typed: normaliseHandle(typed) };
 }

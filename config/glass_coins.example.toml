@@ -422,3 +422,9 @@ data_dir = ".data/faucet"
 # to hand it over later or take it back at its expiry
 #max_escrows_per_handle = 100
 #max_escrows = 10000
+# Where X profile pages are read for a tipped handle's display name and
+# picture (GET /names/profile/<handle>, the picture relayed by the service
+# so a sender's browser never reaches X): the link-preview tags of X's public
+# profile page, which are no API contract and may stop working. Unset: off,
+# and the wallet tips the bare handle. A stub's base works for local tests.
+#profiles = "https://x.com"

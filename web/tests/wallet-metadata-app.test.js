@@ -1771,6 +1771,73 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
   } finally { await app.close(); }
 });
 
+// X profiles (web/README.md, Tips to X handles): the profile of a handle
+// tipped is kept in the wallet the tip was read for, display only, and
+// Activity shows its picture with the X mark.
+test("real App: a tipped handle's X profile is kept in its own wallet and pictured in Activity", async () => {
+  const { activityHistory } = await import("../client/src/activity.js");
+  const names = {
+    resolve: async handle => ({ registered: false, handle, address: null }),
+    tip: async () => {},
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    profile: async handle => ({ state: "found", handle: "Erin_X", name: "Erin", picture: `https://names.test/profile/${handle}/picture` }),
+    pictureUrl: handle => `https://names.test/profile/${handle}/picture`,
+  };
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    assert.match(app.host.textContent, /@Erin_X/);
+    await app.click("4");
+    await app.click("Tip");
+    await app.finishSendTransition();
+    await act(async () => { await tick(); await tick(); });
+    const kept = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")));
+    assert.deepEqual(Object.keys(kept), ["erin_x"]);
+    assert.equal(kept.erin_x.name, "Erin");
+    assert.equal(kept.erin_x.picture, true);
+
+    app.wallet.getHistory = async () => activityHistory({ history: [{
+      id: 0, direction: "sent", amount: 4, counterparty: "a".repeat(64), coin: "c".repeat(64), nullifier: null,
+      status: "confirmed", confirmation: "confirmed", courier: "https://courier.test", timestamp: 1_790_000_000, tip: "erin_x",
+    }], receipt: false, incoming: [], requests: [] });
+    await app.click("Activity"); await app.emit();
+    assert.match(app.host.textContent, /Tip to @erin_x/);
+    const row = [...app.host.querySelectorAll("li")].find(li => /Tip to @erin_x/.test(li.textContent));
+    assert.equal(row?.querySelector("img")?.getAttribute("src"), "https://names.test/profile/erin_x/picture");
+
+    // Another wallet keeps no profile of this one's.
+    await app.activate("wallet-b");
+    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_profiles")), undefined);
+    assert.equal(app.metadata.getItem("glass_x_profiles"), null);
+  } finally { await app.close(); }
+});
+
+// A tip's profile is kept only once the wallet made the payment: one the
+// wallet reports unpaid leaves no suggestion behind.
+test("real App: a tip that failed unpaid keeps no X profile", async () => {
+  const names = {
+    resolve: async handle => ({ registered: false, handle, address: null }),
+    tip: async () => { throw Object.assign(new Error("Insufficient balance"), { paymentOutcome: "not-made" }); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+    profile: async handle => ({ state: "found", handle: "Erin_X", name: "Erin", picture: `https://names.test/profile/${handle}/picture` }),
+    pictureUrl: handle => `https://names.test/profile/${handle}/picture`,
+  };
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.click("4");
+    await app.click("Tip");
+    await act(async () => { await tick(); await tick(); });
+    if (app.pendingSendTransitions()) await app.finishSendTransition();
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")), undefined, "no payment, no profile kept");
+  } finally { await app.close(); }
+});
+
 test("real App: finishing initial wallet loading preserves a typed Request draft", async () => {
   const app = await harness();
   try {

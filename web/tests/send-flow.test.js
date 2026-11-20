@@ -2367,32 +2367,134 @@ test("Send: without a names service @handle is no payee, as before", async () =>
   } finally { await app.close(); }
 });
 
+// X profiles in Tip on X (web/README.md, Tips to X handles): the tip
+// service's preview of the handle's X account, looked up once beside the
+// handle's route.
+const profileOf = (profiles, calls) => async (handle) => {
+  calls.push(["profile", handle]);
+  return profiles[handle] ?? { state: "unavailable", handle };
+};
+
+test("Send: an escrowed tip's handle shows its X profile, which goes with the tip to be kept once paid", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: false, handle: "carol", address: null } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "CaRol", name: "Carol (the real one)", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.deepEqual(calls, [["profile", "carol"], ["resolve", "carol"]], "one lookup beside the route");
+    assert.match(app.host.textContent, /Carol \(the real one\)/);
+    assert.match(app.host.textContent, /No wallet yet/);
+    const picture = app.host.querySelector("img");
+    assert.equal(picture?.getAttribute("src"), "https://names.test/profile/carol/picture");
+    await app.click("5");
+    await app.click("Tip");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].tip.handle, "carol", "the handle stays the identity");
+    assert.equal(app.sent[0].tip.profile.name, "Carol (the real one)", "kept by the wallet once the tip is paid");
+    assert.equal(app.sent[0].tip.view, SEND_VIEW, "for the wallet the tip was read for");
+  } finally { await app.close(); }
+});
+
+test("Send: a registered handle shows the account its address pays, not whoever holds the handle on X now", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: true, handle: "carol", name: "Carol (registered)", address: "a".repeat(64) } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "CaRol", name: "New owner of @carol", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.match(app.host.textContent, /Carol \(registered\)/);
+    assert.doesNotMatch(app.host.textContent, /New owner of @carol/);
+    assert.equal(app.host.querySelector("img"), null, "no picture of the handle's current holder");
+    assert.match(app.host.textContent, /Their wallet/);
+    await app.click("5");
+    await app.click("Tip");
+    assert.equal(app.sent[0].tip.profile.name, "Carol (registered)");
+    assert.equal(app.sent[0].tip.profile.picture, null);
+  } finally { await app.close(); }
+});
+
+test("Send: a picture that does not load leaves a neutral avatar", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: false, handle: "carol", address: null } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "carol", name: "Carol", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    const picture = app.host.querySelector("img");
+    assert.ok(picture);
+    await app.settle(() => picture.dispatchEvent(new window.Event("error")));
+    assert.equal(app.host.querySelector("img"), null, "never a broken image");
+    assert.ok(app.host.querySelector("[data-avatar=neutral]"));
+  } finally { await app.close(); }
+});
+
+test("Send: a handle X has no account for is shown and not offered to send", async () => {
+  const calls = [];
+  const names = { ...tipNames({ ghost: { registered: false, handle: "ghost", address: null } }, calls),
+    profile: profileOf({ ghost: { state: "missing", handle: "ghost" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@ghost");
+    assert.match(app.host.textContent, /No X account called @ghost/);
+    assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
+    assert.doesNotMatch(app.host.textContent, /No wallet yet/);
+    await app.click("5");
+    assert.equal(app.button("Tip").disabled, true, "nothing to tip");
+    await app.settle(() => handleField(app).form.requestSubmit());
+    assert.equal(app.sent.length, 0, "Enter tips nothing either");
+  } finally { await app.close(); }
+});
+
+for (const how of ["unavailable", "failing", "absent"]) {
+  test(`Send: a handle that could not be checked on X (${how}) is shown bare and can be tipped`, async () => {
+    const calls = [];
+    const names = { ...tipNames({ dave: { registered: false, handle: "dave", address: null } }, calls) };
+    if (how === "unavailable") names.profile = profileOf({}, calls);
+    if (how === "failing") names.profile = async () => { throw new Error("offline"); };
+    const app = await harness({ names });
+    try {
+      await app.type("@dave");
+      assert.match(app.host.textContent, /Not checked against X\. Make sure the handle is right\./);
+      assert.match(app.host.textContent, /No wallet yet · held by the tip service/, "where the tip goes still shows");
+      assert.equal(app.host.querySelector("img"), null);
+      assert.ok(app.host.querySelector("[data-avatar=neutral]"));
+      await app.click("3");
+      await app.click("Tip");
+      assert.equal(app.sent.length, 1);
+      assert.equal(app.sent[0].tip.profile, undefined, "nothing to keep for an unchecked handle");
+    } finally { await app.close(); }
+  });
+}
+
 test("Send: Tip on X suggests only handles tipped before, and checks one only when asked", async () => {
   const calls = [];
-  const names = tipNames({ carmen: { registered: false, handle: "carmen", address: null }, carl: { registered: false, handle: "carl", address: null } }, calls);
-  const app = await harness({ names, props: { tipped: ["carmen", "bob", "cara", "carlos"] } });
+  const names = { ...tipNames({ carmen: { registered: false, handle: "carmen", address: null }, carl: { registered: false, handle: "carl", address: null } }, calls),
+    profile: profileOf({ carmen: { state: "found", handle: "Carmen", name: "Carmen M", picture: null } }, calls) };
+  const profiles = { carmen: { handle: "Carmen", name: "Carmen M", picture: false, at: 2 } };
+  const app = await harness({ names, props: { tipped: ["carmen", "bob", "cara", "carlos"], profiles } });
   try {
     await app.amountKey("5");
     await app.click("Gift");
     await app.click("Tip on X");
     assert.ok(handleField(app));
-    assert.deepEqual(["Tip @carmen", "Tip @bob", "Tip @cara"].map((label) => Boolean(app.button(label))), [true, true, true], "the empty field suggests handles tipped before");
+    assert.deepEqual(["Tip Carmen M, @Carmen", "Tip @bob", "Tip @cara"].map((label) => Boolean(app.button(label))), [true, true, true], "the empty field suggests handles tipped before, with their saved names");
     assert.equal(app.button("Tip @carlos"), undefined, "at most three");
     await typeHandle(app, "@CA");
-    assert.ok(app.button("Tip @carmen"), "a tipped handle starting with it");
+    assert.ok(app.button("Tip Carmen M, @Carmen"), "a tipped handle starting with it");
     assert.equal(app.button("Tip @bob"), undefined, "not one that does not start with it");
     assert.deepEqual(calls, [], "nothing is asked of any server while typing");
     await app.click("Tip");
     // Not a tipped handle and no answer for it: its reason shows in the row.
-    assert.deepEqual(calls, [["resolve", "ca"]]);
+    assert.deepEqual(calls, [["profile", "ca"], ["resolve", "ca"]]);
     assert.ok(handleField(app));
     assert.equal(app.sent.length, 0, "a handle that could not be read is not tipped");
     await typeHandle(app, "car");
-    await app.click("Tip @carmen");
+    await app.click("Tip Carmen M, @Carmen");
     assert.equal(handleField(app).value, "carmen");
     assert.match(app.host.textContent, /No wallet yet/);
     assert.equal(app.sent.length, 0, "a suggestion is shown, not tipped");
-    assert.equal(app.button("Tip").disabled, false, "the route shown can be tipped");
+    assert.equal(app.button("Tip").disabled, false, "in X's case once found");
     await typeHandle(app, "carl");
     assert.doesNotMatch(app.host.textContent, /No wallet yet/, "an edited handle's route is not shown");
     assert.equal(app.sent.length, 0);
@@ -2541,6 +2643,24 @@ test("Send: Tip with no amount asks the tip service nothing", async () => {
     assert.match(app.host.textContent, /Choose an amount/);
     assert.deepEqual(names.calls, [], "the handle is not read");
     assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: a handle entered that X has no account for is shown and not tipped", async () => {
+  const calls = [];
+  const names = { ...tipNames({ ghost: { registered: false, handle: "ghost", address: null } }, calls),
+    profile: profileOf({ ghost: { state: "missing", handle: "ghost" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.amountKey("5");
+    await app.click("Gift");
+    await app.click("Tip on X");
+    await typeHandle(app, "ghost");
+    await app.click("Tip");
+    assert.deepEqual(calls, [["profile", "ghost"], ["resolve", "ghost"]]);
+    assert.match(app.host.textContent, /No X account called @ghost/);
+    assert.equal(app.sent.length, 0);
+    assert.equal(app.button("Tip").disabled, true, "nothing to tip");
   } finally { await app.close(); }
 });
 

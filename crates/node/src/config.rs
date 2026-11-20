@@ -472,6 +472,11 @@ pub struct NamesSection {
     /// Escrowed tips held, or claimed with a payout not yet acknowledged, in
     /// all (default 10 000).
     pub max_escrows: Option<u32>,
+    /// Where X profile pages are read for a handle's display name and
+    /// picture (`GET /names/profile/<handle>`): `https://x.com`, or a stub's
+    /// base in a test or a local demo. Unset: the lookup is off and answers
+    /// `503 unavailable`, and the wallet tips the bare handle.
+    pub profiles: Option<String>,
 }
 
 /// One social login of the faucet. It is offered once `client_id` and
@@ -973,6 +978,7 @@ mod tests {
         assert!(full.names.max_bundles.is_some());
         assert!(full.names.max_escrows_per_handle.is_some());
         assert!(full.names.max_escrows.is_some());
+        assert!(full.names.profiles.is_some());
         assert!(full.wallet.names.is_some());
         for provider in [&full.faucet.github, &full.faucet.x] {
             assert!(provider.client_id.is_some());
