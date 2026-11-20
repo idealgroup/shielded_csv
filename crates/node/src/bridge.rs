@@ -77,7 +77,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path as RoutePath, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -93,7 +93,7 @@ use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::sigil::{Nullifier, Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
-    BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_amountless_invoice,
+    BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_lightning_invoice,
 };
 use glass_core::hash::Digest;
 use glass_core::ledger::{SigilStore, StateRoot, mmr::MmrConsistencyProof};
@@ -496,7 +496,7 @@ fn lightning_hash(claim: &WithdrawalClaim) -> Option<Digest> {
     claim
         .opening
         .lightning_invoice()
-        .and_then(|invoice| parse_amountless_invoice(invoice, None, 0).ok())
+        .and_then(|invoice| parse_lightning_invoice(invoice, None, 0).ok())
         .map(|invoice| invoice.payment_hash)
 }
 
@@ -618,6 +618,8 @@ pub struct Bridge<S: SigilStore> {
     /// The L1 key payouts are made from; without one they are recorded only.
     payer: Option<Payer>,
     lightning: Option<Lnd>,
+    /// Resolves Lightning addresses for wallets, while Lightning is enabled.
+    lnurl: Option<crate::lnurl::Lnurl>,
     /// The post gate; without one any verified claim is admitted.
     gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
@@ -650,6 +652,7 @@ impl<S: SigilStore> Bridge<S> {
             store: std::sync::Mutex::new(Store::open(dir)?),
             payer: None,
             lightning: None,
+            lnurl: None,
             gate: None,
             paying: Mutex::new(()),
             final_payouts: Default::default(),
@@ -694,7 +697,59 @@ impl<S: SigilStore> Bridge<S> {
             ));
         }
         self.lightning = Some(lightning);
+        self.lnurl.get_or_insert_with(crate::lnurl::Lnurl::new);
         Ok(self)
+    }
+
+    /// Resolve Lightning addresses with `lnurl` instead of the public client.
+    #[cfg(test)]
+    pub(crate) fn with_lnurl(mut self, lnurl: crate::lnurl::Lnurl) -> Self {
+        self.lnurl = Some(lnurl);
+        self
+    }
+
+    /// What a Lightning address's LNURL-pay service takes, for a wallet
+    /// that cannot ask it itself ([`crate::lnurl`]). Nothing is reserved or
+    /// recorded, and nothing is logged.
+    pub async fn lightning_address(
+        &self,
+        address: &str,
+    ) -> Result<crate::lnurl::PayRequest, SubmitError> {
+        let lnurl = self
+            .lnurl
+            .as_ref()
+            .filter(|_| self.lightning.is_some())
+            .ok_or_else(|| SubmitError::Lightning("Lightning withdrawals are disabled".into()))?;
+        lnurl
+            .pay_request(address)
+            .await
+            .map_err(SubmitError::Lightning)
+    }
+
+    /// An invoice of exactly `sats` from a Lightning address's service,
+    /// checked as [`crate::lnurl::Lnurl::invoice`] does and then as
+    /// [`Bridge::check_lightning`] does: what a wallet withdraws to next.
+    /// A preflight like that check, it reserves nothing.
+    pub async fn lightning_address_invoice(
+        &self,
+        address: &str,
+        sats: u64,
+    ) -> Result<crate::lnurl::AddressInvoice, SubmitError> {
+        let (Some(lnd), Some(lnurl)) = (&self.lightning, &self.lnurl) else {
+            return Err(SubmitError::Lightning(
+                "Lightning withdrawals are disabled".into(),
+            ));
+        };
+        self.config
+            .policy
+            .check_value(glass_core::resource::value::Value(sats))
+            .map_err(|error| SubmitError::Claim(ClaimError::Policy(error)))?;
+        let invoice = lnurl
+            .invoice(address, sats, lnd.capability().network, now())
+            .await
+            .map_err(SubmitError::Lightning)?;
+        self.check_lightning(&invoice.invoice, sats).await?;
+        Ok(invoice)
     }
 
     /// Admit a coin the bridge holds no claim for only with a withdrawal
@@ -754,15 +809,14 @@ impl<S: SigilStore> Bridge<S> {
             .lightning
             .as_ref()
             .ok_or_else(|| SubmitError::Lightning("Lightning withdrawals are disabled".into()))?;
-        let invoice = parse_amountless_invoice(invoice, Some(lnd.capability().network), now())
+        let invoice = parse_lightning_invoice(invoice, Some(lnd.capability().network), now())
             .map_err(|error| SubmitError::Lightning(error.to_string()))?;
         invoice
             .check_lifetime(now())
             .map_err(|error| SubmitError::Lightning(error.to_string()))?;
-        glass_core::claim::withdrawal::validate_lightning_amount(
-            glass_core::resource::value::Value(amount),
-        )
-        .map_err(|error| SubmitError::Lightning(error.to_string()))?;
+        invoice
+            .check_amount(glass_core::resource::value::Value(amount))
+            .map_err(|error| SubmitError::Lightning(error.to_string()))?;
         self.config
             .policy
             .check_value(glass_core::resource::value::Value(amount))
@@ -904,7 +958,7 @@ impl<S: SigilStore> Bridge<S> {
             let Some(lnd) = &self.lightning else {
                 return Some("Lightning withdrawals are disabled".to_string());
             };
-            parse_amountless_invoice(invoice, Some(lnd.capability().network), now())
+            parse_lightning_invoice(invoice, Some(lnd.capability().network), now())
                 .err()
                 .map(|e| e.to_string())
         });
@@ -923,7 +977,7 @@ impl<S: SigilStore> Bridge<S> {
                 return Err(SubmitError::Lightning(error));
             }
             if let Some(invoice) = claim.opening.lightning_invoice() {
-                let invoice = parse_amountless_invoice(invoice, None, 0)
+                let invoice = parse_lightning_invoice(invoice, None, 0)
                     .map_err(|e| SubmitError::Lightning(e.to_string()))?;
                 if store
                     .lightning_hashes
@@ -1243,7 +1297,7 @@ impl<S: SigilStore> Bridge<S> {
         for record in pending {
             let payout = &record.payout;
             let invoice_text = record.invoice.as_str();
-            let invoice = parse_amountless_invoice(invoice_text, Some(lnd.capability().network), 0)
+            let invoice = parse_lightning_invoice(invoice_text, Some(lnd.capability().network), 0)
                 .map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1901,6 +1955,11 @@ where
         .route("/tokens", post(tokens::<S>))
         .route("/tokens/check", post(check_token::<S>))
         .route("/lightning/check", post(check_lightning::<S>))
+        .route("/lightning/address/{address}", get(lightning_address::<S>))
+        .route(
+            "/lightning/address/{address}/invoice/{sats}",
+            get(lightning_address_invoice::<S>),
+        )
         .route("/claims/{key}", get(claim::<S>))
         .route("/payouts", get(payouts::<S>))
         .with_state(bridge)
@@ -2081,6 +2140,44 @@ where
     }
 }
 
+/// `GET /lightning/address/{address}`: what the address's service takes.
+async fn lightning_address<S>(
+    State(bridge): State<SharedBridge<S>>,
+    RoutePath(address): RoutePath<String>,
+) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    match bridge.lightning_address(&address).await {
+        Ok(pay) => Json(pay).into_response(),
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
+    }
+}
+
+/// `GET /lightning/address/{address}/invoice/{sats}`: a checked invoice
+/// of exactly `sats` from the address's service. Marked `no-store`: an
+/// invoice is single-use, and one a shared cache handed two wallets asking
+/// the same amount of the same address would let both spend a coin for a
+/// payout only one claim can have.
+async fn lightning_address_invoice<S>(
+    State(bridge): State<SharedBridge<S>>,
+    RoutePath((address, sats)): RoutePath<(String, u64)>,
+) -> Response
+where
+    S: SigilStore + Send + 'static,
+{
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    match bridge.lightning_address_invoice(&address, sats).await {
+        Ok(invoice) => (no_store, Json(invoice)).into_response(),
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            no_store,
+            error.to_string(),
+        )
+            .into_response(),
+    }
+}
+
 /// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
 /// is counted against the request's [`Caller`].
 async fn tokens<S>(
@@ -2214,6 +2311,15 @@ mod tests {
     const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
 
     async fn mock_lightning() -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
+        mock_lightning_paying(Some("5000")).await
+    }
+
+    /// A node whose payment of the fixture hash succeeds, its HTTP answer
+    /// lost; `amt` is what each send must carry (none for an invoice naming
+    /// its own amount, which LND refuses alongside one).
+    async fn mock_lightning_paying(
+        amt: Option<&'static str>,
+    ) -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let paid = Arc::new(AtomicBool::new(false));
         let sends = Arc::new(AtomicUsize::new(0));
@@ -2235,7 +2341,7 @@ mod tests {
                 let paid = send_paid.clone();
                 let sends = send_count.clone();
                 async move {
-                    assert_eq!(request["amt"], "5000");
+                    assert_eq!(request.get("amt").and_then(|a| a.as_str()), amt);
                     assert_eq!(request["fee_limit_sat"], "10");
                     assert_eq!(request["no_inflight_updates"], true);
                     sends.fetch_add(1, Ordering::SeqCst);
@@ -2348,6 +2454,198 @@ mod tests {
         assert!(!bridge.submit(claim).await.unwrap().new);
         bridge.pay_lightning().await.unwrap();
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invoice_naming_the_coins_amount_is_paid_without_another() {
+        use std::sync::atomic::Ordering;
+        let (lnd, sends) = mock_lightning_paying(None).await;
+        // What a Lightning address's LNURL-pay service hands out: an invoice
+        // for exactly the amount asked, 5_000 sats.
+        let invoice = glass_core::testing::lightning_invoice(
+            bitcoin::Network::Signet,
+            [7u8; 32],
+            now(),
+            3_600,
+            Some(5_000_000),
+        );
+        let opening = WithdrawalOpening::Lightning {
+            invoice: invoice.clone(),
+            salt: [1; 32],
+        };
+        let wrong_opening = WithdrawalOpening::Lightning {
+            invoice: invoice.clone(),
+            salt: [2; 32],
+        };
+        let coin = Coin {
+            identifier: [1; 32],
+            recipient: opening.commitment(),
+            amount: Value(5_000),
+            anchor: StateRoot::empty(),
+        };
+        let wrong_coin = Coin {
+            identifier: [2; 32],
+            recipient: wrong_opening.commitment(),
+            amount: Value(4_000),
+            anchor: StateRoot::empty(),
+        };
+        let (ledger, pending, sigil_bundle) = sender(&[coin, wrong_coin], 0);
+        let (_, wrong_pending, _) = sender(&[coin, wrong_coin], 1);
+        let nullifier = pending.nullifier();
+        let ledger = Arc::new(Mutex::new(ledger));
+        let index = PublicationIndex::default();
+        let dir = temp_dir("lightning-amounted");
+        let bridge = Bridge::open(config(2), ledger.clone(), index.clone(), Some(&dir))
+            .unwrap()
+            .with_lightning(lnd)
+            .unwrap();
+        assert!(matches!(
+            bridge.check_lightning(&invoice, 4_000).await,
+            Err(SubmitError::Lightning(reason)) if reason.contains("different amount")
+        ));
+        bridge.check_lightning(&invoice, 5_000).await.unwrap();
+        let wrong = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(wrong_pending)),
+            opening: wrong_opening,
+        };
+        assert!(
+            bridge.submit(wrong).await.is_err(),
+            "a coin of another amount is never admitted for the invoice"
+        );
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        ledger.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = ledger.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        ledger
+            .lock()
+            .await
+            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
+        bridge.settle().await.unwrap();
+        bridge.pay_lightning().await.unwrap();
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            1,
+            "sent with no amount of its own"
+        );
+        bridge.pay_lightning().await.unwrap();
+        let ClaimState::Paid { payout } = bridge.record(&claim.key()).unwrap().state else {
+            panic!("the lost success is found by lookup")
+        };
+        assert_eq!(payout.value, 5_000);
+        assert_eq!(payout.lightning.unwrap().invoice, invoice);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lightning_addresses_resolve_through_the_bridge_only_with_lightning() {
+        const METADATA: &str = r#"[["text/plain","Sats for refund"]]"#;
+        let service = Router::new()
+            .route(
+                "/.well-known/lnurlp/refund",
+                get(|| async {
+                    Json(serde_json::json!({"tag":"payRequest","callback":"http://pay.test/cb","minSendable":1_000,"maxSendable":20_000_000,"metadata":METADATA}))
+                }),
+            )
+            .route(
+                "/cb",
+                get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                    let msat: u64 = query.unwrap().strip_prefix("amount=").unwrap().parse().unwrap();
+                    use bitcoin::hashes::{Hash, sha256};
+                    let pr = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Signet)
+                        .description_hash(sha256::Hash::hash(METADATA.as_bytes()))
+                        .payment_hash(sha256::Hash::hash(&[5u8; 32]))
+                        .payment_secret(lightning_invoice::PaymentSecret([8u8; 32]))
+                        .duration_since_epoch(Duration::from_secs(now()))
+                        .expiry_time(Duration::from_secs(3_600))
+                        .min_final_cltv_expiry_delta(18)
+                        .amount_milli_satoshis(msat)
+                        .build_signed(|m| {
+                            secp256k1::SECP256K1.sign_ecdsa_recoverable(m, &SecretKey::from_slice(&[9u8; 32]).unwrap())
+                        })
+                        .unwrap()
+                        .to_string();
+                    Json(serde_json::json!({ "pr": pr }))
+                }),
+            );
+        let url = crate::testing::spawn_router(service).await;
+        let lnurl =
+            crate::lnurl::Lnurl::test_at(url.trim_start_matches("http://").parse().unwrap());
+        let coin = Coin {
+            identifier: [1; 32],
+            recipient: glass_core::resource::id::Address([1; 32]),
+            amount: Value(5_000),
+            anchor: StateRoot::empty(),
+        };
+        let ledger = Arc::new(Mutex::new(sender(&[coin], 0).0));
+        let dir = temp_dir("lightning-address");
+        let without = Bridge::open(
+            config(2),
+            ledger.clone(),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .unwrap()
+        .with_lnurl(lnurl.clone());
+        assert!(matches!(
+            without.lightning_address("refund@pay.test").await,
+            Err(SubmitError::Lightning(reason)) if reason.contains("disabled")
+        ));
+        drop(without);
+        let (lnd, _) = mock_lightning_paying(None).await;
+        let bridge = Arc::new(
+            Bridge::open(config(2), ledger, PublicationIndex::default(), Some(&dir))
+                .unwrap()
+                .with_lightning(lnd)
+                .unwrap()
+                .with_lnurl(lnurl),
+        );
+        let base = crate::testing::spawn_router(router(bridge.clone())).await;
+        let get = |uri: &str| {
+            let url = format!("{base}{uri}");
+            async move {
+                let response = reqwest::get(url).await.unwrap();
+                let cache = response
+                    .headers()
+                    .get(reqwest::header::CACHE_CONTROL)
+                    .map(|value| value.to_str().unwrap().to_owned());
+                (response.status(), response.text().await.unwrap(), cache)
+            }
+        };
+        let (status, body, _) = get("/lightning/address/refund%40pay.test").await;
+        assert_eq!(status, StatusCode::OK);
+        let pay: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pay["address"], "refund@pay.test");
+        assert_eq!(pay["min_msat"], 1_000);
+        assert_eq!(pay["max_msat"], 20_000_000);
+        assert_eq!(pay["metadata"], METADATA);
+        assert!(
+            pay.get("callback").is_none(),
+            "the callback stays with the bridge"
+        );
+        let (status, body, cache) = get("/lightning/address/refund%40pay.test/invoice/2000").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            cache.as_deref(),
+            Some("no-store"),
+            "a single-use invoice is never cached"
+        );
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let info = parse_lightning_invoice(got["invoice"].as_str().unwrap(), None, 0).unwrap();
+        assert_eq!(info.amount_msat, Some(2_000_000));
+        // The bridge's own policy applies before the service is asked.
+        let (status, body, cache) = get("/lightning/address/refund%40pay.test/invoice/999").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(body.contains("1000"), "{body}");
+        let (status, _, _) = get("/lightning/address/someone%40127.0.0.1").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         drop(bridge);
         std::fs::remove_dir_all(dir).unwrap();
     }

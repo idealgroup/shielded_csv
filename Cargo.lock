@@ -1008,6 +1008,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "lightning-invoice",
  "p384",
  "privacypass",
  "rand 0.10.3",

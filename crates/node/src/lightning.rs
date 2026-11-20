@@ -208,7 +208,19 @@ impl Lnd {
         amount: u64,
         fee_limit_sats: u64,
     ) -> anyhow::Result<Payment> {
-        let request = serde_json::json!({"payment_request":invoice,"amt":amount.to_string(),"fee_limit_sat":fee_limit_sats.to_string(),"timeout_seconds":30,"no_inflight_updates":true});
+        let mut request = serde_json::json!({"payment_request":invoice,"fee_limit_sat":fee_limit_sats.to_string(),"timeout_seconds":30,"no_inflight_updates":true});
+        // LND refuses an amount alongside an invoice that names its own; the
+        // claim admitted only one naming exactly `amount`.
+        let named = glass_core::claim::withdrawal::parse_lightning_invoice(invoice, None, 0)
+            .map_err(|e| anyhow::anyhow!("stored Lightning invoice is invalid: {e}"))?
+            .amount_msat;
+        match named {
+            None => request["amt"] = amount.to_string().into(),
+            Some(msat) => anyhow::ensure!(
+                amount.checked_mul(1000) == Some(msat),
+                "the Lightning invoice names a different amount"
+            ),
+        }
         let response = self
             .client
             .post(self.endpoint.join("v2/router/send")?)

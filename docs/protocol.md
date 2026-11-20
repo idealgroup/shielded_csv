@@ -415,14 +415,15 @@ acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 
 
 The onchain commitment is a hiding, binding commitment to a raw `scriptPubKey`
 (at most 10 000 bytes, length-prefixed). The Lightning commitment binds the
-canonical lowercase signed BOLT11 amountless invoice (at most 7 089 bytes,
+canonical lowercase signed BOLT11 invoice (at most 7 089 bytes,
 UTF-8 with a two-byte little-endian length). Each uses a fresh 32-byte salt
 and a domain apart from addresses and the other withdrawal rail. A Lightning
-invoice specifies no amount: the withdrawal coin's positive satoshi value
-selects it and already binds it in the outgoing leaf and withdrawal key.
-The millisatoshi conversion is checked for overflow before spending.
-An invoice with a fixed amount, invalid signature, or malformed required
-fields is refused. Wallet and bridge admission additionally check expiry
+invoice specifies no amount, or exactly the coin's: the withdrawal coin's
+positive satoshi value selects it and already binds it in the outgoing leaf
+and withdrawal key. The millisatoshi conversion is checked for overflow
+before spending. An invoice naming another amount, an invalid signature, or
+malformed required fields is refused, and a claim whose coin's value differs
+from its invoice's amount does not verify. Wallet and bridge admission additionally check expiry
 against an explicit Unix timestamp and the configured Bitcoin network.
 BOLT11 cannot distinguish custom signets such as Mutinynet, or testnet3 from
 testnet4; the configured Lightning node and its routing enforce those chain

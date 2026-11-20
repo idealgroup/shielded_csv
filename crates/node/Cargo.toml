@@ -39,3 +39,4 @@ rusqlite = { version = "0.37.0", features = ["bundled"] }
 
 [dev-dependencies]
 glass-core = { workspace = true, features = ["testing"] }
+lightning-invoice.workspace = true

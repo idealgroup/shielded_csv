@@ -47,11 +47,13 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], linkWatches = [], linkTimers = new Map(), navigationTimers = new Map();
   let scanner, done = 0;
+  // Each render's onUnlocked, so a check can answer after Back.
+  const checks = [];
   const wallet = {
     metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret: () => false,
     parseRequest,
-    withdrawals: { available: false, isAddress: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
   };
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -70,7 +72,7 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
     ResizeObserver: class { observe() {} disconnect() {} },
     TestScanner: props => { scanner = props; return React.createElement("section", { "data-scanning": true }, "Scanning", React.createElement("button", { onClick: props.onBack }, "Scanner back")); },
     TestGiftQr: ({ onBack }) => React.createElement("button", { onClick: onBack }, "Gift back"),
-    TestUnlock: () => React.createElement("section", null, "Unlock form"),
+    TestUnlock: ({ onUnlocked }) => { checks.push(onUnlocked); return React.createElement("section", null, "Unlock form", React.createElement("button", { onClick: onUnlocked }, "Post checked")); },
     require(name) {
       if (name === "react") return React;
       if (name === "./use-keypad-keyboard.js") return require("../client/src/use-keypad-keyboard.js");
@@ -83,16 +85,16 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"] }, children) };
-      if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange }) => React.createElement("input", { "aria-label": label, value, onChange: event => onChange(event.target.value) }) };
+      if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       if (name.includes("modal")) return { Modal: ({ open, children }) => open ? React.createElement("section", null, children) : null };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled }) => {
         // As the real control does, keep the last handler it was rendered
         // with: `release` is a drag let go, which the motion library still
         // reports to a control that has been unmounted.
         const latest = React.useRef(onConfirm);
         latest.current = onConfirm;
-        return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, "data-confirmed-label": confirmedLabel }, label);
+        return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, disabled, "data-confirmed-label": confirmedLabel }, label);
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
@@ -117,6 +119,9 @@ async function harness({ start = {}, draft = { current: null }, clipboard = asyn
   });
   return {
     host, sent, gifts, wallet, draft, done: () => done,
+    async postChecked() { assert.ok(checks.length, "unlock step shown"); await this.settle(() => checks.at(-1)()); },
+    checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
+    lastCheck() { assert.ok(checks.length, "unlock step shown"); return checks.at(-1); },
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
@@ -629,6 +634,25 @@ test("Send: invalid clipboard entry keeps the reason for correcting its prefille
   } finally { await app.close(); }
 });
 
+test("Send: a withdrawal's Paste opens the focused field without reading the clipboard", async () => {
+  let reads = 0;
+  const app = await harness({
+    start: { withdraw: true },
+    clipboard: async () => { reads++; return "bc1-target"; },
+    withdrawals: { available: true, isAddress: async value => value === "bc1-target" },
+  });
+  try {
+    await app.click("Paste");
+    assert.equal(reads, 0, "the clipboard is left to the field's own paste");
+    const input = app.host.querySelector("input");
+    assert.ok(input, "the address field opens at once");
+    assert.equal(input.value, "");
+    assert.ok(document.activeElement === input, "focused in the tap, so the keyboard and its paste menu come up");
+    await app.fill("bc1-target"); await app.click("Done");
+    assert.ok(app.button("Slide to withdraw"));
+  } finally { await app.close(); }
+});
+
 test("Send: opening Unlock waits for its bridge without offering recipient selection", async () => {
   const status = deferred();
   const app = await harness({ start: { unlock: true, withdraw: true }, withdrawals: { available: true, status: () => status.promise } });
@@ -648,6 +672,111 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     assert.equal(app.done(), 1);
   } finally { await app.close(); }
 });
+
+const gated = { ...bridge, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" };
+const gatedWithdrawal = (options = {}) => harness({
+  start: { withdraw: true, address: "bc1-target", amount: 5 },
+  withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: async () => gated },
+  ...options,
+});
+
+test("Send: a withdrawal waiting on the post goes out once the post is checked", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    assert.equal(app.sent.length, 0, "no token yet, so nothing is sent");
+    await app.click("Post checked");
+    assert.equal(app.sent.length, 1, "the slide already asked for it: no second slide");
+    assert.equal(app.sent[0].withdraw.to, "bc1-target");
+    assert.equal(app.sent[0].withdraw.amount, 5);
+    assert.deepEqual(app.sent[0].withdraw.gate, gated.gate);
+    await app.postChecked();
+    assert.equal(app.sent.length, 1, "a second answer cannot send it again");
+  } finally { await app.close(); }
+});
+
+test("Send: Back from the post step drops the withdrawal its check would send", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    await app.click("Back");
+    await app.click("1");
+    await app.postChecked();
+    assert.equal(app.sent.length, 0, "the check answering after Back sends nothing");
+    assert.ok(app.button("Slide to withdraw"), "the pad stays, with its new amount to slide");
+  } finally { await app.close(); }
+});
+
+test("Send: overlapping post checks send the withdrawal once", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    await app.settle(() => { app.checkAnswers(); app.checkAnswers(); });
+    assert.equal(app.sent.length, 1, "both answer before React commits the first: only one sends");
+  } finally { await app.close(); }
+});
+
+test("Send: a post check answering after Send closes sends nothing", async () => {
+  const app = await gatedWithdrawal();
+  await app.click("Slide to withdraw");
+  await app.close();
+  await act(async () => { app.checkAnswers(); await tick(); });
+  assert.equal(app.sent.length, 0);
+});
+
+test("Send: a check from an abandoned post step does not send the next slide's withdrawal", async () => {
+  const app = await gatedWithdrawal();
+  try {
+    await app.click("Slide to withdraw");
+    const abandoned = app.lastCheck();
+    await app.click("Back");
+    await app.click("1");
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    await app.settle(abandoned);
+    assert.equal(app.sent.length, 0, "the earlier step's answer leaves the new one waiting");
+    assert.match(app.host.textContent, /Unlock form/);
+    await app.postChecked();
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].withdraw.amount, 51);
+  } finally { await app.close(); }
+});
+
+test("Send: a Lightning invoice that expires during the post check returns to the first step", async () => {
+  const invoice = lightningInvoice("lntbs1amountless");
+  const app = await gatedWithdrawal({
+    start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
+    withdrawals: { available: true, invoice: async () => invoice, status: async () => ({ ...lightningBridge, gate: gated.gate, post_code: "CODE" }) },
+  });
+  try {
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    invoice.expires_at = Math.floor(Date.now() / 1000) - 1;
+    await app.click("Post checked");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /expired\. Paste a new one/);
+    assert.ok(app.button("Paste"), "a new invoice can be pasted from here");
+  } finally { await app.close(); }
+});
+
+for (const when of ["at once", "after the handoff"]) {
+  test(`Send: a withdrawal refused ${when} after the post check shows why on the pad`, async () => {
+    let refuse;
+    const app = await gatedWithdrawal({ onSend: (payment, onRejected) => {
+      if (when === "at once") return { accepted: false, reason: "Bridge refused" };
+      refuse = onRejected;
+      return { accepted: true };
+    } });
+    try {
+      await app.click("Slide to withdraw");
+      await app.click("Post checked");
+      if (refuse) await app.settle(() => refuse("Bridge refused"));
+      assert.match(app.host.textContent, /Bridge refused/);
+      assert.ok(app.button("Slide to withdraw"), "on the pad, to slide again");
+    } finally { await app.close(); }
+  });
+}
 
 test("Send: amountless Lightning withdrawal uses the chosen amount and existing confirmation handoff", async () => {
   const app = await harness({
@@ -676,14 +805,14 @@ test("Send: amountless Lightning withdrawal uses the chosen amount and existing 
   } finally { await app.close(); }
 });
 
-for (const failure of ["unsupported", "fixed amount", "expired"]) {
+for (const failure of ["unsupported", "sub-satoshi amount", "expired"]) {
   test(`Send: ${failure} Lightning invoice cannot start a withdrawal`, async () => {
     const app = await harness({
       start: { withdraw: true, address: "lntbs1amountless" },
       withdrawals: {
         available: true,
         invoice: async value => {
-          if (failure === "fixed amount") throw new Error("Lightning withdrawal needs an amountless invoice");
+          if (failure === "sub-satoshi amount") return { ...lightningInvoice(value), amount_msat: 1_500 };
           return { ...lightningInvoice(value), ...(failure === "expired" ? { expires_at: 1 } : {}) };
         },
         status: async () => failure === "unsupported" ? bridge : lightningBridge,
@@ -695,7 +824,7 @@ for (const failure of ["unsupported", "fixed amount", "expired"]) {
       }
       assert.equal(app.sent.length, 0);
       assert.equal(Boolean(app.button("Slide to withdraw")), false, "a refused invoice returns to recipient selection");
-      assert.match(app.host.textContent, failure === "unsupported" ? /does not support Lightning/ : failure === "fixed amount" ? /amountless invoice/ : /invoice has expired/);
+      assert.match(app.host.textContent, failure === "unsupported" ? /does not support Lightning/ : failure === "sub-satoshi amount" ? /invoice for whole sats/ : /invoice has expired/);
       assert.ok(app.button("Scan"), "a replacement invoice can be selected");
     } finally { await app.close(); }
   });
@@ -740,4 +869,188 @@ test("Send: Lightning preview checks the bridge network before confirmation", as
     assert.equal(app.sent.length, 0);
     assert.ok(app.button("Scan"), "a same-network replacement can be selected");
   } finally { await app.close(); }
+});
+
+test("Send: a Lightning invoice naming its amount fixes the pad to it", async () => {
+  const app = await harness({
+    start: { withdraw: true, address: "lntbs210n1fixed" },
+    withdrawals: { available: true, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }), status: async () => lightningBridge },
+  });
+  try {
+    await app.click("5");
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].withdraw.to, "lntbs210n1fixed");
+    assert.equal(app.sent[0].withdraw.amount, 21, "the invoice's own amount, not the keypad's");
+  } finally { await app.close(); }
+});
+
+// The bridge relaying a Lightning address's LNURL-pay service, as for
+// refund@lnurl.mutinynet.com.
+const METADATA = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Sats for refund"]]);
+const payRequest = (overrides = {}) => ({ address: "refund@lnurl.mutinynet.com", min_msat: 1_000, max_msat: 11_000_000_000, metadata: METADATA, ...overrides });
+const jsonResponse = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => typeof body === "string" ? body : JSON.stringify(body) });
+async function withFetch(fetch, fn) {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetch;
+  try { return await fn(); } finally { globalThis.fetch = original; }
+}
+
+for (const prefix of ["", "lightning:", "LIGHTNING:"]) {
+  test(`Send: a Lightning address${prefix ? ` with ${prefix}` : ""} is resolved by the bridge and withdrawn to by name at the chosen amount`, async () => {
+    const asked = [];
+    await withFetch(async url => { asked.push(url); return jsonResponse(payRequest()); }, async () => {
+      const app = await harness({
+        start: { withdraw: true, address: `${prefix}Refund@lnurl.mutinynet.com` },
+        withdrawals: { available: true, invoice: async () => assert.fail("no invoice before confirmation"), status: async () => lightningBridge },
+      });
+      try {
+        assert.deepEqual(asked, ["https://bridge.test/lightning/address/refund%40lnurl.mutinynet.com"]);
+        assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
+        assert.match(app.host.textContent, /₿ 1 to ₿ 100 · routing fee covered/, "the service's limits within the bridge's");
+        assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Sats for refund”", "the description in full, not in the truncated row");
+        assert.doesNotMatch(app.host.textContent, /expires before payout/, "no invoice is chosen by the user");
+        await app.click("4"); await app.click("5");
+        await app.click("Slide to withdraw");
+        assert.equal(app.sent.length, 1);
+        assert.equal(app.sent[0].withdraw.to, "refund@lnurl.mutinynet.com", "the invoice is fetched at confirmation");
+        assert.equal(app.sent[0].withdraw.amount, 45);
+        assert.equal(app.sent[0].withdraw.metadata, METADATA, "the details shown go with it, for its invoice to match");
+        assert.equal(asked.length, 1, "the pad asks once");
+      } finally { await app.close(); }
+    });
+  });
+}
+
+test("Send: a Lightning address's own limits refuse an amount before confirmation", async () => {
+  await withFetch(async () => jsonResponse(payRequest({ min_msat: 10_000, max_msat: 50_000 })), async () => {
+    const app = await harness({
+      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+      withdrawals: { available: true, status: async () => lightningBridge },
+    });
+    try {
+      assert.match(app.host.textContent, /₿ 10 to ₿ 50/);
+      await app.click("5");
+      await app.click("Slide to withdraw");
+      assert.equal(app.sent.length, 0);
+      assert.match(app.host.textContent, /takes at least ₿ 10/);
+      await app.click("5");
+      await app.click("Slide to withdraw");
+      assert.equal(app.sent.length, 0);
+      assert.match(app.host.textContent, /takes at most ₿ 50/);
+    } finally { await app.close(); }
+  });
+});
+
+for (const failure of ["unreachable", "malformed", "refused", "no Lightning at the bridge"]) {
+  test(`Send: a Lightning address the bridge finds ${failure} cannot start a withdrawal`, async () => {
+    const fetch = async () => {
+      if (failure === "unreachable") throw new TypeError("Failed to fetch");
+      if (failure === "malformed") return jsonResponse(payRequest({ max_msat: 1 }));
+      if (failure === "refused") return jsonResponse("refund@lnurl.mutinynet.com: Unknown user", 422);
+      return jsonResponse(payRequest());
+    };
+    await withFetch(fetch, async () => {
+      const app = await harness({
+        start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+        withdrawals: { available: true, status: async () => failure === "no Lightning at the bridge" ? bridge : lightningBridge },
+      });
+      try {
+        assert.equal(app.sent.length, 0);
+        assert.equal(Boolean(app.button("Slide to withdraw")), false);
+        assert.match(app.host.textContent, {
+          unreachable: /The bridge cannot be reached/,
+          malformed: /not a Lightning address this wallet can pay/,
+          refused: /refund@lnurl\.mutinynet\.com: Unknown user/,
+          "no Lightning at the bridge": /does not support Lightning/,
+        }[failure]);
+        assert.ok(app.button("Scan"), "another destination can be chosen");
+      } finally { await app.close(); }
+    });
+  });
+}
+
+test("Send: an e-mail-like text is not a Lightning address where withdrawals are unavailable", async () => {
+  await withFetch(async () => assert.fail("nothing is fetched"), async () => {
+    const app = await harness({ start: { address: "refund@lnurl.mutinynet.com" } });
+    try {
+      assert.match(app.host.textContent, /Not a payment request/);
+    } finally { await app.close(); }
+  });
+});
+
+test("Send: a Lightning address whose details changed after the slide is read again before the next slide", async () => {
+  const changed = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Second order"]]);
+  const asked = [];
+  const reread = deferred();
+  let refuse;
+  await withFetch(async url => { asked.push(url); return asked.length > 1 ? reread.promise : jsonResponse(payRequest()); }, async () => {
+    const app = await harness({
+      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+      withdrawals: { available: true, status: async () => lightningBridge },
+      onSend: (payment, onRejected) => { if (!refuse) refuse = onRejected; return { accepted: true }; },
+    });
+    try {
+      await app.click("4"); await app.click("5");
+      await app.click("Slide to withdraw");
+      assert.equal(app.sent[0].withdraw.metadata, METADATA);
+      await app.settle(() => refuse({ reason: "refund@lnurl.mutinynet.com changed its payment details since you confirmed. Nothing was sent; check them and slide again", payeeChanged: true }));
+      assert.equal(asked.length, 2, "the address is read again at once");
+      assert.match(app.host.textContent, /changed its payment details/);
+      const held = app.button("Slide to send");
+      assert.ok(held, "the pad's slide control, its payee being read");
+      assert.equal(held.disabled, true, "no slide begins while the new details are read");
+      await app.settle(() => reread.resolve(jsonResponse(payRequest({ metadata: changed }))));
+      held.release();
+      await app.settle(() => {});
+      assert.equal(app.sent.length, 1, "a slide begun before the new details arrived confirms nothing");
+      assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Second order”", "the pad shows the details as they are now");
+      await app.click("Slide to withdraw");
+      assert.equal(app.sent.length, 2);
+      assert.equal(app.sent[1].withdraw.metadata, changed, "the next slide confirms the new details");
+      assert.equal(app.sent[1].withdraw.amount, 45, "the amount stays");
+    } finally { await app.close(); }
+  });
+});
+
+const { createHash } = await import("node:crypto");
+const { invoiceForLightningAddress, lightningAddress } = require("../client/src/withdraw.js");
+
+test("Lightning address: only name@domain forms are recognised", () => {
+  assert.equal(lightningAddress("lightning:Refund@LNURL.mutinynet.com "), "refund@lnurl.mutinynet.com");
+  assert.equal(lightningAddress("a.b+c_d-e@example.co"), "a.b+c_d-e@example.co");
+  for (const text of ["refund@", "@lnurl.mutinynet.com", "refund@localhost", "refund@127.0.0.1", "re fund@x.com", "refund@x.com/path", "lntbs1amountless", "https://x.com/a@b.com"]) {
+    assert.equal(lightningAddress(text), null, text);
+  }
+});
+
+test("Lightning address: the relayed invoice is checked here before withdrawing", async () => {
+  const metadataHash = createHash("sha256").update(METADATA).digest("hex");
+  const asked = [], options = [];
+  const relay = (body = { invoice: "lntbs450n1fetched", metadata: METADATA }, status = 200) => async (url, init) => { asked.push(url); options.push(init); return jsonResponse(body, status); };
+  const parse = (info = {}) => async pr => ({ invoice: pr.toLowerCase(), amount_msat: 45_000, description_hash: metadataHash, expires_at: 0, ...info });
+  const ask = (fetch, info, metadata = METADATA) => invoiceForLightningAddress("Refund@lnurl.mutinynet.com", 45, { bridge: "https://bridge.test/", fetch, metadata, parse: parse(info) });
+
+  assert.equal(await ask(relay()), "lntbs450n1fetched");
+  assert.equal(asked[0], "https://bridge.test/lightning/address/refund%40lnurl.mutinynet.com/invoice/45");
+  assert.equal(options[0].cache, "no-store", "a single-use invoice is never taken from a cache");
+  // The details shown and confirmed must be the invoice's: a service that
+  // changes them meanwhile is refused, its new hash notwithstanding.
+  const changed = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Second order"]]);
+  const changedHash = createHash("sha256").update(changed).digest("hex");
+  await assert.rejects(ask(relay({ invoice: "lntbs450n1fetched", metadata: changed }), { description_hash: changedHash }),
+    e => e.payeeChanged === true && /changed its payment details since you confirmed\. Nothing was sent/.test(e.message));
+  await assert.rejects(ask(relay(), {}, null), /payment details were not confirmed/, "no invoice without confirmed details");
+  // LUD-06 lets a service leave out the description hash.
+  assert.equal(await ask(relay(), { description_hash: undefined }), "lntbs450n1fetched");
+  await assert.rejects(ask(relay(), { amount_msat: 46_000 }), /invoice for another amount/);
+  await assert.rejects(ask(relay(), { amount_msat: null }), /invoice for another amount/, "an amountless answer is not what was asked for");
+  await assert.rejects(ask(relay(), { description_hash: "00".repeat(32) }), /invoice for another payee/);
+  await assert.rejects(ask(relay("refund@lnurl.mutinynet.com: Amount too low", 422)), /refund@lnurl\.mutinynet\.com: Amount too low/);
+  await assert.rejects(ask(relay({ metadata: METADATA })), /sent no invoice/);
+  await assert.rejects(ask(async () => { throw new TypeError("Failed to fetch"); }), /The bridge cannot be reached/);
+  await assert.rejects(invoiceForLightningAddress("refund@lnurl.mutinynet.com", 45, {
+    bridge: "https://bridge.test", fetch: relay(), metadata: METADATA,
+    parse: async () => { throw new Error("the Lightning invoice expires too soon"); },
+  }), /expires too soon/, "the wallet's own invoice check still applies");
 });

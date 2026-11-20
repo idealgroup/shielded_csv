@@ -213,8 +213,8 @@ If the sigil is never published, the sender may replace it and give the bridge t
 
 #### Lightning withdrawal extension
 
-Implementation consensus version 12 additionally supports an amountless BOLT11
-invoice as a withdrawal destination. Its distinct commitment is
+Implementation consensus version 12 additionally supports a BOLT11 invoice,
+amountless or naming exactly the coin's amount, as a withdrawal destination. Its distinct commitment is
 `H(0x12 || len(invoice)_le16 || invoice_utf8 || salt)`, with the signed invoice
 in canonical lowercase form. The coin's amount is the exact number of whole
 satoshis the recipient receives; the withdrawal key and acknowledgement already
@@ -222,8 +222,8 @@ bind that amount through the coin leaf. On-chain withdrawal preimages and the
 account relations remain unchanged. The wire opening explicitly identifies
 on-chain or Lightning, so an invoice never masquerades as an L1 script.
 
-Before spending, the wallet verifies the signed invoice, absence of an encoded
-amount, network, expiry, bridge limits and Lightning availability, and asks the
+Before spending, the wallet verifies the signed invoice, that any encoded
+amount equals the coin's, network, expiry, bridge limits and Lightning availability, and asks the
 bridge whether the invoice is already reserved or paid. This check reserves
 nothing; admission atomically rejects a hash already used by another claim.
 The bridge verifies the claim against its own ledger and requires the same DA

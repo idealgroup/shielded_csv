@@ -281,7 +281,7 @@ enum Commands {
         payment: String,
         destination: Option<String>,
     },
-    /// Withdraw to an L1 address or an amountless BOLT11 Lightning invoice.
+    /// Withdraw to an L1 address or a BOLT11 Lightning invoice (amountless, or naming exactly `--amount`).
     /// Pay a coin to a commitment to its destination,
     /// script, publish, and hand the bridge the claim — the coin's handoff
     /// and the opening — as soon as the receipt is held. The bridge completes
@@ -291,7 +291,7 @@ enum Commands {
     /// is made. `withdrawals` shows where each claim stands.
     Withdraw {
         /// A Bitcoin address of the DA chain's network, a `scriptPubKey`
-        /// as hex, or an amountless BOLT11 Lightning invoice.
+        /// as hex, or a BOLT11 Lightning invoice, amountless or naming exactly `--amount`.
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -932,9 +932,8 @@ async fn withdraw(
             )
             .await?
     } else {
-        let script = script_of_address(destination, address_network).context(
-            "--to must be a Bitcoin address, output script or amountless Lightning invoice",
-        )?;
+        let script = script_of_address(destination, address_network)
+            .context("--to must be a Bitcoin address, output script or Lightning invoice")?;
         wallet
             .withdraw_with(
                 script,

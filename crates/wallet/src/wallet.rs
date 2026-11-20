@@ -1427,10 +1427,9 @@ impl Wallet {
             return Err(WalletError::WithdrawalScriptTooLong);
         }
         opening.validate().map_err(WalletError::InvalidWithdrawal)?;
-        if opening.lightning_invoice().is_some() {
-            glass_core::claim::withdrawal::validate_lightning_amount(amount)
-                .map_err(WalletError::InvalidWithdrawal)?;
-        }
+        opening
+            .validate_amount(amount)
+            .map_err(WalletError::InvalidWithdrawal)?;
         let coin = self.send(opening.commitment(), amount)?;
         let payment = self.last_transfer().expect("just recorded").id;
         self.withdrawals.push(Withdrawal {

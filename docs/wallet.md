@@ -910,23 +910,33 @@ use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
 
-### Amountless Lightning withdrawals
+### Lightning withdrawals
 
-`WalletService::withdraw_lightning_with` takes a signed amountless BOLT11
-invoice and the amount chosen in Glass, in whole satoshis. The receiver creates
-an invoice in their Lightning wallet without entering an amount, then pastes
-it into Glass and enters the amount there. The bridge advertises Lightning
+`WalletService::withdraw_lightning_with` takes a signed BOLT11 invoice and the
+amount chosen in Glass, in whole satoshis. The receiver creates an invoice in
+their Lightning wallet without entering an amount, then pastes it into Glass
+and enters the amount there; or the invoice names exactly the chosen amount,
+which is what a Lightning address's LNURL-pay service hands out when asked for
+that amount. The browser wallet withdraws to Lightning addresses this way: the
+bridge resolves the address and fetches the invoice
+([API](../API.md#lightning-addresses)), and the browser checks the invoice
+before withdrawing to it ([web app](../web/README.md#lightning-withdrawals)). The bridge advertises Lightning
 support and its network in `/status`; the wallet checks that capability, the
 pinned bridge identity, invoice signature, network, expiry, positive amount,
 millisatoshi overflow, and the bridge's value bounds before making a coin.
 The invoice must have at least ten minutes of lifetime left
 (`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
 and an invoice that expires during that wait leaves the coin spent and unpaid.
-An invoice containing an amount is refused. A clock is required for expiry
-checks, including in the browser.
+An invoice naming any amount other than the chosen one, a fraction of a
+satoshi included, is refused (`AmountMismatch`); so is a coin of another
+value in a claim for it, at the bridge (`WithdrawalOpening::validate_amount`,
+part of `WithdrawalClaim::verify`). The bridge then pays such an invoice
+without an amount of its own, as LND requires, and still checks the paid
+amount against the coin's. A clock is required for expiry checks, including
+in the browser.
 
 The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
-`wallet withdraw --to '<amountless BOLT11 invoice>' --amount 12345`.
+`wallet withdraw --to '<BOLT11 invoice>' --amount 12345`.
 `wallet withdrawals` follows the saved claim, including after a reload or timeout.
 
 The coin amount is the exact amount the Lightning recipient receives. Routing
@@ -958,7 +968,13 @@ from another Signet, so the Lightning node and receiving wallet must both be
 configured for Mutinynet.
 
 Consensus version 12 adds the typed opening and Lightning claim encoding while
-preserving the on-chain commitment preimage. Wallet keyfile and backup format
+preserving the on-chain commitment preimage. Accepting invoices that name the
+coin's amount changes no hash preimage or encoding: the opening still commits
+to the canonical invoice text, and the coin leaf binds the amount as before.
+It widens admission only. A wallet or bridge without it refuses such an
+invoice before the coin is spent (the bridge at `POST /lightning/check`), and
+keyfiles and claim logs holding one are not readable by it; the protocol has
+no users yet, so neither format number changed. Wallet keyfile and backup format
 23 store typed openings and Lightning pending state; older formats are refused
 without migration. This remains an unbacked, unaudited test-funds demo with stub
 recursive proofs; Lightning payouts use the bridge's separately funded channels.

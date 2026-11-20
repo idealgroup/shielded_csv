@@ -71,7 +71,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use glass_core::claim::withdrawal::{
-    L1Network, ScriptType, parse_amountless_invoice, script_of_address,
+    L1Network, ScriptType, parse_lightning_invoice, script_of_address,
 };
 use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
@@ -1584,9 +1584,11 @@ impl GlassWallet {
         Ok(script_of_address(to.trim(), network).is_ok())
     }
 
-    /// Inspect a signed amountless BOLT11 invoice with enough lifetime left
-    /// before showing the withdrawal confirmation. The service rechecks it
-    /// before spending.
+    /// Inspect a signed BOLT11 invoice with enough lifetime left before
+    /// showing the withdrawal confirmation: `{ invoice, payment_hash,
+    /// expires_at, amount_msat?, description_hash? }`, the last two when the
+    /// invoice names an amount or commits to its description by hash (an
+    /// LNURL-pay invoice does both). The service rechecks it before spending.
     pub fn parse_lightning_invoice(
         &self,
         invoice: String,
@@ -1597,6 +1599,8 @@ impl GlassWallet {
             invoice: String,
             payment_hash: String,
             expires_at: u64,
+            amount_msat: Option<u64>,
+            description_hash: Option<String>,
         }
         let network = match expected_network {
             Some(network) => Some(network.parse::<L1Network>().map_err(error)?),
@@ -1608,16 +1612,19 @@ impl GlassWallet {
             },
         };
         let now = (js_sys::Date::now() / 1000.0) as u64;
-        let info = parse_amountless_invoice(&invoice, network, now).map_err(error)?;
+        let info = parse_lightning_invoice(&invoice, network, now).map_err(error)?;
         info.check_lifetime(now).map_err(error)?;
         to_js(&View {
             invoice: info.invoice,
             payment_hash: hex::encode(info.payment_hash),
             expires_at: info.expires_at,
+            amount_msat: info.amount_msat,
+            description_hash: info.description_hash.map(hex::encode),
         })
     }
 
-    /// Withdraw `amount` to Bitcoin or an amountless Lightning invoice `to`,
+    /// Withdraw `amount` to Bitcoin or a Lightning invoice `to` (amountless,
+    /// or naming exactly `amount`),
     /// with `token` (hex) at
     /// a bridge with a post gate. Asks the ledger for up to `timeout_ms`.
     /// Returns `{ id, key, balance, claimed, claim_error?, landed }`: with

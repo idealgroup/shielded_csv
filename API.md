@@ -351,7 +351,7 @@ demo the bridge's entire operation.
 
 ### Lightning payouts
 
-With `[bridge.lightning] endpoint`, the bridge can pay amountless BOLT11 invoices
+With `[bridge.lightning] endpoint`, the bridge can pay BOLT11 invoices, amountless or naming exactly the coin's amount (as a Lightning address's LNURL-pay service hands out),
 through a separately funded LND REST node. Configure `macaroon_file`, optional
 `tls_cert`, and `fee_limit_sats` (default 10) as shown in the example config.
 HTTPS is required except on loopback; credentials are read from the file and
@@ -419,7 +419,7 @@ receives, in whole sats. The bridge pays routing fees from its own balance up
 to the cap; it never subtracts them from the selected amount.
 
 `POST /lightning/check` takes JSON `{ invoice, amount }` and answers `204` when
-the signed, amountless invoice is of the configured network and has at least
+the signed invoice, amountless or naming exactly `amount`, is of the configured network and has at least
 ten minutes of lifetime left (`MIN_INVOICE_LIFETIME_SECS`, the wait for
 confirmation depth; claim admission itself requires only that it is unexpired,
 since its coin is already spent), the amount meets policy, and its payment hash is neither held by another claim nor
@@ -427,6 +427,34 @@ already present at LND. Refused checks, including an unavailable payment lookup,
 return `422` with a reason. This pre-spend check reserves nothing: admission checks
 again and atomically reserves the payment hash for the accepted claim. Use each
 invoice once, even though it contains no amount.
+
+#### Lightning addresses
+
+While Lightning is enabled, the bridge resolves Lightning addresses (LUD-16,
+`name@domain`) through their LNURL-pay service (LUD-06) for wallets that
+cannot ask it themselves: a browser reads a service only when its CORS
+headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin`
+twice, which browsers reject. Both routes reserve and record nothing, log
+nothing, and answer `422` with a reason as text when Lightning is disabled or
+the address does not resolve (the service's own LUD-06 `reason` is passed on,
+control characters removed, at most 200 characters).
+
+| Route | Returns |
+|---|---|
+| `GET /lightning/address/{address}` | `{ address, min_msat, max_msat, metadata }`: the address lower-cased, the least and greatest amount the service takes in millisatoshis, and its metadata verbatim (an invoice's description hash commits to its SHA-256). The callback stays with the bridge. |
+| `GET /lightning/address/{address}/invoice/{sats}` | `{ invoice, metadata }`: an invoice of exactly `sats` from the service, after the bridge's value policy, the service's bounds, the invoice's signature, network, ten minutes of lifetime, amount (it must name exactly `sats`) and description hash (when it has one, of the metadata), then everything `POST /lightning/check` checks. A wallet withdraws to it as to a pasted invoice and should check it again. Sent with `Cache-Control: no-store`: an invoice is single-use, and a shared cache must never hand one to two wallets. |
+
+What the bridge fetches is confined (`crates/node/src/lnurl.rs`), so the
+routes cannot reach anything but a public LNURL-pay service: HTTPS on the
+default port, a domain name with a letters-only last label (never an IP
+literal) whose addresses are all public (a name resolving to any loopback,
+private, link-local, shared, reserved or documentation address is refused
+outright; an IPv6 address must be global unicast, `2000::/3` outside its
+special-purpose blocks, so site-local and unique-local are refused too; and
+the connection uses the addresses checked), no redirects or proxies, the pay request only at `/.well-known/lnurlp/{name}` and its
+callback only on that domain or a subdomain of it, bodies up to 64 KiB and
+10 s timeouts. Anyone can still make the bridge send those two GETs to such
+a service; they are not rate-limited.
 
 The binary claim carries a typed `Lightning { invoice, salt }` opening, with the
 canonical signed invoice committed under hash domain `0x12`. Its coin leaf binds

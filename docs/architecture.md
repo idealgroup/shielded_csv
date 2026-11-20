@@ -132,8 +132,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
-  the typed opening of its recipient field to an L1 script or amountless
-  Lightning invoice), checks it as a payee would against the
+  the typed opening of its recipient field to an L1 script or Lightning
+  invoice), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
   acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
@@ -148,7 +148,10 @@ style. The ledger takes the most capable shape any enabled role needs:
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
   Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
-  BOLT11 invoices through a separately funded LND node on the same Bitcoin chain.
+  BOLT11 invoices, and ones naming exactly the coin's amount, through a
+  separately funded LND node on the same Bitcoin chain. While it is enabled,
+  `crates/node/src/lnurl.rs` resolves Lightning addresses for browser wallets
+  ([API](../API.md#lightning-addresses)) under SSRF limits.
   The coin's value is the amount received, with capped routing fees sponsored by
   the bridge. Finalised Lightning claims stay pending until LND's success
   evidence verifies; a durable intent and lookup by payment hash preserve

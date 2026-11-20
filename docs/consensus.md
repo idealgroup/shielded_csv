@@ -304,7 +304,7 @@ sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
 and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
-separate commitment domain for amountless Lightning invoices; account relations
+separate commitment domain for Lightning invoices; account relations
 and L1 commitment hashes are unchanged. Version 13 carries each
 validator-sequenced block in a batch as a signed bundle with its root, the
 validator signing the block as a whole; both modes now report version 13.
