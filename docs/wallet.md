@@ -917,7 +917,10 @@ amount chosen in Glass, in whole satoshis. The receiver creates an invoice in
 their Lightning wallet without entering an amount, then pastes it into Glass
 and enters the amount there; or the invoice names exactly the chosen amount,
 which is what a Lightning address's LNURL-pay service hands out when asked for
-that amount. The bridge advertises Lightning
+that amount. The browser wallet withdraws to Lightning addresses this way: the
+bridge resolves the address and fetches the invoice
+([API](../API.md#lightning-addresses)), and the browser checks the invoice
+before withdrawing to it ([web app](../web/README.md#lightning-withdrawals)). The bridge advertises Lightning
 support and its network in `/status`; the wallet checks that capability, the
 pinned bridge identity, invoice signature, network, expiry, positive amount,
 millisatoshi overflow, and the bridge's value bounds before making a coin.

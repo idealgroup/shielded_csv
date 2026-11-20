@@ -712,7 +712,7 @@ const faucetTokens = {
 // wallet.md, Withdrawals). `available` is whether this network names a
 // bridge and the key its acknowledgements are checked under. Every
 // operation is bound to the wallet it was begun for (`createWithdrawals`).
-const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain });
+const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
