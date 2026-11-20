@@ -78,7 +78,7 @@ use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
-    Origin, Publication, RatchetOutcome, Ratcheted, Recipient,
+    Origin, PreparedGiftSweep, Publication, RatchetOutcome, Ratcheted, Recipient,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -121,12 +121,29 @@ impl BrowserStorage {
     /// cannot read unless `replace` says it may go (the unused wallet the web
     /// app made ahead): any other may hold coins and pending state.
     fn replace_sync(bytes: &[u8], replace: bool) -> Result<(), StorageError> {
-        if !replace
-            && matches!(Self::load_sync(), Ok(Some(stored)) if glass_wallet::Wallet::from_keyfile(&stored).is_ok())
-        {
+        Self::may_replace(replace)?;
+        Self::save_sync(bytes)
+    }
+
+    /// Whether a wallet may be stored over the one here: only over one this
+    /// version cannot read, unless `replace` says the stored one may go.
+    ///
+    /// A stored entry that cannot be read is not taken for none: the read's
+    /// error is returned, and nothing is replaced. Only an entry that was
+    /// read and found absent, or not a keyfile this version reads, may go.
+    fn may_replace(replace: bool) -> Result<(), StorageError> {
+        if replace {
+            return Ok(());
+        }
+        let Some(stored) = local_storage()?.get_item(KEYFILE_KEY).map_err(js_error)? else {
+            return Ok(());
+        };
+        let readable = hex::decode(stored)
+            .is_ok_and(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).is_ok());
+        if readable {
             return Err("this browser holds a wallet already".into());
         }
-        Self::save_sync(bytes)
+        Ok(())
     }
 }
 
@@ -247,6 +264,7 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
     let code = match &e {
         glass_wallet::service::Error::AlreadySwept => Some("AlreadySwept"),
         glass_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
+        glass_wallet::service::Error::GiftSweepUnsigned => Some("SweepUnsigned"),
         _ => None,
     };
     let value = service_error(e);
@@ -254,6 +272,34 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
         let _ = js_sys::Reflect::set(&value, &"giftCode".into(), &code.into());
     }
     value
+}
+
+/// A gift sweep ready to sign without further network requests.
+#[wasm_bindgen]
+pub struct GlassGiftSweep {
+    prepared: Option<PreparedGiftSweep>,
+    chain: Chain,
+}
+
+#[wasm_bindgen]
+impl GlassGiftSweep {
+    /// The address of a saved but unsigned payment, when one exists.
+    pub fn recipient(&self) -> Option<String> {
+        self.prepared
+            .as_ref()
+            .and_then(PreparedGiftSweep::recipient)
+            .map(|address| hex::encode(address.to_bytes()))
+    }
+
+    /// Sign and save before releasing the receiving wallet's lock.
+    pub async fn sign(&mut self, request: String) -> Result<(), JsValue> {
+        let to = PaymentRequest::parse(&request, self.chain).map_err(error)?;
+        let prepared = self
+            .prepared
+            .take()
+            .ok_or_else(|| error("this gift sweep has already been used"))?;
+        prepared.sign(&to).await.map_err(gift_error)
+    }
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -848,6 +894,29 @@ impl GlassWallet {
         BrowserStorage::replace_sync(&restored.wallet().to_keyfile(), replace).map_err(error)
     }
 
+    /// The wallet `words` backed up, as the text of a keyfile entry, without
+    /// storing it: what `restore` would save, checked as `restore` checks
+    /// it (`replace` included). The caller commits it where its tabs share
+    /// the keyfile before it replaces the stored one, so a restore that
+    /// cannot be committed leaves the stored wallet untouched.
+    pub async fn restored_keyfile(
+        network: JsValue,
+        words: String,
+        replace: bool,
+    ) -> Result<String, JsValue> {
+        console_error_panic_hook::set_once();
+        let restored = WalletService::restore(
+            parse_network(network)?,
+            TimeoutTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            &words,
+        )
+        .await
+        .map_err(error)?;
+        BrowserStorage::may_replace(replace).map_err(error)?;
+        Ok(hex::encode(restored.wallet().to_keyfile()))
+    }
+
     /// Whether the page's storage holds a wallet.
     pub fn exists() -> Result<bool, JsValue> {
         Ok(BrowserStorage::load_sync().map_err(error)?.is_some())
@@ -897,6 +966,18 @@ impl GlassWallet {
             .ok()
             .filter(|bytes| made_on_other_network(&network, bytes))
             .map(|bytes| Uint8Array::from(bytes.as_slice())))
+    }
+
+    /// The identity (`identity`) of the wallet whose keyfile is `stored`, the
+    /// text of a keyfile entry as the caller read it, whatever network it
+    /// was made on; `null` when this version does not read it. It names a
+    /// wallet in a record of its removal, which a tab on any network has to
+    /// recognise. It says nothing of whether the wallet opens here:
+    /// `keyfile_owner` does.
+    pub fn keyfile_identity(stored: String) -> Option<String> {
+        let bytes = hex::decode(stored).ok()?;
+        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).ok()?;
+        Some(hex::encode(wallet.identity()))
     }
 
     /// The identity (`identity`) of the wallet whose keyfile is `stored`, the
@@ -962,6 +1043,24 @@ impl GlassWallet {
         let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
         network.check(&wallet).map_err(error)?;
         BrowserStorage::replace_sync(&bytes, replace).map_err(error)
+    }
+
+    /// A wallet's keyfile `bytes` as the text of a keyfile entry, without
+    /// storing it: what `import_keyfile` would save, checked as it checks
+    /// (a wallet, made on `network`, and `replace`). For the caller that
+    /// commits a restore between tabs before it replaces the stored
+    /// keyfile, as with `restored_keyfile`.
+    pub fn checked_keyfile(
+        network: JsValue,
+        bytes: Uint8Array,
+        replace: bool,
+    ) -> Result<String, JsValue> {
+        let network = parse_network(network)?;
+        let bytes = bytes.to_vec();
+        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
+        network.check(&wallet).map_err(error)?;
+        BrowserStorage::may_replace(replace).map_err(error)?;
+        Ok(hex::encode(bytes))
     }
 
     /// Timestamps for the history come from this clock (unix seconds).
@@ -1401,10 +1500,15 @@ impl GlassWallet {
         to_js(&View { status, amount })
     }
 
-    /// Sweep the gift account `secret` names into the wallet `request` pays
-    /// (a request from `new_request`, which names its courier), as `pay`
-    /// waits for `timeout_ms`; the receiving wallet then pulls with
-    /// `receive`. Static: the gift account has a keyfile of its own, kept in
+    /// Finish the sweep of the gift account `secret` names, once it is signed
+    /// (`prepare_gift_sweep`, then `GlassGiftSweep.sign`, which fixes the
+    /// wallet it pays): publish it and deliver its proof, as `pay` waits for
+    /// `timeout_ms`; the receiving wallet then pulls with `receive`. It
+    /// never signs. A sweep that holds no signature, or whose signature the
+    /// publisher refuses as stale (it is proven dead and dropped), fails
+    /// with `giftCode` `"SweepUnsigned"`: prepare and sign it again, so its
+    /// destination is checked before every signature. Static: the gift
+    /// account has a keyfile of its own, kept in
     /// this browser through delivery and destination credit, so a sweep cut
     /// short is finished by calling this again. Returns `{ delivered, coin }`, where
     /// `coin` is the sweep payment's identifier (hex). Even after delivery the
@@ -1417,11 +1521,9 @@ impl GlassWallet {
     pub async fn sweep_gift(
         network: JsValue,
         secret: String,
-        request: String,
         timeout_ms: u32,
     ) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
-        let to = PaymentRequest::parse(&request, network.chain).map_err(error)?;
         let gift = Gift::from_secret(&network, &secret).map_err(error)?;
         let storage = GiftStorage::new(&gift);
         let mut account = WalletService::open_gift(
@@ -1433,11 +1535,9 @@ impl GlassWallet {
         .await
         .map_err(error)?;
         let swept = account
-            .sweep(
-                &to,
-                std::time::Duration::from_millis(timeout_ms.into()),
-                |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
-            )
+            .resume_sweep(std::time::Duration::from_millis(timeout_ms.into()), |d| {
+                sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+            })
             .await;
         match &swept {
             Err(
@@ -1460,6 +1560,41 @@ impl GlassWallet {
                 .find(|t| t.direction == Direction::Sent)
                 .map(|t| hex::encode(t.coin)),
         })
+    }
+
+    /// Fetch the gift and signing evidence before locking the receiving
+    /// wallet. A signed or settled sweep returns no preparation and can
+    /// resume delivery with `sweep_gift`.
+    pub async fn prepare_gift_sweep(
+        network: JsValue,
+        secret: String,
+    ) -> Result<Option<GlassGiftSweep>, JsValue> {
+        let network = parse_network(network)?;
+        let chain = network.chain;
+        let gift = Gift::from_secret(&network, &secret).map_err(error)?;
+        let storage = GiftStorage::new(&gift);
+        let account = WalletService::open_gift(
+            network,
+            TimeoutTransport::shared(),
+            Box::new(GiftStorage::new(&gift)),
+            &gift,
+        )
+        .await
+        .map_err(error)?;
+        let prepared = account.prepare_gift_sweep().await;
+        if matches!(
+            &prepared,
+            Err(glass_wallet::service::Error::NothingToSweep
+                | glass_wallet::service::Error::AlreadySwept)
+        ) {
+            storage.clear();
+        }
+        Ok(prepared
+            .map_err(gift_error)?
+            .map(|prepared| GlassGiftSweep {
+                prepared: Some(prepared),
+                chain,
+            }))
     }
 
     /// Remove the gift account's saved keyfile after verifying the sweep coin

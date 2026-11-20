@@ -593,6 +593,26 @@ that carries the account's secret.
   for a gift that landed late. Opening the gift's link tries it at once. An
   entry whose sweep has saved its account there is never set aside: that
   sweep found the gift, and every page opening resumes it.
+  A claim takes its destination request before it waits for the gift, and
+  the wallet that issued it can be replaced or removed meanwhile. The browser
+  prepares the gift and checks its proofs before taking the receiving wallet's
+  lock. Under that lock, it checks the destination against the current keyfile,
+  signs the sweep and saves the pending sigil. Publication, ratcheting and
+  delivery run after the lock is released. A new sweep can take a fresh address
+  from the receiving wallet if it no longer holds the original request.
+  An interrupted sweep with an unsigned outgoing payment still has a
+  destination recorded in its keyfile. Before signing, the browser verifies
+  that the current receiving wallet holds that address. If the address is
+  missing, the gift stays saved until its receiving wallet is restored.
+  A sweep whose signature was already saved resumes with its original
+  destination and preserves the state needed for publication and delivery.
+  The resume never signs (`WalletService::resume_sweep`, the browser's
+  `sweep_gift`). If the saved signature's anchor has gone stale before a
+  publisher took it, the resume proves it dead and drops it, as an ordinary
+  payment's would be, but does not sign again: the sweep is left unsigned,
+  its payment still naming its destination (`GiftSweepUnsigned`), and is
+  prepared again, so the receiving wallet is checked under its lock before
+  the new signature as before the first.
   Sweep requests explicitly name the network's default courier, even when the
   receiving wallet normally requests payment by file or uses another courier.
   A network with no default courier refuses a gift sweep before it starts.

@@ -19,7 +19,7 @@ export function isGiftSecret(value) {
 
 export function createGiftClaims({
   storage, network, defaultCourier, walletDriver, ensureReady, glassWallet,
-  takeRequest, createInvoice, withGiftLock, now = Date.now,
+  takeRequest, createInvoice, withGiftLock, signSweep, now = Date.now,
   waitMs = GIFT_WAIT_MS, retryMs = GIFT_RETRY_MS, absentMs = LEGACY_ABSENT_MS,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
@@ -152,8 +152,8 @@ export function createGiftClaims({
     // outcome, even if this attempt times out on another network.
     const legacy = storage.getItem(PENDING_GIFT_KEY) === secret;
     if (!legacy) rememberGift(secret);
-    const issued = (await takeRequest()) ?? (await createInvoice()).encoded_invoice;
-    const request = glassWallet.with_courier(network, issued, defaultCourier);
+    const giftNetwork = { ...network, courier: defaultCourier };
+    let issued = (await takeRequest()) ?? (await createInvoice()).encoded_invoice;
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.
     const lockName = `glass-gift-${giftAddress(secret)}`;
@@ -185,7 +185,34 @@ export function createGiftClaims({
             storage.removeItem(absentKey(secret));
           } catch {}
         }
-        const result = await glassWallet.sweep_gift({ ...network, courier: defaultCourier }, secret, request, 120_000);
+        // Network preparation, publication and delivery run without the
+        // receiving wallet lock. Only checking the destination and saving
+        // the signature take that lock. A signed sweep resumes as saved,
+        // and `sweep_gift` never signs: if the saved signature turns out
+        // dead (its anchor went stale before it was published), it is
+        // dropped there and the sweep comes back unsigned (`SweepUnsigned`),
+        // to be prepared again, so its destination is checked under the
+        // lock before the new signature as before the first.
+        let result;
+        for (let round = 0; ; round++) {
+          const prepared = await glassWallet.prepare_gift_sweep(giftNetwork, secret);
+          if (prepared) {
+            try {
+              await signSweep(issued, prepared.recipient(), async (destination) => {
+                await prepared.sign(glassWallet.with_courier(network, destination, defaultCourier));
+                issued = destination;
+              });
+            } finally {
+              prepared.free();
+            }
+          }
+          try {
+            result = await glassWallet.sweep_gift(giftNetwork, secret, 120_000);
+            break;
+          } catch (e) {
+            if (e?.giftCode !== "SweepUnsigned" || round > 0) throw e;
+          }
+        }
         if (!result.delivered) return false;
         delivered = true;
         if (!result.coin) throw new Error("The gift's delivered payment has no coin identifier");
@@ -220,7 +247,7 @@ export function createGiftClaims({
       } catch (e) {
         // Operator action cannot be recovered by polling. Keep the gift's
         // saved account and recovery entry for a later explicit claim.
-        if (e?.publisherCode === "PersistenceRequired") throw e;
+        if (e?.publisherCode === "PersistenceRequired" || e?.giftCode === "GiftDestinationMissing") throw e;
         if (e?.giftCode === "AlreadySwept") {
           try {
             finishGift(secret);

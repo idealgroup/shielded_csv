@@ -64,7 +64,32 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     // A keyfile of another network is refused before anything is stored.
     assert.throws(() => GlassWallet.import_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
     assert.equal(saved.size, 0);
+    // A restore is checked and staged without storing: the same refusals,
+    // the keyfile entry's text handed back, and storage untouched.
+    assert.throws(() => GlassWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    const staged = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false);
+    assert.equal(staged, Buffer.from(bytes).toString("hex"));
+    assert.equal(saved.size, 0);
     GlassWallet.import_keyfile(network, new Uint8Array(bytes), false);
+    assert.equal([...saved.values()][0], staged);
+    // Over a wallet stored here it is refused, as the import is.
+    assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /holds a wallet already/);
+    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), true), staged);
+    // A stored entry that cannot be read is not taken for none: the read's
+    // failure is the answer, and the wallet stored is not replaced.
+    const read = storage.getItem;
+    storage.getItem = () => { throw new Error("localStorage read failed"); };
+    try {
+      assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+      assert.throws(() => GlassWallet.import_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+    } finally {
+      storage.getItem = read;
+    }
+    assert.equal([...saved.values()][0], staged);
+    // One that reads and is not a keyfile may go.
+    saved.set("glass_wallet_keyfile", "not a keyfile");
+    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), staged);
+    saved.set("glass_wallet_keyfile", staged);
     const imported = await GlassWallet.open(network);
     wallets.push(imported);
     assert.equal(imported.ratchet_pending(), true);

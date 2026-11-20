@@ -720,6 +720,12 @@ pub enum Error {
     GiftAddressMismatch,
     /// The gift account holds no coin and has paid nothing out.
     NothingToSweep,
+    /// An unsigned sweep already records a different receiving address.
+    GiftRecipientMismatch,
+    /// The sweep being resumed holds no signature: it never signed, or the
+    /// one it signed was proven dead and dropped. Its destination has to be
+    /// checked again before it signs ([`WalletService::prepare_gift_sweep`]).
+    GiftSweepUnsigned,
     /// Another copy swept the gift, on validator-attested inclusion evidence:
     /// either this copy never signed, or a different sigil spent its key.
     AlreadySwept,
@@ -877,6 +883,12 @@ impl std::fmt::Display for Error {
             Error::NothingToSweep => write!(
                 f,
                 "the gift account holds no coin: its proof has not reached the courier yet"
+            ),
+            Error::GiftRecipientMismatch => {
+                f.write_str("this gift was prepared for a different receiving address")
+            }
+            Error::GiftSweepUnsigned => f.write_str(
+                "this gift's sweep is not signed: its destination is checked before it signs",
             ),
             Error::AlreadySwept => write!(f, "this gift was already received"),
             Error::BadHandoff => write!(
@@ -1127,6 +1139,46 @@ pub struct Swept {
     /// Whether the gift account's payment has landed and its coin is in the
     /// courier, pending or as its proof; if not, sweeping again finishes it.
     pub delivered: bool,
+}
+
+/// A gift sweep with its network preflight complete. Its account and the
+/// checked exclusion range stay together until the receiving wallet has
+/// verified the destination and the sweep is signed.
+pub struct PreparedGiftSweep {
+    service: WalletService,
+    range: RangeNonInclusionResponse,
+    recipient: Option<Address>,
+}
+
+impl PreparedGiftSweep {
+    /// The receiving address already bound to a saved unsigned payment, if
+    /// any. The receiving wallet must still hold this address before signing.
+    pub fn recipient(&self) -> Option<Address> {
+        self.recipient
+    }
+
+    /// Sign and persist the sweep without contacting any network service. A
+    /// subsequent [`WalletService::sweep`] finishes the signed payment.
+    pub async fn sign(self, to: &PaymentRequest) -> Result<(), Error> {
+        let Self {
+            mut service,
+            range,
+            recipient,
+        } = self;
+        match recipient {
+            Some(address) if address != to.address => return Err(Error::GiftRecipientMismatch),
+            Some(_) => {}
+            None => {
+                let amount = to.amount_to_pay(Some(service.wallet.balance()))?;
+                let courier = to.courier.clone().ok_or(Error::NoDestination)?;
+                service.create_coin(to.address, amount, Some(courier.clone()), Some(courier))?;
+            }
+        }
+        service
+            .wallet
+            .finalise(range, service.network.consensus.uniqueness_window)?;
+        service.persist().await
+    }
 }
 
 impl WalletService {
@@ -1533,6 +1585,61 @@ impl WalletService {
         Ok(service)
     }
 
+    /// Prepare a gift sweep without holding the receiving wallet's lock.
+    /// Returns `None` after a signature or settled payment was saved, when
+    /// its original destination is already committed and [`Self::sweep`]
+    /// can finish it. The gift's own lock must cover preparation, signing
+    /// and completion so no other attempt changes its saved account.
+    pub async fn prepare_gift_sweep(mut self) -> Result<Option<PreparedGiftSweep>, Error> {
+        if self.wallet.ratchet_pending() {
+            return Ok(None);
+        }
+        let recipient = self
+            .wallet
+            .unconfirmed_payments()
+            .next()
+            .map(|payment| payment.counterparty);
+        if recipient.is_none() {
+            if self
+                .history()
+                .iter()
+                .any(|t| t.direction == Direction::Sent)
+            {
+                return Ok(None);
+            }
+            self.receive_gift().await?;
+        } else {
+            self.check_gift_unswept().await?;
+        }
+        self.checked_publisher().await?;
+        let (_, range) = self.prepare_publication().await?;
+        Ok(Some(PreparedGiftSweep {
+            service: self,
+            range,
+            recipient,
+        }))
+    }
+
+    async fn check_gift_unswept(&self) -> Result<(), Error> {
+        // The account's first nullifier in the ledger means another copy
+        // of the account swept the gift: nothing this copy signs can publish.
+        if let Some(proofs) = self.proofs()?
+            && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+        {
+            return Err(Error::AlreadySwept);
+        }
+        Ok(())
+    }
+
+    async fn receive_gift(&mut self) -> Result<(), Error> {
+        self.check_gift_unswept().await?;
+        self.receive(Origin::Courier).await?;
+        if self.wallet.balance() == Value::default() {
+            return Err(Error::NothingToSweep);
+        }
+        Ok(())
+    }
+
     /// Sweep this gift account (from [`Self::open_gift`]) into the wallet
     /// `to` names: pull the gift's proof from the courier, then pay the whole
     /// balance to `to` as an ordinary payment, which needs the publisher and
@@ -1549,6 +1656,36 @@ impl WalletService {
     pub async fn sweep<S, F>(
         &mut self,
         to: &PaymentRequest,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.sweep_with(Some(to), timeout, sleep).await
+    }
+
+    /// Finish a sweep whose signature is saved, as [`Self::sweep`] does,
+    /// without ever signing: for a caller that checks the destination
+    /// before every signature ([`Self::prepare_gift_sweep`], then
+    /// [`PreparedGiftSweep::sign`]). A sweep that holds no signature is
+    /// [`Error::GiftSweepUnsigned`], and so is one whose saved signature the
+    /// publisher refuses as stale: it is proven dead and dropped, as
+    /// [`Self::publish`] would before signing again, and left unsigned, its
+    /// payment still naming its destination, for that check.
+    pub async fn resume_sweep<S, F>(&mut self, timeout: Duration, sleep: S) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.sweep_with(None, timeout, sleep).await
+    }
+
+    /// [`Self::sweep`] to `to`; with none, [`Self::resume_sweep`].
+    async fn sweep_with<S, F>(
+        &mut self,
+        to: Option<&PaymentRequest>,
         timeout: Duration,
         mut sleep: S,
     ) -> Result<Swept, Error>
@@ -1572,19 +1709,11 @@ impl WalletService {
                 .any(|t| t.direction == Direction::Sent)
         };
         if !sent(self) {
-            // The account's first nullifier in the ledger means another copy
-            // of the account swept the gift: nothing this copy signs can
-            // publish.
-            if let Some(proofs) = self.proofs()?
-                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
-            {
-                return Err(Error::AlreadySwept);
-            }
-            self.receive(Origin::Courier).await?;
+            self.receive_gift().await?;
+            let Some(to) = to else {
+                return Err(Error::GiftSweepUnsigned);
+            };
             let amount = self.wallet.balance();
-            if amount == Value::default() {
-                return Err(Error::NothingToSweep);
-            }
             let recipient = Recipient {
                 to: to.clone(),
                 amount: Some(amount),
@@ -1617,22 +1746,23 @@ impl WalletService {
             // expires. Resubmitting first would get StaleAnchor, then fail
             // to prove that this already-published sigil can be abandoned.
             if let RatchetOutcome::NotLanded { .. } = self.ratchet().await.map_err(sweep_error)? {
-                // A previous submit may have failed after signing. Resend
-                // the identical saved state only when it has not landed.
-                self.publish().await.map_err(sweep_error)?;
+                // A sweep signed separately has yet to back up its sigil.
+                // Only submit the saved state once it is known not to be landed.
+                let _ = self.back_up().await;
+                self.publish_with(to.is_some()).await.map_err(sweep_error)?;
             }
         } else if self.wallet.unconfirmed_payments().next().is_some() {
             // pay may have saved the outgoing coin but failed before signing.
             // Another copy could have spent the key in the meantime, so do
             // not infer terminality from a failed lifetime-exclusion proof.
-            if let Some(proofs) = self.proofs()?
-                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
-            {
-                return Err(Error::AlreadySwept);
+            self.check_gift_unswept().await?;
+            if to.is_none() {
+                return Err(Error::GiftSweepUnsigned);
             }
             self.publish().await.map_err(sweep_error)?;
         }
         if self.wallet.ratchet_pending() {
+            self.deliver_pending().await;
             self.ratchet_until(timeout, &mut waited, &mut sleep)
                 .await
                 .map_err(sweep_error)?;
@@ -2632,29 +2762,7 @@ impl WalletService {
         }
     }
 
-    /// Finalise the account state: one sigil over it, every pending payment
-    /// included, submitted to the publisher.
-    ///
-    /// A state is signed once. A sigil still pending from an earlier attempt
-    /// is resent unchanged; only if the publisher answers that its anchor
-    /// has gone stale — no block will ever accept it — does the wallet prove
-    /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
-    /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending. Before it
-    /// signs anything the wallet checks the publisher runs its consensus:
-    /// the same version, `A` and `B`; a publisher on another, or one that
-    /// cannot be asked, leaves the state unsigned.
-    ///
-    /// A sigil just signed is uploaded in the wallet's backup, where a
-    /// backup courier is configured, before it is submitted
-    /// ([`Self::back_up`], best effort).
-    ///
-    /// A fresh signing first proves the next nullifier unspent over the
-    /// key's lifetime and moves the wallet onto the root that range reaches,
-    /// so the sigil anchors where its exclusion evidence was checked; the
-    /// range is kept with the sigil for the ratchet relation. The spec's
-    /// payment-flow steps 2 and 3.
-    pub async fn publish(&mut self) -> Result<Finalised, Error> {
+    async fn checked_publisher(&mut self) -> Result<(PublisherClient, XOnlyPublicKey), Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
         // Whoever orders the sigil signs its receipt: the publisher under L1
@@ -2687,6 +2795,61 @@ impl WalletService {
                 .map_err(Error::OtherConsensus)?;
             self.consensus_checked = true;
         }
+        Ok((publisher, receipt_key))
+    }
+
+    async fn prepare_publication(&mut self) -> Result<(Checks, RangeNonInclusionResponse), Error> {
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc, validator and validator_url are required to publish: the next \
+             nullifier has to be proven unspent before it is signed",
+        ))?;
+        match self.check_lifetime_uniqueness(&proofs).await {
+            Ok(checked) => Ok(checked),
+            Err(e) => {
+                // If the ledger holds a sigil under the key, the wallet is
+                // behind its own account and a retry cannot sign.
+                let spent = Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await;
+                Err(if matches!(spent, Ok(true)) {
+                    Error::StaleWallet
+                } else {
+                    e
+                })
+            }
+        }
+    }
+
+    /// Finalise the account state: one sigil over it, every pending payment
+    /// included, submitted to the publisher.
+    ///
+    /// A state is signed once. A sigil still pending from an earlier attempt
+    /// is resent unchanged; only if the publisher answers that its anchor
+    /// has gone stale — no block will ever accept it — does the wallet prove
+    /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
+    /// submitted, so whatever the publisher answers a retry resends that
+    /// same sigil; any other submit failure leaves it pending. Before it
+    /// signs anything the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`; a publisher on another, or one that
+    /// cannot be asked, leaves the state unsigned.
+    ///
+    /// A sigil just signed is uploaded in the wallet's backup, where a
+    /// backup courier is configured, before it is submitted
+    /// ([`Self::back_up`], best effort).
+    ///
+    /// A fresh signing first proves the next nullifier unspent over the
+    /// key's lifetime and moves the wallet onto the root that range reaches,
+    /// so the sigil anchors where its exclusion evidence was checked; the
+    /// range is kept with the sigil for the ratchet relation. The spec's
+    /// payment-flow steps 2 and 3.
+    pub async fn publish(&mut self) -> Result<Finalised, Error> {
+        self.publish_with(true).await
+    }
+
+    /// [`Self::publish`]; with `sign` false, only a sigil already signed is
+    /// submitted. Where `publish` would sign (none is pending, or the
+    /// pending one was just proven dead and dropped), this stops with
+    /// [`Error::GiftSweepUnsigned`], the state saved unsigned.
+    async fn publish_with(&mut self, sign: bool) -> Result<Finalised, Error> {
+        let (publisher, receipt_key) = self.checked_publisher().await?;
         let mut resigned = false;
         let mut resubmitted = false;
         let mut checks = None;
@@ -2700,27 +2863,10 @@ impl WalletService {
                     tx
                 }
                 None => {
-                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-                        "vrpc, validator and validator_url are required to publish: the next \
-                         nullifier has to be proven unspent before it is signed",
-                    ))?;
-                    let (fresh, range) = match self.check_lifetime_uniqueness(&proofs).await {
-                        Ok(checked) => checked,
-                        // The key cannot be shown unspent. Where that is
-                        // because the ledger holds a sigil under it, say so:
-                        // this wallet is behind its own account, and no
-                        // retry will sign.
-                        Err(e) => {
-                            let spent =
-                                Self::attested_inclusion(&proofs, &self.wallet.next_nullifier())
-                                    .await;
-                            return Err(if matches!(spent, Ok(true)) {
-                                Error::StaleWallet
-                            } else {
-                                e
-                            });
-                        }
-                    };
+                    if !sign {
+                        return Err(Error::GiftSweepUnsigned);
+                    }
+                    let (fresh, range) = self.prepare_publication().await?;
                     checks = Some(fresh);
                     signed_now = true;
                     self.wallet

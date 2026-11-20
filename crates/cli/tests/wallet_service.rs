@@ -2959,6 +2959,216 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn prepared_gift_sweeps_keep_unsigned_recipients_and_persist_before_publication() {
+    let mut nodes = Nodes::start().await;
+    let (courier, _, _dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(courier.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut giver, _) = nodes.wallet().await;
+    let (mut recipient, _) = nodes.wallet().await;
+    recipient.set_courier(Some(courier.clone()));
+    giver.mint(Value(10)).await.unwrap();
+    let to = recipient.new_request(None, None).await.unwrap();
+    let other = recipient.new_request(None, None).await.unwrap();
+
+    for saved_unsigned in [false, true] {
+        let gift = Gift::generate(&network);
+        let paid = giver
+            .give(
+                &gift,
+                courier.clone(),
+                Value(4),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        giver.ratchet().await.unwrap();
+        giver
+            .deliver(paid.ids[0], Destination::Courier(courier.clone()))
+            .await
+            .unwrap();
+        let storage = Arc::new(MemoryStorage::new());
+        let open = async || {
+            WalletService::open_gift(
+                network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(SharedStorage(storage.clone())),
+                &gift,
+            )
+            .await
+            .unwrap()
+        };
+        if saved_unsigned {
+            let mut account = open().await;
+            account.receive(Origin::Courier).await.unwrap();
+            account.create_outgoing_coin(&to, Value(4)).await.unwrap();
+            let prepared = open().await.prepare_gift_sweep().await.unwrap().unwrap();
+            assert_eq!(prepared.recipient(), Some(to.address));
+            assert!(matches!(
+                prepared.sign(&other).await,
+                Err(Error::GiftRecipientMismatch)
+            ));
+            assert!(!open().await.ratchet_pending());
+        }
+
+        let prepared = open().await.prepare_gift_sweep().await.unwrap().unwrap();
+        assert_eq!(prepared.recipient(), saved_unsigned.then_some(to.address));
+        prepared.sign(&to).await.unwrap();
+
+        let mut signed = open().await;
+        assert!(signed.ratchet_pending());
+        assert!(signed.history().iter().any(|entry| {
+            entry.direction == glass_wallet::Direction::Sent && entry.counterparty == to.address
+        }));
+        assert!(open().await.prepare_gift_sweep().await.unwrap().is_none());
+        signed
+            .sweep(&other, Duration::ZERO, |_| async {})
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        assert!(
+            signed
+                .sweep(&other, Duration::ZERO, |_| async {})
+                .await
+                .unwrap()
+                .delivered
+        );
+        assert_eq!(
+            recipient.receive(Origin::Courier).await.unwrap().received[0].amount,
+            Value(4)
+        );
+    }
+}
+
+/// A signed sweep whose anchor goes stale before any publisher took it is
+/// not signed again by the resume: its dead signature is dropped and the
+/// sweep handed back unsigned, so the destination is checked before the new
+/// signature as before the first.
+#[tokio::test]
+async fn a_resumed_gift_sweep_never_signs_again_without_preparation() {
+    let mut nodes = Nodes::start().await;
+    let (courier, _, _dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(courier.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut giver, _) = nodes.wallet().await;
+    let (mut recipient, _) = nodes.wallet().await;
+    recipient.set_courier(Some(courier.clone()));
+    giver.mint(Value(10)).await.unwrap();
+    let mut to = recipient.new_request(None, None).await.unwrap();
+    to.courier = Some(courier.clone());
+    let mut other = recipient.new_request(None, None).await.unwrap();
+    other.courier = Some(courier.clone());
+    let gift = Gift::generate(&network);
+    let paid = giver
+        .give(
+            &gift,
+            courier.clone(),
+            Value(4),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    giver.ratchet().await.unwrap();
+    giver
+        .deliver(paid.ids[0], Destination::Courier(courier.clone()))
+        .await
+        .unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let open = async || {
+        WalletService::open_gift(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(SharedStorage(storage.clone())),
+            &gift,
+        )
+        .await
+        .unwrap()
+    };
+
+    // Nothing signed yet: the resume signs nothing, and says so.
+    assert!(matches!(
+        open()
+            .await
+            .resume_sweep(Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::GiftSweepUnsigned)
+    ));
+    assert!(!open().await.ratchet_pending());
+
+    // Signed to `to`, and never submitted. The ledger then moves on until
+    // the signature's anchor is stale.
+    let prepared = open().await.prepare_gift_sweep().await.unwrap().unwrap();
+    prepared.sign(&to).await.unwrap();
+    assert!(open().await.ratchet_pending());
+    for filler in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                40_000 + u128::from(filler),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+
+    // The resume proves the signature dead and drops it, and does not sign
+    // another: the payment stays, unsigned, naming its destination.
+    assert!(matches!(
+        open()
+            .await
+            .resume_sweep(Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::GiftSweepUnsigned)
+    ));
+    let unsigned = open().await;
+    assert!(!unsigned.ratchet_pending());
+    assert!(unsigned.wallet().pending_sigil().is_none());
+
+    // Prepared again, it is signed only to the address it names.
+    let prepared = open().await.prepare_gift_sweep().await.unwrap().unwrap();
+    assert_eq!(prepared.recipient(), Some(to.address));
+    assert!(matches!(
+        prepared.sign(&other).await,
+        Err(Error::GiftRecipientMismatch)
+    ));
+    let prepared = open().await.prepare_gift_sweep().await.unwrap().unwrap();
+    prepared.sign(&to).await.unwrap();
+    let mut signed = open().await;
+    signed
+        .resume_sweep(Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    assert!(
+        signed
+            .resume_sweep(Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(
+        recipient.receive(Origin::Courier).await.unwrap().received[0].amount,
+        Value(4)
+    );
+}
+
 /// A sweep may land while its browser is closed, then be resumed after the
 /// signing anchor has expired. Its inclusion must be ratcheted before trying
 /// publication again; a losing copy is terminal only on authenticated evidence.

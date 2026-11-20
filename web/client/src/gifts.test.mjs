@@ -18,6 +18,9 @@ const COIN_B = "04".repeat(32);
 function giftContext({ stored = new Map(), sweep, courier = "https://courier.example", now, wallet } = {}) {
   let elapsed = 0;
   const sent = new Set();
+  // The gift accounts whose sweep has signed its payment, and to what.
+  const signed = new Set();
+  const signedTo = new Map();
   const credited = new Set();
   wallet ??= {
     history: () => [...credited].map((coin) => ({ direction: "received", coin })),
@@ -37,20 +40,38 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     GlassWallet: {
       gift_address: (_network, secret) => secret === SECRET_A ? "address-a" : "address-b",
       with_courier: (_network, request, url) => ({ ...request, courier: url }),
-      sweep_gift: async (...args) => {
-        const result = await sweep(...args);
+      // `sweep_gift` never signs: the tests' `sweep` is handed the request
+      // the sweep was signed to, for those that look at its destination.
+      sweep_gift: async (giftNetwork, secret, timeout) => {
+        const args = [giftNetwork, secret, signedTo.get(secret), timeout];
+        let result;
+        try {
+          result = await sweep(...args);
+        } catch (e) {
+          // The signature was proven dead and dropped: unsigned again.
+          if (e?.giftCode === "SweepUnsigned") signed.delete(secret);
+          throw e;
+        }
         const coin = args[1] === SECRET_A ? COIN_A : COIN_B;
         if (result.delivered) sent.add(coin);
         stored.set(`glass_gift_${args[1] === SECRET_A ? "address-a" : "address-b"}`, "saved gift state");
         return { coin, ...result };
       },
       clear_gift: (_network, secret) => stored.delete(`glass_gift_${secret === SECRET_A ? "address-a" : "address-b"}`),
+      prepare_gift_sweep: async (_network, secret) => signed.has(secret) ? null : {
+        recipient: () => null,
+        sign: async (request) => { signed.add(secret); signedTo.set(secret, request); },
+        free: () => {},
+      },
     },
     // Model a request issued while the user selected "no courier".
     takeIssuedRequest: () => ({ address: "recipient", courier: null }),
     navigator: {}, network: { courier: null }, DEFAULT_COURIER: courier,
     Date: { now: now ?? (() => elapsed) }, setTimeout: (fn) => { elapsed += 5000; fn(); },
     serialized: async (fn) => fn(), requireWallet: () => wallet,
+    // A new sweep's signing, under the wallet's lock: to `issued`, which
+    // the wallet here holds, unless a test says otherwise.
+    signSweep: async (issued, recipient, sign) => sign(recipient ?? issued),
   };
   context.GlassWallet.gift_status = () => context.giftStatus();
   const claims = createGiftClaims({
@@ -60,6 +81,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     takeRequest: context.takeIssuedRequest,
     createInvoice: async () => { throw new Error("an ahead request is available"); },
     withGiftLock: (name, body) => context.navigator.locks ? context.navigator.locks.request(name, body) : body(),
+    signSweep: (...args) => context.signSweep(...args),
     now: context.Date.now, waitMs: 120_000,
     sleep: () => new Promise((resolve) => context.setTimeout(resolve)),
   });
@@ -592,4 +614,93 @@ test("a giver's record without an address is located from this network's evidenc
   }
   context.giftStatus = async () => { throw new Error("courier down"); };
   assert.equal(await context.locateGiven(SECRET_A, async () => { throw new Error("wallet busy"); }), null);
+});
+
+test("a sweep not yet signed checks its destination under the wallet's lock, even with its account saved", async () => {
+  const swept = [];
+  const stored = new Map();
+  const context = giftContext({ stored, sweep: async (_network, _secret, request) => { swept.push(request.address); return { delivered: true }; } });
+  // An earlier attempt opened and saved the gift's account, then stopped
+  // before signing anything. The wallet that issued the destination was
+  // removed since, and another is open: the sweep is signed to that one's
+  // fresh request, within one hold of its lock.
+  stored.set("glass_gift_address-a", "account saved, nothing signed");
+  let held = 0;
+  context.signSweep = async (_issued, recipient, sign) => {
+    assert.equal(recipient, null);
+    held++;
+    return sign({ address: "fresh-of-the-wallet-here", courier: null });
+  };
+  await context.claimGift(SECRET_A);
+  assert.equal(held, 1);
+  assert.deepEqual(swept, ["fresh-of-the-wallet-here"]);
+});
+
+test("a sweep with no wallet to check its destination signs nothing", async () => {
+  const swept = [];
+  const context = giftContext({ sweep: async (_network, _secret, request) => { swept.push(request); return { delivered: true }; } });
+  context.signSweep = async () => { throw new Error("No wallet is open"); };
+  await assert.rejects(context.claimGift(SECRET_A));
+  assert.deepEqual(swept, []);
+});
+
+test("gift preflight and signed delivery run outside the wallet lock", async () => {
+  const steps = [];
+  let delivered = false;
+  let held = false;
+  const context = giftContext({ sweep: async () => {
+    assert.equal(held, false);
+    steps.push("deliver");
+    const result = { delivered };
+    delivered = true;
+    return result;
+  } });
+  const prepare = context.GlassWallet.prepare_gift_sweep;
+  context.GlassWallet.prepare_gift_sweep = async (...args) => {
+    assert.equal(held, false);
+    steps.push("prepare");
+    return prepare(...args);
+  };
+  context.signSweep = async (issued, _recipient, sign) => {
+    held = true;
+    steps.push("sign");
+    try { await sign(issued); } finally { held = false; }
+  };
+  await context.claimGift(SECRET_A);
+  assert.deepEqual(steps, ["prepare", "sign", "deliver", "prepare", "deliver"]);
+});
+
+test("an unsigned payment for a removed destination is kept without publication", async () => {
+  const stored = new Map([["glass_gift_address-a", "unsigned payment"]]);
+  const context = giftContext({ stored, sweep: async () => assert.fail("unexpected publication") });
+  let freed = false;
+  context.GlassWallet.prepare_gift_sweep = async () => ({
+    recipient: () => "removed-destination",
+    sign: () => assert.fail("unexpected signature"),
+    free: () => { freed = true; },
+  });
+  context.signSweep = async (_issued, recipient) => {
+    assert.equal(recipient, "removed-destination");
+    throw Object.assign(new Error("Restore the receiving wallet"), { giftCode: "GiftDestinationMissing" });
+  };
+  await assert.rejects(context.claimGift(SECRET_A), /Restore the receiving wallet/);
+  assert.equal(freed, true);
+  assert.equal(stored.get("glass_gift_address-a"), "unsigned payment");
+  assert.deepEqual(context.pendingGifts(), [SECRET_A]);
+});
+
+test("a sweep whose saved signature proved dead checks its destination again before signing", async () => {
+  let attempts = 0;
+  const context = giftContext({ sweep: async () => {
+    // The first signature's anchor went stale before it was published.
+    if (++attempts === 1) throw Object.assign(new Error("not signed"), { giftCode: "SweepUnsigned" });
+    return { delivered: true };
+  } });
+  let checked = 0;
+  context.signSweep = async (issued, recipient, sign) => { checked++; return sign(recipient ?? issued); };
+  await context.claimGift(SECRET_A);
+  // Signed twice, and the destination checked under the wallet's lock each
+  // time; the resume itself never signs.
+  assert.equal(checked, 2);
+  assert.equal(attempts, 2);
 });
