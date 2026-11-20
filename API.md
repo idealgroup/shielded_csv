@@ -351,7 +351,7 @@ demo the bridge's entire operation.
 
 ### Lightning payouts
 
-With `[bridge.lightning] endpoint`, the bridge can pay amountless BOLT11 invoices
+With `[bridge.lightning] endpoint`, the bridge can pay BOLT11 invoices, amountless or naming exactly the coin's amount (as a Lightning address's LNURL-pay service hands out),
 through a separately funded LND REST node. Configure `macaroon_file`, optional
 `tls_cert`, and `fee_limit_sats` (default 10) as shown in the example config.
 HTTPS is required except on loopback; credentials are read from the file and
@@ -419,7 +419,7 @@ receives, in whole sats. The bridge pays routing fees from its own balance up
 to the cap; it never subtracts them from the selected amount.
 
 `POST /lightning/check` takes JSON `{ invoice, amount }` and answers `204` when
-the signed, amountless invoice is of the configured network and has at least
+the signed invoice, amountless or naming exactly `amount`, is of the configured network and has at least
 ten minutes of lifetime left (`MIN_INVOICE_LIFETIME_SECS`, the wait for
 confirmation depth; claim admission itself requires only that it is unexpired,
 since its coin is already spent), the amount meets policy, and its payment hash is neither held by another claim nor

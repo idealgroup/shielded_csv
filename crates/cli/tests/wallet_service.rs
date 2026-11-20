@@ -6679,7 +6679,8 @@ async fn lightning_withdrawal_preflight_refuses_invalid_invoices_without_spendin
     let expired = lightning_invoice(L1Network::Signet, [1; 32], 1, 100, None);
     for (invoice, amount) in [
         ("invalid".to_owned(), 5000),
-        (fixed, 5000),
+        // An invoice naming its own amount takes only that one.
+        (fixed, 4000),
         (wrong_network, 5000),
         (expired, 5000),
         (valid.clone(), 0),
@@ -6740,7 +6741,7 @@ async fn lightning_withdrawal_preflight_refuses_invalid_invoices_without_spendin
 async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid() {
     use axum::{body::Bytes, extract::Path, http::StatusCode, response::IntoResponse};
     use glass_core::claim::withdrawal::{
-        BridgeKey, L1Network, WithdrawalClaim, parse_amountless_invoice,
+        BridgeKey, L1Network, WithdrawalClaim, parse_lightning_invoice,
     };
     use glass_core::testing::lightning_invoice;
     use glass_wallet::WithdrawalOutcome;
@@ -6750,7 +6751,7 @@ async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid(
     let key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
     let preimage = [11; 32];
     let invoice = lightning_invoice(L1Network::Signet, preimage, 100, 10_000, None);
-    let info = parse_amountless_invoice(&invoice, Some(L1Network::Signet), 101).unwrap();
+    let info = parse_lightning_invoice(&invoice, Some(L1Network::Signet), 101).unwrap();
     let unavailable = Arc::new(AtomicBool::new(true));
     let records = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
         String,

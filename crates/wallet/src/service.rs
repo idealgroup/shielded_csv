@@ -54,8 +54,7 @@ use crate::{
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::claim::withdrawal::{
-    L1Network, PolicyError, WithdrawalOpening, parse_amountless_invoice, validate_lightning_amount,
-    verify_acknowledgement,
+    L1Network, PolicyError, WithdrawalOpening, parse_lightning_invoice, verify_acknowledgement,
 };
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
@@ -1998,9 +1997,11 @@ impl WalletService {
             .await
     }
 
-    /// Withdraw an explicitly chosen amount to an amountless BOLT11 invoice.
-    /// The bridge sponsors its routing fee; the coin amount is what the
-    /// recipient receives. An invoice already containing an amount is refused.
+    /// Withdraw an explicitly chosen amount to a BOLT11 invoice: an amountless
+    /// one, or one naming exactly `amount` (what a Lightning address's
+    /// LNURL-pay service hands out). The bridge sponsors its routing fee; the
+    /// coin amount is what the recipient receives. An invoice naming another
+    /// amount is refused before anything is spent.
     /// The original invoice is retained through failures and retries.
     pub async fn withdraw_lightning_with<S, F>(
         &mut self,
@@ -2076,18 +2077,20 @@ impl WalletService {
                 let now = self.now().ok_or(Error::MissingConfig(
                     "a clock is required to check Lightning invoice expiry",
                 ))?;
-                let parsed = parse_amountless_invoice(invoice, Some(network), now)
+                let parsed = parse_lightning_invoice(invoice, Some(network), now)
                     .map_err(|e| Error::Lightning(e.to_string()))?;
                 parsed
                     .check_lifetime(now)
                     .map_err(|e| Error::Lightning(e.to_string()))?;
-                validate_lightning_amount(amount).map_err(|e| Error::Lightning(e.to_string()))?;
+                parsed
+                    .check_amount(amount)
+                    .map_err(|e| Error::Lightning(e.to_string()))?;
                 status.policy.check_value(amount).map_err(Error::Policy)?;
                 if self.wallet.withdrawals().iter().any(|withdrawal| {
                     withdrawal
                         .opening
                         .lightning_invoice()
-                        .and_then(|invoice| parse_amountless_invoice(invoice, None, 0).ok())
+                        .and_then(|invoice| parse_lightning_invoice(invoice, None, 0).ok())
                         .is_some_and(|previous| previous.payment_hash == parsed.payment_hash)
                 }) {
                     return Err(Error::Lightning("this invoice was already used for a withdrawal; retry that withdrawal or request a new invoice".into()));
@@ -2425,7 +2428,7 @@ impl WalletService {
                         return Ok(outcome_of(state));
                     }
                     let evidence = payout.lightning.as_ref().ok_or(Error::WrongPayout)?;
-                    let parsed = parse_amountless_invoice(invoice, None, 0)
+                    let parsed = parse_lightning_invoice(invoice, None, 0)
                         .map_err(|_| Error::WrongPayout)?;
                     let preimage: Digest = hex::decode(&evidence.preimage)
                         .ok()

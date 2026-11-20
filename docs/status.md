@@ -72,7 +72,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
-- Amountless BOLT11 Lightning withdrawal destinations use a separate typed
+- BOLT11 Lightning withdrawal destinations (amountless, or naming exactly the
+  coin's amount, as LNURL-pay Lightning addresses hand out) use a separate typed
   commitment to the signed invoice. The invoice parser checks its signature,
   network and expiry without adding network access to core; the selected
   satoshi amount belongs to the coin's existing leaf. A Lightning payout
