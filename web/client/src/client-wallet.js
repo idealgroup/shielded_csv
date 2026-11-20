@@ -31,7 +31,7 @@ import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
-import { RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
+import { lookupProfile, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
@@ -980,6 +980,12 @@ function namesBoundTo(binding) {
     // what a saved restore question must name to stand (tips.js,
     // `restoreShown`).
     install: (binding) => (binding && binding.owner === metadata.identity && binding.epoch === metadata.epoch ? storedInstall() : null),
+    // The X account's preview, `handle` lowercase (tips.js, `lookupProfile`):
+    // a plain request to the service, no wallet's turn and nothing signed,
+    // since it names nothing of this wallet. Never rejects.
+    profile: (handle) => lookupProfile(network.names, String(handle)),
+    // Where the service relays the account's picture.
+    pictureUrl: (handle) => pictureUrl(network.names, String(handle)),
   };
 }
 const names = namesBoundTo(null);

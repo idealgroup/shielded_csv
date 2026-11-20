@@ -30,6 +30,9 @@
 //! POST /names/received signed "received" escrow..  { dropped }: payouts credited,
 //!                                        at most 1 000 escrows a call (handle
 //!                                        `-`: under every handle)
+//! GET  /names/profile/H                  { handle, name, picture }: the X account's
+//!                                        preview ([`crate::profiles`]); 404 not_found
+//! GET  /names/profile/H/picture          its picture, relayed
 //! ```
 //!
 //! Nothing in a link chooses the key an account is bound to: the sign-in
@@ -629,6 +632,8 @@ pub struct Names {
     clock: std::sync::RwLock<Clock>,
     /// The most tips a page of a listing names: [`TIPS_PAGE`], less in tests.
     page: std::sync::atomic::AtomicUsize,
+    /// X profile previews, when `profiles` is set.
+    profiles: Option<crate::profiles::Profiles>,
 }
 
 fn system_now() -> u64 {
@@ -649,6 +654,7 @@ pub struct Prepared {
     max_bundles: u32,
     max_per_handle: u32,
     max_escrows: u32,
+    profiles: Option<crate::profiles::Profiles>,
 }
 
 impl Names {
@@ -707,6 +713,11 @@ impl Names {
             max_bundles: section.max_bundles.unwrap_or(20),
             max_per_handle: section.max_escrows_per_handle.unwrap_or(100),
             max_escrows: section.max_escrows.unwrap_or(10_000),
+            profiles: section
+                .profiles
+                .as_deref()
+                .map(|base| crate::profiles::Profiles::new(base, Arc::new(system_now)))
+                .transpose()?,
         })
     }
 
@@ -744,6 +755,7 @@ impl Names {
             max_bundles,
             max_per_handle,
             max_escrows,
+            profiles,
         } = prepared;
         let escrow_dir = data_dir.join("escrow");
         let path = data_dir.join("names.json");
@@ -865,6 +877,7 @@ impl Names {
             codes: Default::default(),
             clock: std::sync::RwLock::new(Box::new(system_now)),
             page: std::sync::atomic::AtomicUsize::new(TIPS_PAGE),
+            profiles,
         })
     }
 
@@ -2281,7 +2294,7 @@ const CLAIM_TIMEOUT: Duration = Duration::from_secs(120);
 /// [`crate::faucet::router`] adds the login (`/names/login/{provider}`)
 /// and merges them.
 pub fn routes(names: Arc<Names>) -> Router {
-    use axum::extract::State;
+    use axum::extract::{Path, State};
     use axum::routing::{get, post};
     Router::new()
         .route(
@@ -2367,6 +2380,22 @@ pub fn routes(names: Arc<Names>) -> Router {
                     Err(e) => Err(e),
                 })
             }),
+        )
+        .route(
+            "/names/profile/{handle}",
+            get(
+                |State(n): State<Arc<Names>>, Path(handle): Path<String>| async move {
+                    crate::profiles::profile(n.profiles.as_ref(), &handle).await
+                },
+            ),
+        )
+        .route(
+            "/names/profile/{handle}/picture",
+            get(
+                |State(n): State<Arc<Names>>, Path(handle): Path<String>| async move {
+                    crate::profiles::picture(n.profiles.as_ref(), &handle).await
+                },
+            ),
         )
         .route(
             "/names/received",

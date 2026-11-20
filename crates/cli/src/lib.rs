@@ -7,4 +7,5 @@
 
 pub mod faucet;
 pub mod names;
+pub mod profiles;
 pub mod wallet;

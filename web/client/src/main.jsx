@@ -43,7 +43,7 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { CLAIM_ROW_STATES, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, PAYOUT_CHECK_MS, payoutHandles, releases, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tipRevocable, tipState, topUpLow, typedHandle, unlinked, WALLET_CHANGED, coinsToCheck, withPayouts, withReceived } from "./tips.js";
+import { CLAIM_ROW_STATES, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, payoutHandles, PROFILE_UNCHECKED, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, typedHandle, unlinked, WALLET_CHANGED, coinsToCheck, withPayouts, withReceived } from "./tips.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
@@ -56,6 +56,10 @@ const NAME_KEY = "glass_x_handle";
 // The handles this wallet was linked to before, whose claims' payouts the
 // service may still list to it (`payoutHandles`): the sync collects them on.
 const OWED_KEY = "glass_x_owed";
+// The X profiles of the handles this wallet tipped, display only (tips.js,
+// `tipProfiles`): their names and whether the tip service had a picture.
+// Saved when a tip is sent, and read for Send's suggestions and Activity.
+const PROFILES_KEY = "glass_x_profiles";
 // Set in this tab while an X sign-in it started is under way, to the wallet
 // it was started for (`metadata.mark()`: `{ owner, install }`, its identity
 // and the install marker kept beside its keyfile, both public): the
@@ -130,6 +134,20 @@ function walletChangedError(cause) {
 // it was bound to is not the current one.
 function readTipHandles(view) {
   return tipHandles(view.getItem(NAME_KEY), view.getItem(OWED_KEY));
+}
+
+// Save `profile` (a found lookup, tips.js) as a tipped handle's in the
+// wallet `view` is bound to, decided on the profiles as saved then
+// (`rememberProfile`): refused once that wallet is not the current one, so a
+// profile looked up for one wallet is never written into another. Resolves
+// the profiles saved.
+function saveTipProfile(view, profile) {
+  return view.transact((tx) => {
+    const before = tipProfiles(tx.getItem(PROFILES_KEY));
+    const after = rememberProfile(before, profile);
+    if (after !== before) tx.setItem(PROFILES_KEY, JSON.stringify(after));
+    return after;
+  });
 }
 
 // The one way the tip handles are changed: `change` (tips.js: `linkedTo`,
@@ -710,6 +728,50 @@ function Icon({ path, className = "size-5" }) {
     <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className={className}>
       <path d={path} />
     </svg>
+  );
+}
+
+// The X mark, beside what is about X handles.
+const X_LOGO = "M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z";
+function XLogo({ className = "size-[14px]" }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d={X_LOGO} />
+    </svg>
+  );
+}
+
+// "X handle", the tag beside a handle tipped.
+function XTag() {
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-black px-1.5 text-[10px] font-semibold leading-[16px] dark:border-white">
+      <XLogo className="size-[8px]" />
+      X handle
+    </span>
+  );
+}
+
+// A tip recipient's round picture, as the tip service relays it (`src`), or
+// a neutral one where there is none or it does not load; `badge` puts the X
+// mark at its corner.
+function TipAvatar({ src, size = 36, badge = false }) {
+  const [failed, setFailed] = useState(null);
+  const shown = src && failed !== src;
+  return (
+    <span className="relative inline-block shrink-0" style={{ width: size, height: size }}>
+      {shown ? (
+        <img src={src} alt="" width={size} height={size} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(src)} className="size-full rounded-full border border-black bg-white object-cover dark:border-white dark:bg-black" />
+      ) : (
+        <span data-avatar="neutral" className="grid size-full place-items-center rounded-full border border-black bg-white dark:border-white dark:bg-black">
+          <Icon path={PERSON_ICON} className="size-[60%]" />
+        </span>
+      )}
+      {badge && (
+        <span className="absolute -bottom-0.5 -right-0.5 grid size-[15px] place-items-center rounded-full border border-white bg-black text-white dark:border-black dark:bg-white dark:text-black">
+          <XLogo className="size-[8px]" />
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -1440,7 +1502,13 @@ function Steps({ items }) {
 
 // A mode's place in Send, so a change of mode slides forward (from the
 // right) or back.
-const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
+// A tip recipient's handle as the pad shows it: in X's case once its
+// profile is found, else as typed, lowercase.
+function shownHandle(recipient) {
+  return recipient?.profile?.state === "found" ? recipient.profile.handle : recipient?.tip;
+}
+
+const SEND_ORDER = { to: 0, tip: 0.5, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
 
 // Filtering a draft keeps its selected survivor, or the next surviving
 // payment when that selection was removed. An empty draft starts afresh.
@@ -1462,10 +1530,11 @@ function filterSendDraft(saved, keep) {
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
-  // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
+  // "to" (the first step), "tip" (Tip on X, a handle typed with the
+  // handles tipped before suggested), "pad" (the second), "scan", "gift" (the pad
   // making a gift), "link" (the gift made) or "unlock" (the post that
   // unlocks withdrawals), and the side the view it brought came in from.
   const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
@@ -1528,6 +1597,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const [typed, setTyped] = useState("");
   // Null means the editor is accepting either a single request or a list.
   const [listErrors, setListErrors] = useState(null);
+  // The handle typed on Tip on X.
+  const [tipTyped, setTipTyped] = useState("");
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
@@ -1602,7 +1673,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // payment link that expired or read badly is unusable (`clear`), so its
   // address and amount go; any other payee keeps them, since the same read
   // may succeed next time (a bridge that could not be reached).
-  const failRead = (message, read, { clear = false } = {}) => {
+  const failRead = (message, read, { clear = false, back = "to" } = {}) => {
     if (read !== reads.current) return false;
     dropPending();
     setReading(false);
@@ -1615,7 +1686,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setStatus("");
     setSendError("");
     setRecipientError(message);
-    move("to");
+    move(back);
     return false;
   };
 
@@ -1652,7 +1723,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // One that reads moves on to the pad (true); one that does not stays on
   // the first step with the reason (false). `within`: the wallet binding a
   // handle is read again for (a refused tip's), instead of the one open now.
-  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current, within = null } = {}) => {
+  // `from`: the step a read that fails goes back to, the first or Tip on X.
+  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current, within = null, from = "to" } = {}) => {
     dropPending();
     setReading(true);
     setRecipientError("");
@@ -1688,11 +1760,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
     // An X handle, `@handle` or a tip link: who it names is asked of the
     // tip service, which keeps a registered handle's address in the wallet
-    // so the tip pays that one.
+    // so the tip pays that one. Beside it, once, the X account's preview
+    // (`profile`, tips.js `lookupProfile`, which never rejects): a handle X
+    // says does not exist is shown and not paid; one that could not be
+    // checked is shown bare and can be. A registered handle shows the
+    // account its address pays, by the name the tip service keeps with the
+    // binding, not the handle's live profile (tips.js `tipProfile`).
     const handle = NAMES && !start.withdraw ? handleFromInput(value) ?? tipFromLink(value, location.href) : null;
     if (handle) {
       setAddress(`@${handle}`);
       setRecipient(null);
+      const looking = Promise.resolve(NAMES.profile?.(handle)).catch(() => null);
       let binding = null;
       try {
         // A tip link opens Send before the stored wallet has opened.
@@ -1704,14 +1782,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         binding = within ?? metadata.bind();
         const found = await NAMES.as(binding).resolve(handle);
         if (read !== reads.current) return;
-        setRecipient({ tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, binding });
+        const live = (await looking) ?? { state: "unavailable", handle };
+        if (read !== reads.current) return;
+        const profile = tipProfile(found, live);
+        setRecipient({ tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, binding, profile });
         setReading(false);
         move("pad");
         return true;
       } catch (e) {
         if (read !== reads.current) return;
         if (e?.namesCode === "key_changed" && binding) setKeyChanged({ handle, binding });
-        return fail(namesErrorMessage(e, handle));
+        return failRead(namesErrorMessage(e, handle), read, { back: from });
       }
     }
     const card = contactFromLink(value);
@@ -1945,6 +2026,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     if (!recipient) {
       if (!recipientError) setRecipientError("Enter a payment request");
       go("to");
+      return false;
+    }
+    // X says there is no such account: nothing is offered to send.
+    if (recipient.tip && recipient.profile?.state === "missing") {
+      setStatus(noXAccount(recipient.tip));
+      shake();
       return false;
     }
     if (!sats) {
@@ -2345,7 +2432,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       }
       // The route shown is the route paid: the wallet refuses the tip if the
       // handle resolves elsewhere by the time it goes.
-      if (recipient.tip) return dispatch({ tip: { handle: recipient.tip, amount: sats, registered: recipient.registered, address: recipient.registered ? recipient.tipAddress : null, binding: recipient.binding } });
+      if (recipient.tip) {
+        // Its profile goes with it, kept for the suggestions and Activity
+        // once the wallet has made the payment (`sendTip`).
+        const keep = recipient.profile?.state === "found" || (recipient.profile?.state === "registered" && recipient.profile.name) ? { profile: recipient.profile } : {};
+        return dispatch({ tip: { handle: recipient.tip, amount: sats, registered: recipient.registered, address: recipient.registered ? recipient.tipAddress : null, binding: recipient.binding, ...keep } });
+      }
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.waiting ? pending.current : address;
       return dispatch({ address: to, retryAddress: recipient.linkSource || address, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
@@ -2370,7 +2462,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // A listed payment's name: its contact's, or the address it pays.
   const label = (p) => {
     if (p.recipient?.link) return "Payment link";
-    if (p.recipient?.tip) return `@${p.recipient.tip}`;
+    if (p.recipient?.tip) return `@${shownHandle(p.recipient)}`;
     if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${p.recipient.lightning?.address ?? shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
     return (to && contacts[to]?.name) || shortAddress(to || p.address);
@@ -2381,6 +2473,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const details = (p) => {
     const request = p.recipient;
     if (request?.link && !request.address) return "Waiting for the request";
+    if (request?.tip && request.profile?.state === "missing") return noXAccount(request.tip);
     if (request?.tip) return request.registered ? `Their wallet · ${shortAddress(request.tipAddress)}` : "No wallet yet · held by the tip service";
     // A withdrawal is made on its own, so the bridge is the pad's.
     if (request?.withdraw) {
@@ -2403,6 +2496,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       <AnimatePresence initial={false} mode="popLayout">
         {listed.map((p) => (
           <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+            {/* A tip: its X account as the tip service saw it, the handle
+                first, its display name above it, display only. */}
+            {p.recipient?.tip && <TipAvatar src={p.recipient.profile?.picture ?? null} size={36} />}
             <PressDepth
               depth={0}
               aria-label={`Change the payment to ${label(p)}`}
@@ -2410,7 +2506,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               wrapperClassName="min-w-0 flex-1"
               className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
             >
-              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-semibold"}`}>{label(p)}</span>
+              {p.recipient?.tip ? (
+                <>
+                  {p.recipient.profile?.name && <span className="w-full truncate text-[11.5px]">{p.recipient.profile.name}</span>}
+                  <span className="flex w-full min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[14px] font-bold">{label(p)}</span>
+                    <XTag />
+                  </span>
+                </>
+              ) : (
+                <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-semibold"}`}>{label(p)}</span>
+              )}
               <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
             </PressDepth>
             <div className="text-right tabular-nums">
@@ -2437,7 +2543,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           {paymentList}
         </div>
       </Slide>
-    ) : mode === "to" ? (
+    ) : mode === "to" || mode === "tip" ? (
       listed.length ? (
         <Slide key="to-list" dir={side} className="absolute inset-0">
           {paymentList}
@@ -2552,12 +2658,41 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                 </Collapse>
               )}
             </AnimatePresence>
+            {/* Tips by X handle, where the network has a tip service. */}
+            {NAMES && !start.withdraw && (
+              <div className="pt-3">
+                <div aria-hidden="true" className="flex items-center gap-3 text-[12px]">
+                  <span className="h-px flex-1 bg-black dark:bg-white" />
+                  or
+                  <span className="h-px flex-1 bg-black dark:bg-white" />
+                </div>
+                <PressDepth onClick={() => { setTipTyped(""); go("tip"); }} wrapperClassName="mt-3 w-full" className="h-10! w-full gap-2!">
+                  <XLogo className="size-[14px]" />
+                  Tip on X
+                </PressDepth>
+                <p className="pt-1.5 text-[11.5px] leading-snug">Send to anyone by their X handle. They don't need a wallet yet.</p>
+              </div>
+            )}
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {!start.withdraw && (
               <div className="flex min-h-0 flex-1 flex-col pt-3">
                 <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
               </div>
             )}
+          </Slide>
+        )}
+        {mode === "tip" && (
+          <Slide key="tip" dir={side} className="flex min-h-0 flex-1 flex-col">
+            <TipOnX
+              typed={tipTyped}
+              onType={(value) => { setTipTyped(value); setRecipientError(""); }}
+              tipped={tipped}
+              profiles={profiles}
+              reading={reading}
+              error={recipientError}
+              onBack={() => { setRecipientError(""); go("to"); }}
+              onPick={(handle) => resolve(`@${handle}`, { from: "tip" })}
+            />
           </Slide>
         )}
         {mode === "scan" && (
@@ -2612,7 +2747,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                   </p>
                 )}
                 {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
-                {mode === "pad" && recipient?.tip && !recipient.registered && <p className="pb-2 text-[11px] leading-snug">{escrowNotice(recipient.tip)}</p>}
+                {mode === "pad" && recipient?.tip && recipient.profile?.state === "unavailable" && <p className="pb-2 text-[11px] leading-snug">{PROFILE_UNCHECKED}</p>}
+                {mode === "pad" && recipient?.tip && !recipient.registered && recipient.profile?.state !== "missing" && <p className="pb-2 text-[11px] leading-snug">{escrowNotice(shownHandle(recipient))}</p>}
               </div>
             </div>
             <div inert={submitting || undefined} className="shrink-0">
@@ -2637,14 +2773,18 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               />
               <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} />
               <div className="mt-2">
-                <SlideToConfirm
-                  key={confirmation}
-                  // Nothing to slide for while the payee is being read.
-                  disabled={mode === "pad" && reading}
-                  onConfirm={mode === "gift" ? makeGift : confirm}
-                  label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
-                  confirmedLabel={mode === "gift" ? "Made" : "Sending"}
-                />
+                {mode === "pad" && !many && recipient?.tip && recipient.profile?.state === "missing" ? (
+                  <p role="alert" className="grid h-[52px] place-items-center rounded-[14px] border border-black px-3 text-center text-[13px] font-semibold dark:border-white">{noXAccount(recipient.tip)}</p>
+                ) : (
+                  <SlideToConfirm
+                    key={confirmation}
+                    // Nothing to slide for while the payee is being read.
+                    disabled={mode === "pad" && reading}
+                    onConfirm={mode === "gift" ? makeGift : confirm}
+                    label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : recipient?.tip ? `Slide to tip @${shownHandle(recipient)}` : "Slide to send"}
+                    confirmedLabel={mode === "gift" ? "Made" : "Sending"}
+                  />
+                )}
               </div>
             </div>
           </Slide>
@@ -2746,6 +2886,90 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         </form>
       </Modal>
     </>
+  );
+}
+
+// Tip on X: a handle typed after the X mark and `@`, with the handles this
+// wallet tipped before that start with it suggested (tips.js,
+// `tipSuggestions`; read from this browser, nothing asked of a server as it
+// is typed), then the handle typed itself. Enter, or a row, checks it
+// (`onPick`, the handle lowercase).
+function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPick }) {
+  const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed);
+  // Typed, and no handle (too long, or anything but letters, digits and
+  // _ after one `@`): refused as it is, never cut down to one.
+  const notHandle = String(typed ?? "").trim() !== "" && !handle;
+  const field = useRef(null);
+  useEffect(() => { field.current?.focus({ preventScroll: true }); }, []);
+  const row = (key, label, onClick, avatar, name, shown) => (
+    <div key={key} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+      <PressDepth
+        depth={0}
+        onClick={onClick}
+        disabled={reading}
+        aria-label={label}
+        wrapperClassName="min-w-0 flex-1"
+        className="h-auto! w-full justify-start! gap-2.5! border-0! px-0! text-left font-normal!"
+      >
+        {avatar}
+        <span className="flex min-w-0 flex-1 flex-col items-start">
+          {name && <span className="w-full truncate text-[11.5px]">{name}</span>}
+          <span className="w-full truncate text-[14px] font-semibold">{shown}</span>
+        </span>
+      </PressDepth>
+    </div>
+  );
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-2">
+        <PressDepth depth={2} aria-label="Back" onClick={onBack} className="h-8! w-8! px-0!">
+          <Icon path={CHEVRON_LEFT_ICON} className="size-[16px]" />
+        </PressDepth>
+        <h2 className="text-[15px] font-bold">Tip on X</h2>
+      </div>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (handle && !reading) onPick(handle);
+        }}
+        className="pt-3"
+      >
+        <label className="flex h-10 items-center gap-1.5 rounded-[10px] border-2 border-black bg-white px-3 dark:border-white dark:bg-black">
+          <XLogo className="size-[14px] shrink-0" />
+          <span className="text-[14px] font-semibold">@</span>
+          <input
+            ref={field}
+            aria-label="X handle"
+            value={typed}
+            onChange={(event) => onType(event.target.value)}
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="go"
+            placeholder="handle"
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-black outline-none placeholder:text-black/40 dark:text-white dark:placeholder:text-white/40"
+          />
+        </label>
+      </form>
+      <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
+        {reading && handle && <span role="status">Checking @{handle}…</span>}
+      </div>
+      {(error || notHandle) && <p role="alert" className="pt-1 text-[12.5px] text-red-600 dark:text-red-400">{error || namesErrorMessage({ namesCode: "handle" })}</p>}
+      {(rows.length > 0 || handle) && (
+        <div className="no-scrollbar mt-2 min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+          {rows.map((r) => row(
+            r.handle,
+            `Tip ${r.name ? `${r.name}, ` : ""}@${r.shown}`,
+            () => onPick(r.handle),
+            <TipAvatar src={r.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(r.handle) : null} size={32} badge />,
+            r.name,
+            `@${r.shown}`,
+          ))}
+          {handle && row("typed", `Tip @${handle}`, () => onPick(handle), <span className="grid size-8 shrink-0 place-items-center"><XLogo className="size-[16px]" /></span>, "", `Tip @${handle}`)}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -4048,7 +4272,8 @@ function BackupWords() {
 }
 
 // The question a wallet restored here is asked once (tips.js,
-// `RESTORE_KEY`): the X handle it linked, typed with or without its `@` (`typedHandle`, refused here when it is not one), or
+// `RESTORE_KEY`): the X handle it linked, typed as on Tip on X, with or
+// without its `@` (`typedHandle`, refused here when it is not one), or
 // none. It has no ×: it is answered one way or the other, or, once an
 // answer could not be saved (`onAnswer` rejects with the words to show), put
 // off for this page with Not now (`onDefer`). `onAnswer` gets the handle,
@@ -4082,6 +4307,7 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
       {unsaved && <p className="text-[13px] leading-snug text-black/60 dark:text-white/60">{RESTORE_UNSAVED}</p>}
       <form onSubmit={(event) => { event.preventDefault(); if (!busy) find(); }}>
         <label className="flex h-10 items-center gap-1.5 rounded-[10px] border-2 border-black bg-white px-3 dark:border-white dark:bg-black">
+          <XLogo className="size-[14px] shrink-0" />
           <span className="text-[14px] font-semibold">@</span>
           <input
             aria-label="X handle"
@@ -4583,7 +4809,7 @@ function ClaimTips({ state, onSignIn, onLink, onReplace, onDecline, onRetry, onB
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onTakeBack }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onTakeBack, profiles = {} }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -4638,17 +4864,28 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                   <RequestedRow entry={tx.requested} contacts={contacts} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
                 ) : (
                   <>
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-medium">
-                        {tx.counterparty && !tx.withdrawal ? (
-                          <ContactLabel tx={tx} contacts={contacts} nameContacts={nameContacts} onName={onName} onPay={onPay} />
-                        ) : (
-                          <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
-                        )}
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      {/* A tip: its recipient's picture, kept as the tip service
+                          relays it, with the X mark; neutral where none is known. */}
+                      {tx.tip && (
+                        <TipAvatar
+                          src={savedProfile(profiles, String(tx.tip.handle).toLowerCase())?.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(String(tx.tip.handle).toLowerCase()) : null}
+                          size={34}
+                          badge
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-medium">
+                          {tx.counterparty && !tx.withdrawal ? (
+                            <ContactLabel tx={tx} contacts={contacts} nameContacts={nameContacts} onName={onName} onPay={onPay} />
+                          ) : (
+                            <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
+                          )}
+                        </div>
+                        {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
+                        {tx.tip && tipExpiry(tx.tip) && <div className="truncate text-[12px] text-black dark:text-white">{tipExpiry(tx.tip)}</div>}
+                        <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                       </div>
-                      {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
-                      {tx.tip && tipExpiry(tx.tip) && <div className="truncate text-[12px] text-black dark:text-white">{tipExpiry(tx.tip)}</div>}
-                      <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
                       {/* Only the payer hands a proof on. */}
@@ -5057,6 +5294,21 @@ export function App() {
   // (Not now, offered once an answer could not be saved): it is shown
   // again after a reload.
   const [restoreDeferred, setRestoreDeferred] = useState(null);
+  // The profiles of the handles this wallet tipped (`PROFILES_KEY`), as
+  // saved: Send's suggestions and Activity's pictures.
+  const [savedProfiles, setSavedProfiles] = useState(() => (NAMES ? readJson(PROFILES_KEY, {}) : {}));
+  useStoredBy(PROFILES_KEY, setSavedProfiles, {});
+  const xProfiles = useMemo(() => tipProfiles(savedProfiles), [savedProfiles]);
+  const tipped = useMemo(() => (NAMES ? tippedHandles(shownTransfers, xProfiles) : []), [shownTransfers, xProfiles]);
+  // A tip made: its handle's profile kept in the wallet it was read for
+  // (`binding`), and shown if that is still the wallet open. Kept only once
+  // the wallet says the payment was made, so a tip that failed unpaid
+  // leaves no suggestion. Best effort: a profile not saved only leaves the
+  // handle without its name.
+  const keepTipProfile = (binding, profile) => {
+    if (!binding?.transact) return;
+    saveTipProfile(binding, profile).then(() => setSavedProfiles(readJson(PROFILES_KEY, {})), () => {});
+  };
   // Change this wallet's tip handles (`updateTipHandles`) in the wallet
   // `view` is bound to, and show the link saved. Every write of them is
   // made here, decided on the pair as saved: nothing about them is kept in
@@ -5801,13 +6053,15 @@ export function App() {
   // the pad's): one installed since, even this one again after another,
   // pays nothing and says nothing, as any payment begun for a replaced
   // wallet (`walletReplaced`).
-  const sendTip = async ({ handle, amount, registered, address, binding }, { current, beforePay, report }) => {
+  const sendTip = async ({ handle, amount, registered, address, binding, profile }, { current, beforePay, report }) => {
+    const made = () => profile && keepTipProfile(binding, profile);
     let attempted = false;
     try {
       await opened;
       if (!current()) return;
       attempted = true;
       await NAMES.as(binding).tip(handle, amount, { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
+      made();
       if (!current()) return;
       tipsChecked.current.checked = 0;
       refresh().then(() => current() && wallet.deliverPending());
@@ -5817,6 +6071,7 @@ export function App() {
       const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
       const title = `Tipping @${handle} ${formatBtc(amount)}`;
       if (outcome === "made") {
+        made();
         report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
@@ -6249,6 +6504,7 @@ export function App() {
                                   coordinationAvailable={canCoordinateFaucet}
                                   onRetryFaucet={() => faucetTab.open()}
                                   onTakeBack={takeBackTip}
+                                  profiles={xProfiles}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -6295,6 +6551,8 @@ export function App() {
                         onGiftLink={takeGift}
                         onDone={() => showTab("activity")}
                         onUnlocked={claimAfterUnlock}
+                        tipped={tipped}
+                        profiles={xProfiles}
                       />
                     )}
                   </Pane>

@@ -39,7 +39,7 @@ const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
 
-async function harness({ start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ props = {}, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 } } = {}) {
@@ -116,7 +116,7 @@ async function harness({ start = {}, draft = { current: null }, isGiftSecret = (
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
       contacts: { alice: { name: "Alice", request: "alice" } }, onContact() {},
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
-      onGiftLink() {}, onDone: () => { done++; },
+      onGiftLink() {}, onDone: () => { done++; }, ...props,
     }));
     await tick();
   });
@@ -1548,7 +1548,7 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
     assert.match(app.host.textContent, /Their wallet/);
     assert.doesNotMatch(app.host.textContent, /has no wallet yet/);
     await app.click("5");
-    await app.click("Slide to send");
+    await app.click("Slide to tip @carol");
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 5, registered: true, address: "a".repeat(64), binding: { owner: "wallet-a", generation: 1 } } }]), "the tip names the wallet its route was read for");
   } finally { await app.close(); }
 });
@@ -1561,7 +1561,7 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
     await app.click("3");
     await app.click("Add another payment");
     assert.match(app.host.textContent, /A tip is made on its own/);
-    await app.click("Slide to send");
+    await app.click("Slide to tip @dave");
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "dave", amount: 3, registered: false, address: null, binding: { owner: "wallet-a", generation: 1 } } }]));
   } finally { await app.close(); }
 });
@@ -1594,5 +1594,188 @@ test("Send: without a names service @handle is no payee, as before", async () =>
   try {
     await app.type("@carol");
     assert.match(app.host.textContent, /Not a payment request/);
+  } finally { await app.close(); }
+});
+
+// X profiles on the tip pad (web/README.md, Tips to X handles): the tip
+// service's preview of the handle's X account, looked up once beside the
+// handle's route.
+const profileOf = (profiles, calls) => async (handle) => {
+  calls.push(["profile", handle]);
+  return profiles[handle] ?? { state: "unavailable", handle };
+};
+
+test("Send: an escrowed tip's handle shows its X profile, which goes with the tip to be kept once paid", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: false, handle: "carol", address: null } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "CaRol", name: "Carol (the real one)", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.deepEqual(calls, [["profile", "carol"], ["resolve", "carol"]], "one lookup beside the route");
+    assert.match(app.host.textContent, /Carol \(the real one\)/);
+    assert.match(app.host.textContent, /@CaRol/, "the handle in X's case");
+    assert.match(app.host.textContent, /X handle/);
+    assert.match(app.host.textContent, /No wallet yet/);
+    const picture = app.host.querySelector("img");
+    assert.equal(picture?.getAttribute("src"), "https://names.test/profile/carol/picture");
+    await app.click("5");
+    await app.click("Slide to tip @CaRol");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].tip.handle, "carol", "the handle stays the identity");
+    assert.equal(app.sent[0].tip.profile.name, "Carol (the real one)", "kept by the wallet once the tip is paid");
+    assert.deepEqual(app.sent[0].tip.binding, { owner: "wallet-a", generation: 1 }, "for the wallet the tip was read for");
+  } finally { await app.close(); }
+});
+
+test("Send: a registered handle shows the account its address pays, not whoever holds the handle on X now", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: true, handle: "carol", name: "Carol (registered)", address: "a".repeat(64) } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "CaRol", name: "New owner of @carol", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    assert.match(app.host.textContent, /Carol \(registered\)/);
+    assert.doesNotMatch(app.host.textContent, /New owner of @carol/);
+    assert.equal(app.host.querySelector("img"), null, "no picture of the handle's current holder");
+    assert.match(app.host.textContent, /Their wallet/);
+    await app.click("5");
+    await app.click("Slide to tip @carol");
+    assert.equal(app.sent[0].tip.profile.name, "Carol (registered)");
+    assert.equal(app.sent[0].tip.profile.picture, null);
+  } finally { await app.close(); }
+});
+
+test("Send: a picture that does not load leaves a neutral avatar", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carol: { registered: false, handle: "carol", address: null } }, calls),
+    profile: profileOf({ carol: { state: "found", handle: "carol", name: "Carol", picture: "https://names.test/profile/carol/picture" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@carol");
+    const picture = app.host.querySelector("img");
+    assert.ok(picture);
+    await app.settle(() => picture.dispatchEvent(new window.Event("error")));
+    assert.equal(app.host.querySelector("img"), null, "never a broken image");
+    assert.ok(app.host.querySelector("[data-avatar=neutral]"));
+  } finally { await app.close(); }
+});
+
+test("Send: a handle X has no account for is shown and not offered to send", async () => {
+  const calls = [];
+  const names = { ...tipNames({ ghost: { registered: false, handle: "ghost", address: null } }, calls),
+    profile: profileOf({ ghost: { state: "missing", handle: "ghost" } }, calls) };
+  const app = await harness({ names });
+  try {
+    await app.type("@ghost");
+    assert.match(app.host.textContent, /No X account called @ghost/);
+    assert.doesNotMatch(app.host.textContent, /has no wallet yet/);
+    assert.equal([...app.host.querySelectorAll("button")].some((b) => /^Slide to/.test(b.textContent)), false);
+    await app.click("5");
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+for (const how of ["unavailable", "failing", "absent"]) {
+  test(`Send: a handle that could not be checked on X (${how}) is shown bare and can be tipped`, async () => {
+    const calls = [];
+    const names = { ...tipNames({ dave: { registered: false, handle: "dave", address: null } }, calls) };
+    if (how === "unavailable") names.profile = profileOf({}, calls);
+    if (how === "failing") names.profile = async () => { throw new Error("offline"); };
+    const app = await harness({ names });
+    try {
+      await app.type("@dave");
+      assert.match(app.host.textContent, /Couldn't check this handle on X/);
+      assert.match(app.host.textContent, /@dave/);
+      assert.equal(app.host.querySelector("img"), null);
+      assert.ok(app.host.querySelector("[data-avatar=neutral]"));
+      await app.click("3");
+      await app.click("Slide to tip @dave");
+      assert.equal(app.sent.length, 1);
+      assert.equal(app.sent[0].tip.profile, undefined, "nothing to keep for an unchecked handle");
+    } finally { await app.close(); }
+  });
+}
+
+test("Send: Tip on X suggests only handles tipped before, then the handle typed", async () => {
+  const calls = [];
+  const names = { ...tipNames({ carmen: { registered: false, handle: "carmen", address: null }, carl: { registered: false, handle: "carl", address: null } }, calls),
+    profile: profileOf({ carmen: { state: "found", handle: "Carmen", name: "Carmen M", picture: null } }, calls) };
+  const profiles = { carmen: { handle: "Carmen", name: "Carmen M", picture: false, at: 2 } };
+  const app = await harness({ names, props: { tipped: ["carmen", "bob"], profiles } });
+  try {
+    assert.match(app.host.textContent, /Send to anyone by their X handle\. They don't need a wallet yet\./);
+    await app.click("Tip on X");
+    assert.ok(app.host.querySelector("input[aria-label='X handle']"));
+    const field = app.host.querySelector("input[aria-label='X handle']");
+    await app.settle(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, "@CA");
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    assert.ok(app.button("Tip Carmen M, @Carmen"), "a tipped handle starting with it, with its saved name");
+    assert.equal(app.button("Tip @bob"), undefined, "not one that does not start with it");
+    assert.ok(app.button("Tip @ca"), "the handle typed, last");
+    assert.deepEqual(calls, [], "nothing is asked of any server while typing");
+    await app.click("Tip @ca");
+    // Not a tipped handle and no answer for it: it fails back to Tip on X.
+    assert.ok(app.host.querySelector("input[aria-label='X handle']"));
+    await app.click("Tip Carmen M, @Carmen");
+    assert.match(app.host.textContent, /Slide to tip @Carmen/);
+  } finally { await app.close(); }
+});
+
+// A handle pasted whole is read whole: `@` and 15 characters fit the
+// field, and one too long is refused, never cut down to another's handle.
+test("Send: Tip on X refuses a handle too long rather than tip a shorter one", async () => {
+  const calls = [];
+  const app = await harness({ names: tipNames({}, calls) });
+  try {
+    await app.click("Tip on X");
+    const field = app.host.querySelector("input[aria-label='X handle']");
+    assert.ok(field.maxLength === -1 || field.maxLength >= 16, "the field does not cut a pasted @handle short");
+    const type = (value) => app.settle(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await type("@abcdefghijklmno");
+    assert.ok(app.button("Tip @abcdefghijklmno"), "the 15-character handle pasted with its @");
+    await type("abcdefghijklmnop");
+    assert.equal(app.button("Tip @abcdefghijklmno"), undefined, "not the first 15 of a longer one");
+    assert.equal([...app.host.querySelectorAll("button")].some((b) => /^Tip @/.test(b.textContent)), false);
+    assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/);
+    assert.deepEqual(calls, []);
+  } finally { await app.close(); }
+});
+
+// The field shows what was typed or pasted, as it was, and is read once:
+// a second `@` or a space inside is no handle, never one with them taken
+// off.
+test("Send: Tip on X refuses a malformed handle as typed", async () => {
+  const calls = [];
+  const app = await harness({ names: tipNames({ max: { registered: false, handle: "max", address: null } }, calls), props: { tipped: ["max"] } });
+  try {
+    await app.click("Tip on X");
+    const field = app.host.querySelector("input[aria-label='X handle']");
+    const type = (value) => app.settle(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    for (const value of ["@@max", "@ max", "ma x"]) {
+      await type(value);
+      assert.equal(field.value, value, "shown as typed");
+      assert.equal([...app.host.querySelectorAll("button")].some((b) => /^Tip /.test(b.getAttribute("aria-label") ?? b.textContent)), false, value);
+      assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/, value);
+    }
+    await type(" @Max ");
+    assert.ok(app.button("Tip @max"), "one @ and the space around it are fine");
+    assert.deepEqual(calls, []);
+  } finally { await app.close(); }
+});
+
+test("Send: without a names service there is no Tip on X", async () => {
+  const app = await harness();
+  try {
+    assert.equal(app.button("Tip on X"), undefined);
+    assert.doesNotMatch(app.host.textContent, /Send to anyone by their X handle/);
   } finally { await app.close(); }
 });

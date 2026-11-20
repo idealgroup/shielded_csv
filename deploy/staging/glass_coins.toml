@@ -173,3 +173,7 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 enable = true
 data_dir = "/var/lib/glass-faucet-test/names"
 app = "https://DEPLOY_HOST/"
+# A tipped handle's display name and picture are read from the link-preview
+# tags of X's public profile page, fetched and relayed by this service so the
+# sender's browser never reaches X (API.md, GET /names/profile/<handle>).
+profiles = "https://x.com"
