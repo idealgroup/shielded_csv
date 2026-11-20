@@ -2061,6 +2061,8 @@ impl GlassWallet {
     /// time, `kept` false then), so the `tip` that follows pays the same
     /// one. A kept bundle whose account or key the service no longer names
     /// is refused with `namesCode` `key_changed` until `forget_handle`.
+    /// A legacy shared bundle is replaced before use. A registered handle
+    /// without an available unique address for this wallet is `exhausted`.
     pub async fn resolve_handle(&self, handle: String) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -2435,8 +2437,8 @@ impl GlassWallet {
     }
 
     /// Keep the service holding bundles for `handle`: below `low` unused
-    /// (or without a last-resort one), upload signed requests on fresh
-    /// addresses up to its maximum, first taking up the addresses earlier
+    /// upload signed requests on fresh addresses up to its maximum, first
+    /// taking up the addresses earlier
     /// uploads named. Returns the account as `name_account`. Refused with
     /// `namesCode` `key` when another wallet holds the handle now, or
     /// `not_registered` when none does, only once this wallet has taken up

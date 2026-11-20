@@ -421,7 +421,7 @@ pub struct NamesSection {
     /// Days after the service took it an escrowed tip can be claimed
     /// (default 14).
     pub escrow_days: Option<u32>,
-    /// Unused bundles kept for one name (default 20).
+    /// Unused pairwise bundles kept for one name (default 50).
     pub max_bundles: Option<u32>,
     /// Escrowed tips, one account each, waiting for one handle (default
     /// 100).

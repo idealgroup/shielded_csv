@@ -43,10 +43,8 @@
 //! and one by another key is refused unless it asks to replace the key,
 //! which drops the bundles signed by the old one. A lookup hands each bundle
 //! out once, ever ([`Used`]), so two senders never pay one pairwise address;
-//! with none left it hands out the wallet's reusable last-resort bundle,
-//! which every lookup made meanwhile shares, and says so. A bundle's own
-//! signature names its signer, not its role: the upload is a call signed by
-//! the name key naming each bundle's role, and no address serves in both.
+//! with none left it returns `503 exhausted`. Legacy last-resort addresses
+//! stay reserved so they can never be handed out again as pairwise bundles.
 //!
 //! An escrowed tip's account is a gift account whose secret its sender
 //! uploads with the tip's coin proof, one account per tip: no account is
@@ -710,7 +708,7 @@ impl Names {
             app,
             courier,
             escrow_days,
-            max_bundles: section.max_bundles.unwrap_or(20),
+            max_bundles: section.max_bundles.unwrap_or(50),
             max_per_handle: section.max_escrows_per_handle.unwrap_or(100),
             max_escrows: section.max_escrows.unwrap_or(10_000),
             profiles: section
@@ -1154,56 +1152,46 @@ impl Names {
 
     /// Look `handle` up, taking one of its bundles. The registry is copied
     /// only when a bundle is taken: a lookup of a handle no wallet has
-    /// registered, or one answered with the last resort, changes nothing.
+    /// registered, or one with no unused pairwise bundles, changes nothing.
     pub async fn lookup(&self, handle: &str) -> Answer<Registered> {
         let handle =
             names::normalise_handle(handle).ok_or(Refused(StatusCode::BAD_REQUEST, "handle"))?;
         let mut book = self.book.lock().await;
         let (user_id, name) = Self::by_handle(&book, &handle)
             .ok_or(Refused(StatusCode::NOT_FOUND, "not_registered"))?;
-        let user_id = user_id.clone();
-        let mut answer = Registered {
-            handle,
-            user_id: user_id.clone(),
-            key: name.key.clone(),
-            request: String::new(),
-            last_resort: false,
-            name: name.name.clone(),
-        };
         // A bundle `used.bin` names already is never handed out: the
         // registry may be behind the log (a stop after the record was
         // appended, or a registry restored alone), and the address may have
         // been answered. Those it passes over are dropped with the one taken.
-        let (skipped, taken) = {
+        let skipped = {
             let used = self.used.lock().unwrap();
-            let unused = |r: &String| bundle_address(r).is_none_or(|a| !used.contains(&a));
-            let skipped = name.bundles.iter().take_while(|r| !unused(r)).count();
-            let last_resort = name.last_resort.clone().filter(|r| unused(r));
-            (
-                skipped,
-                name.bundles.get(skipped).cloned().ok_or(last_resort),
-            )
+            name.bundles
+                .iter()
+                .take_while(|r| bundle_address(r).is_some_and(|a| used.contains(&a)))
+                .count()
         };
-        let request = match taken {
-            Ok(request) => request,
-            Err(last_resort) => {
-                answer.request =
-                    last_resort.ok_or(Refused(StatusCode::SERVICE_UNAVAILABLE, "exhausted"))?;
-                answer.last_resort = true;
-                return Ok(answer);
-            }
+        let request = name
+            .bundles
+            .get(skipped)
+            .ok_or(Refused(StatusCode::SERVICE_UNAVAILABLE, "exhausted"))?;
+        let answer = Registered {
+            handle,
+            user_id: user_id.clone(),
+            key: name.key.clone(),
+            request: request.clone(),
+            last_resort: false,
+            name: name.name.clone(),
         };
-        answer.request = request.clone();
         // Recorded used, then written out, before it is answered: a bundle
         // is handed out once, ever.
-        let address = bundle_address(&request);
+        let address = bundle_address(request);
         if let Some(address) = &address {
             self.mark_used(std::slice::from_ref(address))?;
         }
         let mut next = self.copy(&book);
         let gone: Vec<String> = next
             .names
-            .get_mut(&user_id)
+            .get_mut(&answer.user_id)
             .expect("found above")
             .bundles
             .drain(..=skipped)
@@ -2660,7 +2648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lookup_hands_each_bundle_out_once_then_the_last_resort() {
+    async fn concurrent_lookups_exhaust_the_pool_without_using_a_legacy_shared_bundle() {
         let dir = temp("bundles");
         let names = names(
             &dir,
@@ -2736,14 +2724,27 @@ mod tests {
             Refused(StatusCode::NOT_FOUND, "not_registered")
         );
         let first = names.lookup("alice").await.unwrap();
-        let second = names.lookup("ALICE").await.unwrap();
+        drop(names);
+        let names = super::tests::names(
+            &dir,
+            NamesSection {
+                max_bundles: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        let (left, right) = tokio::join!(names.lookup("ALICE"), names.lookup("alice"));
+        let (second, exhausted) = match (left, right) {
+            (Ok(second), Err(exhausted)) | (Err(exhausted), Ok(second)) => (second, exhausted),
+            pair => panic!("expected one available bundle, got {pair:?}"),
+        };
         assert_ne!(first.request, second.request);
         assert!(!first.last_resort && !second.last_resort);
         assert_eq!(first.user_id, "42");
-        let third = names.lookup("alice").await.unwrap();
-        let fourth = names.lookup("alice").await.unwrap();
-        assert!(third.last_resort && fourth.last_resort);
-        assert_eq!(third.request, fourth.request);
+        assert_eq!(
+            exhausted,
+            Refused(StatusCode::SERVICE_UNAVAILABLE, "exhausted")
+        );
         // A bundle handed out is not taken again.
         assert_eq!(
             upload(&names, &key, "alice", vec![first.request.clone()], None)
@@ -2755,9 +2756,8 @@ mod tests {
     }
 
     /// A bundle's own signature names its signer, not its role: a pairwise
-    /// bundle handed to one sender cannot become the last-resort bundle,
-    /// which every later sender would be given, nor the last-resort one a
-    /// pairwise one. The role is in the upload's signed call, and an address
+    /// bundle handed to one sender cannot be uploaded as a legacy shared
+    /// bundle, nor can a shared one be uploaded as a pairwise bundle. The role is in the upload's signed call, and an address
     /// serves in one role only.
     #[tokio::test]
     async fn a_bundles_role_is_signed_and_no_address_serves_in_both() {
@@ -2846,10 +2846,11 @@ mod tests {
             .unwrap_err(),
             Refused(StatusCode::CONFLICT, "used")
         );
-        // Every later sender gets the last resort the wallet uploaded as one.
-        let last = names.lookup("alice").await.unwrap();
-        assert!(last.last_resort);
-        assert_eq!(last.request, bundle(1, 9, &key));
+        // The legacy upload stays reserved even when the pool is empty.
+        assert_eq!(
+            names.lookup("alice").await.unwrap_err(),
+            Refused(StatusCode::SERVICE_UNAVAILABLE, "exhausted")
+        );
         // A replaced last resort is never taken as a pairwise bundle after.
         upload(&names, &key, "alice", Vec::new(), Some(bundle(1, 8, &key)))
             .await
@@ -4052,8 +4053,8 @@ mod tests {
 
     /// Calls that change nothing make no copy of the registry, which would
     /// hold its lock for as long as copying every name and escrow takes: a
-    /// lookup of a handle no wallet registered, one answered with the last
-    /// resort, a refused upload, an acknowledgement of nothing, and a poll
+    /// lookup of an unregistered handle or an exhausted pool, a refused
+    /// upload, an acknowledgement of nothing, and a poll
     /// with nothing to drop.
     #[tokio::test]
     async fn calls_that_change_nothing_copy_no_registry() {
@@ -4070,7 +4071,10 @@ mod tests {
             names.lookup("bob").await.unwrap_err(),
             Refused(StatusCode::NOT_FOUND, "not_registered")
         );
-        assert!(names.lookup("alice").await.unwrap().last_resort);
+        assert_eq!(
+            names.lookup("alice").await.unwrap_err(),
+            Refused(StatusCode::SERVICE_UNAVAILABLE, "exhausted")
+        );
         let other = IDSeed([2; 32]).name_key();
         assert!(
             upload(&names, &other, "alice", Vec::new(), None)

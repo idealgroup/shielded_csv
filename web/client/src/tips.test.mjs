@@ -73,7 +73,7 @@ test("the claim link and the sign-in's return are read from the fragment", () =>
 
 test("names-service failures read as the app's words, by their code alone", () => {
   assert.match(namesErrorMessage({ namesCode: "unreachable", message: "fetch failed: 10.0.0.1" }, "carol"), /cannot be reached/);
-  assert.match(namesErrorMessage({ namesCode: "exhausted" }, "carol"), /^@carol can't take tips right now/);
+  assert.match(namesErrorMessage({ namesCode: "exhausted" }, "carol"), /^@carol has no unique address .* Nothing was sent\. Try again later\.$/);
   assert.match(namesErrorMessage({ namesCode: "key_changed" }, "carol"), /^@carol's wallet changed/);
   assert.match(namesErrorMessage({ namesCode: "handle" }), /Not an X handle/);
   assert.match(namesErrorMessage({ namesCode: "landing" }, "carol"), /^Your tip to @carol has not landed yet/);
@@ -113,7 +113,8 @@ test("Activity's sent payments are marked as tips by escrow and by the handle ea
   assert.equal(marked[3], transfers[3]);
   const plain = transfers.map(({ tipHandle, ...tx }) => tx);
   assert.equal(markTips(plain, []), plain, "nothing to mark keeps the array");
-  assert.equal(topUpLow(20), 5);
+  assert.equal(topUpLow(50), 25);
+  assert.equal(topUpLow(3), 2);
   assert.equal(topUpLow(2), 1);
   assert.equal(topUpLow(undefined), 1);
 });

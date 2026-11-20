@@ -38,7 +38,7 @@ pub enum TipRoute {
         /// The name key the bundle was signed by.
         key: PublicKey,
         address: Address,
-        /// The bundle was the reusable last-resort one.
+        /// Retained for compatibility. New tips always report false.
         last_resort: bool,
     },
     /// The handle has none: paid to an escrow account of this wallet's,
@@ -307,17 +307,18 @@ impl WalletService {
     /// The first time this wallet resolves a registered handle it looks the
     /// handle up, taking one bundle, checks it (signed by the name key the
     /// service named, naming a courier) and keeps it, saved, as this
-    /// wallet's standing address for the handle ([`TipPayee`]); every later
-    /// call reuses that bundle, only asking the service (`/key`, which hands
-    /// out none) whether the handle still names the same account and key.
-    /// If it does not — another key or account, or none — the kept bundle
-    /// stays and the call fails with [`Error::NameKeyChanged`]: the caller
-    /// decides whether to [`Self::forget_handle`] and resolve afresh.
+    /// wallet's standing address for the handle ([`TipPayee`]). Later calls
+    /// check the same account and key via `/key` and reuse the bundle.
+    /// A legacy shared bundle must first be replaced by a unique bundle
+    /// for that same account and key. If the handle's binding changes,
+    /// the kept bundle stays and the call fails with [`Error::NameKeyChanged`].
+    /// The caller decides whether to [`Self::forget_handle`] and resolve afresh.
     pub async fn resolve_handle(&mut self, handle: &str) -> Result<Resolved, Error> {
         let handle = Self::handle(handle)?;
         let client = self.names_client()?;
         self.save_unsaved().await?;
-        if let Some(payee) = self.wallet.payee(&handle).cloned() {
+        let kept = self.wallet.payee(&handle).cloned();
+        let shared_address = if let Some(payee) = &kept {
             let Some(named) = client.key(&handle).await?.filter(|named| {
                 named.user_id == payee.user_id
                     && names::parse_key(&named.key).is_some()
@@ -326,17 +327,32 @@ impl WalletService {
                 return Err(Error::NameKeyChanged { handle });
             };
             let (request, key) = self.check_bundle(&payee.key, &payee.request)?;
-            return Ok(Resolved::Registered {
-                payee,
-                request: Box::new(request),
-                key,
-                kept: true,
-                name: names::display_name(&named.name),
-            });
-        }
+            if !payee.last_resort {
+                return Ok(Resolved::Registered {
+                    payee: payee.clone(),
+                    request: Box::new(request),
+                    key,
+                    kept: true,
+                    name: names::display_name(&named.name),
+                });
+            }
+            Some(request.address)
+        } else {
+            None
+        };
         match client.lookup(&handle).await? {
             Lookup::Registered(registered) => {
+                // The binding can change between /key and /lookup.
+                if kept.as_ref().is_some_and(|old| {
+                    registered.user_id != old.user_id
+                        || names::parse_key(&registered.key) != names::parse_key(&old.key)
+                }) {
+                    return Err(Error::NameKeyChanged { handle });
+                }
                 let (request, key) = self.check_bundle(&registered.key, &registered.request)?;
+                if shared_address == Some(request.address) {
+                    return Err(names::ClientError::Exhausted.into());
+                }
                 if registered.request.len() > PAYEE_REQUEST_BYTES
                     || registered.user_id.len() > PAYEE_USER_ID_BYTES
                 {
@@ -351,7 +367,7 @@ impl WalletService {
                     user_id: registered.user_id,
                     key: hex::encode(key.to_bytes()),
                     request: registered.request,
-                    last_resort: registered.last_resort,
+                    last_resort: false,
                 };
                 // The bundle is this wallet's from here on, whether or not
                 // it is saved: the service hands it to no one else. Not
@@ -367,6 +383,7 @@ impl WalletService {
                     name,
                 })
             }
+            Lookup::NotRegistered if kept.is_some() => Err(Error::NameKeyChanged { handle }),
             Lookup::NotRegistered => Ok(Resolved::NotRegistered { handle }),
         }
     }
@@ -1369,13 +1386,11 @@ impl WalletService {
     }
 
     /// Keep the service holding bundles for `handle`: when fewer than `low`
-    /// are unused, or no last-resort bundle is held, upload requests on
-    /// fresh addresses naming this wallet's courier, signed by the name key,
-    /// up to the service's maximum but never more than
-    /// [`names::MAX_TOP_UP`] in one call, and a last-resort one if it has
-    /// none. The addresses are issued (and saved) first, kept as a pending
-    /// batch until an upload naming them is taken: a refused upload, or one
-    /// whose answer never came, leaves them for the next top-up, which
+    /// are unused, upload requests on fresh addresses naming this wallet's
+    /// courier, signed by the name key, up to the service's maximum but never
+    /// more than [`names::MAX_TOP_UP`] per upload. The addresses are issued
+    /// and saved as a pending batch. A refused upload, or one whose answer
+    /// never came, leaves them for the next top-up, which
     /// uploads them again before it issues any more, as far as the key's
     /// hint shows none was taken since ([`PendingUpload`]). An upload
     /// refused `409 used` names an address the service never takes again:
@@ -1437,7 +1452,7 @@ impl WalletService {
                 let issued = issued.clone();
                 self.take_up_issued(&issued).await?;
             }
-            if account.unused >= low && account.last_resort {
+            if account.unused >= low.min(account.max_bundles) {
                 return Ok(account);
             }
             if self.network.courier.is_none() {
@@ -1447,8 +1462,7 @@ impl WalletService {
             }
             let fresh = (account.max_bundles.saturating_sub(account.unused) as usize)
                 .min(names::MAX_TOP_UP);
-            let count = fresh + usize::from(!account.last_resort);
-            if count == 0 {
+            if fresh == 0 {
                 return Ok(account);
             }
             let previous = account.issued.as_ref().map(|i| i.address.clone());
@@ -1461,8 +1475,8 @@ impl WalletService {
             // names them.
             let reusable = self.reusable_pending(account.issued.as_ref());
             let first = self.wallet.addresses_issued();
-            let mut indexes: Vec<u32> = reusable.iter().copied().take(count).collect();
-            let fresh_count = (count - indexes.len()) as u32;
+            let mut indexes: Vec<u32> = reusable.iter().copied().take(fresh).collect();
+            let fresh_count = (fresh - indexes.len()) as u32;
             indexes.extend(first..first + fresh_count);
             let last = *indexes.last().expect("a batch of one at least");
             let key = self.wallet.name_key();
@@ -1474,14 +1488,13 @@ impl WalletService {
                 .signed(&key)?
                 .encode()?)
             };
-            let mut bundles = indexes
+            let bundles = indexes
                 .iter()
                 .map(|&index| sign(self.wallet.address_at(index)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let last_resort = (!account.last_resort).then(|| bundles.pop()).flatten();
             let bundles = names::Bundles {
                 bundles,
-                last_resort,
+                last_resort: None,
                 issued: Some(self.wallet.payout_hint(last)),
                 previous: previous.clone(),
             };
@@ -2401,8 +2414,8 @@ mod tests {
     }
 
     /// However many bundles the service says it keeps, one top-up issues
-    /// and signs at most [`names::MAX_TOP_UP`] pairwise ones and the last
-    /// resort, and names the highest address's hint.
+    /// and signs at most [`names::MAX_TOP_UP`] pairwise ones and names the
+    /// highest address's hint.
     #[tokio::test]
     async fn a_top_up_allocates_no_more_than_the_wallets_own_bound() {
         let service = Service::new(account(u32::MAX, None), 0);
@@ -2411,9 +2424,9 @@ mod tests {
         carol.top_up_bundles("carol", 1).await.unwrap();
         let upload = service.uploads.lock().unwrap()[0].clone();
         assert_eq!(upload.bundles.len(), names::MAX_TOP_UP);
-        assert!(upload.last_resort.is_some());
+        assert!(upload.last_resort.is_none());
         let issued = carol.wallet().addresses_issued();
-        assert_eq!(issued - before, names::MAX_TOP_UP as u32 + 1);
+        assert_eq!(issued - before, names::MAX_TOP_UP as u32);
         assert_eq!(
             uploaded(&upload).last(),
             Some(&carol.wallet().address_at(issued - 1))
@@ -2462,7 +2475,7 @@ mod tests {
             assert_eq!(restored.wallet().addresses_issued(), count);
         }
         // Its own is taken up, and saved, even when nothing is uploaded.
-        *service.account.lock().unwrap() = full(3, true, 3, Some(issued.clone()));
+        *service.account.lock().unwrap() = full(3, false, 3, Some(issued.clone()));
         restored.top_up_bundles("carol", 1).await.unwrap();
         assert!(uploaded(&first).iter().all(|a| owns(&restored, *a)));
         let saved = Wallet::from_keyfile(&restored.storage.load().await.unwrap().unwrap()).unwrap();
@@ -2693,7 +2706,7 @@ mod tests {
     /// taken, the next top-up issues afresh.
     #[tokio::test]
     async fn a_refused_upload_is_uploaded_again_on_the_same_addresses() {
-        let service = Service::new(account(3, None), 0);
+        let service = Service::new(account(4, None), 0);
         let (mut carol, storage) = flaky_at(&service).await;
         service.answer("/bundles", 503, serde_json::json!({ "error": "storage" }));
         let before = carol.wallet().addresses_issued();
@@ -2701,11 +2714,7 @@ mod tests {
             assert!(carol.top_up_bundles("carol", 1).await.is_err());
         }
         let issued = carol.wallet().addresses_issued();
-        assert_eq!(
-            issued - before,
-            4,
-            "one batch: three bundles and the last resort"
-        );
+        assert_eq!(issued - before, 4, "one batch of four pairwise bundles");
         assert_eq!(storage.saved().await.addresses_issued(), issued);
         let uploads = service.uploads.lock().unwrap().clone();
         assert_eq!(uploads.len(), 3);
@@ -2743,7 +2752,7 @@ mod tests {
     /// ones are uploaded in its place in the same call.
     #[tokio::test]
     async fn a_batch_refused_as_used_is_retired_for_fresh_addresses() {
-        let service = Service::new(account(3, None), 0);
+        let service = Service::new(account(4, None), 0);
         let (mut carol, storage) = flaky_at(&service).await;
         service.answer("/bundles", 503, serde_json::json!({ "error": "storage" }));
         assert!(carol.top_up_bundles("carol", 1).await.is_err());
@@ -2779,7 +2788,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_batch_is_uploaded_again_only_past_the_keys_hint() {
         for (moved_to, reused) in [(Some(1), 2), (Some(3), 0), (None, 0)] {
-            let service = Service::new(account(3, None), 0);
+            let service = Service::new(account(4, None), 0);
             let mut carol = wallet_at(&service).await;
             let stranger = wallet_at(&service).await;
             service.answer("/bundles", 503, serde_json::json!({ "error": "storage" }));
@@ -2799,7 +2808,7 @@ mod tests {
                     couriers: Vec::new(),
                 },
             };
-            *service.account.lock().unwrap() = account(3, Some(hint.clone()));
+            *service.account.lock().unwrap() = account(4, Some(hint.clone()));
             service.answers.lock().unwrap().clear();
             carol.top_up_bundles("carol", 1).await.unwrap();
             let upload = service.uploads.lock().unwrap().last().cloned().unwrap();
@@ -2923,6 +2932,88 @@ mod tests {
         ));
         assert!(storage.saved().await.payee("dave").is_some());
         assert_eq!(service.asked("/lookup"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shared_bundle_is_replaced_and_requires_fresh_confirmation() {
+        let service = Service::new(account(3, None), 0);
+        let dave = wallet_at(&service).await;
+        let key = dave.wallet().name_key();
+        let request_at = |index| {
+            PaymentRequest {
+                courier: Some("http://courier.test".into()),
+                ..PaymentRequest::new(Chain::Local, dave.wallet().address_at(index))
+            }
+            .signed(&key)
+            .unwrap()
+            .encode()
+            .unwrap()
+        };
+        let shared = dave.wallet().address_at(5);
+        let unique = dave.wallet().address_at(6);
+        let named = hex::encode(key.derive_pubkey().to_bytes());
+        let cached = TipPayee {
+            handle: "dave".into(),
+            user_id: "7".into(),
+            key: named.clone(),
+            request: request_at(5),
+            last_resort: true,
+        };
+        let lookup = |user_id, index, last_resort| {
+            serde_json::json!({ "handle": "dave", "user_id": user_id, "key": named,
+                "request": request_at(index), "last_resort": last_resort })
+        };
+        service.answer(
+            "/key",
+            200,
+            serde_json::json!({ "handle": "dave", "user_id": "7", "key": named }),
+        );
+        let (mut erin, storage) = flaky_at(&service).await;
+        erin.wallet.keep_payee(cached.clone());
+        erin.persist().await.unwrap();
+        erin.wallet = storage.saved().await;
+
+        service.answer("/lookup", 503, serde_json::json!({ "error": "exhausted" }));
+        assert!(matches!(
+            erin.tip("dave", Value(5), None, Duration::ZERO, |_| async {})
+                .await,
+            Err(Error::Names(names::ClientError::Exhausted))
+        ));
+        // An old server still serving the shared request also fails closed.
+        service.answer("/lookup", 200, lookup("7", 5, true));
+        assert!(matches!(
+            erin.resolve_handle("dave").await,
+            Err(Error::Names(names::ClientError::Exhausted))
+        ));
+        // A changed account between /key and /lookup cannot replace the pin.
+        service.answer("/lookup", 200, lookup("8", 6, false));
+        assert!(matches!(
+            erin.resolve_handle("dave").await,
+            Err(Error::NameKeyChanged { .. })
+        ));
+        assert_eq!(storage.saved().await.payee("dave"), Some(&cached));
+
+        service.answer("/lookup", 200, lookup("7", 6, false));
+        assert!(matches!(
+            erin.tip(
+                "dave",
+                Value(5),
+                Some(ConfirmedRoute::Registered { address: shared }),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
+        ));
+        let saved = storage.saved().await;
+        let payee = saved.payee("dave").unwrap();
+        assert!(!payee.last_resort);
+        assert_eq!(payee.request, request_at(6));
+        assert!(matches!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Registered { kept: true, request, .. } if request.address == unique
+        ));
+        assert_eq!(service.asked("/lookup"), 4);
     }
 
     /// The couriers a recovery names are only those of bundles this

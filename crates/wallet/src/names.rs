@@ -190,11 +190,10 @@ pub struct Registered {
     pub user_id: String,
     /// The name key, x-only hex.
     pub key: String,
-    /// A payment request of the wallet's, signed by the name key: a bundle
-    /// no other lookup was given, or the reusable last-resort one.
+    /// A payment request of the wallet's, signed by the name key.
     pub request: String,
-    /// Whether `request` is the last-resort bundle, which other senders may
-    /// be given too.
+    /// True only in legacy lookup responses for a shared address, which
+    /// the client refuses to use.
     pub last_resort: bool,
     /// The account's X display name as X's own API gave it when the account
     /// last signed in to register: bound to `user_id`, not to the handle,
@@ -221,8 +220,9 @@ pub struct NameKey {
 pub struct Account {
     pub handle: String,
     pub user_id: String,
-    /// Bundles not yet handed out.
+    /// Pairwise bundles available for lookup.
     pub unused: u32,
+    /// Whether a legacy shared address is still reserved.
     pub last_resort: bool,
     pub max_bundles: u32,
     /// The highest address the bound key's wallet uploaded a bundle on,
@@ -289,7 +289,7 @@ pub struct Registration {
 pub struct Bundles {
     /// Pairwise bundles: each handed to one lookup only.
     pub bundles: Vec<String>,
-    /// The reusable last-resort bundle, replacing the one held.
+    /// Legacy shared bundle reservation. New wallets leave it unset.
     #[serde(default)]
     pub last_resort: Option<String>,
     /// The hint ([`crate::Wallet::payout_hint`]) of the upload's last
@@ -459,6 +459,8 @@ pub struct Refusal {
 #[derive(Debug)]
 pub enum ClientError {
     Http(TransportError),
+    /// The registered recipient has no unique address available for a new sender.
+    Exhausted,
     /// The service answered `status` with this `error` code.
     Refused {
         status: u16,
@@ -471,6 +473,10 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(e) => write!(f, "names service request failed: {e}"),
+            Self::Exhausted => write!(
+                f,
+                "the recipient has no unique tip address available. Try again after their wallet refills its address pool"
+            ),
             Self::Refused { status, error } => {
                 write!(f, "the names service refused ({status}): {error}")
             }
@@ -567,10 +573,14 @@ impl NamesClient {
     /// Look `handle` up, taking one of its bundles.
     pub async fn lookup(&self, handle: &str) -> Result<Lookup, ClientError> {
         match self
-            .post("lookup", serde_json::json!({ "handle": handle }))
+            .post::<Registered>("lookup", serde_json::json!({ "handle": handle }))
             .await
         {
+            Ok(registered) if registered.last_resort => Err(ClientError::Exhausted),
             Ok(registered) => Ok(Lookup::Registered(registered)),
+            Err(ClientError::Refused { status: 503, error }) if error == "exhausted" => {
+                Err(ClientError::Exhausted)
+            }
             Err(ClientError::Refused { status: 404, error }) if error == "not_registered" => {
                 Ok(Lookup::NotRegistered)
             }

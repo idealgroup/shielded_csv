@@ -418,7 +418,7 @@ enum NameCommand {
     LoginUrl,
     /// Bind the account a sign-in's code names to this wallet's name key,
     /// then upload payment requests on fresh addresses, signed by that key,
-    /// for senders to be handed one each, and a reusable last-resort one.
+    /// for senders to be handed one each.
     Register {
         /// The one-time code the sign-in ended with (ten minutes).
         #[arg(long)]
@@ -684,18 +684,13 @@ async fn tip(
             user_id,
             key,
             address,
-            last_resort,
+            ..
         } => {
             println!(
-                "tipped @{} {amount}: their wallet (X id {user_id}, name key {}) at {}{}",
+                "tipped @{} {amount}: their wallet (X id {user_id}, name key {}) at {}",
                 tipped.handle,
                 hex::encode(key.to_bytes()),
                 hex::encode(address.to_bytes()),
-                if *last_resort {
-                    " (their last-resort request: other senders may pay it too)"
-                } else {
-                    ""
-                }
             );
         }
         TipRoute::Escrow {
@@ -927,10 +922,6 @@ fn print_account(account: &glass_wallet::names::Account) {
     println!(
         "  requests:    {} unused of {}",
         account.unused, account.max_bundles
-    );
-    println!(
-        "  last resort: {}",
-        if account.last_resort { "held" } else { "none" }
     );
 }
 

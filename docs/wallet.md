@@ -745,9 +745,9 @@ whoever registers it first binds the account, and it reaches only the browser
 that signed in, at the app's address. The wallet then uploads a
 batch of **bundles** (`WalletService::top_up_bundles`, `glass wallet name
 register`, which follows the registration, or `name top-up`): payment requests on fresh diversified addresses, naming its
-courier and no amount, signed by the name key, and one reusable
-**last-resort** request. The service checks every signature against the bound
-key. The registry is written whole on every change, and a change is made to
+courier and no amount, signed by the name key. The service checks every
+signature against the bound key. Each bundle is reserved for one lookup.
+The registry is written whole on every change, and a change is made to
 a copy and served only once it is written: one the service cannot save is
 refused (`503 storage`), seen by no later call, and never made permanent by
 a later save. A write can fail after its file has replaced the registry's
@@ -757,15 +757,15 @@ what it serves and answers: the change refused while the file holds the
 registry as it was, made (and answered so) only if writing it back failed
 and the file still holds the change. So the answer, what later calls see and
 what a restart reads agree (unless the file cannot even be read back, when
-the change is refused and a restart reads whatever the storage kept). Calls that change nothing (a lookup of a handle
-no wallet registered or answered with the last resort, a refused upload, a
-poll with nothing to drop) never copy the registry. A request's signature
+the change is refused and a restart reads whatever the storage kept).
+Calls that change nothing, including unsuccessful lookups, refused uploads,
+and polls with nothing to drop, never copy the registry. A request's signature
 says who signed it, not what it is for, so the
 upload is itself a call signed by the name key (`bundles`, below) naming each
 bundle's role, and the service takes an address in one role only, once,
 across every name it holds: a pairwise bundle once handed out is never taken
-back as the last resort (which every later sender would be given), nor a
-last resort, current or replaced, as a pairwise bundle, and an address one
+as a legacy shared request, and the service reserves every held or retired
+legacy shared address against reuse. An address one
 name holds, in either role, is refused to every other (one wallet's name key
 may be bound under several accounts, and two copies of it could otherwise
 upload one address under two handles, each handing it out as pairwise). For
@@ -776,9 +776,9 @@ before the registry change that hands it out is written, so it names every
 address any answer has named (a crash between the two, or a registry
 write refused for storage, leaves an address recorded that was not yet
 handed out, which only stops it being uploaded again, or handed out: a
-lookup passes over, and drops, a bundle `used.bin` names, a last resort it
-names is not answered, `/names/account` counts neither, so the wallet
-uploads in their place, and an upload drops such bundles). Every registry written
+lookup passes over a bundle `used.bin` names, and `/names/account` excludes
+it from the unused count. A successful lookup or upload drops skipped
+bundles). Every registry written
 names how many records `used.bin` held then and their SHA-256 (`used`),
 appended under the same lock as every record, so the log on disk always
 starts with the records its registry names and may hold more (those of a
@@ -792,12 +792,11 @@ grows only with what wallets upload: each address in it was uploaded by a
 bound name key in a signed call, and a lookup, unauthenticated, can only use
 up what a wallet uploaded (at most `max_bundles` held per name at once, a
 top-up adding at most 50), never add to it. A wallet uploads at most `names::MAX_TOP_UP` (50)
-pairwise bundles in one top-up, whatever `max_bundles` the service names, so
-a service's answer never makes it allocate and sign more in one call; the
-rest follow on later top-ups.
+pairwise bundles in one top-up, whatever `max_bundles` the service names.
+Larger pools can require several top-ups to reach their refill threshold.
 
-Each upload also names the highest address it issued for it (the new last
-resort's if it has one, else its last pairwise bundle's) by that address's
+Each upload also names the highest address it issued for it (the last
+pairwise bundle's, or the shared request's on a legacy upload) by that address's
 hint, `Wallet::payout_hint` (`issued` in the signed `bundles` call; an
 upload adding an address must name one); the service keeps it, with the
 address, for the key that signed — by name key, not under the handle or
@@ -991,7 +990,7 @@ handle bound to it) is run; a wallet restored in the browser whose user
 answered I didn't link one (or put it off and never answered) does not
 take it up until a handle is linked again, which recovers through
 `top_up_bundles` (the claim tops up right after linking, and the tip check
-every 5 minutes while linked); a question the restore could not save and
+on active wallet refreshes, at most once a minute while linked); a question the restore could not save and
 storage never took while the page was open is gone once it is closed;
 couriers of uploads pushed out of the hint (more than four) are not named;
 and entering a handle shows the service the
@@ -999,48 +998,54 @@ wallet's name key, with the browser's address, on each recovery attempt
 until one succeeds, and then that key together with the handle entered.
 
 A lookup (`WalletService::lookup_handle`, unauthenticated) returns the X
-id, the name key and one bundle, recorded used and written out before it is
-answered. What is enforced: a **pairwise** bundle's address is handed to one
-lookup only, ever, and is never taken again in either role, for as long as
-the service's data directory lives. With no pairwise bundle left a lookup
-returns the wallet's **last-resort** request and says so (`last_resort`):
-that one address is shared by every lookup made while it is the one held,
-which may be many senders, and the sender is told. Once replaced it is
-never taken again, in either role. A sender that keeps a bundle (below) pays
-it again on every later tip: pairwise means one bundle per sender, not one
-payment per address.
+id, the name key and one **pairwise** bundle. The registry lock serializes
+lookups and the service records the address used before replying. Two
+concurrent lookups with one address left get one successful reply and one
+`503 exhausted`. The service reads the pool and used-address log after a
+restart, including reservations recorded before a reply was lost. An empty
+pool for a registered handle returns `503 exhausted` even with a legacy
+shared bundle on file. A tip that needs a new address fails before spending
+and can be retried after the recipient's wallet refills the pool.
+`404 not_registered` still selects escrow.
 
-A sender **keeps the bundle it was given**: the design is pairwise, so the
-first lookup's bundle is that sender's standing address for the handle.
-`WalletService::resolve_handle` (what a frontend shows before paying, and
-what `tip` runs; `Resolved::Registered` carries the account's display name
-from the service's answer) looks a handle up only when this wallet keeps no bundle for
-it, checks the answer (signed by the name key the service named, naming a
-courier and no amount, the account's X id digits) and keeps it in the keyfile and backup (`TipPayee`:
-handle, X id, name key, request, and whether it was the last-resort one),
-at most 500, the one kept longest ago dropped first. The kept bundles are
-a plain local cache: they have no part in which of two copies' backups is
-the later (`Wallet::precedes`), so a copy that never saw a bundle, or
-forgot it, replaces a backup that kept it, and a wallet restored from that
-backup takes the handle's current key as a first lookup does, without the
-warning below (a known limit, [status](status.md)). Every later resolve and
-tip pays the kept bundle, asking the service only who the handle names now
-(`POST /names/key`, which hands out no bundle). If that is another key or
-account, or no one, the kept bundle is not replaced: the call fails with
-`Error::NameKeyChanged` ("this handle's key changed"), and only
-`WalletService::forget_handle` (`glass wallet tip-forget`), the user's
-decision, lets the next resolve look the handle up afresh. A kept
-last-resort bundle is reused as any other. `tip` pays a registered handle's
-kept bundle as an ordinary `pay`. Either way, the payment a tip makes records
-the handle it tipped in its history row (`Transfer::tip`, with the coin,
-before the payment is saved), so a frontend labels it a tip from the payment
-alone: forgetting the kept bundle, a later change of the handle's key, or a
-dropped escrow record leaves the label as it was, and the keyfile and backup
-restore it. The wallet keeps its bundles topped up by
-calling `top_up_bundles` when it syncs; it signs the batch first, then
-issues (and saves) the addresses with the batch kept pending, then
-uploads, reusing a batch no upload was taken for before it issues more
-(above).
+`WalletService::resolve_handle` checks a fresh bundle's signature against
+the named key, requires a courier and no amount, and saves it in the keyfile
+and backup (`TipPayee`). The registered result carries the display name bound to the account’s numeric X ID. The wallet keeps at most 500 bundles, dropping the
+oldest. As a local cache, these bundles do not determine backup ordering
+(`Wallet::precedes`). Restoring a copy that lacks a saved bundle makes the
+next lookup a first lookup. A later tip reuses the sender's saved pairwise address after
+`POST /names/key` verifies the same X account and key without taking a bundle.
+If the account or key changed, or the handle became unregistered, the wallet
+keeps the pin and reports `Error::NameKeyChanged`. The user can verify the
+change and run `glass wallet tip-forget` to resolve again. A legacy shared
+bundle must be replaced with a different, pairwise address for the same X
+account and key before a new tip can spend. Updated wallets also refuse
+shared bundles from older servers. If a browser had already shown the
+shared address for confirmation, it asks the sender to confirm the new route.
+
+A tip records its handle with the payment (`Transfer::tip`) before saving,
+so its Activity label survives forgetting the bundle, changes to the handle,
+and restoration from backup. Published and pending payments retain their
+original destination.
+
+A new registration fills the default pool with **50** distinct addresses,
+the full `max_bundles` default and one `MAX_TOP_UP` upload. A linked browser
+checks during wallet refresh, throttled to once a minute, and refills toward
+the current maximum when fewer than half remain (below 25 at the default).
+This keeps room for a burst between checks while batching up to 50 new
+requests per upload and bounding the unused pool stored in the registry.
+The wallet signs the batch and saves its issued addresses as pending before
+uploading. A retry reuses pending addresses when the issued hint allows it,
+as described above. In the CLI, `name register` fills the pool and
+`name top-up` refills it on demand. A restart preserves the pool and the
+issued hint. Across simultaneous uploads from copies of a wallet, the hint
+check described above guards against overlapping issuance. Offline recipients,
+abandoned previews, and bursts of unauthenticated lookups can still drain
+the finite pool. Existing pairwise addresses keep working during exhaustion.
+
+The service keeps the legacy signed upload field and its address reservations
+for compatibility with existing registries and clients. The sender needs
+the updated wallet to replace a shared address it cached before the upgrade.
 
 Calls a wallet makes as its name (`account`, `bundles`, `tips`, `claim`,
 `received`) carry a BIP340
@@ -1365,7 +1370,7 @@ handle's owner who signs in claims them all in one go), a hundredth of the
 total, so no one handle fills the service. A claimant that never
 acknowledges its payouts keeps them counted against `max_escrows` for good;
 at that bound the service takes no new escrows until its operator raises it.
-It keeps at most `max_bundles` (default 20) unused bundles per name, the
+It keeps at most `max_bundles` (default 50) unused bundles per name, the
 upload hints of at most 8 keys per X account, and 32 bytes for every address it
 has handed out (above), which grows only as wallets upload. A
 wallet keeps at most 200 escrow records (the oldest closed one goes first,

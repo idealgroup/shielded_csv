@@ -415,8 +415,8 @@ pub struct TipPayee {
     pub key: String,
     /// The bundle: a payment request, signed by `key`, encoded.
     pub request: String,
-    /// The service handed out its reusable last-resort bundle, which other
-    /// senders may pay too.
+    /// Legacy keyfiles may keep a shared address. Resolving the handle
+    /// replaces such a bundle before the wallet can tip it again.
     pub last_resort: bool,
 }
 

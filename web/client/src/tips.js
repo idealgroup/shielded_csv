@@ -94,7 +94,7 @@ export function namesErrorMessage(error, handle = "") {
   switch (error?.namesCode) {
     case "unreachable": return "The tip service cannot be reached. Try again in a moment.";
     case "handle": return "Not an X handle: 1 to 15 letters, digits or _";
-    case "exhausted": return `${who} can't take tips right now: their wallet has no address left at the tip service. Try again later.`;
+    case "exhausted": return `${who} has no unique address available for your tip. Nothing was sent. Try again later.`;
     case "key_changed": return `${who}'s wallet changed since you last tipped them. Check with them before paying the new one.`;
     case "bad_bundle": return `The tip service's answer for ${who} does not check out. Nothing was sent.`;
     case "not_registered": return `${who} has not linked a wallet.`;
@@ -183,14 +183,14 @@ export function markTips(transfers, tips) {
 // handles linked before, `payoutHandles`), and how often a linked name's
 // bundles are looked at.
 export const TIP_CHECK_MS = 20 * 1000;
-export const TOP_UP_MS = 5 * 60 * 1000;
+export const TOP_UP_MS = 60 * 1000;
 // How often, at most, a refresh collects again while a payout collected is
 // still arriving (its coin pending its sigil): its landing is then told to
 // the service within seconds, not a TIP_CHECK_MS later.
 export const PAYOUT_CHECK_MS = 5 * 1000;
 // Top up once fewer than this share of the service's maximum are unused.
 export function topUpLow(maxBundles) {
-  return Math.max(1, Math.ceil(Number(maxBundles || 0) / 4));
+  return Math.max(1, Math.ceil(Number(maxBundles || 0) / 2));
 }
 
 // The handles whose payouts Activity's sync collects (`collect_payouts`):

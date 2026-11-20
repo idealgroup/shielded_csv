@@ -631,7 +631,7 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
         ("registered", "newuser", "7")
     );
     let account = recipient.top_up_bundles("newuser", 2).await.unwrap();
-    assert_eq!((account.unused, account.last_resort), (2, true));
+    assert_eq!((account.unused, account.last_resort), (2, false));
     let waiting = recipient.waiting_tips("newuser").await.unwrap();
     assert_eq!(listed(&waiting, TipState::Waiting), [40, 100]);
     // Another wallet's key cannot list or claim them.
@@ -788,7 +788,7 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
 
 /// A registered handle is paid straight to one of its bundles: two senders
 /// get different addresses, no escrow is made, and once the bundles are
-/// used up lookups get the last-resort one. An escrowed tip past its expiry
+/// used up new senders must wait for a refill. An escrowed tip past its expiry
 /// is refused by the service and refunded by its sender's sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
@@ -866,21 +866,29 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     assert_eq!(carol.balance(), Value(30));
     // No escrow was made for carol.
     assert!(carol.waiting_tips("carol").await.unwrap().is_empty());
-    // The two bundles are used: lookups now get the last-resort one.
-    let lookups = [
-        alice.lookup_handle("carol").await.unwrap(),
-        bob.lookup_handle("carol").await.unwrap(),
-    ];
-    for lookup in &lookups {
-        let Lookup::Registered(registered) = lookup else {
-            panic!("carol is registered");
-        };
-        assert!(registered.last_resort);
-    }
-    assert_eq!(lookups[0], lookups[1]);
-    // Topping up brings fresh bundles back.
+    // The two bundles are used. A new sender cannot pay or create escrow
+    // until Carol refills, while Alice can resolve her existing address.
+    let mut new_sender = wallet(&network, &clock).await;
+    new_sender.mint(Value(1_000)).await.unwrap();
+    assert!(matches!(
+        new_sender
+            .tip("carol", Value(10), None, Duration::ZERO, tokio::time::sleep)
+            .await,
+        Err(Error::Names(glass_wallet::names::ClientError::Exhausted))
+    ));
+    assert_eq!(new_sender.balance(), Value(1_000));
+    assert!(new_sender.wallet().escrows().is_empty());
+    assert!(matches!(
+        alice.resolve_handle("carol").await.unwrap(),
+        Resolved::Registered { kept: true, request, .. } if request.address == *a
+    ));
     let account = carol.top_up_bundles("carol", 1).await.unwrap();
     assert_eq!(account.unused, 2);
+    assert!(matches!(
+        new_sender.resolve_handle("carol").await.unwrap(),
+        Resolved::Registered { kept: false, request, .. }
+            if request.address != *a && request.address != *b
+    ));
     alice.ratchet().await.unwrap();
 
     // A tip to a handle with no wallet, never claimed. Its payment names
@@ -3446,7 +3454,7 @@ async fn a_restored_wallet_still_receives_tips_to_bundles_it_uploaded() {
     assert_eq!(carol.balance(), Value(0));
     // Its top-up takes the addresses up again and uploads only new ones.
     let account = carol.top_up_bundles("carol", 2).await.unwrap();
-    assert_eq!((account.unused, account.last_resort), (2, true));
+    assert_eq!((account.unused, account.last_resort), (2, false));
     carol.receive(Origin::Courier).await.unwrap();
     assert_eq!(carol.balance(), Value(10));
     let _ = std::fs::remove_dir_all(dir);
