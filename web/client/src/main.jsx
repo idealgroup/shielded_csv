@@ -245,6 +245,48 @@ function normalizeScannedPayment(value) {
   return address.trim();
 }
 
+// Lists accept ordinary request links, request strings and Glass addresses.
+function ordinaryListRequest(value) {
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      if (url.searchParams.has("pay-link") || giftFromLink(value) || contactFromLink(value)) return "";
+      value = linkParam(url, "pay")?.trim() ?? "";
+    } catch {
+      return "";
+    }
+  }
+  return value.replace(/^(web\+)?scsv:/i, "").trim();
+}
+
+// How a BOLT11 invoice is written: its prefix and amount, the separator,
+// then bech32 data far longer than a contact name. The checksum, lifetime
+// and network are the parser's to judge.
+const BOLT11_FORM = /^ln(?:bc|tb)[a-z0-9]*1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{80,}$/i;
+
+// A single-line entry whose own commas are not separators: a `bitcoin:`
+// URI (its label may hold one), or a contact link (`request,name`) whose
+// name, as it reads, is within the 40 characters names run to. Whether a
+// piece after one of those commas is a recipient in its own right is for
+// the wallet's parsers to say, when the entry is submitted.
+function standaloneEntry(text) {
+  const raw = text.trim();
+  if (!raw || /[\r\n]/.test(raw)) return false;
+  if (/^bitcoin:/i.test(raw)) return true;
+  if (!contactFromLink(raw)) return false;
+  return linkParam(new URL(raw), "contact").split(",").slice(1).join(",").trim().length <= 40;
+}
+
+// A list editor's text as its entries: those finished by a line break or a
+// comma (`done`), and the one still being typed (`draft`).
+function listParts(text) {
+  const raw = String(text ?? "");
+  if (standaloneEntry(raw)) return { done: [], draft: raw };
+  const parts = raw.split(/\r\n?|\n|,/);
+  const draft = parts.pop().trimStart();
+  return { done: parts.map((part) => part.trim()).filter(Boolean), draft };
+}
+
 // A link's `key`: in its fragment (`#pay=…`), which never reaches a server,
 // or in its query, as links handed out before carry it.
 function linkParam(url, key) {
@@ -1322,9 +1364,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const listedContacts = withoutRetiredFaucets(contacts, faucetAddress);
   const named = namedContacts(listedContacts);
   const contactView = editing ? (editing.address ? "edit" : "add") : "card";
-  // A request typed where the clipboard cannot be read.
+  // A request or list entered manually, or a pasted list being corrected.
   const [typing, setTyping] = useState(false);
   const [typed, setTyped] = useState("");
+  // Null means the editor is accepting either a single request or a list.
+  const [listErrors, setListErrors] = useState(null);
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
@@ -1334,6 +1378,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     pending.current = null;
   };
   const reads = useRef(0);
+  // The read that may still land as a list. A list is built from the draft
+  // as it stood when its read began, so removing a payment abandons it.
+  const listRead = useRef(null);
   const [reading, setReading] = useState(false);
   useEffect(() => () => {
     if (attempt.current) attempt.current.closed = true;
@@ -1454,7 +1501,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setSendError("");
     if (!preserve) {
       amount.set(0);
-      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false } : p));
+      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false, pasted: false } : p));
     }
     const fail = (message) => failRead(message, read);
     // A gift link is swept into this wallet, as when it is opened.
@@ -1654,6 +1701,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       setSendError("");
     }
     setTyped(value);
+    setListErrors(null);
     setTyping(true);
   };
 
@@ -1668,6 +1716,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       return;
     }
     const read = ++reads.current;
+    listRead.current = read;
     dropPending();
     setReading(true);
     let text;
@@ -1678,7 +1727,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       return;
     }
     if (read !== reads.current) return;
-    const resolved = await resolve(text.trim(), { read });
+    const resolved = await submitRequests(text, { read });
     if (resolved === false && read === reads.current) enter(text.trim(), { preserveError: true });
   };
 
@@ -1749,9 +1798,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const standing = withPad();
   const listed = standing.map((p, i) => ({ ...p, i })).filter((p) => p.address && (p.recipient || p.kept));
 
-  // Put payment `i` of `list` on the pad: its request read again (and its
-  // amount fixed if the request names one), its amount on the pad; one
-  // without a request yet goes to the first step.
+  // Put payment `i` on the pad. Pasted requests have already been parsed
+  // for this network. Other entries follow the usual recipient read.
   const show = (i, list) => {
     setPayments(list);
     setAt(i);
@@ -1762,11 +1810,156 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setSendError("");
     setRequested(null);
     setRecipient(null);
-    setAddress(list[i].address);
-    amount.set(list[i].amount);
-    move(list[i].address ? "pad" : "to");
-    if (list[i].address) resolve(list[i].address, { preserve: true, singleLink: !!list[i].recipient?.link, linkSource: list[i].recipient?.linkSource });
-    else setReading(false);
+    const payment = list[i];
+    setAddress(payment.address);
+    amount.set(payment.amount);
+    move(payment.address ? "pad" : "to");
+    setConfirmation((value) => value + 1);
+    if (payment.pasted && payment.recipient) {
+      setRecipient(payment.recipient);
+      setRequested(payment.recipient.amount == null ? null : Number(payment.recipient.amount));
+      setReading(false);
+    } else if (payment.address) {
+      resolve(payment.address, { preserve: true, singleLink: !!payment.recipient?.link, linkSource: payment.recipient?.linkSource });
+    } else {
+      setReading(false);
+    }
+  };
+
+  // Whether text is something Send would take on its own: a link, a Glass
+  // request or address, or a withdrawal destination, each by the parser
+  // that reads it. Text marked as a request by its scheme counts even when
+  // it does not read, so a mistyped one is shown for correction.
+  const readsAsRecipient = async (piece) => {
+    if (/^(https?:\/\/|(web\+)?scsv:|bitcoin:|lightning:)/i.test(piece)) return true;
+    // A gift is recognised by its fragment alone, as the single read does.
+    if (giftFromLink(piece)) return true;
+    try {
+      if ((await wallet.parseRequest(piece))?.address) return true;
+    } catch {}
+    if (!wallet.withdrawals.available) return false;
+    if (lightningAddress(piece)) return true;
+    try {
+      // The prefix only chooses the parser. The parser also refuses an
+      // invoice that has expired or is for another network, which is an
+      // invoice all the same and must stay in view: one it refuses still
+      // counts when it is written as an invoice is, which no name is.
+      if (isLightningInvoice(piece)) return BOLT11_FORM.test(piece) || !!(await wallet.withdrawals.invoice(piece));
+      return !!(await wallet.withdrawals.isAddress(piece));
+    } catch {
+      return false;
+    }
+  };
+
+  const submitRequests = async (text, { read = ++reads.current, editingList = false } = {}) => {
+    // One request to an entry, numbered as the editor lists them.
+    const entries = (source) => {
+      const { done, draft } = listParts(source);
+      return [...done, draft.trim()].filter(Boolean).map((value, n) => ({ value, line: n + 1 }));
+    };
+    let lines = entries(text);
+    // A Bitcoin URI or contact link keeps its own commas, unless a piece
+    // after one is a recipient by the parsers Send reads with. Then the
+    // text was a list, and is read as one: its pieces become entries, so
+    // none is lost in a label or a name.
+    if (standaloneEntry(text) && text.includes(",")) {
+      const pieces = text.split(",").map((piece) => piece.trim()).filter(Boolean);
+      const further = await Promise.all(pieces.slice(1).map(readsAsRecipient));
+      if (read !== reads.current) return;
+      if (further.some(Boolean)) {
+        text = pieces.join("\n");
+        lines = entries(text);
+      }
+    }
+    const single = () => {
+      listRead.current = null;
+      setListErrors(null);
+      setTyping(false);
+      // The entry itself: a comma or line break typed after it is no part of it.
+      return resolve(lines[0]?.value ?? "", { read });
+    };
+    if (!editingList && lines.length < 2) return single();
+
+    listRead.current = read;
+    setReading(true);
+    setRecipientError("");
+    setSendError("");
+    setListErrors([]);
+    const existing = payments.filter((p, i) => i !== at && p.recipient);
+    const seen = new Set(existing.map((p) => p.recipient.address));
+    const unread = (line) => ({ line, error: "Use a Glass payment request", unread: true });
+    const row = async (request, line) => {
+      try {
+        const recipient = request && await wallet.parseRequest(request);
+        if (!recipient?.address) return unread(line);
+        const fixed = Number(recipient.amount ?? 0);
+        if (recipient.amount != null && (!Number.isSafeInteger(fixed) || fixed <= 0)) {
+          return { line, error: "Invalid requested amount" };
+        }
+        return { line, address: request, recipient, amount: fixed };
+      } catch {
+        return unread(line);
+      }
+    };
+    const parsed = await Promise.all(lines.map(({ value, line }) => row(ordinaryListRequest(value), line)));
+    if (read !== reads.current) return;
+    // A list corrected down to one line that is no ordinary request is
+    // read as a request entered on its own would be.
+    if (parsed.length === 1 && parsed[0].unread) {
+      // A contact link carries an ordinary request: it joins the draft as
+      // a list row, checked for a repeated recipient here and at the
+      // slide, and its contact is offered as usual.
+      const source = lines[0].value;
+      const wrapped = await row(normalizeScannedPayment(source), lines[0].line);
+      if (read !== reads.current) return;
+      if (wrapped.unread) {
+        // A payment link, gift or withdrawal. One that does not read
+        // comes back to the field, still as a list being corrected: the
+        // next attempt is checked against the draft, and its text is
+        // kept if it fails too.
+        const resolved = await single();
+        if (resolved === false && read === reads.current) {
+          enter(text.trim(), { preserveError: true });
+          setListErrors([]);
+        }
+        return;
+      }
+      parsed[0] = wrapped;
+      const card = !wrapped.error && !seen.has(wrapped.recipient.address) && contactFromLink(source);
+      if (card) setOffer(card);
+    }
+    setReading(false);
+
+    const errors = [];
+    for (const row of parsed) {
+      if (row.error) errors.push({ entry: row.line, message: row.error });
+      else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
+      else seen.add(row.recipient.address);
+    }
+    if (errors.length) {
+      setTyped(text);
+      setListErrors(errors);
+      setTyping(true);
+      return;
+    }
+
+    const imported = parsed.map(({ address, recipient, amount }) => ({
+      ...fresh(), address, recipient, amount, kept: amount > 0, pasted: true,
+    }));
+    const first = imported.findIndex((p) => !p.amount);
+    setTyping(false);
+    show(existing.length + Math.max(0, first), [...existing, ...imported]);
+  };
+
+  // The request editor: each entry finished by a comma or a line break is
+  // shown as a bubble that can be removed, with the one being typed after
+  // them. `typed` stays the whole text, one entry to a line.
+  const { done: entered, draft: entering } = listParts(typed);
+  const editEntries = (entries, draft) => {
+    cancelRead();
+    setTyped([...entries, draft].join("\n"));
+    setRecipientError("");
+    setListErrors((errors) => errors && []);
   };
 
   // +: the payment on the pad is kept, and a new one is begun.
@@ -1777,12 +1970,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   };
 
   // A payment listed, tapped: it comes onto the pad to check or change,
-  // once the one on the pad can be paid, so every payment kept can be. On
-  // the first step the one being chosen is left as it was kept, or dropped
-  // if it never was.
+  // once the one on the pad can be paid. Pasted rows are already parsed,
+  // so they can be reviewed in any order while their amounts are filled in.
+  // From recipient selection, choosing another row drops the active draft.
   const pick = (i) => {
     if (mode === "pad") {
       if (i === at) return;
+      if (payments[at].pasted && recipient?.address) {
+        show(i, withPad(sats > 0));
+        return;
+      }
       if (!ready(true)) return;
       show(i, withPad(true));
       return;
@@ -1798,6 +1995,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const drop = (i) => {
     const list = withPad().filter((_, j) => j !== i);
     if (i !== at) {
+      // A pending list must not restore a payment removed during its read.
+      // A single request being read replaces only the active payment.
+      if (mode === "to" && listRead.current === reads.current) cancelRead();
+      // A refusal of the batch as it was gives way to its new total, and
+      // a slide begun on that batch cannot confirm the one left.
+      setStatus("");
+      setConfirmation((value) => value + 1);
       setPayments(list);
       if (i < at) setAt(at - 1);
       return;
@@ -1938,7 +2142,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
-      setStatus("Check each payment before sending");
+      setStatus(batch.some((p) => p.pasted && !p.amount) ? "Choose an amount for each payment" : "Check each payment before sending");
+      shake();
+      return false;
+    }
+    // A list refuses a repeated receiving address when it is read; one
+    // added to its batch afterwards is refused here.
+    const paid = new Set();
+    if (batch.some((p) => p.pasted) && batch.some((p) => paid.size === paid.add(p.recipient.address).size)) {
+      setStatus("Two payments have the same recipient");
       shake();
       return false;
     }
@@ -1990,8 +2202,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
             </PressDepth>
             <div className="text-right tabular-nums">
-              <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
-              <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+              {p.pasted && !p.amount ? <div className="text-[12px]">Enter amount</div> : (
+                <>
+                  <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
+                  <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+                </>
+              )}
             </div>
             <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-8! w-8! border-0! px-0!">
               <Icon path={CLOSE_ICON} className="size-[12px]" />
@@ -2220,19 +2436,74 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           <MyContact onBack={() => setContactOpen(false)} />
         )}
       </Modal>
-      <Modal open={typing} onClose={() => setTyping(false)} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
+      <Modal open={typing} onClose={() => { if (!start.withdraw) cancelRead(); setTyping(false); }} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            setTyping(false);
-            if (typed.trim()) resolve(typed.trim());
-            else setRecipientError(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
+            if (!typed.trim()) {
+              setTyping(false);
+              setRecipientError(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
+            } else if (start.withdraw) {
+              setTyping(false);
+              resolve(typed.trim());
+            } else {
+              submitRequests(typed, { editingList: listErrors !== null });
+            }
           }}
           className="flex flex-col gap-2"
         >
           {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
-          <FloatingLabelInput label={start.withdraw ? "Address, invoice or name@domain" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
-          <PressDepth type="submit" wrapperClassName="self-end">
+          {listErrors?.length > 0 && (
+            <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12.5px] text-red-600 dark:text-red-400">
+              {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
+            </ul>
+          )}
+          {start.withdraw ? (
+            <FloatingLabelInput label="Address, invoice or name@domain" value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
+          ) : (
+            <>
+              {entered.length > 0 && (
+                <ul aria-label="Requests entered" className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                  {entered.map((value, i) => (
+                    <li
+                      key={`${i}:${value}`}
+                      className={`flex max-w-full items-center gap-1 rounded-full border py-0.5 pl-2.5 pr-1 text-[12px] ${listErrors?.some((error) => error.entry === i + 1) ? "border-red-600 text-red-600 dark:border-red-400 dark:text-red-400" : "border-black dark:border-white"}`}
+                    >
+                      <span className="max-w-[14rem] truncate">{value}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove entry ${i + 1}`}
+                        onClick={() => editEntries(entered.filter((_, j) => j !== i), entering)}
+                        className="grid size-5 shrink-0 place-items-center rounded-full"
+                      >
+                        <Icon path={CLOSE_ICON} className="size-[9px]" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <textarea
+                ref={typedField}
+                aria-label={wallet.withdrawals.available ? "Request or address" : "Payment request"}
+                aria-invalid={listErrors?.length ? true : undefined}
+                aria-describedby={listErrors?.length ? "send-list-help send-list-errors" : "send-list-help"}
+                autoComplete="off"
+                spellCheck={false}
+                rows={2}
+                value={entering}
+                onKeyDown={(event) => {
+                  // Backspace in an empty field brings the last entry back to edit.
+                  if (event.key !== "Backspace" || entering || !entered.length) return;
+                  event.preventDefault();
+                  editEntries(entered.slice(0, -1), entered.at(-1));
+                }}
+                onChange={(event) => editEntries(entered, event.target.value)}
+                className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] dark:border-white dark:bg-black"
+              />
+              <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
+            </>
+          )}
+          <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
             Done
           </PressDepth>
         </form>

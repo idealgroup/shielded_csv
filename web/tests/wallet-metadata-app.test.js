@@ -602,6 +602,26 @@ test("real App: returning to Send preserves the current wallet's scheduled payme
   } finally { await app.close(); }
 });
 
+test("real App: entering a pasted list preserves review across tabs and sends once through payMany", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const paid = [];
+  app.wallet.pay = async () => assert.fail("expected a batch");
+  app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
+  app.wallet.parseRequest = async request => ({ address: request, amount: request === "alice" ? 2 : null });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.payTo("scsv:alice\nbob");
+    await app.click("Activity");
+    await app.click("Send");
+    assert.match(app.host.textContent, /Enter amount/);
+    assert.equal(paid.length, 0);
+    await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(paid, [[{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }]]);
+  } finally { await app.close(); }
+});
+
 for (const kind of ["single payment", "batch", "withdrawal", "payment link"]) {
   test(`real App: accepting a ${kind} leaves Send before its background operation finishes`, async () => {
     let watch;
