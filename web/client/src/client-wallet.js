@@ -1190,9 +1190,16 @@ async function issueRequest(w) {
 }
 
 // Issue requests ahead until there are `AHEAD`, inside a wallet call (as the
-// wallet opens, before the background cycle's calls queue up).
+// wallet opens, before the background cycle's calls queue up). Best effort:
+// a cache that cannot be written (a full `sessionStorage`) or an address
+// that cannot be issued now leaves the wallet open, with requests made
+// directly under its lock (`createLightningInvoice`), and the cache topped up
+// later (`topUpIssued`). The opening, creation or restore the wallet is in
+// does not fail for it.
 async function issueAhead(w) {
-  for (let n = issued(w.identity()).length; n < AHEAD; n++) await issueRequest(w);
+  try {
+    for (let n = issued(w.identity()).length; n < AHEAD; n++) await issueRequest(w);
+  } catch {}
 }
 
 // Issue requests ahead, in the wallet's queue, until there are `AHEAD`.
@@ -1259,13 +1266,36 @@ async function takeIssuedRequest() {
 }
 
 // A payment request on a fresh diversified address, as an "invoice".
+// `owner`: the wallet that issued it, the one the lock opened.
 async function createLightningInvoice({ amount_sats = 0 } = {}) {
-  const request = await serialized(() => requireWallet().new_request(undefined, undefined));
+  const { request, owner } = await serialized(async () => {
+    const w = requireWallet();
+    return { request: await w.new_request(undefined, undefined), owner: w.identity() };
+  });
   return {
     id: request,
     encoded_invoice: request,
     amount_sats,
+    owner,
   };
+}
+
+// Start a prepared payment-link POST while the reconciled wallet still
+// holds the destination. The courier's response must not hold up wallet
+// calls, so the promise from dispatch is awaited only after this turn.
+async function dispatchForRequest(owner, request, dispatch) {
+  let response;
+  await serialized(() => {
+    const w = requireWallet();
+    if (w.identity() !== owner || !w.addresses().includes(GlassWallet.parse_request(network, request).address)) {
+      throw new Error("The wallet stored here changed");
+    }
+    response = dispatch();
+    // Fetch may fail before the lock releases, when the caller can first
+    // receive the response promise.
+    response.catch(() => {});
+  });
+  return response;
 }
 
 // Welcome and proof recovery keep one receiving address in this browser;
@@ -1483,6 +1513,7 @@ export {
   backupError,
   coinProof,
   createLightningInvoice,
+  dispatchForRequest,
   createRequest,
   courier,
   checkCourier,

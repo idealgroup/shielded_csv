@@ -461,14 +461,145 @@ function payLinkRoom(value) {
   }
 }
 
-function offerPaymentLink() {
+// Links offered whose request is not posted yet.
+const pendingLinks = new Map();
+// The request each link has posted, or may have (a post with no answer), and
+// the wallet that issued it, by link: Request checks it is still held while
+// the link shows (`recheckShown`).
+const postedLinks = new Map();
+const PAY_LINK_RETRY_MS = 3000;
+const PAY_LINK_RETRY_MAX_MS = 30_000;
+// How long one post to the courier may take before it is tried again.
+const PAY_LINK_POST_MS = 20_000;
+
+// A link is worth nothing until its request is posted, and whoever opens it
+// waits on that (`PAY_LINK_WAIT_MS`). So a request that cannot be made or
+// posted now (the wallet not open yet, its storage or the courier failing)
+// is tried again, at growing intervals, for as long as a payer who opened
+// the link at once would wait. The link may have been copied already, so
+// leaving Request, or opening it again, does not end the tries. Each post is
+// cut short at `PAY_LINK_POST_MS`, and at the end of that wait: a courier
+// that never answers holds up neither the next try nor the end.
+//
+// Each try checks the stored wallet first, and posts only a request that
+// wallet issued and its keyfile holds: one made for an earlier try is
+// dropped if another wallet is here by now, or an older file of it was
+// restored, since a payment to it would never be received. A request issued
+// ahead that cannot be taken (its cache could not be written) is passed over
+// for one made under the wallet's lock. But once a post may have reached the
+// courier (it failed with no answer from it, or a 5xx), the link is bound to
+// that request: the payer takes the first one in the mailbox, so posting
+// another wallet's after it would not stop the first being paid. A bound
+// link only posts that request again, while its wallet still holds it; when
+// it does not, the link ends there.
+//
+// `onExpired(link)` hears of a link that ends with nothing known posted, at
+// once: its payer's wait is up, or it is bound to a wallet no longer here.
+// A payer opening it now would wait for a request that never comes, or pay
+// one that is never received.
+function offerPaymentLink(onExpired = () => {}) {
   const secret = randomToken(18);
+  const link = `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
+  const offer = { live: true, expired: false, posted: false, wake: null, abort: null };
+  pendingLinks.set(link, offer);
+  // The link ends: the try under way, or the wait before the next, ends now,
+  // and the link is no longer offered. Whatever the try under way is waiting
+  // on (the unlock, the check, a request made under the wallet's lock), the
+  // screen does not wait for it.
+  const end = () => {
+    if (offer.expired) return;
+    offer.expired = true;
+    offer.wake?.();
+    offer.abort?.abort();
+    if (!offer.posted && offer.live) onExpired(link);
+  };
+  const deadline = setTimeout(end, PAY_LINK_WAIT_MS);
+  const going = () => offer.live && !offer.expired;
   (async () => {
-    await opened;
-    const invoice = (await wallet.takeIssuedRequest()) ?? (await wallet.createLightningInvoice()).encoded_invoice;
-    await rendezvous.post(secret, "payer", { type: "request", request: invoice });
-  })().catch(() => {});
-  return `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
+    let invoice = null;
+    let owner = null;
+    // A post of `invoice` may have reached the courier.
+    let bound = false;
+    for (let wait = PAY_LINK_RETRY_MS; going(); wait = Math.min(wait * 2, PAY_LINK_RETRY_MAX_MS)) {
+      try {
+        await walletOpened();
+        const check = await wallet.checkStored();
+        if (!going()) break;
+        if (typeof check.owner !== "string") throw new Error("The wallet stored here could not be verified");
+        if (owner !== check.owner || (invoice !== null && !check.holds(invoice))) {
+          if (bound) {
+            end();
+            break;
+          }
+          invoice = null;
+        }
+        if (invoice === null) {
+          let taken = null;
+          try {
+            taken = check.take();
+          } catch {}
+          const made = taken ?? (await wallet.createLightningInvoice());
+          invoice = typeof made === "string" ? made : made.encoded_invoice;
+          owner = typeof made === "string" ? check.owner : made.owner;
+          // Made under the lock by a wallet newer than the one checked:
+          // kept, and posted once a check has found that wallet.
+          if (owner !== check.owner) throw new Error("The wallet stored here changed");
+        }
+        if (!going()) break;
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), PAY_LINK_POST_MS);
+        offer.abort = abort;
+        let dispatching = false;
+        try {
+          postedLinks.set(link, { invoice, owner });
+          await rendezvous.post(secret, "payer", { type: "request", request: invoice }, {
+            signal: abort.signal,
+            // Check under the same lock that starts the prepared fetch.
+            // The wallet can change while issuance or encryption waits.
+            dispatch: (send) => wallet.dispatchForRequest(owner, invoice, () => {
+              abort.signal.throwIfAborted();
+              dispatching = true;
+              return send();
+            }),
+          });
+        } catch (e) {
+          if (dispatching && !(e?.status >= 400 && e.status < 500)) bound = true;
+          if (!bound) postedLinks.delete(link);
+          throw e;
+        } finally {
+          clearTimeout(timer);
+          offer.abort = null;
+        }
+        offer.posted = true;
+        break;
+      } catch {}
+      if (!going()) break;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, wait);
+        offer.wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      offer.wake = null;
+    }
+    clearTimeout(deadline);
+    pendingLinks.delete(link);
+  })();
+  return link;
+}
+
+// Stop a link whose destination changed, or whose page is going.
+function stopPaymentLink(link) {
+  const offer = pendingLinks.get(link);
+  if (!offer) return;
+  offer.live = false;
+  offer.wake?.();
+  offer.abort?.abort();
+}
+
+function stopPaymentLinks() {
+  for (const link of pendingLinks.keys()) stopPaymentLink(link);
 }
 
 // The request behind a payment link, once its payee has posted it. Its
@@ -535,6 +666,23 @@ let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
+
+// `opened`, for a call that can wait and try again: when the stored wallet
+// did not unlock only because the copy shared between tabs could not be read
+// then (`WalletUnreconciled`), it is unlocked again, once per failure, and
+// every call waiting on `opened` from then on waits on that.
+function walletOpened() {
+  const current = opened;
+  if (!current) return Promise.resolve();
+  return current.catch((e) => {
+    if (e?.code !== "WalletUnreconciled" || !wallet.hasStoredWallet()) throw e;
+    if (opened === current) {
+      opened = wallet.unlockStored();
+      opened.catch(() => {});
+    }
+    return opened;
+  });
+}
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued. Where
 // Create waits for the server, it makes the wallet once the server lets it,
@@ -4390,10 +4538,12 @@ export function App() {
   const requestOwner = useRef(null);
   const [requestCheck, setRequestCheck] = useState(null);
   const requestOpening = useRef(0);
-  // What `request` and the check hold now, for a check started outside a
-  // render.
+  useEffect(() => stopPaymentLinks, []);
+  // What `request`, the link and the check hold now, for a check started
+  // outside a render.
   const requestNow = useRef(request);
   requestNow.current = request;
+  const requestLinkNow = useRef("");
   const requestCheckNow = useRef(null);
   requestCheckNow.current = requestCheck;
   // Set with its ref: a check started before the next render (a wallet event
@@ -4406,6 +4556,7 @@ export function App() {
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
+  requestLinkNow.current = requestLink;
   // Activity opens a code for this visit without changing the preferred mode.
   const [requestInitialMode, setRequestInitialMode] = useState(null);
   // The top section above the tab bar: Send puts the balance or the payments there.
@@ -4856,19 +5007,34 @@ export function App() {
     requestOwner.current = next ? owner : null;
     setRequest(next);
     // Without a request (the wallet cannot issue one yet) a payment link
-    // shows instead.
-    setRequestLink(next ? "" : offerPaymentLink());
+    // shows instead. One offered before keeps trying for its own payer.
+    setRequestLink(next ? "" : offerPaymentLink(expireLink));
     setCheck({ owner: owner ?? null, holds });
   };
 
+  // A link whose request was never posted in its payer's wait is no longer
+  // offered: a payer opening it now would wait for nothing. On Request, a
+  // fresh one, or a request, takes its place.
+  const expireLink = (link) => {
+    if (requestLinkNow.current !== link) return;
+    requestLinkNow.current = "";
+    setRequestLink("");
+    if (live.current.tab !== "request") return;
+    const opening = ++requestOpening.current;
+    setCheck(null);
+    showChecked("", opening);
+  };
+
   // While Request is open, look again at the wallet stored here, and at the
-  // destination on show: the request, or the saved request picked to show.
-  // When the wallet is no longer the one Request was checked for, or its
-  // keyfile no longer holds that destination (an older file of it
-  // restored), what shows is replaced as on a new opening; a saved request
-  // no longer held stops showing. A request is never left on screen for a wallet that is not
-  // verified to be here; a link, whose request is posted only for the
-  // wallet verified at its try, stays while the wallet cannot be told.
+  // destination on show: the request, the saved request picked to show, or
+  // the request a link has posted (or may have: `postedLinks`). When the
+  // wallet is no longer the one Request was checked for, or its keyfile no
+  // longer holds that destination (an older file of it restored), what shows
+  // is replaced as on a new opening; a saved request no longer held stops
+  // showing. A request is never left on screen for a wallet that is not
+  // verified to be here; a link that has posted nothing, whose request is
+  // posted only for the wallet verified at its try, stays while the wallet
+  // cannot be told.
   //
   // `hide`: another tab has just changed the wallet. A destination on show
   // is taken off at once, before any call this tab has queued settles, and
@@ -4884,20 +5050,25 @@ export function App() {
       return showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", opening);
     }
     const request = requestNow.current;
-    if (hide && (request || shownRequestNow.current)) setCheck(null);
+    const link = requestLinkNow.current;
+    if (hide && (request || shownRequestNow.current || postedLinks.has(link))) setCheck(null);
     let check = { owner: undefined, holds: () => false };
     try {
       check = await wallet.checkStored();
     } catch {}
     if (opening !== requestOpening.current) return;
     const { owner, holds } = check;
+    const posted = postedLinks.get(link) ?? null;
     const keep =
       typeof owner === "string" && owner === checked.owner
-        ? !request || holds(request)
-        : !request && (owner === undefined || (owner === null && checked.owner === null));
+        ? (!request || holds(request)) && (!posted || (posted.owner === owner && holds(posted.invoice)))
+        : !request && !posted && (owner === undefined || (owner === null && checked.owner === null));
     if (keep) {
       setCheck(typeof owner === "string" ? { owner, holds } : { owner: checked.owner, holds: () => false });
       return;
+    }
+    if (posted && (owner === null || (typeof owner === "string" && (posted.owner !== owner || !holds(posted.invoice))))) {
+      stopPaymentLink(link);
     }
     setCheck(null);
     await showChecked("", opening);

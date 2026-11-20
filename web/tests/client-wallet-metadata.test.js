@@ -40,7 +40,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let failReadsAfterCheck = 0;
   let refuseHeld = false;
   let persistRequests = false;
-  let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null;
+  let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null, sessionFull = false;
   const locks = [];
   const courierCalls = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
@@ -186,7 +186,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     document: { visibilityState: "hidden", createElement: () => ({ click() {} }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
     localStorage: storage,
-    sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key) },
+    // `sessionFull`: this tab's sessionStorage takes no more writes.
+    sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
     // `share`: the device's share sheet, taking every file.
     navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener() {}, setTimeout: () => 1, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
@@ -292,6 +293,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     persistIssuedRequests() { persistRequests = true; },
     knowKeyfile(hex, owner) { keyfileOwners.set(hex, owner); },
     failNextRequest(error = new Error("Could not save the issued address")) { requestFailure = error; },
+    fillSession(full = true) { sessionFull = full; },
     // The addresses the keyfile text `stored` holds, as a file saved before
     // others were issued would.
     keyfileHolds(stored, addresses) { (fixture.keyfileAddresses ??= new Map()).set(stored, addresses); },
@@ -1283,6 +1285,14 @@ test("a request issued ahead is not handed out once an older file of its wallet 
   assert.ok(!kept || kept.requests.every((request) => !ahead.slice(1).includes(request)));
 });
 
+test("a full session cache does not keep the stored wallet from opening", async () => {
+  const app = harness();
+  app.fillSession();
+  assert.equal((await app.adapter.unlockStored()).unlocked, true);
+  // Requests are made directly under the lock instead.
+  const made = await app.adapter.createLightningInvoice();
+  assert.equal(made.owner, ownerA);
+});
 
 test("a restore whose keyfile cannot be shared beside its record restores nothing", async () => {
   const sharedDb = new Map();
@@ -1378,6 +1388,63 @@ test("a failed restore leaves the prior wallet's metadata active and intact", as
   assert.equal(adapter.metadata.getItem("glass_requests"), requests);
 });
 
+test("a committed restore remains authoritative if its local sequence mirror is full", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, stored: false });
+  await app.adapter.createWallet({ ahead: true, mint: false });
+  app.failNextSequenceWrite();
+  await app.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
+  const restored = sharedDb.get("latest");
+  assert.equal(app.values.get(KEYFILE), "fixture-restored-keyfile");
+  assert.equal(restored.hex, "fixture-restored-keyfile");
+  assert.equal(app.adapter.metadata.identity, ownerB);
+  assert.equal(sharedDb.has("unused"), false);
+  assert.ok(Number(app.values.get("glass_keyfile_seq")) < restored.seq);
+
+  app.persistIssuedRequests();
+  const invoice = await app.adapter.createLightningInvoice();
+  assert.equal(invoice.owner, ownerB);
+  assert.ok(sharedDb.get("latest").seq > restored.seq);
+});
+
+test("dispatch starts under the reconciled wallet lock and waits on the courier outside it", async () => {
+  const app = harness({ sharedDb: new Map() });
+  await app.adapter.unlockStored();
+  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
+  let startDispatch;
+  const started = new Promise(resolve => { startDispatch = resolve; });
+  let courierResponds;
+  const response = new Promise(resolve => { courierResponds = resolve; });
+  const post = app.adapter.dispatchForRequest(ownerA, request, () => {
+    assert.equal(app.isLocked(), true);
+    startDispatch();
+    return response;
+  });
+  try {
+    await started;
+    const nextTurn = await Promise.race([
+      app.adapter.getBalance(),
+      new Promise(resolve => setImmediate(() => resolve(null))),
+    ]);
+    assert.equal(nextTurn?.available, 5);
+  } finally { courierResponds("accepted"); }
+  assert.equal(await post, "accepted");
+
+  const dispatch = () => assert.fail("a request missing from the current wallet cannot dispatch");
+  await assert.rejects(app.adapter.dispatchForRequest(ownerA, "unissued", dispatch), /wallet stored here changed/);
+  app.shareFromAnotherTab(ownerB);
+  await assert.rejects(app.adapter.dispatchForRequest(ownerA, request, dispatch), /wallet stored here changed/);
+});
+
+test("contact asks send only receiving addresses held by the reconciled wallet", async () => {
+  const app = harness({ sharedDb: new Map() });
+  await app.adapter.unlockStored();
+  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
+  assert.deepEqual(await app.adapter.sendRequest("contact", request), { to: "contact", request });
+  app.shareFromAnotherTab(ownerB);
+  await assert.rejects(app.adapter.sendRequest("contact", request), { code: "RequestAddressMissing" });
+});
+
 test("a save after a restore is kept when its count cannot be written either", async () => {
   for (const sharedFails of [false, true]) {
     const sharedDb = new Map();
@@ -1406,6 +1473,27 @@ test("a save after a restore is kept when its count cannot be written either", a
     assert.ok(sharedDb.get("latest").seq > restored.seq);
     assert.ok((await app.adapter.checkStored()).holds(invoice.encoded_invoice));
   }
+});
+
+test("a mutation waits for a committed restore's sequence to be mirrored", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, stored: false });
+  await app.adapter.createWallet({ ahead: true, mint: false });
+  app.failNextSequenceWrite(100);
+  await app.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
+  const restored = sharedDb.get("latest");
+  assert.ok(Number(app.values.get("glass_keyfile_seq")) < restored.seq);
+
+  app.persistIssuedRequests();
+  await assert.rejects(app.adapter.createLightningInvoice(), { code: "WalletUnreconciled" });
+  assert.equal(app.values.get(KEYFILE), restored.hex);
+  assert.deepEqual(sharedDb.get("latest"), restored);
+
+  app.failNextSequenceWrite(0);
+  const invoice = await app.adapter.createLightningInvoice();
+  assert.equal(invoice.owner, ownerB);
+  assert.ok(sharedDb.get("latest").seq > restored.seq);
+  assert.ok((await app.adapter.checkStored()).holds(invoice.encoded_invoice));
 });
 
 test("matching shared keyfile bytes preserve a higher local sequence", async () => {
@@ -1443,15 +1531,6 @@ test("a check of the stored wallet reads the shared keyfile and the removals as 
     sharedDb.delete("removals");
   };
   assert.equal(await stale.adapter.storedOwner(), null);
-});
-
-test("contact asks send only receiving addresses held by the reconciled wallet", async () => {
-  const app = harness({ sharedDb: new Map() });
-  await app.adapter.unlockStored();
-  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
-  assert.deepEqual(await app.adapter.sendRequest("contact", request), { to: "contact", request });
-  app.shareFromAnotherTab(ownerB);
-  await assert.rejects(app.adapter.sendRequest("contact", request), { code: "RequestAddressMissing" });
 });
 
 test("a restore that cannot commit never replaces the stored keyfile", async () => {
