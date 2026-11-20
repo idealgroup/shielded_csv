@@ -523,8 +523,8 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   `hash_node`), so a node merge can never collide with a byte-string hash.
   Both layouts are consensus format, pinned in tests against digests computed
   by morps-hash itself; the bit-compatibility is what lets the MORPS GKR
-  prover prove these digests with no new domain entry. (BIP340 signatures
-  still hash with SHA-256 internally — that is part of the signature scheme,
+  prover prove these digests with no new domain entry. (BIP340 signatures and the BIP 458 randomizer
+  hash with SHA-256 internally — that is part of the signature scheme,
   not of these preimages.)
 - **Non-empty MMR roots** use application tag `0x0d` (`tag::MMR_ROOT`):
   `hash_bytes(0x0d ‖ leaf_count_le ‖ bagged_peaks)`. The count is an 8-byte

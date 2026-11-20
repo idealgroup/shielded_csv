@@ -102,7 +102,8 @@ pub(super) fn verify(entries: impl IntoIterator<Item = Input>, response: Bytes) 
 mod tests {
     use super::*;
 
-    // bitcoin/bips, bip-0458/vectors, CC0-1.0 or MIT. Malformed widths
+    // bitcoin/bips @ 2d439430b14fe44e189f57582d41718dd614f404,
+    // bip-0458/vectors (CC0-1.0 or MIT). Malformed widths
     // fail at the fixed-size input boundary, before the arithmetic runs.
     fn fields<const N: usize>(s: &str) -> Option<Vec<[u8; N]>> {
         s.split(';')
