@@ -144,8 +144,8 @@ export function publicationNotice(payload) {
 // publication verifier; even a server's `verification` label is only a claim.
 export function sigilTokens(sigil, mine, anchored) {
   if (!mine.has(sigil.nullifier)) {
-    const whole = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + sigil.signature;
-    return [{ key: `o-${sigil.nullifier}`, hex: whole, head: 6, tail: 0, title: "Encoded sigil", meaning: "A key, state commitment and signature encoded in the payload." }];
+    const whole = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + (sigil.nonce ?? sigil.signature);
+    return [{ key: `o-${sigil.nullifier}`, hex: whole, head: 6, tail: 0, title: "Encoded sigil", meaning: "The submitted key, state commitment and authorization bytes." }];
   }
   return [
     { key: `n-${sigil.nullifier}`, hex: sigil.nullifier,
@@ -155,8 +155,8 @@ export function sigilTokens(sigil, mine, anchored) {
       title: "Claimed state commitment",
       meaning: "Unverified commitment bytes from the payload; not evidence of this wallet's state." },
     ...(anchored ? [{ key: `a-${sigil.nullifier}`, hex: sigil.anchor, title: "Encoded anchor", meaning: "The ledger root named by these bytes." }] : []),
-    { key: `s-${sigil.nullifier}`, hex: sigil.signature,
-      title: "Claimed sigil signature",
+    { key: `s-${sigil.nullifier}`, hex: sigil.nonce ?? sigil.signature,
+      title: sigil.nonce ? "Claimed signature nonce (R)" : "Claimed sigil signature",
       meaning: "Unverified signature bytes; a matching key does not establish that this wallet signed them." },
   ];
 }
@@ -178,12 +178,12 @@ export function sigilParts(nullifier, payload) {
     { key: "commitment", hex: sigil.commitment,
       title: "Claimed state commitment",
       meaning: "Unverified commitment bytes; a matching key does not establish this wallet's state." },
-    { key: "nonce", hex: sigil.signature.slice(0, 64),
+    { key: "nonce", hex: sigil.nonce ?? sigil.signature.slice(0, 64),
       title: "Claimed signature nonce (R)",
       meaning: "Unverified bytes from the claimed signature." },
-    { key: "s", hex: sigil.signature.slice(64),
+    ...(sigil.signature ? [{ key: "s", hex: sigil.signature.slice(64),
       title: "Claimed signature (s)",
-      meaning: "Unverified bytes; not evidence that this wallet signed the commitment." },
+      meaning: "Unverified bytes; not evidence that this wallet signed the commitment." }] : []),
   ];
 }
 
@@ -204,14 +204,15 @@ export function bundleParts(payload, mine, formatDigits = (n) => Number(n).toLoc
     ];
   }
   if (payload.kind === "block") return blockParts(payload, mine, formatDigits);
-  return bundleBody(payload.publisher, payload.signature, payload.groups, mine, "");
+  return bundleBody(payload.publisher, payload.signature, payload.response, payload.groups, mine, "");
 }
 
 // A bundle's publisher key and signature, then its anchor groups.
-function bundleBody(publisher, signature, groups, mine, prefix) {
+function bundleBody(publisher, signature, response, groups, mine, prefix) {
   const parts = [
     { key: `${prefix}publisher`, hex: publisher, title: "Publisher key", meaning: "The publisher key encoded in this payload; raw decoding does not verify ownership." },
     { key: `${prefix}signature`, hex: signature, title: "Bundle signature", meaning: "Claimed publisher signature bytes; raw decoding does not verify them." },
+    { key: `${prefix}response`, hex: response, title: "Aggregate response", meaning: "One BIP 458 response for all sigils in this bundle." },
   ];
   groups.forEach((group, g) => {
     parts.push({ key: `${prefix}anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
@@ -229,8 +230,8 @@ function carriedBlockParts(block, mine, formatDigits) {
   const o = block.ordinal;
   const sigils = block.groups.reduce((n, group) => n + group.count, 0);
   return [
-    { key: `len-${o}`, text: le(96 + 33 * block.groups.length + 128 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's bundle. Raw DA decoding alone does not establish acceptance." },
-    ...bundleBody(block.publisher, block.bundle_signature, block.groups, mine, `${o}-`),
+    { key: `len-${o}`, text: le(128 + 33 * block.groups.length + 96 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's bundle. Raw DA decoding alone does not establish acceptance." },
+    ...bundleBody(block.publisher, block.bundle_signature, block.response, block.groups, mine, `${o}-`),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
     { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: its network, its ordinal, its bundle and its root. This browser has not verified it." },
   ];

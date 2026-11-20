@@ -225,7 +225,7 @@ class DeployAutomation(unittest.TestCase):
         # Unset windows are the node's defaults; validator sequencing is written.
         network, _, _ = self.build_main('false', lambda config: re.sub(
             r'(?m)^(uniqueness_window|max_anchor_age) = .*\n', '', config).replace(
-            'marker = "5c05"', 'marker = "5c05"\nsequencing = "validator"'))
+            'marker = "5c07"', 'marker = "5c07"\nsequencing = "validator"'))
         self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (10000, 100))
         self.assertEqual(network['sequencing'], 'validator')
         # So is a validator key or a window the build cannot read: it fails.
@@ -233,7 +233,7 @@ class DeployAutomation(unittest.TestCase):
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 1_00', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 201', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', '"max_anchor_age" = 90', c),
-                       lambda c: re.sub(r'(?m)^marker = "5c05"$', r'"\\u006darker" = "5c05"', c)]:
+                       lambda c: re.sub(r'(?m)^marker = "5c07"$', r'"\\u006darker" = "5c07"', c)]:
             with self.subTest(broken=broken):
                 self.build_main('false', broken, fails=True)
 

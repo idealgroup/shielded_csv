@@ -44,7 +44,7 @@ Three structures hang off that one root:
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
-   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
+   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` — one flat tagged `hash_bytes`
    (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree,
    with no duplicated trailing node, and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
@@ -123,7 +123,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 22; a directory written in an
+rewrites the log. This layout is sidecar format 23; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -230,7 +230,10 @@ config:
   root. The publisher logs the whole block (`Sequenced` in
   `bundles.jsonl`) and the ledger checkpoints it while the ledger is held, so
   no co-located service shows a root a crash could take back; on restart a
-  logged block the ledger lacks is applied again. The receipt is the
+  logged block the ledger lacks is applied again. The logged block keeps each
+  sigil's full signature, which the bundle's aggregate does not establish, so
+  the node checks every signature when it reads a block from the log and
+  refuses a log that holds an invalid one. The receipt is the
   validator's (`ValidatorKey::receipt`), so a node that publishes must run the
   validator.
 
@@ -366,8 +369,8 @@ when the DA marker is empty.
 **Compatibility.** The identity changes the genesis leaf, so every ledger
 root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. Data
-directories and keyfiles written before are refused (the sidecar is format
-22, the keyfile format 24) and are not migrated: the ledger is re-synced and
+directories and keyfiles written before the current version are refused (the
+sidecar is format 23, the keyfile format 29) and are not migrated: the ledger is re-synced and
 wallets are created anew. In both sequencing modes a wallet needs the
 network's `marker`, windows, sequencing mode and publisher key. Under
 validator sequencing it also needs the validator key to derive the identity.
@@ -427,7 +430,10 @@ validator-sequenced block in a batch as a signed bundle with its root, the
 validator signing the block as a whole. Version 14 gives every hashed byte
 string a tag of its own, binds the sigil count into a block's sigil root, and
 commits the [network identity](#network-identity) in the genesis leaf and in
-the validator's root and block signatures; both modes now report version 14.
+the validator's root and block signatures. Version 15 commits each address
+to its own key. Version 16 half-aggregates account
+signatures and binds anchors and public nonces in inclusion leaves; both modes
+now report version 16.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -562,8 +568,8 @@ between divergent histories remains unresolved.
 
 A bundle that re-lands is not ingested again, but the publication index
 (`/publication`, `/publications`) follows its sigils to their new locations.
-Each indexed sigil must have a valid signature, appear in a publisher-signed
-bundle and exactly match a record accepted by the node's ledger. A different
+Each indexed sigil must appear in a publisher-signed bundle with a verified
+BIP 458 aggregate and exactly match a record accepted by the node's ledger. A different
 sigil under an accepted nullifier is not that publication.
 
 Individual sigil locations and complete-block availability are separate
@@ -865,8 +871,9 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 22 and consensus version 14 refuse
-older data. Version 14 changed every hash, root and signature (see
+truncates uncheckpointed tails. Sidecar format 23 and consensus version 16 refuse
+older data. Version 16 introduced compact BIP 458 publication bundles and
+anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
 the sidecar, which is why the sidecar format moved with it. Version 13 changed the batch format to carry each block as a signed
 bundle with its root, under a validator signature over the whole block, and
@@ -894,7 +901,7 @@ receipt of the old network still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
 network, which the new ledger refuses as stale. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
-publisher key, has the same property for receipts. Publisher index format 6 indexes outstanding bundles in publication
+publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
@@ -906,6 +913,8 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 16 half-aggregates sigil signatures; wallet keyfile and
+backup format 29 holds its compact publication proofs under version 16's roots.
 Consensus version 15 commits each address to its own key,
 `H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
 relation that is only hashed; wallet keyfile format 25 and later follow it.

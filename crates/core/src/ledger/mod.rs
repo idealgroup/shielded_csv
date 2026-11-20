@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
-use crate::claim::sigil::{Bundle, PublisherKey, decode_bundle, publication_order};
+use crate::claim::sigil::{Bundle, PublishedSigil, PublisherKey, decode_bundle, publication_order};
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
 use crate::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -410,7 +410,7 @@ impl BlockCommitment {
 /// sigils or advancing the ledger.
 fn parse_bundle(data: &[u8], publisher: Option<&PublicKey>) -> Option<Bundle> {
     let bundle = decode_bundle(data)?;
-    (bundle.verify() && publisher.is_none_or(|key| *key == bundle.publisher)).then_some(bundle)
+    (publisher.is_none_or(|key| *key == bundle.publisher) && bundle.verify()).then_some(bundle)
 }
 
 /// A scanned DA block: its height and hash. The newest is the scan cursor;
@@ -435,7 +435,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 22;
+const SIDECAR_FORMAT: u32 = 23;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -1492,7 +1492,7 @@ impl<I: SigilStore> Ledger<I> {
         if self.config.consensus.sequencing == Sequencing::Validator {
             return self.ingest_batches(height, payloads);
         }
-        let mut candidates: Vec<(Sigil, PublicKey)> = Vec::new();
+        let mut candidates = Vec::new();
         let mut malformed = 0usize;
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
@@ -1509,7 +1509,7 @@ impl<I: SigilStore> Ledger<I> {
                     .map(|sigil| (sigil, bundle.publisher)),
             );
         }
-        let accepted = self.accept(&candidates);
+        let accepted = self.accept(&candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
         if accepted_count > 0 {
             self.append_block(height, accepted.records);
@@ -1526,27 +1526,39 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// The candidates the next block would accept, in order, under the
-    /// consensus rules: a valid signature, a nullifier neither reserved,
+    /// state-dependent rules, after its caller authenticates each candidate
+    /// individually or with a bundle aggregate: a nullifier neither reserved,
     /// spent in the window nor repeated in this block, and a fresh anchor.
     /// Computed against the history as it stands entering the block.
-    fn accept(&self, candidates: &[(Sigil, PublicKey)]) -> Accepted {
+    fn accept<S: Copy>(
+        &self,
+        candidates: &[(S, PublicKey)],
+        published: impl Fn(&S) -> PublishedSigil,
+    ) -> Accepted<S> {
         let fresh_anchors = self.fresh_anchors();
         let leaving = self.leaving_window();
         let mut seen: HashSet<Nullifier> = HashSet::new();
-        let mut accepted = Accepted::default();
-        for (sigil, publisher) in candidates {
+        let mut accepted = Accepted {
+            records: Vec::new(),
+            sigils: Vec::new(),
+            publishers: Vec::new(),
+            rejected: 0,
+        };
+        for (original, publisher) in candidates {
+            let sigil = published(original);
             let nullifier = sigil.nullifier();
             // The all-zero nullifier is reserved for absent accumulator
             // leaves and can never be spent.
             let valid = nullifier != Nullifier::RESERVED
-                && sigil.verify(&sigil.sig)
                 && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
                 && !seen.contains(&nullifier)
                 && fresh_anchors.contains(&sigil.anchor);
             if valid {
                 seen.insert(nullifier);
-                accepted.records.push(SigilRecord::of(sigil, *publisher));
-                accepted.sigils.push(*sigil);
+                accepted
+                    .records
+                    .push(SigilRecord::published(&sigil, *publisher));
+                accepted.sigils.push(*original);
                 if !accepted.publishers.contains(publisher) {
                     accepted.publishers.push(*publisher);
                 }
@@ -1656,18 +1668,9 @@ impl<I: SigilStore> Ledger<I> {
         {
             return Err(refuse("it names another publisher than the pinned one"));
         }
-        if !bundle.verify() {
-            return Err(refuse("its bundle is not signed by its publisher"));
-        }
-        if bundle.sigils.is_empty()
-            || bundle.sigils.len() > batch::MAX_BLOCK_SIGILS
-            || bundle
-                .sigils
-                .iter()
-                .any(|sigil| sigil.nullifier() == Nullifier::RESERVED || !sigil.verify(&sigil.sig))
-        {
+        if bundle.sigils.len() > batch::MAX_BLOCK_SIGILS || !bundle.verify() {
             return Err(refuse(
-                "its sigils are empty, oversized, or invalidly signed",
+                "its bundle is oversized or its signatures do not verify",
             ));
         }
         Ok(())
@@ -1707,22 +1710,23 @@ impl<I: SigilStore> Ledger<I> {
         );
         let mut candidates: Vec<(Sigil, PublicKey)> = sigils
             .iter()
+            .filter(|sigil| sigil.verify(&sigil.sig))
             .map(|sigil| (*sigil, publisher.public()))
             .collect();
         candidates.sort_by_key(|(sigil, _)| publication_order(sigil));
-        let accepted = self.accept(&candidates);
+        let accepted = self.accept(&candidates, Sigil::published);
         if accepted.records.is_empty() {
             return None;
         }
         let ordinal = self.history_leaf_count();
         self.append_block(block_height(ordinal), accepted.records);
         let root = self.root();
-        let bundle = publisher.sign(accepted.sigils);
+        let bundle = publisher.sign(accepted.sigils.clone());
         let signature = key.sign_block(&self.network, ordinal, &bundle, &root);
         Some(L2Block {
             ordinal,
             publisher: bundle.publisher,
-            sigils: bundle.sigils,
+            sigils: accepted.sigils,
             bundle_sig: bundle.sig,
             root,
             signature,
@@ -1744,12 +1748,12 @@ impl<I: SigilStore> Ledger<I> {
         }
         self.check_block_header(block)?;
         let bundle = &block.bundle;
-        let candidates: Vec<(Sigil, PublicKey)> = bundle
+        let candidates: Vec<_> = bundle
             .sigils
             .iter()
             .map(|sigil| (*sigil, bundle.publisher))
             .collect();
-        let accepted = self.accept(&candidates);
+        let accepted = self.accept(&candidates, |sigil| *sigil);
         if accepted.rejected > 0 || accepted.records.is_empty() {
             return Err(refuse("the rules reject a sigil in it"));
         }
@@ -1830,10 +1834,9 @@ fn note_applied(outcome: &mut BlockOutcome, block: &CarriedBlock) {
 }
 
 /// The candidates a block accepts: see [`Ledger::accept`].
-#[derive(Default)]
-struct Accepted {
+struct Accepted<S> {
     records: Vec<SigilRecord>,
-    sigils: Vec<Sigil>,
+    sigils: Vec<S>,
     publishers: Vec<PublicKey>,
     rejected: usize,
 }
@@ -2006,7 +2009,7 @@ impl Ledger<Archival> {
     /// and prove its inclusion, or `None` if it was never accepted.
     ///
     /// Returns the record (the block-tree leaf's preimage: nullifier,
-    /// account-state commitment, signature, publisher — see
+    /// account-state commitment, anchor, public nonce, publisher — see
     /// [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), the path to
     /// its block's sigil root, and the [`BlockCommitment`] binding that root
     /// at the block's history ordinal — so the proof attests *which
@@ -2348,6 +2351,16 @@ mod tests {
         let outcome = node.ingest_block(1, [encode_bundle(&tampered)]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(outcome.publishers.is_empty());
+
+        // The publisher authenticated this exact bundle, but one account
+        // signature is for a different commitment. No sibling can land.
+        let mut invalid = sigil(2);
+        invalid.msg = sigil(3).msg;
+        let bad_aggregate = test_publisher().sign(vec![sigil(1), invalid]);
+        let before = node.root();
+        let outcome = node.ingest_block(1, [encode_bundle(&bad_aggregate)]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(node.root(), before);
 
         // With no publisher pinned, a bundle from any key is accepted as long
         // as its signature verifies under the key it names.
@@ -3704,7 +3717,7 @@ mod tests {
             ..good.clone()
         })));
         let mut unsigned = good.clone();
-        unsigned.bundle.sigils = vec![sigil(2)];
+        unsigned.bundle.sigils = vec![sigil(2).published()];
         assert!(refused(&resigned(unsigned)));
         assert!(refused(&resigned(CarriedBlock {
             bundle: test_publisher().sign(vec![sigil(1), sigil(1)]),

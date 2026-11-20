@@ -43,7 +43,7 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 /// to compose soundly.
 ///
 /// - The response's nullifier (checked by
-///   [`InclusionResponse::verify_against_root`]), commitment, and signature
+///   [`InclusionResponse::verify_against_root`]), commitment, anchor and public nonce
 ///   must all match `sigil`'s own.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
 ///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
@@ -62,12 +62,8 @@ pub fn check_publication(
         "publication proof does not verify",
     )?;
     ensure(
-        publication.commitment == sigil.msg,
-        "publication proof's commitment is not this sigil's",
-    )?;
-    ensure(
-        publication.signature == sigil.sig,
-        "publication proof's signature is not this sigil's",
+        publication.matches_sigil(sigil),
+        "publication proof does not match the signed sigil",
     )?;
 
     let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
@@ -147,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "is not this sigil's")]
+    #[should_panic(expected = "publication proof does not match the signed sigil")]
     fn rejects_a_publication_proof_for_a_different_transition_sharing_the_nullifier() {
         let sigil = crate::testing::sigil(1);
         // Same key, so the same nullifier — but a different transition, the

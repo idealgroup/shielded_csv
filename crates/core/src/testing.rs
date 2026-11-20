@@ -205,7 +205,9 @@ pub fn test_publisher() -> PublisherKey {
 /// second block at an ordinal would make. Its signatures verify; its body
 /// does not produce its root.
 pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
-    let bundle = test_publisher().sign(sigils);
+    let mut sigils = sigils;
+    sigils.sort_by_key(crate::claim::sigil::publication_order);
+    let bundle = test_publisher().sign(sigils.clone());
     let signature = test_validator().sign_block(
         &crate::parameters::NetworkId::unbound(),
         block.ordinal,
@@ -214,7 +216,7 @@ pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
     );
     L2Block {
         publisher: bundle.publisher,
-        sigils: bundle.sigils,
+        sigils,
         bundle_sig: bundle.sig,
         signature,
         ..block.clone()

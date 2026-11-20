@@ -78,8 +78,9 @@ fn block_message(network: &NetworkId, ordinal: u64, bundle: &Bundle, root: &Stat
     preimage[0] = tag::BLOCK_MESSAGE;
     preimage[1..33].copy_from_slice(&network.0);
     preimage[33..41].copy_from_slice(&ordinal.to_le_bytes());
-    preimage[41..73]
-        .copy_from_slice(bundle_signing_message(&bundle.publisher, &bundle.sigils).as_ref());
+    preimage[41..73].copy_from_slice(
+        bundle_signing_message(&bundle.publisher, &bundle.sigils, &bundle.response).as_ref(),
+    );
     preimage[73..].copy_from_slice(&root.digest());
     Message::from_digest(hash_bytes(&preimage))
 }
@@ -389,14 +390,15 @@ mod tests {
         let mut preimage = vec![tag::BLOCK_MESSAGE];
         preimage.extend_from_slice(&[1; 32]);
         preimage.extend_from_slice(&7u64.to_le_bytes());
-        preimage
-            .extend_from_slice(bundle_signing_message(&bundle.publisher, &bundle.sigils).as_ref());
+        preimage.extend_from_slice(
+            bundle_signing_message(&bundle.publisher, &bundle.sigils, &bundle.response).as_ref(),
+        );
         preimage.extend_from_slice(&[2; 32]);
         let message = block_message(&network, 7, &bundle, &root);
         assert_eq!(message.as_ref(), &hash_bytes(&preimage));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "c9571a773108729f22cc7e92172aa26f8c4b30f2039cee80284123b0b36fac9a"
+            "0662a347f9bfde71865a5ba57d94f28db8727502aec5b0f1f885fb1fb96d00d5"
         );
     }
 

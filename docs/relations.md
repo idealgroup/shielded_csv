@@ -35,6 +35,10 @@ guarantees that an admitted publication can use the original preparation,
 and receiver expiry uses the same anchor as sender recovery. Older or newer
 sigil anchors are rejected; the account anchor remains private.
 
+The publication check matches the full wallet sigil to the compact inclusion
+leaf by key, commitment, anchor and public nonce. It verifies the supplied
+BIP340 signature so a different response scalar cannot open the same leaf.
+
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a
 relation is one the account already commits

@@ -18,8 +18,8 @@ use std::borrow::Borrow;
 use secp256k1::{XOnlyPublicKey, schnorr};
 
 use crate::claim::sigil::{
-    AccountStateCommitment, Bundle, SIGIL_BYTES, Sigil, Signature, decode_bundle, encode_bundle,
-    encoded_bundle_len,
+    AccountStateCommitment, Bundle, SIGIL_BYTES, Sigil, Signature, aggregate_response,
+    decode_bundle, encode_bundle, encoded_bundle_len,
 };
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
@@ -35,11 +35,11 @@ pub const BLOCK_OVERHEAD: usize = 8 + 32 + 2 + 64 + 32 + 64;
 /// Bytes a block takes in a [`Batch`] besides its anchor groups and sigil
 /// entries: its bundle's length, publisher and signature, its root, and the
 /// validator's signature.
-pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64 + 32 + 64;
+pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64 + 32 + 32 + 64;
 
 /// The most bytes one sigil adds to a [`Batch`]: its entry, in an anchor
 /// group of its own.
-pub const CARRIED_SIGIL_BYTES: usize = 32 + 1 + 32 + 32 + 64;
+pub const CARRIED_SIGIL_BYTES: usize = 32 + 1 + 32 + 32 + 32;
 
 /// The most sigils one block holds: what its `u16` count can name.
 pub const MAX_BLOCK_SIGILS: usize = u16::MAX as usize;
@@ -123,6 +123,7 @@ impl L2Block {
             let (pubkey, entry) = entry.split_first_chunk::<32>()?;
             let (msg, entry) = entry.split_first_chunk::<32>()?;
             let (anchor, sig) = entry.split_first_chunk::<32>()?;
+            secp256k1::Scalar::from_be_bytes(sig[32..].try_into().ok()?).ok()?;
             sigils.push(Sigil {
                 pubkey: PublicKey::from_bytes(*pubkey).ok()?,
                 msg: AccountStateCommitment(*msg),
@@ -192,7 +193,9 @@ impl From<&L2Block> for CarriedBlock {
             ordinal: block.ordinal,
             bundle: Bundle {
                 publisher: block.publisher,
-                sigils: block.sigils.clone(),
+                sigils: block.sigils.iter().map(Sigil::published).collect(),
+                response: aggregate_response(&block.sigils)
+                    .expect("canonical responses in a signed block"),
                 sig: block.bundle_sig,
             },
             root: block.root,
@@ -227,14 +230,13 @@ impl<I: SigilStore> Ledger<I> {
                 .publisher
                 .is_some_and(|key| key != bundle.publisher)
             || !bundle.verify()
-            || !bundle.sigils.iter().all(|sigil| sigil.verify(&sigil.sig))
         {
             return None;
         }
         let records: Vec<_> = bundle
             .sigils
             .iter()
-            .map(|sigil| SigilRecord::of(sigil, bundle.publisher))
+            .map(|sigil| SigilRecord::published(sigil, bundle.publisher))
             .collect();
         self.complete_block_records(&root, &records).then_some(root)
     }
@@ -331,12 +333,14 @@ mod tests {
     fn block(ordinal: u64, sigils: Vec<Sigil>) -> L2Block {
         let key = validator_key(5);
         let root = StateRoot([ordinal as u8; 32]);
-        let bundle = test_publisher().sign(sigils);
+        let mut sigils = sigils;
+        sigils.sort_by_key(crate::claim::sigil::publication_order);
+        let bundle = test_publisher().sign(sigils.clone());
         let signature = key.sign_block(&NetworkId::unbound(), ordinal, &bundle, &root);
         L2Block {
             ordinal,
             publisher: bundle.publisher,
-            sigils: bundle.sigils,
+            sigils,
             bundle_sig: bundle.sig,
             root,
             signature,

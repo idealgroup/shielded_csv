@@ -243,6 +243,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 29 uses compact publication proofs and the corresponding ledger roots.
 // Format 28 persists contact-card rotations, the first card held for each
 // contact and restored lookahead courier routes.
 // Format 27 adds the contacts, the public card and the request tombstones,
@@ -262,7 +263,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 28;
+const KEYFILE_FORMAT: u32 = 29;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
@@ -1809,9 +1810,7 @@ impl Wallet {
         if publication.root != attested.root() || !publication.verify(&nullifier) {
             return Err(WalletError::PublicationRejected);
         }
-        if publication.commitment != pending.prepared.sigil.msg
-            || publication.signature != pending.prepared.sigil.sig
-        {
+        if !publication.matches_sigil(&pending.prepared.sigil) {
             return Err(WalletError::NotOurPublication);
         }
         let prepared = pending.prepared.clone();

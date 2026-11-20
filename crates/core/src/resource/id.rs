@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn the_ledger_side_preimages_open_with_their_tags() {
         use crate::claim::coin::{Coin, coin_identifier};
-        use crate::claim::sigil::{bundle_signing_message, inclusion_leaf};
+        use crate::claim::sigil::bundle_signing_message;
         use crate::ledger::accumulator::Accumulator;
         use crate::ledger::mmr::MmrAccumulator;
         use crate::ledger::{StateRoot, history_leaf, smt::key_of};
@@ -661,28 +661,36 @@ mod tests {
             tagged(tag::OUTGOING_LEAF, &[&coin.to_bytes()[..72]])
         );
 
-        let sigil = sigil(1);
+        let sigil = sigil(1).published();
         let publisher = test_publisher().public();
         assert_eq!(
-            inclusion_leaf(&sigil.nullifier(), &sigil.msg, &sigil.sig, &publisher),
+            sigil.inclusion_leaf(&publisher),
             tagged(
                 tag::INCLUSION_LEAF,
                 &[
                     &sigil.nullifier().0,
                     &sigil.msg.0,
-                    &sigil.sig.0.serialize(),
+                    &sigil.anchor,
+                    &sigil.nonce,
                     &publisher.to_bytes(),
                 ]
             )
         );
+        // The bundle's unsigned body: the aggregate response, then one
+        // anchor group holding the one sigil.
+        let response = [7; 32];
         assert_eq!(
-            bundle_signing_message(&publisher, &[sigil]).as_ref(),
+            bundle_signing_message(&publisher, &[sigil], &response).as_ref(),
             &tagged(
                 tag::BUNDLE_MESSAGE,
                 &[
                     &publisher.to_bytes(),
-                    &1u32.to_le_bytes(),
-                    &sigil.canonical_bytes(),
+                    &response,
+                    &sigil.anchor,
+                    &[1],
+                    &sigil.nullifier().0,
+                    &sigil.msg.0,
+                    &sigil.nonce,
                 ]
             )
         );

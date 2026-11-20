@@ -1160,7 +1160,7 @@ impl<S: SigilStore> Bridge<S> {
                             Outcome::Waiting
                         }
                     }
-                    Some(publication) if publication.signature != pending.prepared.sigil.sig => {
+                    Some(publication) if !publication.matches_sigil(&pending.prepared.sigil) => {
                         Outcome::Rejected("superseded by another sigil at the same nullifier; submit a later handoff or completed proof".into())
                     }
                     Some(publication) => {

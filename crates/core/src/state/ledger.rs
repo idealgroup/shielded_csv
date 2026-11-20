@@ -98,7 +98,7 @@ impl State for Validator {
     }
 
     /// Prove the sigil itself is included in ledger history — the block-tree
-    /// leaf binds the nullifier, the account-state commitment, the signature,
+    /// leaf binds the nullifier, the account-state commitment, anchor, public nonce,
     /// and the publisher, and the block's history leaf binds its ordinal, so
     /// this attests the whole transition, who submitted it, and in which block
     /// (see [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)). Served under the root
@@ -116,7 +116,8 @@ impl State for Validator {
         InclusionResponse {
             nullifier: record.nullifier,
             commitment: record.commitment,
-            signature: record.signature,
+            anchor: record.anchor,
+            nonce: record.nonce,
             publisher: record.publisher,
             block_proof,
             block,
@@ -216,9 +217,20 @@ mod tests {
         tampered.commitment = other.msg;
         assert!(!tampered.verify(&nullifier));
 
-        // Same for the signature that authorised it...
+        assert!(proof.matches_sigil(&spent));
+        let mut altered = spent;
+        let mut bytes = altered.sig.0.serialize();
+        bytes[63] ^= 1;
+        altered.sig = Signature(secp256k1::schnorr::Signature::from_slice(&bytes).unwrap());
+        assert_eq!(altered.published(), spent.published());
+        assert!(!proof.matches_sigil(&altered));
         let mut tampered = proof.clone();
-        tampered.signature = other.sig;
+        tampered.anchor[0] ^= 1;
+        assert!(!tampered.verify(&nullifier));
+
+        // The public nonce is part of the authenticated leaf.
+        let mut tampered = proof.clone();
+        tampered.nonce = other.published().nonce;
         assert!(!tampered.verify(&nullifier));
 
         // ...and for the nullifier itself.

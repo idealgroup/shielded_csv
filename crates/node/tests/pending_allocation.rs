@@ -29,7 +29,8 @@ unsafe impl GlobalAlloc for Count {
 #[global_allocator]
 static ALLOC: Count = Count;
 
-const HISTORY_BATCHES: u128 = 8;
+// Compact bodies must still exceed the allocation budget in total.
+const HISTORY_BATCHES: u128 = 12;
 const SIGILS_PER_BATCH: u128 = 32;
 const QUEUED: u128 = 150;
 const MAX_PENDING_ALLOCATION: usize = 32 * 1024;

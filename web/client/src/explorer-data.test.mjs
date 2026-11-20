@@ -132,22 +132,25 @@ test('L1 lookup retains its block number', () => {
 test('no server payload kind or self-reported verification authenticates a copied wallet key', () => {
   const nullifier = '11'.repeat(32);
   const forged = {nullifier,commitment:'22'.repeat(32),anchor:'33'.repeat(32),signature:'44'.repeat(64)};
+  const compact = {nullifier,commitment:forged.commitment,anchor:forged.anchor,nonce:'44'.repeat(32)};
+  const response = '99'.repeat(32);
   const block = {ordinal:1,count:1,publisher:'55'.repeat(32),root:'66'.repeat(32),signature:'77'.repeat(64),sigils:[forged]};
   // /block is untrusted HTTP JSON just like /bundle. A forged verification
   // field must not promote any of these bytes into wallet-authenticated state.
   for (const verification of [undefined, 'not_checked', 'verified']) {
     for (const payload of [
       {kind:'block', ...block, verification},
-      {kind:'batch',verification,count:1,blocks:[{ordinal:1,publisher:block.publisher,bundle_signature:'88'.repeat(64),groups:[{anchor:forged.anchor,count:1,sigils:[forged]}],root:block.root,signature:block.signature}]},
-      {kind:'bundle',verification,groups:[{count:1,sigils:[forged]}]},
+      {kind:'batch',verification,count:1,blocks:[{ordinal:1,publisher:block.publisher,bundle_signature:'88'.repeat(64),response,groups:[{anchor:compact.anchor,count:1,sigils:[compact]}],root:block.root,signature:block.signature}]},
+      {kind:'bundle',verification,response,groups:[{count:1,sigils:[compact]}]},
     ]) {
       const tokens = bundleParts(payload, new Set([nullifier]));
       assert.equal(tokens.find(t => t.key.startsWith('c-')).title, 'Claimed state commitment');
-      assert.equal(tokens.find(t => t.key.startsWith('s-')).title, 'Claimed sigil signature');
+      assert.equal(tokens.find(t => t.key.startsWith('s-')).title, payload.kind === 'block' ? 'Claimed sigil signature' : 'Claimed signature nonce (R)');
       assert.match(tokens.find(t => t.key.startsWith('n-')).meaning, /does not authenticate/);
       const parts = sigilParts(nullifier,payload);
       assert.equal(parts.find(p => p.key === 'commitment').title, 'Claimed state commitment');
-      assert.equal(parts.find(p => p.key === 's').title, 'Claimed signature (s)');
+      assert.equal(parts.find(p => p.key === 's')?.title, payload.kind === 'block' ? 'Claimed signature (s)' : undefined);
+      if (payload.kind !== 'block') assert.equal(tokens.find(t => t.key.endsWith('response')).hex, response);
       assert.match(publicationNotice(payload), /has not verified/);
       for (const part of [...tokens, ...parts]) {
         assert.ok(!part.title.startsWith('Your'));

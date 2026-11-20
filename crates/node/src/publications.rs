@@ -49,6 +49,10 @@ pub trait PublicationLedger {
     fn ordinal(&self, _root: &StateRoot) -> Option<u64> {
         None
     }
+    /// The one publisher whose bundles count, if the ledger pins one.
+    fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
+        None
+    }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot>;
@@ -62,6 +66,10 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
     }
     fn sequencing(&self) -> Sequencing {
         self.config().consensus.sequencing
+    }
+
+    fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
+        self.config().publisher
     }
 
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
@@ -123,15 +131,20 @@ impl PublishedBlock {
         for (txid, payload) in publications {
             let records: Vec<(SigilRecord, Option<StateRoot>)> = match ledger.sequencing() {
                 Sequencing::L1 => {
-                    let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify())
-                    else {
+                    // As at ingest, the pinned publisher is checked before
+                    // the aggregate: another publisher's bundle lands no
+                    // sigil, so its account signatures are not worth
+                    // verifying.
+                    let Some(bundle) = decode_bundle(payload).filter(|bundle| {
+                        ledger.publisher().is_none_or(|key| key == bundle.publisher)
+                            && bundle.verify()
+                    }) else {
                         continue;
                     };
                     bundle
                         .sigils
                         .iter()
-                        .filter(|sigil| sigil.verify(&sigil.sig))
-                        .map(|sigil| (SigilRecord::of(sigil, bundle.publisher), None))
+                        .map(|sigil| (SigilRecord::published(sigil, bundle.publisher), None))
                         .collect()
                 }
                 Sequencing::Validator => {
@@ -147,7 +160,7 @@ impl PublishedBlock {
                         .flat_map(|(block, root)| {
                             let bundle = &block.bundle;
                             bundle.sigils.iter().map(move |sigil| {
-                                (SigilRecord::of(sigil, bundle.publisher), Some(root))
+                                (SigilRecord::published(sigil, bundle.publisher), Some(root))
                             })
                         })
                         .collect()
@@ -1007,14 +1020,13 @@ mod tests {
         let mut changed = valid;
         changed.anchor = [0x55; 32];
         assert!(!changed.verify(&changed.sig));
-        // The accepted leaf omits the anchor, so matching it cannot replace
-        // verification of the sigil's signature over that anchor.
-        assert_eq!(
+        // The compact leaf also binds the anchor explicitly.
+        assert_ne!(
             SigilRecord::of(&changed, test_publisher().public()),
             SigilRecord::of(&valid, test_publisher().public())
         );
         let malformed = bundle(&[changed]);
-        assert!(decode_bundle(&malformed).unwrap().verify());
+        assert!(!decode_bundle(&malformed).unwrap().verify());
         assert!(
             PublishedBlock::scanned(
                 2,

@@ -73,8 +73,8 @@ const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
 const MAX_DATA_LEN: usize = 360_000;
 
 // A full bundle fits even when every sigil opens its own anchor group: a
-// 96-byte header, then 161 bytes per sigil (`encode_bundle`).
-const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
+// 128-byte header, then 129 bytes per sigil (`encode_bundle`).
+const _: () = assert!(128 + 129 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
 const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
 
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).

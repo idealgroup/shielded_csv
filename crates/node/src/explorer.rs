@@ -35,11 +35,12 @@
 //!   sequencing, posted batches appear under `/blocks`.
 //! - `GET /bundle/{txid}` — the publication a DA transaction carried,
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
-//!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
-//!   anchor, signature }] }], bytes }`; a batch: `{ kind: "batch", carrier,
-//!   framing, count, blocks: [<block>], bytes }`, each block
-//!   `{ ordinal, publisher, bundle_signature, groups, root, signature }`. Hex
-//!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
+//!   signature, response, groups: [{ anchor, count, sigils: [{ nullifier,
+//!   commitment, anchor, nonce }] }], bytes }`, `response` the bundle's one
+//!   BIP 458 aggregate and `nonce` each sigil's public nonce; a batch:
+//!   `{ kind: "batch", carrier, framing, count, blocks: [<block>], bytes }`,
+//!   each block `{ ordinal, publisher, bundle_signature, response, groups,
+//!   root, signature }`. Hex throughout. `carrier` is `annex` or `witness`; `framing` the parts
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
 //!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
 //!   the chain, so `404` for a transaction without our marker or
@@ -80,7 +81,7 @@ use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
-use glass_core::claim::sigil::{Sigil, anchor_groups, decode_bundle};
+use glass_core::claim::sigil::{PublishedSigil, Sigil, anchor_groups, decode_bundle};
 use glass_core::ledger::SigilStore;
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::parameters::Sequencing;
@@ -723,7 +724,15 @@ impl From<&Sigil> for SigilView {
 struct GroupView {
     anchor: String,
     count: usize,
-    sigils: Vec<SigilView>,
+    sigils: Vec<CompactSigilView>,
+}
+
+#[derive(Serialize)]
+struct CompactSigilView {
+    nullifier: String,
+    commitment: String,
+    anchor: String,
+    nonce: String,
 }
 
 #[derive(Serialize)]
@@ -734,6 +743,7 @@ struct BundleView {
     framing: Vec<FramingPart>,
     publisher: String,
     signature: String,
+    response: String,
     groups: Vec<GroupView>,
     bytes: usize,
 }
@@ -769,6 +779,7 @@ struct CarriedBlockView {
     ordinal: u64,
     publisher: String,
     bundle_signature: String,
+    response: String,
     groups: Vec<GroupView>,
     root: String,
     signature: String,
@@ -780,6 +791,7 @@ impl From<&CarriedBlock> for CarriedBlockView {
             ordinal: block.ordinal,
             publisher: hex::encode(block.bundle.publisher.to_bytes()),
             bundle_signature: hex::encode(block.bundle.sig.0.serialize()),
+            response: hex::encode(block.bundle.response),
             groups: group_views(&block.bundle.sigils),
             root: hex::encode(block.root.0),
             signature: hex::encode(block.signature.serialize()),
@@ -787,12 +799,20 @@ impl From<&CarriedBlock> for CarriedBlockView {
     }
 }
 
-fn group_views(sigils: &[Sigil]) -> Vec<GroupView> {
+fn group_views(sigils: &[PublishedSigil]) -> Vec<GroupView> {
     anchor_groups(sigils)
         .map(|group| GroupView {
             anchor: hex::encode(group[0].anchor),
             count: group.len(),
-            sigils: group.iter().map(SigilView::from).collect(),
+            sigils: group
+                .iter()
+                .map(|s| CompactSigilView {
+                    nullifier: s.nullifier().to_string(),
+                    commitment: hex::encode(s.msg.0),
+                    anchor: hex::encode(s.anchor),
+                    nonce: hex::encode(s.nonce),
+                })
+                .collect(),
         })
         .collect()
 }
@@ -839,6 +859,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
             framing: carried.framing,
             publisher: hex::encode(bundle.publisher.to_bytes()),
             signature: hex::encode(bundle.sig.0.serialize()),
+            response: hex::encode(bundle.response),
             groups: group_views(&bundle.sigils),
             bytes: carried.bytes,
         })

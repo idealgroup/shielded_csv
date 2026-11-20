@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
 use glass_core::claim::sigil::{
-    Nullifier, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
+    Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -63,9 +63,9 @@ mod index;
 pub mod server;
 
 /// The most sigils a bundle holds by default: as many as always fit one DA
-/// payload. A sigil costs 128 bytes in its bundle plus a 33-byte anchor group
+/// payload. A sigil costs 96 bytes in its bundle plus a 33-byte anchor group
 /// header when its anchor differs from its neighbour's, so the worst case is
-/// 161 bytes each.
+/// 129 bytes each.
 pub const MAX_BUNDLE_SIGILS: usize = 2000;
 
 /// The most sigils the queue holds by default. Accepted sigils enter the
@@ -160,7 +160,13 @@ impl<H> InFlight<H> {
     /// The nullifiers it carries; none should its bytes not decode.
     pub fn nullifiers(&self) -> Vec<Nullifier> {
         decode_bundle(&self.bytes)
-            .map(|bundle| bundle.sigils.iter().map(Sigil::nullifier).collect())
+            .map(|bundle| {
+                bundle
+                    .sigils
+                    .iter()
+                    .map(PublishedSigil::nullifier)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -239,7 +245,7 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     queue: Vec<Sigil>,
     /// The sigils of each L1 bundle in flight, which the ledger does not hold
     /// yet. Empty under validator sequencing, where it holds every block.
-    in_flight: BTreeMap<Digest, Vec<Sigil>>,
+    in_flight: BTreeMap<Digest, Vec<PublishedSigil>>,
     /// Without a data directory, the bytes the index holds for the blocks
     /// sequenced so far and their batches ([`history_cost`] bounds them), and
     /// the most [`Self::submit`] lets them reach.
@@ -365,6 +371,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 self.queue = glass_core::wire::decode_exact(&bytes).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "undecodable publisher queue")
                 })?;
+                if self.queue.iter().any(|sigil| !sigil.verify(&sigil.sig)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid signed sigil in publisher queue",
+                    ));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -526,6 +538,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             for bundle in self.in_flight_bundles() {
                 let bid = hash_bytes(&bundle.bytes);
                 let sigils = decode_bundle(&bundle.bytes)
+                    .filter(|bundle| bundle.publisher == self.key.public() && bundle.verify())
                     .ok_or_else(|| invalid("the log holds this publisher's bundles"))?
                     .sigils;
                 // A crash can leave the checkpoint ahead of the ingestion event.
@@ -552,7 +565,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .in_flight
             .values()
             .flatten()
-            .map(Sigil::nullifier)
+            .map(PublishedSigil::nullifier)
             .collect();
         self.queue.retain(|sigil| {
             !outstanding.contains(&sigil.nullifier())
@@ -770,10 +783,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if let Some(held) = self
             .queue
             .iter()
-            .chain(self.in_flight.values().flatten())
+            .map(Sigil::published)
+            .chain(self.in_flight.values().flatten().copied())
             .find(|held| held.nullifier() == nullifier)
         {
-            return if *held == sigil {
+            return if held == sigil.published() {
                 Ok(self.receipt(&sigil))
             } else {
                 Err(SubmitError::Conflict)
@@ -1436,7 +1450,10 @@ mod tests {
         assert_eq!(in_flight.handles, sent);
         // The explorer reads the annex a transaction carried from the log.
         let bytes = publisher.bundle_carried_by(&sent[0]).unwrap();
-        assert_eq!(decode_bundle(&bytes).unwrap().sigils, vec![sigil(1)]);
+        assert_eq!(
+            decode_bundle(&bytes).unwrap().sigils,
+            vec![sigil(1).published()]
+        );
         let unknown = crate::da::memory::MemoryHandle {
             height: u32::MAX,
             hash: [0; 32],
@@ -2410,6 +2427,73 @@ mod tests {
             broken.persist(&base.join("log")).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A logged block whose signatures were altered so that their aggregate
+    /// is unchanged carries the same bundle, root and validator signature,
+    /// so the ledger would replay it. The log is refused for the signatures
+    /// themselves, which the block record serves.
+    #[tokio::test]
+    async fn a_logged_block_with_invalid_signatures_under_a_valid_aggregate_is_refused() {
+        use glass_core::claim::sigil::Signature;
+        use secp256k1::{Scalar, SecretKey, schnorr};
+        let base = std::env::temp_dir().join(format!("glass-forged-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
+        publisher.submit(sigil(1)).unwrap();
+        publisher.submit(sigil(2)).unwrap();
+        let block = publisher.sequence().unwrap();
+        drop(publisher);
+
+        let scalar = |bytes: &[u8]| SecretKey::from_slice(bytes).unwrap();
+        let tweak = |key: SecretKey| Scalar::from_be_bytes(key.secret_bytes()).unwrap();
+        let shifted = |sigil: &mut Sigil, by: &Scalar| {
+            let mut bytes = sigil.sig.0.serialize();
+            let response = scalar(&bytes[32..]).add_tweak(by).unwrap();
+            bytes[32..].copy_from_slice(&response.secret_bytes());
+            sigil.sig = Signature(schnorr::Signature::from_slice(&bytes).unwrap());
+        };
+        let response = |block: &L2Block| scalar(&CarriedBlock::from(block).bundle.response);
+        // Move the second response, then take what that added to the
+        // aggregate back out of the first, whose weight is one.
+        let mut forged = block.clone();
+        shifted(&mut forged.sigils[1], &Scalar::ONE);
+        let excess = response(&forged)
+            .add_tweak(&tweak(response(&block).negate()))
+            .unwrap();
+        shifted(&mut forged.sigils[0], &tweak(excess.negate()));
+        assert_eq!(CarriedBlock::from(&forged), CarriedBlock::from(&block));
+        assert!(forged.sigils.iter().all(|sigil| !sigil.verify(&sigil.sig)));
+
+        let dir = base.join("log");
+        let log = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        let forged_log = log.replace(&hex::encode(block.encode()), &hex::encode(forged.encode()));
+        assert_ne!(forged_log, log);
+        std::fs::write(dir.join(LOG_FILE), forged_log).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().unwrap() != LOG_FILE {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let mut rebuilt = Publisher::with_ledger(
+            da,
+            config(8),
+            glass_core::testing::test_publisher(),
+            share(Ledger::<Pruned>::new(LedgerConfig {
+                consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
+                    .with_sequencing(Sequencing::Validator),
+                publisher: Some(glass_core::testing::test_publisher().public()),
+                validator: Some(glass_core::testing::test_validator().public()),
+                ..LedgerConfig::new(200)
+            })),
+        )
+        .sequencing_with(glass_core::testing::test_validator());
+        let refusal = rebuilt.persist(&dir).unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::InvalidData);
+        assert!(refusal.to_string().contains("invalid sigil signature"));
         let _ = std::fs::remove_dir_all(base);
     }
 

@@ -712,7 +712,7 @@ mod tests {
         // pinning, endpoint overrides) off.
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
-        assert_eq!(shipped.marker.as_deref(), Some("5c05"));
+        assert_eq!(shipped.marker.as_deref(), Some("5c07"));
         assert_eq!(shipped.scan_start_height, None);
         // The default node runs all five services, verified (the pinned
         // demo validator is active — one in-process node can serve its own

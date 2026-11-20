@@ -33,7 +33,10 @@ max_anchor_age = 100
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
 sequencing = "validator"
 # Batches are a DA format of their own, so this network scans under its own
-# marker: the L1-sequenced network's bundles are under "5c05".
+# marker: the L1-sequenced network's bundles are under "5c07". It stays the
+# same across consensus versions, since the deploy refuses a marker change
+# (verify-l2-network.py) and a block signature commits to the consensus version, so
+# ingest rejects an earlier version's batches.
 marker = "5c06"
 
 [publisher]

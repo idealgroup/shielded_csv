@@ -3309,9 +3309,7 @@ impl WalletService {
                             publication.attestation.as_ref(),
                         )
                         .await?;
-                    if publication.response.commitment != tx.sigil.msg
-                        || publication.response.signature != tx.sigil.sig
-                    {
+                    if !publication.response.matches_sigil(&tx.sigil) {
                         return Err(Error::SpentByAnotherCopy);
                     }
                     break (tx, true);
@@ -3718,9 +3716,7 @@ impl WalletService {
         // An inclusion under this key may belong to another wallet copy's
         // state. Authenticate that it is our pending sigil before recording
         // confirmation, even when the later ratchet cannot yet finish.
-        if publication.response.commitment != sigil.msg
-            || publication.response.signature != sigil.sig
-        {
+        if !publication.response.matches_sigil(sigil) {
             return Err(WalletError::NotOurPublication.into());
         }
         // The sigil is under a root the pinned validator attested: its
@@ -4464,9 +4460,7 @@ impl WalletService {
         published_at: StateRoot,
         uniqueness_window: u32,
     ) -> Result<CoinProof, Error> {
-        if publication.commitment != pending.prepared.sigil.msg
-            || publication.signature != pending.prepared.sigil.sig
-        {
+        if !publication.matches_sigil(&pending.prepared.sigil) {
             return Err(WalletError::CoinProofRejected.into());
         }
         let chain = if pending.prepared.end == published_at {
@@ -4583,9 +4577,7 @@ impl WalletService {
                 Err(e) => return Err(e.into()),
             };
             let published_at = attested.root();
-            if publication.response.commitment != sigil.msg
-                || publication.response.signature != sigil.sig
-            {
+            if !publication.response.matches_sigil(&sigil) {
                 receipts.rejected += self.wallet.drop_incoming(&sigil).len();
                 self.persist().await?;
                 continue;

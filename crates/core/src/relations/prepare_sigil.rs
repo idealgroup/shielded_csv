@@ -487,7 +487,7 @@ mod tests {
     /// The publication must be of the prepared sigil itself, not another
     /// transition under its key.
     #[test]
-    #[should_panic(expected = "is not this sigil's")]
+    #[should_panic(expected = "publication proof does not match the signed sigil")]
     fn rejects_a_publication_of_another_sigil_under_the_key() {
         let (mut vrpc, id, account, _, _, prepared) = prepared_from_birth();
         let other = id

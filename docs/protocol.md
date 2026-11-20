@@ -15,13 +15,32 @@ rotates keys.
 
 ## What a client posts
 
-The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
+The unit written to DA is a **bundle**: `Bundle { publisher, sigils, response, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
-(`bundle_signing_message`, protocol format: `0x26 ‖ publisher ‖ count_le ‖ sigil…`, each
-sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
-the signature under the key the bundle *names* and rejects the whole payload if it
-fails, exactly like an undecodable one. In the permissioned iteration ingest also
+(`bundle_signing_message`, protocol format, below).
+
+Wallets submit ordinary 64-byte BIP340 signatures. The publisher checks each
+submission, sorts by anchor and then nullifier, and half-aggregates the sigil
+signatures across the entire bundle. Each ordered BIP 458 input consists of
+the x-only nullifier key, the 32-byte sigil signing digest, and the original
+signature. Each entry retains its public nonce. One shared scalar replaces the
+individual response scalars. Receipts still cover the original signed sigil.
+The construction follows [BIP 458](https://github.com/bitcoin/bips/blob/master/bip-0458.mediawiki),
+including the `BIP0458/randomizer` tag and the first coefficient of one.
+
+```text
+group   = anchor32 ‖ count_u8 ‖ (nullifier32 ‖ commitment32 ‖ nonce32){count}
+body    = aggregate_response32 ‖ group+
+bundle  = publisher32 ‖ publisher_sig64 ‖ body
+publisher signing digest = H(0x26 ‖ publisher32 ‖ body)
+```
+
+Ingest verifies the publisher signature and the aggregate for the complete
+ordered set. An invalid aggregate rejects the entire bundle. With a valid
+aggregate, L1 sequencing still applies freshness and uniqueness per sigil.
+Validator sequencing requires every entry to be admissible and the resulting
+root to match the signed block. In the permissioned iteration ingest also
 **pins the publisher**: every node is configured with the one publisher key whose
 bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`; the spec's
 publisher key, a [consensus parameter](spec.md#parameters)), and a validly
@@ -37,18 +56,33 @@ actually permissioned** — anyone can sign a bundle it accepts. The shipped
 secret, and `pubkey` must then be changed to match).
 The signature also makes every accepted sigil attributable, which the
 `(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
-attribution per block; the sigil log records it per sigil. On the wire
-(`encode_bundle`, protocol format, hand-rolled rather than bincode since every
-node must agree on it byte for byte) each anchor is written once per group of
-sigils sharing it: `publisher ‖ sig ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖
-sig){count})+`. `Bundle::signed` sorts the sigils by anchor, then nullifier, and
-`decode_bundle` admits only that unique encoding — strictly increasing sigils,
-groups of 1 to 255, an anchor starting a second group only after a full one —
-so the publisher's order is also the block tree's leaf order. The DA format is
-versioned by the txid **marker prefix** (`marker = "5c05"` = bundle v5, anchors
-grouped; "5c04" carried an anchor per sigil, "5c03" a stored Schnorr challenge,
-"5c02" was the SHA-256-hashed v2), so scanners of
-different versions never see each other's publications.
+attribution per block; the sigil log records it per sigil.
+
+The wire encoding (`encode_bundle`, protocol format) is hand-rolled rather
+than bincode, since every node must agree on it byte for byte. Each anchor is
+written once per group of sigils sharing it. `Bundle::signed` sorts the sigils
+by anchor, then nullifier, and `decode_bundle` admits only that unique
+encoding — entries strictly increasing by (anchor, nullifier), groups of 1 to
+255, an anchor starting a second group only after a full one — so the
+publisher's order is also the block tree's leaf order and the order the
+aggregate is verified in. For `n` sigils and `g` groups the bundle takes
+`128 + 33g + 96n` bytes, saving `32(n−1)` bytes versus the full-signature
+bundle.
+
+Two things keep publications of different versions apart. A node scans only
+transactions whose txid starts with its **marker prefix**, so a network that
+takes a new marker with a new DA format never sees the earlier format's
+publications. The L1-sequenced demo network does this: it uses `5c07` for
+half-aggregated bundles, after "5c05" (a full signature per sigil), "5c04"
+(an anchor per sigil), "5c03" (a stored Schnorr challenge) and "5c02" (the
+SHA-256-hashed v2). The validator-sequenced demo does not: it keeps `5c06`
+for its batches across consensus versions, because that network's deploy
+refuses a marker change as a change of network identity
+(`deploy/verify-l2-network.py`). Its scanner therefore does read earlier
+versions' batches when it replays, and ingest rejects them: a validator's
+block signature is over the network identity, which includes the consensus
+version. Staging, also validator-sequenced, keeps its marker `d3b6` the same
+way.
 
 On Bitcoin a bundle travels in one of two **carriers**
 (`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
@@ -76,23 +110,48 @@ after — the order of bundles within a block, ingest, the publication index —
 unchanged by which carrier brought them. A node reads both carriers whatever it
 publishes in.
 
-Reading the witness carrier is an ingest-rule change, so it bumped
-`CONSENSUS_VERSION` from 1 to 2 (`crates/core/src/parameters.rs`); the marker
-stays "5c05", since the bundle encoding and the annex framing are unchanged
-and every annex publication is just as valid under version 2. A version-1 node
-and a version-2 node scanning the same marker diverge from the first block in
-which the pinned publisher's bundle reaches the chain only in a reveal, or in a
-reveal earlier than in an annex — which anyone can arrange by copying a signed
-bundle into an envelope. The version makes that divergence refused rather than
-silent ([consensus](consensus.md#consensus-version)): a node refuses a data
-directory written under version 1 (exit 65), wallets refuse a validator root,
-proof or publisher on the other version, and nodes relay no signature across
-it. The protocol has no users yet, so a re-sync is the whole migration; a
-re-synced node starts scanning at the DA tip, as every fresh node does, so the
-ledger history it built under version 1 is not rebuilt.
+Reading the witness carrier is an ingest rule, so adding it bumped
+`CONSENSUS_VERSION` from 1 to 2 (`crates/core/src/parameters.rs`) without
+changing the marker: the bundle encoding and the annex framing were unchanged,
+and every annex publication was just as valid under version 2. A version-1
+node and a version-2 node scanning the same marker diverge from the first
+block in which the pinned publisher's bundle reaches the chain only in a
+reveal, or in a reveal earlier than in an annex — which anyone can arrange by
+copying a signed bundle into an envelope. The version makes that divergence
+refused rather than silent ([consensus](consensus.md#consensus-version)): a
+node refuses a data directory written under another version (exit 65), wallets
+refuse a validator root, proof or publisher on another version, and nodes
+relay no signature across versions. The protocol has no users yet, so a
+re-sync was the whole migration. Where a re-synced node starts scanning
+depends on its configuration. With a `scan_start_height` it replays from that
+height. With none, a fresh L1-sequenced node, or a fresh validator-sequenced
+node that publishes, starts at the DA tip, and the ledger history it built
+under the earlier version is not rebuilt. There are two exceptions under
+validator sequencing. A fresh follower (a node without the publisher) refuses
+to start with `scan_start_height` unset. That check is only for a missing
+value: the node cannot tell whether a configured height is early enough, so
+the operator has to verify that it is at or before the first batch. A follower
+whose origin is after the batch carrying block 1 starts and keeps scanning,
+but its ledger stays at genesis, and once it sees a later batch it reports
+that it is waiting for block 1. A
+validator publisher whose ledger is rebuilt around its retained signed-block
+log has a checkpoint and no scan cursor, so it scans from DA height 0 and its
+services wait until the scan reaches the tip; the node warns of this at
+startup.
 
-The payload inside a bundle is a **sigil**: an **account-state transition**
-(`crates/core/src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
+Consensus version 16 changes bundle verification, inclusion leaves, and
+publication proof fields. Nodes require a fresh version-16 history. Ledger
+sidecars use format 23 and wallet keyfiles use format 29. Historical v15
+publications and pending wallet state belong to the earlier network. The
+validator-sequenced demo and staging both set `scan_start_height`, so their
+version-16 nodes scan again from that origin, not from the tip. The
+L1-sequenced demo scans under a new marker and sees none of the earlier
+publications; the validator-sequenced demo and staging, on their retained
+markers, read the earlier batches and reject them.
+
+The wallet's full **sigil** represents an **account-state transition**
+(`crates/core/src/claim/sigil/mod.rs`).
+It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
 finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
 **anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
@@ -491,8 +550,8 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
   | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
   | `0x24` | identifier ‖ recipient ‖ amount_le | `Coin::outgoing_leaf` |
-  | `0x25` | nullifier ‖ cm(σ) ‖ sig ‖ publisher | `inclusion_leaf`, a sigil's leaf in its block's tree |
-  | `0x26` | publisher ‖ count_le32 ‖ sigil… | `bundle_signing_message` |
+  | `0x25` | nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher | `inclusion_leaf`, a sigil's leaf in its block's tree |
+  | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
   | `0x27` | height_le32 ‖ smt_root ‖ sigil_root | `history_leaf` |
   | `0x28` | the bytes the tree writes | every digest of the sparse Merkle trees (`KeccakSmtHasher`) |
   | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |

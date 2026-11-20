@@ -1143,6 +1143,15 @@ Under validator sequencing it is also the admitting party (see [Preconfirmations
 
 **Publisher**
 
+In consensus version 16 a publisher aggregates the independently submitted
+account signatures using BIP 458. The DA bundle carries each public nonce and
+one response scalar over the complete ordered list. Consensus rejects the
+whole bundle if the aggregate fails. Each inclusion leaf binds the key, state
+commitment, anchor, public nonce and publisher. A wallet checks those fields
+and its original BIP340 signature when matching its sigil to a publication.
+The [bundle format](protocol.md#what-a-client-posts) specifies the signing
+transcripts and canonical encoding.
+
 The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing it posts nothing: it runs with a validator, submits each sigil to it and returns the validator’s receipt. The two keep distinct keys. Ledger leaves attribute sigils to the publisher key, and the validator key signs ledger roots and receipts.
 
 Under L1 sequencing, the publisher counts every outstanding bundle when admitting a sigil. It may send several bundles in one flush provided every outstanding receipt’s anchor stays admissible in any landing order.
@@ -1307,8 +1316,9 @@ A [courier](#courier) cannot read courier messages, but sees every mailbox’s a
 * Atomic swaps, payment channels, and timelocks.
 * Penalising broken preconfirmations, e.g. via Bitcoin staking.
 * Penalising validator equivocation and withholding of signed L2 blocks.
+* Further reducing the wire size of sigil anchors.
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
-* Reducing sigils’ on-chain footprint through half aggregation and compact anchors.
+
 * Multisig via FROST.
 * Forward secrecy for recipients of courier messages, which needs interactive key ratchets.
 * Padding courier messages so that their sizes do not reveal their kinds.

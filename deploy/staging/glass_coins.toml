@@ -24,7 +24,7 @@ scan_start_height = 3599933
 uniqueness_window = 200
 max_anchor_age = 100
 # The v12 staging network uses its own marker, separate from the previous
-# staging network (d3a7) and the demo networks (5c05, 5c06).
+# staging network (d3a7) and the demo networks (5c07, 5c06).
 # To start a fresh staging history, choose a new prefix that cannot match
 # any txid selected by the old prefix. Before deploying the new marker,
 # stop the node and move the old archive directory (including the signed

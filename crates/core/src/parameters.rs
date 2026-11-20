@@ -42,7 +42,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // root and signature.
 // Version 15 commits each address to its own key, a free witness of the
 // receive relation: `H_addr(Q, H_bid(identity, blind))`.
-pub const CONSENSUS_VERSION: u32 = 15;
+// Version 16 authenticates compact sigil bundles by a BIP 458 aggregate and
+// commits anchors and public nonces in inclusion leaves.
+pub const CONSENSUS_VERSION: u32 = 16;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

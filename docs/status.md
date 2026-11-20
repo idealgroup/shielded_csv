@@ -219,7 +219,7 @@ a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
 history MMR genesis leaf, and archive publication serving. These are not open divergences.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
-records (nullifier, commitment, signature, publisher) plus block
+records (nullifier, commitment, anchor, public nonce, publisher) plus block
 metadata so it can reconstruct publication proofs from a nullifier alone. A
 64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
 missing preimage. Revisit only if disk pressure or settled proof query patterns

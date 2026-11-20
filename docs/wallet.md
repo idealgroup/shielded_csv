@@ -1259,7 +1259,8 @@ directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
 drops the DA height and confirmations from a paid outcome. Format 23 adds
 typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
-identifier and root a keyfile holds; older formats are refused, and a wallet
+identifier and root a keyfile holds. Format 29 holds the compact publication
+proofs of consensus version 16; older formats are refused, and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1940,14 +1941,16 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 28 records pending and applied contact-card
+Wallet keyfile and backup format 29 holds the compact publication proof and
+version-16 ledger roots.
+Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
 with each sent payment the opening of the address it paid, which a post to its
 courier carries; format 25 follows the address-key preimage (old addresses no
 longer open); format 24 adds the identity of the network the account
 was made on, under consensus version 14's hashes: a wallet opened or restored
-under another network's configuration is refused (`Error::OtherNetwork`). Format 23 adds typed Lightning withdrawal openings and
+under another network's configuration is refused (`Error::OtherNetwork`). Format 23 added typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an
@@ -1957,7 +1960,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 28.
+record and require format 29.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.
