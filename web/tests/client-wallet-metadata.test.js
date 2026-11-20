@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
-import { createWalletMetadata, formerNetworkScopes } from "../client/src/wallet-metadata.js";
+import { createWalletMetadata, formerNetworkScopes, TIP_BATCH_KEY } from "../client/src/wallet-metadata.js";
 import { requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
 
 // The view of the wallet `adapter` has open, as a screen reads it with the
@@ -168,6 +168,12 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     withdrawal_states: () => { fixture.walletCalls.push({ withdrawal_states: identity }); return []; },
     export_keyfile: () => { fixture.walletCalls.push({ export_keyfile: fixture.appData.get(identity) ?? "" }); return new TextEncoder().encode(values.get(KEYFILE)); },
     history: () => fixture.history.get(identity) ?? [],
+    tip_batch_ids: () => [],
+    tip_many: async (id, rows, amount) => {
+      assert.ok(lock.holding, "batch spending runs under the wallet lock");
+      nameCalls.push([identity, "tip_many", id, rows, amount]);
+      return [1];
+    },
     incoming: () => fixture.incoming.get(identity) ?? [],
     receive: async (text) => {
       assert.ok(lock.holding, "handoffs are received under the wallet lock");
@@ -365,6 +371,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
+      if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
@@ -372,7 +379,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./app-data.js") return require("../client/src/app-data.js");
       if (name === "./given-gifts.js") return require("../client/src/given-gifts.js");
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
-      if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
+      if (name === "./wallet-metadata.js") return { formerNetworkScopes, TIP_BATCH_KEY, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./wallet-driver.js" && driver === "real") return require("../client/src/wallet-driver.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
@@ -2984,6 +2991,81 @@ for (const [name, start] of Object.entries(NAMES_CALLS)) {
     assert.equal(app.nameCalls[0][0], ownerB);
   });
 }
+
+test("a cancelled saved tip list cannot spend from another browser tab", async () => {
+  const first = harness({ driver: "real", names: "https://names.test/names" });
+  await first.adapter.unlockStored();
+  const second = harness({ driver: "real", names: "https://names.test/names", sharedValues: first.values, lock: first.lock });
+  await second.adapter.unlockStored();
+  const one = first.adapter.names.as(await viewOf(first.adapter));
+  const two = second.adapter.names.as(await viewOf(second.adapter));
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const later = { ...draft, id: "b".repeat(32) };
+  await one.saveTipBatch(draft);
+  await assert.rejects(two.saveTipBatch(later), /already saved/);
+  assert.deepEqual((await two.loadTipBatch()).draft, draft);
+  await one.clearTipBatch(draft.id, false);
+  await one.saveTipBatch(later);
+  await assert.rejects(two.sendTipBatch(draft), /list changed/);
+  assert.deepEqual(second.nameCalls, []);
+  assert.deepEqual(await two.sendTipBatch(later), [1]);
+  assert.deepEqual(second.nameCalls, [[ownerA, "tip_many", later.id, later.recipients, 5n]]);
+});
+
+// The App opens the list panel with the calls bound to the wallet shown
+// (`names.as(view)`): every list call reads and writes that wallet's
+// metadata, in its turn.
+test("a tip list is saved, read, sent and cleared through the calls bound to the wallet shown", async () => {
+  const app = harness({ driver: "real", names: "https://names.test/names" });
+  await app.adapter.unlockStored();
+  const view = await viewOf(app.adapter);
+  const names = app.adapter.names.as(view);
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  assert.equal((await names.loadTipBatch()).draft, null);
+  await names.saveTipBatch(draft);
+  assert.deepEqual((await names.loadTipBatch()).draft, draft);
+  assert.deepEqual(await names.sendTipBatch(draft), [1]);
+  await names.clearTipBatch(draft.id, false);
+  assert.equal((await names.loadTipBatch()).draft, null);
+  // Bound to another copy of the wallet, each is refused before anything
+  // is read.
+  const stale = app.adapter.names.as({ ...view, instance: "another-copy" });
+  await assert.rejects(stale.loadTipBatch(), (e) => e?.walletChanged === true);
+  await assert.rejects(stale.saveTipBatch(draft), (e) => e?.walletChanged === true);
+});
+
+test("restoring the same wallet does not resume a tip list from its earlier installation", async () => {
+  const app = harness({ driver: "real", names: "https://names.test/names" });
+  await app.adapter.unlockStored();
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  await app.adapter.names.as(await viewOf(app.adapter)).saveTipBatch(draft);
+  assert.equal((await app.adapter.names.as(await viewOf(app.adapter)).loadTipBatch()).resumable, true);
+  // Another copy of the same wallet: a new keyfile instance.
+  await app.restoreAs(ownerA, "copy-2");
+  const restored = app.adapter.names.as(await viewOf(app.adapter));
+  assert.equal((await restored.loadTipBatch()).resumable, false);
+  await assert.rejects(restored.sendTipBatch(draft), /previous wallet installation/);
+  assert.deepEqual(app.nameCalls, []);
+});
+
+// A saved tip list is sent only through the names service it was made
+// with: its handles, and the X accounts a signup list names, go to no other
+// service configured since. One already paid is still read back.
+test("a saved tip list is sent only through the names service it was made with", async () => {
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const first = harness({ driver: "real", names: "https://old-names.test/names" });
+  await first.adapter.unlockStored();
+  const one = first.adapter.names.as(await viewOf(first.adapter));
+  await one.saveTipBatch(draft);
+  const second = harness({ driver: "real", names: "https://new-names.test/names", sharedValues: first.values, lock: first.lock });
+  await second.adapter.unlockStored();
+  const two = second.adapter.names.as(await viewOf(second.adapter));
+  await assert.rejects(two.sendTipBatch(draft), /made with another tip service than this app uses now, so nothing was sent/);
+  assert.deepEqual(second.nameCalls, []);
+  assert.deepEqual((await two.loadTipBatch()).draft, draft);
+  assert.deepEqual(await one.sendTipBatch(draft), [1]);
+  assert.deepEqual(first.nameCalls, [[ownerA, "tip_many", draft.id, draft.recipients, 5n]]);
+});
 
 // Work begun under a view (a claim's retry, a tip pad's route) is refused
 // once another wallet was installed, even after the first one came back:

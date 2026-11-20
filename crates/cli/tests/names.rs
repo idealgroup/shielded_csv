@@ -37,7 +37,7 @@ use glass_wallet::request::Chain;
 use glass_wallet::service::{
     ConfirmedRoute, Error, Origin, Payout, PayoutState, Resolved, TipChange, TipRoute, TipStatus,
 };
-use glass_wallet::storage::MemoryStorage;
+use glass_wallet::storage::{FileStorage, MemoryStorage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{EscrowState, Network, WalletService};
 
@@ -3687,6 +3687,189 @@ async fn a_tip_is_paid_only_by_the_route_the_user_confirmed() {
     assert!(
         matches!(tipped.route, TipRoute::Registered { address, .. } if address == request.opening.address())
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
+    let Setup {
+        mut nodes,
+        network,
+        browser,
+        clock,
+        dir,
+        ..
+    } = setup("tip-batch", CourierLimits::default().ttl_secs).await;
+    let path = dir.join("batch-wallet");
+    let gate = Gate::new();
+    let mut sender = WalletService::create(
+        network.clone(),
+        gate.clone(),
+        Box::new(FileStorage::open(&path).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    sender.set_clock(clock.boxed());
+    sender.mint(Value(500)).await.unwrap();
+
+    let batch = [19; 16];
+    let mut routes = vec![
+        ("bea".into(), ConfirmedRoute::Escrow),
+        ("@KIM".into(), ConfirmedRoute::Escrow),
+        ("eli".into(), ConfirmedRoute::Escrow),
+    ];
+    assert!(matches!(
+        sender.tip_many(batch, routes.clone(), Value(200)).await,
+        Err(Error::Balance(_))
+    ));
+    assert!(matches!(
+        sender
+            .tip_many(
+                batch,
+                vec![routes[0].clone(), ("@BEA".into(), ConfirmedRoute::Escrow)],
+                Value(1)
+            )
+            .await,
+        Err(Error::BadTipBatch(_))
+    ));
+    assert!(matches!(
+        sender
+            .tip_many(
+                batch,
+                (0..26)
+                    .map(|i| (format!("user{i}"), ConfirmedRoute::Escrow))
+                    .collect(),
+                Value(1)
+            )
+            .await,
+        Err(Error::BadTipBatch(_))
+    ));
+
+    // Kim links after preview. An earlier row would have used escrow, but
+    // the changed route refuses the whole batch before creating any coin.
+    assert!(matches!(
+        sender.resolve_handle("kim").await.unwrap(),
+        Resolved::NotRegistered { .. }
+    ));
+    let mut kim = wallet(&network, &clock).await;
+    browser.join(&kim, 12, "kim").await;
+    kim.top_up_bundles("kim", "12", 2).await.unwrap();
+    assert!(matches!(
+        sender.tip_many(batch, routes.clone(), Value(10)).await,
+        Err(Error::TipRouteChanged { handle }) if handle == "kim"
+    ));
+    assert!(sender.history().is_empty());
+    assert!(sender.wallet().escrows().is_empty());
+    assert_eq!(sender.balance(), Value(500));
+
+    let Resolved::Registered { request, .. } = sender.resolve_handle("kim").await.unwrap() else {
+        panic!("kim is registered");
+    };
+    routes[1].1 = ConfirmedRoute::Registered {
+        address: request.opening.address(),
+    };
+
+    // The publisher accepted the signed batch but its response was lost.
+    let publisher = network.publisher.clone();
+    gate.lose(move |method, url| method == "POST" && url == format!("{publisher}/tx"));
+    let Err(Error::PaymentAfterSpend { ids, .. }) =
+        sender.tip_many(batch, routes.clone(), Value(10)).await
+    else {
+        panic!("the response was lost after the coins were saved");
+    };
+    let nullifier = sender.pending_nullifier().unwrap();
+    assert_eq!(ids.len(), 3);
+    drop(sender);
+
+    let offline_names = Gate::new();
+    let names_url = network.names.clone().unwrap();
+    offline_names.block(move |_, url| url.starts_with(&names_url));
+    let mut sender = WalletService::open(
+        network,
+        offline_names.clone(),
+        Box::new(FileStorage::open(&path).unwrap()),
+    )
+    .await
+    .unwrap();
+    sender.set_clock(clock.boxed());
+    assert_eq!(sender.tip_batch_ids(batch), ids);
+    assert_eq!(
+        sender
+            .tip_many(batch, routes.clone(), Value(10))
+            .await
+            .unwrap(),
+        ids
+    );
+    assert!(matches!(
+        sender.tip_many(batch, routes.clone(), Value(11)).await,
+        Err(Error::BadTipBatch(_))
+    ));
+    // The same handles and amount, but a destination changed: an escrowed
+    // recipient now paid at an address, or two rows swapped. Neither is
+    // the list the token was paid for, and no payment ids come back.
+    let mut redirected = routes.clone();
+    let escrowed = redirected
+        .iter()
+        .position(|(_, route)| *route == ConfirmedRoute::Escrow)
+        .unwrap();
+    redirected[escrowed].1 = ConfirmedRoute::Registered {
+        address: request.opening.address(),
+    };
+    assert!(matches!(
+        sender.tip_many(batch, redirected, Value(10)).await,
+        Err(Error::BadTipBatch(_))
+    ));
+    let mut swapped = routes.clone();
+    swapped.swap(0, 2);
+    assert!(matches!(
+        sender.tip_many(batch, swapped, Value(10)).await,
+        Err(Error::BadTipBatch(_))
+    ));
+    assert_eq!(sender.balance(), Value(470));
+    assert_eq!(sender.pending_nullifier(), Some(nullifier));
+    assert_eq!(sender.history().len(), 3);
+    assert_eq!(
+        sender
+            .history()
+            .iter()
+            .map(|t| t.tip.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["bea", "kim", "eli"]
+    );
+    assert!(
+        sender
+            .history()
+            .iter()
+            .all(|t| t.nullifier == Some(nullifier))
+    );
+    assert_eq!(sender.history()[1].counterparty, request.opening.address());
+    let escrows = sender.wallet().escrows();
+    assert_eq!(escrows.len(), 2);
+    assert_eq!((escrows[0].epoch, escrows[1].epoch), (0, 1));
+    assert_ne!(escrows[0].address, escrows[1].address);
+
+    offline_names.open();
+    // The normal wallet cycle retries the existing sigil and delivers each
+    // direct or escrow proof independently.
+    sender.publish().await.unwrap();
+    let changes = land(&mut nodes, &mut sender).await;
+    assert_eq!(uploaded(&changes, "bea"), 1);
+    assert_eq!(uploaded(&changes, "eli"), 1);
+    for id in ids {
+        sender
+            .deliver(
+                id,
+                glass_wallet::service::Destination::Courier(
+                    sender.history()[id as usize].courier.clone().unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(sender.history().iter().all(|t| t.proof_delivered));
+    kim.receive(Origin::Courier).await.unwrap();
+    assert_eq!(kim.balance(), Value(10));
     let _ = std::fs::remove_dir_all(dir);
 }
 

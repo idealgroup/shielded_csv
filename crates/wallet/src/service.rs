@@ -1062,6 +1062,8 @@ pub enum Error {
     /// ([`crate::ESCROWS_KEPT`]) and none of them can be dropped: each is
     /// open, being swept, or the latest of its handle.
     EscrowsFull,
+    /// The requested tip batch is invalid or its token already names a different batch.
+    BadTipBatch(&'static str),
     /// A take-back of an escrow account whose tip is not credited to it yet:
     /// not finalised, so neither its kept proof nor the courier credits it.
     /// Nothing was swept; try again once it lands.
@@ -1370,6 +1372,7 @@ impl std::fmt::Display for Error {
                 "@{handle}'s key changed: the names service no longer names the wallet this \
                  wallet paid before for that handle"
             ),
+            Error::BadTipBatch(reason) => write!(f, "invalid tip batch: {reason}"),
             Error::EscrowsFull => write!(
                 f,
                 "this wallet keeps {} escrowed tips' records already and can drop none: take \
@@ -1502,8 +1505,8 @@ struct Committed {
 mod tips;
 use tips::Tipping;
 pub use tips::{
-    ClaimAttempt, Claims, ConfirmedRoute, Payout, PayoutState, Recovered, Resolved, TakenBack, Tip,
-    TipChange, TipRoute, TipStatus, Tipped,
+    ClaimAttempt, Claims, ConfirmedRoute, MAX_TIP_RECIPIENTS, Payout, PayoutState, Recovered,
+    Resolved, TakenBack, Tip, TipChange, TipRoute, TipStatus, Tipped,
 };
 
 /// Whether publication maintenance changed only retry metadata or a visible link.
@@ -3602,9 +3605,8 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// [`Self::pay`], or [`Self::pay_deferred`] with no `allow_uploads`;
-    /// `tip`, the X handle every payment made tips ([`Transfer::tip`]) and
-    /// the escrow record a tip opens, recorded with the coins, before they
-    /// are saved: a payment refused or unmade leaves neither.
+    /// When present, `tips` supplies the metadata for each recipient in
+    /// order. It is saved with the coins, including any escrow records.
     ///
     /// A payment is recorded as under way with the save that holds its coins,
     /// and the record dropped once the attempt has returned, whatever it
@@ -3624,13 +3626,13 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         sleep: S,
         allow_uploads: bool,
-        tip: Option<Tipping<'_, P>>,
+        tips: Option<&[Tipping<'_, P>]>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.pay_recording(recipients, timeout, sleep, allow_uploads, tip, |_| {})
+        self.pay_recording(recipients, timeout, sleep, allow_uploads, tips, |_| {})
             .await
     }
 
@@ -3648,7 +3650,7 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         sleep: S,
         allow_uploads: bool,
-        tip: Option<Tipping<'_, P>>,
+        tips: Option<&[Tipping<'_, P>]>,
         record: impl FnOnce(&mut Wallet<P>),
     ) -> Result<Paid, Error>
     where
@@ -3726,7 +3728,7 @@ impl<P: AccountProver> WalletService<P> {
         let paid = Box::pin(
             active
                 .0
-                .pay_attempt(recipients, timeout, sleep, allow_uploads, tip),
+                .pay_attempt(recipients, timeout, sleep, allow_uploads, tips),
         )
         .await;
         match active.0.drop_payment_record_with(record).await {
@@ -3883,7 +3885,7 @@ impl<P: AccountProver> WalletService<P> {
         timeout: Duration,
         mut sleep: S,
         allow_uploads: bool,
-        tip: Option<Tipping<'_, P>>,
+        tips: Option<&[Tipping<'_, P>]>,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
@@ -4005,8 +4007,9 @@ impl<P: AccountProver> WalletService<P> {
                 self.wallet.keep_note(coin, note.clone());
             }
             self.tombstone_paid(&recipient.to);
-            if let Some(tip) = &tip {
-                self.wallet.tip_transfer(id, tip.handle);
+            if let Some(tips) = tips {
+                let tip = &tips[(id - first) as usize];
+                self.wallet.tip_transfer(id, tip.handle, tip.batch);
                 if !tip.apply(&mut self.wallet) {
                     self.wallet = snapshot;
                     return Err(Error::EscrowsFull);

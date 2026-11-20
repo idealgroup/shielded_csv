@@ -32,6 +32,9 @@ const DAY: u64 = 86_400;
 /// stale, and once to spare.
 const TAKE_BACK_ROUNDS: usize = 4;
 
+/// The maximum number of recipients in one confirmed tip batch.
+pub const MAX_TIP_RECIPIENTS: usize = 25;
+
 /// How a tip reached its handle ([`WalletService::tip`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TipRoute {
@@ -186,6 +189,8 @@ pub enum TipChange {
 pub(crate) struct Tipping<'a, P: AccountProver = Mock> {
     /// The handle the payment tips ([`crate::Transfer::tip`]).
     pub handle: &'a str,
+    /// For a tip list's payment, the list it belongs to.
+    pub batch: Option<crate::history::TipBatch>,
     /// For a tip into escrow, the record of the account it opens, saved
     /// with the tip's coin in the save that makes the payment: a payment
     /// refused or unmade leaves no record, and a paid escrow's record is
@@ -535,17 +540,8 @@ impl WalletService {
         let handle = Self::handle(handle)?;
         let client = self.names_client()?;
         let resolved = self.resolve_handle(&handle).await?;
-        let same = match (&resolved, confirmed) {
-            (_, None) => true,
-            (Resolved::NotRegistered { .. }, Some(ConfirmedRoute::Escrow)) => true,
-            (
-                Resolved::Registered { request, .. },
-                Some(ConfirmedRoute::Registered { address }),
-            ) => request.opening.address() == address,
-            _ => false,
-        };
-        if !same {
-            return Err(Error::TipRouteChanged { handle });
+        if let Some(confirmed) = confirmed {
+            Self::check_tip_route(&handle, &resolved, confirmed)?;
         }
         match resolved {
             Resolved::Registered {
@@ -561,10 +557,11 @@ impl WalletService {
                         timeout,
                         sleep,
                         true,
-                        Some(Tipping {
+                        Some(&[Tipping {
                             handle: &handle,
+                            batch: None,
                             escrow: None,
-                        }),
+                        }]),
                     )
                     .await?;
                 Ok(Tipped {
@@ -580,7 +577,10 @@ impl WalletService {
             }
             Resolved::NotRegistered { .. } => {
                 let status = client.status().await?;
-                let escrow = self.new_escrow(&handle, &status)?;
+                if !self.wallet.can_add_escrow() {
+                    return Err(Error::EscrowsFull);
+                }
+                let escrow = self.new_escrow(&handle, &status, self.wallet.next_escrow_epoch())?;
                 let request = Gift::from_secret(
                     &self.network,
                     &self.wallet.escrow_secret(&handle, escrow.epoch),
@@ -592,10 +592,11 @@ impl WalletService {
                         timeout,
                         sleep,
                         true,
-                        Some(Tipping {
+                        Some(&[Tipping {
                             handle: &handle,
+                            batch: None,
                             escrow: Some(Box::new(escrow.clone())),
-                        }),
+                        }]),
                     )
                     .await?;
                 // Nothing awaited from here on: `pay_inner` dropped the
@@ -612,19 +613,150 @@ impl WalletService {
         }
     }
 
-    /// The record of a new escrow account for a tip to `handle`, at the
-    /// wallet's next epoch ([`Wallet::next_escrow_epoch`], counted across
-    /// all handles), paid through the service's courier: every tip into
-    /// escrow opens one, so no account is ever paid twice. Its expiry
-    /// is `escrow_days` from now until the service names its own. A record
-    /// that would find no room is refused here, before anything is paid
-    /// ([`Error::EscrowsFull`]).
-    fn new_escrow(&self, handle: &str, status: &names::Status) -> Result<Escrow, Error> {
-        if !self.wallet.can_add_escrow() {
+    fn check_tip_route(
+        handle: &str,
+        resolved: &Resolved,
+        confirmed: ConfirmedRoute,
+    ) -> Result<(), Error> {
+        match (resolved, confirmed) {
+            (Resolved::NotRegistered { .. }, ConfirmedRoute::Escrow) => Ok(()),
+            (Resolved::Registered { request, .. }, ConfirmedRoute::Registered { address })
+                if request.opening.address() == address =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::TipRouteChanged {
+                handle: handle.to_owned(),
+            }),
+        }
+    }
+
+    /// Available slots for new claimable tips.
+    pub fn escrow_capacity(&self) -> usize {
+        self.wallet.escrow_capacity()
+    }
+
+    /// The payment IDs already created by this batch, in recipient order.
+    pub fn tip_batch_ids(&self, batch: [u8; 16]) -> Vec<u64> {
+        self.history()
+            .iter()
+            .filter(|transfer| transfer.tip_batch.is_some_and(|b| b.id == batch))
+            .map(|transfer| transfer.id)
+            .collect()
+    }
+
+    /// Pay a confirmed list on one sigil. Retrying the same batch returns its
+    /// original IDs, and ordinary wallet publication and delivery finish the
+    /// saved payments. Every route is checked before any batch coin is made.
+    pub async fn tip_many(
+        &mut self,
+        batch: [u8; 16],
+        recipients: Vec<(String, ConfirmedRoute)>,
+        amount: Value,
+    ) -> Result<Vec<u64>, Error> {
+        if recipients.is_empty() || recipients.len() > MAX_TIP_RECIPIENTS {
+            return Err(Error::BadTipBatch("expected 1 to 25 recipients"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let recipients = recipients
+            .into_iter()
+            .map(|(handle, route)| {
+                let handle = Self::handle(&handle)?;
+                if !seen.insert(handle.clone()) {
+                    return Err(Error::BadTipBatch("duplicate handle"));
+                }
+                Ok((handle, route))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if amount.0 == 0 {
+            return Err(Error::BadTipBatch("tip amount must be positive"));
+        }
+        self.save_settled().await?;
+        let mark = crate::history::TipBatch {
+            id: batch,
+            list: tip_list_digest(batch, &recipients, amount),
+        };
+        let ids = self.tip_batch_ids(batch);
+        if !ids.is_empty() {
+            // Only the very list the token was paid for: every row's handle,
+            // route and address, the amount and the order.
+            if ids.len() != recipients.len()
+                || !ids.iter().zip(&recipients).all(|(&id, (handle, _))| {
+                    self.transfer(id).is_some_and(|transfer| {
+                        transfer.tip.as_ref() == Some(handle)
+                            && transfer.amount == amount
+                            && transfer.tip_batch == Some(mark)
+                    })
+                })
+            {
+                return Err(Error::BadTipBatch(
+                    "this token already names another payment",
+                ));
+            }
+            return Ok(ids);
+        }
+
+        let escrow_count = recipients
+            .iter()
+            .filter(|(_, route)| *route == ConfirmedRoute::Escrow)
+            .count();
+        if escrow_count > self.escrow_capacity() {
             return Err(Error::EscrowsFull);
         }
+        let total = amount
+            .0
+            .checked_mul(recipients.len() as u64)
+            .ok_or(Error::Balance(BalanceError::Overflow))?;
+        if Value(total) > self.wallet.balance() {
+            return Err(Error::Balance(BalanceError::InsufficientBalance));
+        }
+
+        let status = if escrow_count == 0 {
+            None
+        } else {
+            Some(self.names_client()?.status().await?)
+        };
+        let mut epoch = self.wallet.next_escrow_epoch();
+        let mut payments = Vec::with_capacity(recipients.len());
+        let mut tips = Vec::with_capacity(recipients.len());
+        for (handle, confirmed) in &recipients {
+            let resolved = self.resolve_handle(handle).await?;
+            Self::check_tip_route(handle, &resolved, *confirmed)?;
+            let (request, escrow) = match resolved {
+                Resolved::Registered { request, .. } => (*request, None),
+                Resolved::NotRegistered { .. } => {
+                    let escrow =
+                        self.new_escrow(handle, status.as_ref().expect("confirmed escrow"), epoch)?;
+                    epoch += 1;
+                    let request = Gift::from_secret(
+                        &self.network,
+                        &self.wallet.escrow_secret(handle, escrow.epoch),
+                    )?
+                    .request(&self.network, Some(escrow.courier.clone()))?;
+                    (request, Some(Box::new(escrow)))
+                }
+            };
+            payments.push(Self::tip_recipient(request, amount));
+            tips.push(Tipping {
+                handle,
+                escrow,
+                batch: Some(mark),
+            });
+        }
+        let paid = self
+            .pay_inner(payments, Duration::ZERO, |_| async {}, true, Some(&tips))
+            .await?;
+        Ok(paid.ids)
+    }
+
+    /// Build the record for a new escrow at a preflighted, unused epoch.
+    fn new_escrow(
+        &self,
+        handle: &str,
+        status: &names::Status,
+        epoch: u32,
+    ) -> Result<Escrow, Error> {
         let now = self.now();
-        let epoch = self.wallet.next_escrow_epoch();
         let names = self.kept_names_origin()?;
         let gift = Gift::from_secret(&self.network, &self.wallet.escrow_secret(handle, epoch))?;
         Ok(Escrow {
@@ -2205,6 +2337,32 @@ fn acknowledgements(credited: &[String]) -> std::slice::Chunks<'_, String> {
     credited.chunks(names::MAX_RECEIVED)
 }
 
+/// The digest a tip list's payments record ([`crate::history::TipBatch`]):
+/// the token, then each row's handle (normalised), route (0 escrow, 1 a
+/// direct tip with the address it pays) and the amount, in order.
+fn tip_list_digest(
+    batch: [u8; 16],
+    recipients: &[(String, ConfirmedRoute)],
+    amount: Value,
+) -> [u8; 32] {
+    let mut bytes = b"glass tip list".to_vec();
+    bytes.extend_from_slice(&batch);
+    bytes.extend_from_slice(&amount.0.to_le_bytes());
+    bytes.extend_from_slice(&(recipients.len() as u64).to_le_bytes());
+    for (handle, route) in recipients {
+        bytes.extend_from_slice(&(handle.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(handle.as_bytes());
+        match route {
+            ConfirmedRoute::Escrow => bytes.push(0),
+            ConfirmedRoute::Registered { address } => {
+                bytes.push(1);
+                bytes.extend_from_slice(&address.to_bytes());
+            }
+        }
+    }
+    glass_core::hash::hash(glass_core::hash::Untagged, &[&bytes])
+}
+
 /// The coin a handoff carries.
 fn handoff_coin(handoff: &Handoff) -> Option<CoinId> {
     match handoff {
@@ -3134,7 +3292,7 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(
-            carol.new_escrow("erin", &status),
+            carol.new_escrow("erin", &status, 0),
             Err(Error::MissingConfig(_))
         ));
         let issued = carol.wallet().addresses_issued();
@@ -3152,7 +3310,7 @@ mod tests {
         // The longest an origin can be is kept, and saved as a keyfile the
         // wallet opens again.
         carol.network.names = Some(format!("{longest}/names"));
-        let escrow = carol.new_escrow("erin", &status).unwrap();
+        let escrow = carol.new_escrow("erin", &status, 0).unwrap();
         assert_eq!(escrow.names, longest);
     }
 

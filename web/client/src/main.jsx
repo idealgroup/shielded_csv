@@ -30,6 +30,7 @@ import { useCopyToClipboard } from "./components/interior/copy-button";
 import { Modal } from "./components/interior/modal";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
+import { TipBatch } from "./tip-batch.jsx";
 import { Popover } from "./components/interior/popover";
 import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
@@ -1822,7 +1823,7 @@ function undecideSendDraft(saved) {
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, tipped = [], profiles = {} }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -3689,6 +3690,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                       onCheck={checkTip}
                       onTip={enterTip}
                       onPayNewWallet={payNewWallet}
+                      onTipBatch={onTipBatch}
                       sending={submitting}
                       blocked={replaced}
                       disabled={submitting}
@@ -4004,9 +4006,11 @@ function GiftSwitch({ kind, onSwitch, disabled }) {
 // as its X account was seen (`to.profile`, display only), and a handle X
 // says does not exist is refused (Tip is disabled). Tip is disabled too
 // while a read runs, while a tip is sending (`sending`, when it reads
-// Sending) and once Send's wallet is replaced (`blocked`). Its lines are
-// small: the keypad shares the card.
-function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, sending, blocked, disabled }) {
+// Sending) and once Send's wallet is replaced (`blocked`). Until a handle
+// is checked, Paste a list
+// opens a list of handles to tip at once (`onTipBatch`, tip-batch.jsx).
+// Its lines are small: the keypad shares the card.
+function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, onTipBatch, sending, blocked, disabled }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed, 3);
   const notHandle = String(typed ?? "").trim() !== "" && !handle;
   const chips = !to && !reading && !error && !notHandle ? rows.filter((r) => r.handle !== handle) : [];
@@ -4088,6 +4092,11 @@ function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to,
               <span className="truncate">@{r.shown}</span>
             </PressDepth>
           ))}
+        </div>
+      )}
+      {!to && onTipBatch && (
+        <div className="flex items-center justify-between">
+          <TextAction icon={PASTE_ICON} onClick={onTipBatch}>Paste a list</TextAction>
         </div>
       )}
     </div>
@@ -6478,6 +6487,8 @@ export function App() {
   const [cardOwner, setCardOwner] = useState(null);
   const [walletFrameKey, setWalletFrameKey] = useState(0);
   const renderedGeneration = walletGeneration.current;
+  const [tipBatch, setTipBatch] = useState(null);
+  const activeTipBatch = tipBatch?.generation === renderedGeneration ? tipBatch.names : null;
   // Local taps take effect while their durable mutations wait behind SDK
   // traffic. Keep these changes separate from saved state so rehydration
   // cannot resurrect a pending removal, and failure can restore the row.
@@ -6902,6 +6913,7 @@ export function App() {
     // running is refused its next step and shows nothing.
     setClaimView(null);
     setClaimOpen(false);
+    setTipBatch(null);
     setBackupAsked(false);
     setTipBook({ tips: [] });
     tipsChecked.current = freshTipChecks();
@@ -9034,6 +9046,11 @@ export function App() {
       onUnlocked={claimAfterUnlock}
       tipped={tipped}
       profiles={xProfiles}
+      onTipBatch={NAMES?.batchAvailable && walletView ? () => {
+        // The list's calls are the shown wallet's; the
+        // profile lookup names no wallet.
+        setTipBatch({ generation: renderedGeneration, names: { ...NAMES.as(walletView), profile: NAMES.profile } });
+      } : null}
     />
   );
 
@@ -9297,6 +9314,17 @@ export function App() {
               </div>
             </WalletFrame>
             {cardOpen && <MyCardDialog actions={contactActions} onClose={() => setCardOwner(null)} />}
+            {activeTipBatch && (
+              <Modal open onClose={() => setTipBatch(null)} title="Tip a list on X">
+                <TipBatch names={activeTipBatch}
+                  onPaid={() => {
+                    if (renderedGeneration !== walletGeneration.current) return;
+                    tipsChecked.current.checked = 0;
+                    refresh().then(() => renderedGeneration === walletGeneration.current && wallet.deliverPending());
+                  }}
+                  onActivity={() => { setTipBatch(null); showTab("activity"); }} />
+              </Modal>
+            )}
             {NAMES && (
               <Modal open={claimOpen && !!shownClaim} onClose={() => setClaimOpen(false)} title="Claim tips">
                 {shownClaim && (

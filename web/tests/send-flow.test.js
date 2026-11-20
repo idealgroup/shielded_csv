@@ -2590,6 +2590,24 @@ test("Send: Gift's switch turns its row between a gift link and Tip on X", async
   } finally { await app.close(); }
 });
 
+test("Send: Tip on X offers Paste a list until a handle is checked", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
+  const opened = [];
+  const app = await harness({ names, props: { onTipBatch: () => opened.push("list"), tipped: ["carol"] } });
+  try {
+    await app.amountKey("5");
+    await app.click("Gift");
+    assert.equal(app.button("Paste a list"), undefined, "not on Gift link");
+    await app.click("Tip on X");
+    await app.click("Paste a list");
+    assert.deepEqual(opened, ["list"]);
+    await app.click("Tip @carol");
+    assert.equal(app.button("Paste a list"), undefined, "a checked handle's route takes its place");
+    await typeHandle(app, "caro");
+    assert.ok(app.button("Paste a list"), "back once the handle is edited");
+  } finally { await app.close(); }
+});
+
 test("Send: closing Tip on X restores Contact, Scan and Gift, and Gift opens on Gift link again", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
   const app = await harness({ names, props: { tipped: ["carol"] } });

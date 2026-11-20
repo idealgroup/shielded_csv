@@ -94,12 +94,12 @@ export function createWalletDriver({
   //
   // `attempt(view, call, before)` is that for any spend: `call(wallet)`, a
   // payment or a withdrawal, in the turn of the wallet `view` names, after
-  // `before()`; its failure carries what it made (`paymentOutcome`).
+  // `before(wallet)`; its failure carries what it made (`paymentOutcome`).
   async function attempt(view, call, before) {
     let outcome = "not-made";
     try {
       return await bound(view, async (wallet) => {
-        before?.();
+        before?.(wallet);
         outcome = "unknown";
         try {
           const made = await call(wallet);
@@ -255,6 +255,18 @@ export function createWalletDriver({
       wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined), beforePay);
   }
 
+  // A pasted list's tips (`GlassWallet.tip_many`) on one sigil, in the
+  // wallet `view` names, classified as any payment (`attempt`);
+  // `beforePay(wallet)` checks the saved list in the same turn.
+  async function tipMany(view, batch, beforePay) {
+    try {
+      requireView(view);
+    } catch (error) {
+      throw paymentFailure(error, "not-made");
+    }
+    return attempt(view, (wallet) => wallet.tip_many(batch.id, batch.recipients, BigInt(batch.amount)), beforePay);
+  }
+
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
   async function giveGift(view, sats, onSecret) {
@@ -307,5 +319,5 @@ export function createWalletDriver({
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure, view: snapshot.view };
   }
 
-  return { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory };
+  return { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, tipMany, giveGift, getHistory };
 }

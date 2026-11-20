@@ -34,7 +34,8 @@ import { createWithdrawals } from "./withdraw.js";
 import { createLightning } from "./lightning.js";
 import { lookupProfile, namesOrigin, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
-import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
+import { readTipBatch, tipBatchDelivery } from "./tip-batch.js";
+import { createWalletMetadata, formerNetworkScopes, TIP_BATCH_KEY } from "./wallet-metadata.js";
 import { createAppData, ownedBy } from "./app-data.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { removalGuard } from "./previous-network.js";
@@ -196,7 +197,7 @@ const publicationRetries = createPublicationRetries({
 function viewOf(w) {
   return makeView(w.identity(), w.instance(), metadata.generation);
 }
-const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, giveGift, getHistory } = createWalletDriver({
+const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, tipMany, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(), viewOf,
@@ -1996,6 +1997,45 @@ function namesBoundTo(view) {
     // Pay a tip, classified as any payment (wallet-driver.js `tip`), in
     // the turn of the wallet `view` names.
     tip: (handle, sats, options = {}) => tip(view, handle, sats, options),
+    batchLimits: call((w) => ({ balance: Number(w.balance()), escrows: w.escrow_capacity() })),
+    // The saved list, in the turn of the wallet `view` names; resumable only
+    // in the copy of the wallet that saved it (its keyfile instance).
+    loadTipBatch: call((w) => {
+      const saved = readTipBatch(metadata.bind().getItem(TIP_BATCH_KEY));
+      const draft = saved?.draft ?? null;
+      const ids = draft ? w.tip_batch_ids(draft.id) : [];
+      return {
+        draft, ids,
+        resumable: saved?.install === w.instance(),
+        delivery: ids.length ? tipBatchDelivery(ids, w.history(), w.tips()) : [],
+      };
+    }),
+    saveTipBatch: call((w, draft) => metadata.bind().held((tx) => {
+      if (tx.getItem(TIP_BATCH_KEY) !== null) throw new Error("A tip list is already saved. Reopen it to continue.");
+      const saved = JSON.stringify({ draft, install: w.instance(), names: NAMES_ORIGIN });
+      readTipBatch(saved);
+      tx.setItem(TIP_BATCH_KEY, saved);
+    })),
+    sendTipBatch: (draft) => {
+      if (typeof navigator.locks?.request !== "function") throw new Error("Sending tip lists requires a browser with Web Locks support");
+      const confirmed = JSON.stringify(draft);
+      return tipMany(view, draft, (w) => {
+        const saved = readTipBatch(metadata.bind().getItem(TIP_BATCH_KEY));
+        if (!saved || JSON.stringify(saved.draft) !== confirmed) throw new Error("This tip list changed. Reopen it to continue.");
+        if (saved.install !== w.instance()) throw new Error("This list belongs to a previous wallet installation.");
+        // Its handles, and the X accounts a signup list names, go only to
+        // the names service the list was made with; a list already paid
+        // asks the service nothing more.
+        if ((!NAMES_ORIGIN || saved.names !== NAMES_ORIGIN) && !w.tip_batch_ids(draft.id).length) {
+          throw new Error("This tip list was made with another tip service than this app uses now, so nothing was sent. Clear it and make the list again.");
+        }
+      });
+    },
+    clearTipBatch: call((w, id, paid) => metadata.bind().held((tx) => {
+      if (readTipBatch(tx.getItem(TIP_BATCH_KEY))?.draft.id !== id) throw new Error("This tip list changed. Reopen it to continue.");
+      if ((w.tip_batch_ids(id).length > 0) !== paid) throw new Error("The wallet already created these tips. Reopen the list to see them.");
+      tx.removeItem(TIP_BATCH_KEY);
+    })),
     // The escrowed tips, with their escrows' state: `{ tips }`. Every tip's
     // handle is also in its payment's history (`tip`).
     list: call((w) => ({ tips: w.tips() })),
@@ -2053,6 +2093,8 @@ const names = {
   origin: NAMES_ORIGIN,
   // The calls of the wallet `view` names (`namesBoundTo`).
   as: (view) => namesBoundTo(view),
+  // Batch drafts and spends share the wallet lock, including across tabs.
+  batchAvailable: typeof navigator.locks?.request === "function",
   // The restore's question this page holds unsaved (`askHandle`) for the
   // wallet `view` names: the question (tips.js, `restoreAsked`), else null;
   // and forgetting it once that wallet's question is saved or answered.
