@@ -2,13 +2,20 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import { FaucetPane, readFaucetOutcome } from "./faucet.jsx";
-import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
+import { DirectFaucet } from "./faucet-direct.jsx";
+import { FAUCET_PROVIDERS, faucetHasOwnOrigin, isFaucetProvider } from "./faucet-providers.js";
 import { connectFaucetPage, relayFaucetCallback } from "./faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
+
+// Keep the standalone flow on a faucet origin of its own, where configured.
+const network = JSON.parse(document.getElementById("network").textContent);
+const directAvailable = window.top === window && faucetHasOwnOrigin(network)
+  && new URL(network.faucet).origin === location.origin;
 
 function FaucetPage() {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
+  const [direct, setDirect] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Connecting to your wallet…");
   const bridge = useRef(null);
@@ -32,7 +39,6 @@ function FaucetPage() {
       setStatus(refused ? "Saving this result to your wallet… Keep the wallet and faucet tabs open." : "Finishing sign-in… Keep the wallet and faucet tabs open.");
       return callback;
     }
-    const network = JSON.parse(document.getElementById("network").textContent);
     bridge.current = connectFaucetPage({
       faucet: network.faucet,
       walletOrigin: network.faucet_wallet_origin,
@@ -41,7 +47,12 @@ function FaucetPage() {
       onDisconnected: () => {
         setBusy(false);
         setState(null);
-        setStatus("Open Faucet from your wallet to receive coins. Keep that wallet tab open while you use the faucet.");
+        if (directAvailable && !new URLSearchParams(location.hash.slice(1)).has("session")) {
+          setDirect(true);
+          setStatus(null);
+        } else {
+          setStatus("Open Faucet from your wallet to receive coins. Keep that wallet tab open while you use the faucet.");
+        }
       },
     });
     return () => { bridge.current?.dispose(); bridge.current = null; };
@@ -50,7 +61,8 @@ function FaucetPage() {
   return (
     <main className="mx-auto flex h-svh max-w-[364px] flex-col gap-4 px-4 py-8">
       <h1 className="text-center text-2xl font-semibold">Faucet</h1>
-      <p className="text-center text-[13px]">Coins arrive in your wallet. Keep its tab open.</p>
+      {direct ? <DirectFaucet network={network} /> :
+        <p className="text-center text-[13px]">Coins arrive in your wallet. Keep its tab open.</p>}
       {error && <p role="alert" className="text-center text-[13px] text-red-600 dark:text-red-400">{error}</p>}
       {status && <p role="status" className="text-center text-[13px]">{status}</p>}
       {state && <FaucetPane {...state} busy={state.busy || busy} askedAgo={timeAgo}

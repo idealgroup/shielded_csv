@@ -992,6 +992,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-faucet-wasm"
+version = "0.1.0"
+dependencies = [
+ "glass-core",
+ "glass-wallet",
+ "hex",
+ "serde-wasm-bindgen",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "glass-node"
 version = "0.1.0"
 dependencies = [

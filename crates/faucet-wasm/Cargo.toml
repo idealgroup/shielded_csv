@@ -1,0 +1,16 @@
+[package]
+name = "glass-faucet-wasm"
+description = "Browser bindings for stand-alone Glass Coins faucet claims"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glass-core.workspace = true
+glass-wallet.workspace = true
+hex.workspace = true
+serde-wasm-bindgen = "0.6"
+wasm-bindgen = "=0.2.127"

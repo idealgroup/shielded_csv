@@ -183,8 +183,29 @@ main once social login is enabled) the browser's origin boundary also keeps it
 from the wallet's stored keyfile, which matters because a provider sends users
 back to that page. On the wallet's own origin (main's welcomes-only mode, and
 local development) there is no such boundary: only the page's own code keeps
-it away from wallet storage, and no sign-in returns there. Direct visitors are
-told to open it from their wallet.
+it away from wallet storage, and no sign-in returns there.
+
+Staging also lets direct visitors paste a 64-hex staging receiving address,
+an amountless staging payment request, or a staging wallet payment/contact
+link, then sign in with GitHub or X to claim to that destination. The faucet
+adds its courier to bare addresses and rejects requests for a different
+courier or chain. The receiving wallet can be closed during the claim and
+receives the proof through the staging courier. The faucet page uses a
+claim-only WASM module and a random browser-local claim key. The tab keeps the
+destination through the OAuth redirect and a first-claim retry. The return
+from a sign-in spends its first token only, never a later day's. If that token
+was spent already the page says so without reporting a payment, since the
+faucet does not say which address it paid. Later claims from the same sign-in
+use tokens kept in that browser. Each load asks the faucet, in the background
+and for at most 15 seconds a provider, for tokens of sign-ins it recorded for
+the browser's key, so one whose tab closed on the way back is still claimable,
+also when no places are left. A lookup the faucet did not answer is made again
+when the tab is shown or the browser comes back online, and a new signing key
+is looked up afresh. Tokens are kept per signing key, so a late answer for an
+old key does not replace those saved under the new one. Keep its site data for
+the campaign: a provider account enrolled through the wallet, another
+browser, or before clearing the current browser's site data remains bound to
+its original token requests.
 
 `faucet_wallet_origin` in the faucet page's built network configuration is the
 only wallet origin allowed to connect. Main and staging deployments set it

@@ -5,11 +5,13 @@ import { build } from "esbuild";
 test("the independent faucet page cannot load or create a wallet", async () => {
   const result = await build({
     entryPoints: [new URL("../client/src/faucet-page.jsx", import.meta.url).pathname],
-    bundle: true, write: false, metafile: true, jsx: "automatic", format: "esm",
+    bundle: true, splitting: true, write: false, metafile: true, jsx: "automatic", format: "esm",
+    outdir: "dist", loader: { ".wasm": "file" },
     logOverride: { "module-level-directive": "silent" },
   });
   const inputs = Object.keys(result.metafile.inputs);
   assert.ok(inputs.some(input => input.endsWith("faucet-tab.js")));
-  assert.equal(inputs.some(input => input.includes("client-wallet") || input.includes("client/pkg/") || input.endsWith(".wasm")), false,
-    "only presentation and the restricted tab bridge belong in the faucet build");
+  assert.ok(inputs.some(input => input.endsWith("glass_faucet_bg.wasm")));
+  assert.equal(inputs.some(input => input.includes("client-wallet") || input.includes("glass_wallet")), false,
+    "direct claims must use the claim-only module without linking the wallet SDK");
 });

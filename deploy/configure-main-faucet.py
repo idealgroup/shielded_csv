@@ -4,7 +4,8 @@
 configure-main-faucet.py <wallet-host> <faucet-host> <social-enabled>
 
 Both modes keep automatic welcomes. Social mode additionally configures the
-separate faucet origin; campaign/provider settings are appended by the workflow.
+separate faucet origin, where the faucet page also takes claims from visitors
+who paste an address; campaign/provider settings are appended by the workflow.
 Run against a fresh checkout, like the other deployment template substitutions.
 """
 import json
