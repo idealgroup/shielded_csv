@@ -228,13 +228,11 @@ config:
 
   Blocks reach the DA layer afterwards in **batches**
   (`crates/core/src/ledger/batch.rs`). The flush loop checks every
-  `[publisher] interval` seconds (five in the L2 demo). It sends a fresh batch
-  only after the previous batch has been mined and scanned, taking as many
-  consecutive unposted blocks as fit the 360,000-byte payload limit. Thus five
-  seconds is the polling interval, not a batch every five seconds: sustained
-  publication is roughly one fresh batch per DA block. L2 sequencing continues
-  while a batch waits, and excess blocks remain queued for a later batch. A lost
-  batch's payload is posted again byte for byte. The L2 demo uses
+  `[publisher] interval` seconds (five in the L2 demo). It packs consecutive unposted
+  blocks into as many batches as needed, each at most 360,000 bytes. One
+  flush sends those batches in ordinal order while earlier batches can still
+  be awaiting confirmation. A lost batch is posted again byte for byte.
+  The L2 demo uses
   `da_publish = "witness"`: each batch is carried by a commit transaction and
   a reveal transaction, whose witness contains the batch bytes. Under this mode
   `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
@@ -614,7 +612,7 @@ with its index changes, after the audit log has been synced. Normal startup
 seeks to that offset and streams only subsequent complete events, applying
 them in one index transaction. A missing
 derived index is rebuilt by streaming the full event
-log. The derived SQLite cache is schema 5. The node itself empties a cache of
+log. The derived SQLite cache is schema 6. The node itself empties a cache of
 any other schema, older or newer, and rebuilds it from the log the same way,
 so an upgrade needs no operator step; there are no migrations between cache
 schemas, and the signed audit log and queue are never changed by this. A file
@@ -623,6 +621,10 @@ startup and is left as found. Stop the node before removing only
 `publisher-index.sqlite` and its SQLite WAL/SHM
 companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
 `queue.bin` and the audit log throughout; the cache cannot replace either.
+Upgrading a publisher resumes its existing queue and signed log. Before
+downgrading an L1 publisher to a release that tracks only the newest bundle,
+pause submissions and let the queue and all outstanding bundles land. The
+older release can otherwise miss conflicts with sigils in earlier bundles.
 An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
 refuses startup. Keep the audit log and queue during any reset, with the one
@@ -660,11 +662,17 @@ ledger's tip against the indexed signed root and applies missing consecutive
 blocks. A rebuilt ledger still replays all missing signed blocks: rebuilding
 history necessarily costs work proportional to that history. Under L1
 sequencing a bundle reaches the ledger only when it is scanned back, so the
-ledger decides whether the newest bundle is still in flight, and the publisher
-keeps that bundle's sigils in memory to answer resubmissions and conflicts.
-In both modes the queue then loses every sigil whose nullifier the ledger
-already holds as spent, and under L1 sequencing those of the bundle in
-flight. The log is written before the queue file, so a crash in between
+publisher logs each landing before the scan checkpoint and marks each L1
+bundle ingested afterwards. Startup first drops every landing above the
+checkpoint’s scan cursor. An outstanding bundle with a landing left was
+scanned and checkpointed, so startup records its ingestion, including a
+bundle in which the ledger refused a sigil: that block is not scanned again,
+and a bundle left outstanding would hold back every later one once its
+anchor expired. Startup restores the remaining bundles for resubmission and
+conflict checks. In both modes the queue loses every
+sigil whose nullifier the ledger already holds as spent. Under L1 sequencing
+it also loses sigils already signed into outstanding bundles. The publisher
+writes the log before the queue file, so a crash in between
 leaves a block's or bundle's sigils in both; an older queue file can hold
 sigils ingested long before. Dropping them at startup means `POST /tx`
 answers such a sigil as already in the ledger and `/pending` does not list
@@ -673,7 +681,9 @@ it, from the first request.
 Bundle signing is deterministic, so the same sigils bundled twice are the
 same bytes. The index treats a repeated publication as the same one: it is in
 flight again and is sent in a new transaction, like any bundle the DA layer
-has to carry once more.
+has to carry once more. Its earlier landings are dropped from the index, so
+that a restart before the new broadcast does not take one of them for the new
+publication having been scanned.
 
 A validator setup cannot admit transactions or
 persist before its pinned signing key is configured. The audit-log and queue
@@ -690,20 +700,16 @@ A persisted publisher's historical bodies and publication metadata stay on
 disk, in either mode. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
 most the requested count, releasing the publisher mutex between requests.
-Constructing and resending an active batch still reads its complete bytes;
-the flush loop's check for a payload in flight reads no body. Each flush round
-looks on the DA layer for at most 32 payloads: the 16 newest that are not
-ingested or are disconnected, the one in flight among them, and a page of 16
-older ones. The next round takes the next page, and the round after the last
-starts over. A startup reconciliation over a rebuilt ledger disconnects every
-payload ever landed, and one that landed below the new scan start never lands
-again, so that set can stay large. A payload the DA layer really loses is a
-recent one, in flight or dropped by a reorganisation, so it is among the
-newest and noticed in the next round, while paging bounds each round's bodies
-and DA lookups and still checks every older payload in turn.
+Each flush round checks up to 32 previously published payloads for retries.
+It checks the 16 newest outstanding or disconnected payloads and rotates
+through older ones in pages of 16. This bounds DA lookups even after a full
+ledger rebuild disconnects historical landings. Fresh work is sent separately,
+one size-limited payload at a time.
 Under validator sequencing, `/pending` reads only the first 100 queued
 nullifiers and the queue count. It does not load active or orphaned historical
 batch bodies, including after a ledger rebuild.
+Under L1 sequencing it reads the 8 oldest outstanding bundles and counts the
+rest, so the publisher lock is held for a bounded read whatever the backlog.
 Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before the signed history their in-memory index
 retains exceeds 8 MiB. That history is each sequenced block's logged body and
@@ -758,9 +764,8 @@ consistency proof joins an old root to a new one. A network that must rule
 this out starts under new keys, which is an operator's step and not the
 deploy's. The L1-sequenced demo, which starts its whole data directory over
 for status 65 or 66 under the same publisher key, has the same property for
-receipts. The publisher index is format 5, which indexes L1 bundles as well
-and no longer keeps a table of sequenced sigils; the node empties an older
-index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+receipts. Publisher index format 6 indexes outstanding bundles in publication
+order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.

@@ -27,13 +27,7 @@ const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE m
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const IN_FLIGHT_QUERY: &str =
-    "SELECT bid,body,handles FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0";
-// The same row without its body, for the check every flush round makes.
-const IS_IN_FLIGHT_QUERY: &str =
-    "SELECT EXISTS(SELECT 1 FROM batches WHERE id=(SELECT MAX(id) FROM batches) AND ingested=0)";
-
-const INDEX_FORMAT: u32 = 5;
+const INDEX_FORMAT: u32 = 6;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -108,6 +102,7 @@ impl Index {
                 CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
                 CREATE INDEX unposted ON blocks(batch,ordinal);
                 CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
+                CREATE INDEX unconfirmed ON batches(id) WHERE ingested=0;
                 CREATE INDEX watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
                 CREATE INDEX landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;
                 CREATE TABLE carriers(handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);"))?;
@@ -139,6 +134,19 @@ impl Index {
     ) -> io::Result<()> {
         // A savepoint is a transaction of its own outside `begin`.
         let tx = io(self.0.savepoint())?;
+        if let Event::Reconciled { through } = &event
+            && self.1 == Sequencing::L1
+        {
+            // Older publishers logged ingestion before checkpointing, when only
+            // the newest bundle could be outstanding. Restore that receipt if
+            // reconciliation removes all evidence of its landing.
+            io(tx.execute(
+                "UPDATE batches SET ingested=0 WHERE id=(SELECT MAX(id) FROM batches)
+                AND max_landing IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM json_each(batches.landed) WHERE value<=?)",
+                [through.map(i64::from).unwrap_or(-1)],
+            ))?;
+        }
         match event {
             // Checked when the log is opened; nothing to index.
             Event::Version { .. } => {}
@@ -205,12 +213,14 @@ impl Index {
                 match held {
                     // Signing is deterministic, so the same sigils bundled
                     // again are the same publication: it is the newest and in
-                    // flight again, and must travel in a new transaction.
+                    // flight again, and must travel in a new transaction. Its
+                    // earlier landings belong to the earlier publication, and
+                    // would otherwise pass for this one having been scanned.
                     Some(id) => {
                         let newest: i64 =
                             io(tx.query_row("SELECT MAX(id)+1 FROM batches", [], |r| r.get(0)))?;
                         io(tx.execute(
-                            "UPDATE batches SET id=?,ingested=0,handles='[]' WHERE id=?",
+                            "UPDATE batches SET id=?,ingested=0,handles='[]',landed='[]',max_landing=NULL,on_chain=1 WHERE id=?",
                             params![newest, id],
                         ))?;
                         io(tx.execute(
@@ -337,42 +347,29 @@ impl Index {
             .expect("publisher block lookup");
         bytes.and_then(|bytes| L2Block::decode(&bytes))
     }
-    /// Whether a bundle is published and not yet ingested: only the newest
-    /// can be.
-    pub fn in_flight(&self) -> bool {
-        self.0
-            .query_row(IS_IN_FLIGHT_QUERY, [], |r| r.get(0))
-            .expect("publisher flight lookup")
-    }
-    /// The bundle in flight, as its bytes and handles.
-    pub fn in_flight_bundle<H: DeserializeOwned>(&self) -> Option<(Vec<u8>, Vec<H>)> {
-        self.0
-            .query_row(IN_FLIGHT_QUERY, [], |r| {
-                Ok((r.get(1)?, r.get::<_, String>(2)?))
+    /// L1 bundles awaiting ingestion, in publication order.
+    pub fn in_flight_bundles<H: DeserializeOwned>(&self, limit: i64) -> Vec<InFlight<H>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT body,handles FROM batches WHERE ingested=0 ORDER BY id LIMIT ?")
+            .expect("in-flight query");
+        stmt.query_map([limit], |r| {
+            let handles: String = r.get(1)?;
+            Ok(InFlight {
+                bytes: r.get(0)?,
+                handles: serde_json::from_str(&handles).expect("handles"),
             })
-            .optional()
-            .expect("publisher flight lookup")
-            .map(|(body, handles)| (body, serde_json::from_str(&handles).expect("handles")))
+        })
+        .expect("in-flight bundles")
+        .map(|row| row.expect("in-flight bundle"))
+        .collect()
     }
-    /// The newest bundle published, as its bid and bytes.
-    pub fn newest(&self) -> Option<(String, Vec<u8>)> {
+    pub fn unposted_count(&self) -> usize {
         self.0
-            .query_row(
-                "SELECT bid,body FROM batches ORDER BY id DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .expect("publisher newest lookup")
-    }
-    /// Set whether bundle `bid` is ingested without an event: on startup the
-    /// ledger, not the log, decides for the newest L1 bundle.
-    pub fn set_ingested(&self, bid: &str, ingested: bool) -> io::Result<()> {
-        io(self.0.execute(
-            "UPDATE batches SET ingested=? WHERE bid=?",
-            params![ingested, bid],
-        ))?;
-        Ok(())
+            .query_row("SELECT COUNT(*) FROM blocks WHERE batch IS NULL", [], |r| {
+                r.get(0)
+            })
+            .expect("publisher unposted count")
     }
     pub fn unposted(&self) -> Vec<L2Block> {
         let mut stmt = self
@@ -441,8 +438,8 @@ impl Index {
         page
     }
     /// The payloads to look for on the DA layer, oldest first: the newest
-    /// [`WATCHED_RECENT`] of those not ingested or disconnected, the one in
-    /// flight among them, and the next page of the older ones. Successive
+    /// [`WATCHED_RECENT`] of those not ingested or disconnected,
+    /// and the next page of the older ones. Successive
     /// calls page through all the older ones and start over. At most
     /// [`MAX_WATCHED`] in all.
     pub fn watched<H: DeserializeOwned>(&self) -> Vec<(Digest, Vec<u8>, Vec<H>)> {
@@ -483,6 +480,18 @@ impl Index {
                 )
             })
             .collect()
+    }
+    /// Whether a logged landing of this payload still stands.
+    pub fn landed(&self, bid: Digest) -> bool {
+        self.0
+            .query_row(
+                "SELECT max_landing IS NOT NULL FROM batches WHERE bid=?",
+                [hex::encode(bid)],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("batch lookup")
+            .unwrap_or(false)
     }
     pub fn ingested(&self, bid: Digest) -> Option<bool> {
         self.0
@@ -582,7 +591,6 @@ mod tests {
                     .unwrap();
             }
         }
-        assert!(index.in_flight());
         let bodies = |index: &Index| -> Vec<usize> {
             index
                 .watched::<String>()
