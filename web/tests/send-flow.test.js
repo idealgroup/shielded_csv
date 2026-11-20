@@ -1566,12 +1566,12 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
   } finally { await app.close(); }
 });
 
-test("Send: a tip service refusal stays on the first step in its own words", async () => {
-  const names = tipNames({ carol: Object.assign(new Error("the names service refused (503): exhausted"), { namesCode: "exhausted" }) });
+test("Send: an exhausted tip pool offers a retry and leaves payment unavailable", async () => {
+  const names = tipNames({ carol: Object.assign(new Error("the recipient has no unique tip address available"), { namesCode: "exhausted" }) });
   const app = await harness({ names });
   try {
     await app.type("@carol");
-    assert.match(app.host.textContent, /@carol can't take tips right now/);
+    assert.match(app.host.textContent, /@carol has no unique address available for your tip\. Nothing was sent\. Try again later\./);
     assert.equal(app.button("Slide to send"), undefined);
   } finally { await app.close(); }
 });

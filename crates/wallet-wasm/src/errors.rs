@@ -25,6 +25,7 @@ pub(crate) fn names_code(error: &glass_wallet::service::Error) -> Option<&'stati
         Error::Names(ClientError::Exhausted) => "exhausted",
         Error::Names(ClientError::Malformed) => "malformed",
         Error::Names(ClientError::Refused { status, error }) => match (*status, error.as_str()) {
+            (503, "exhausted") => "exhausted",
             (409, "bound") => "bound",
             (404, "not_registered") => "not_registered",
             (404, "code") => "code",

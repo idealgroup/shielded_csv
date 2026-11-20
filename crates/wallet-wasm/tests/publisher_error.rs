@@ -54,6 +54,10 @@ fn names_codes_come_from_documented_status_and_word_pairs_only() {
         errors::names_code(&refused(503, "exhausted")),
         Some("exhausted")
     );
+    assert_eq!(
+        errors::names_code(&Error::Names(Names::Exhausted)),
+        Some("exhausted")
+    );
     assert_eq!(errors::names_code(&refused(409, "bound")), Some("bound"));
     assert_eq!(
         errors::names_code(&refused(410, "taken_back")),
