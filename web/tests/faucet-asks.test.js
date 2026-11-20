@@ -261,6 +261,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
           return cached;
         },
         parseRequest: async value => ({ address: value === request ? address : value.replace(request, address) }),
+        createRequest: async () => `${request}-receive-${++nextSignInRequest}`,
         getHistory: async (limit) => { assert.equal(limit, Number.MAX_SAFE_INTEGER); return { transfers: sdkHistory }; },
         // The wallet's side of the claim tokens, as plain strings naming
         // what they were made for.
@@ -2955,4 +2956,29 @@ test("a try that finds another tab submitting is not spent, and is made once tha
     await app.elapse(60 * 60_000);
     assert.equal(app.submitted.length, 1);
   } finally { release?.(); await app.close(); }
+});
+
+test("a claim uses the address shown for its method and refuses a stale address before saving", async () => {
+  const faucet = await harness({ owner: "wallet-prefill" });
+  try {
+    const github = await faucet.state().onDestination("github");
+    const x = await faucet.state().onDestination("x");
+    assert.notEqual(github, x);
+    assert.equal(faucet.state().asks.length, 0);
+    // The faucet page's own claims get an address no ask is paid to.
+    const direct = await faucet.state().onDestination("direct");
+    assert.ok(![github, x].includes(direct));
+    assert.notEqual(await faucet.state().onDestination("direct"), direct);
+    assert.equal(faucet.state().asks.length, 0);
+
+    await assert.rejects(faucet.ask({ provider: "github", expectedAddress: x }), /receiving address changed/);
+    assert.equal(faucet.navigations.length, 0);
+    assert.equal(faucet.state().asks.length, 0);
+
+    await faucet.ask({ provider: "github", expectedAddress: github });
+    assert.equal(faucet.navigations.length, 1);
+    assert.equal(faucet.state().asks[0].address, github);
+  } finally {
+    await faucet.close();
+  }
 });

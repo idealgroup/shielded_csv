@@ -44,7 +44,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
               if (value !== "${address}" || chain !== "test") throw Error("Invalid address");
               return value;
             };
-            export const token_requests = (_key, _issuer, provider) => "blinded-" + provider;
+            export const token_requests = (key, _issuer, provider) => "blinded-" + provider + "-" + Array.from(key.slice(0, 2), byte => byte.toString(16).padStart(2, "0")).join("");
             export const finish_tokens = () => [{ day: 0, token: "claim-token" }, { day: 101, token: "day-token" }];
           `,
         }));
@@ -59,6 +59,10 @@ test("direct sign-in preserves the destination and retries redemption after the 
     issuer: faucet, campaign: { start: 100, days: 14 }, today: 100, providers: ["github", "x"],
     token_keys: [{ day: 0, key: "day-key" }],
   };
+  // What the mocked claim crypto asks the faucet for with a claim key, and
+  // where that key's tokens are kept under the status's signing key.
+  const blinded = (provider, key) => `blinded-${provider}-${key.slice(0, 4)}`;
+  const kept = (key, signing = "day-key") => `glass_direct_faucet_tokens_${signing}.${key.slice(0, 16)}`;
   const waitFor = async find => {
     for (let i = 0; i < 100; i++) {
       const value = find();
@@ -78,9 +82,9 @@ test("direct sign-in preserves the destination and retries redemption after the 
     window.navigator.locks = { request: async (_name, action) => action() };
     window.fetch = fetch;
     if (saved) {
-      window.localStorage.setItem("glass_direct_faucet_key", saved.key);
+      window.localStorage.setItem("glass_direct_faucet_keys", JSON.stringify([{ key: saved.key, provider: "github", at: 1 }, ...(saved.stray ?? [])]));
       if (saved.pending) window.sessionStorage.setItem(pendingKey, saved.pending);
-      if (saved.tokens) window.localStorage.setItem(`glass_direct_faucet_tokens_${saved.tokens.owner}`, JSON.stringify(saved.tokens));
+      if (saved.tokens) window.localStorage.setItem(kept(saved.key), JSON.stringify({ ...saved.tokens, owner: `day-key.${saved.key.slice(0, 16)}` }));
     }
     window.eval(bundle.outputFiles[0].text);
     return dom;
@@ -101,12 +105,13 @@ test("direct sign-in preserves the destination and retries redemption after the 
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, address);
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
     (await waitFor(() => button(window, "Sign in with GitHub"))).click();
-    saved = {
-      key: window.localStorage.getItem("glass_direct_faucet_key"),
-      pending: await waitFor(() => window.sessionStorage.getItem(pendingKey)),
-    };
+    saved = { pending: await waitFor(() => window.sessionStorage.getItem(pendingKey)) };
+    saved.key = JSON.parse(saved.pending).key;
     assert.match(saved.key, /^[0-9a-f]{64}$/);
-    assert.deepEqual(JSON.parse(saved.pending), { provider: "github", request: address });
+    assert.deepEqual(JSON.parse(saved.pending), { provider: "github", request: address, key: saved.key });
+    // The sign-in's key is kept before the page leaves with it.
+    const keys = () => JSON.parse(window.localStorage.getItem("glass_direct_faucet_keys")).map(({ key, provider }) => ({ key, provider }));
+    assert.deepEqual(keys(), [{ key: saved.key, provider: "github" }]);
 
     // Back from the provider restores the page it left, which is free again.
     assert.equal(button(window, "Sign in with GitHub"), undefined, "the page leaving for a sign-in is busy");
@@ -116,8 +121,8 @@ test("direct sign-in preserves the destination and retries redemption after the 
     // A tab shown again reads the faucet's status again.
     offered = { ...status, providers: ["x"] };
     window.document.dispatchEvent(new window.Event("visibilitychange"));
-    await waitFor(() => button(window, "Sign in with X"));
-    assert.equal(button(window, "Sign in with GitHub"), undefined);
+    await waitFor(() => !button(window, "Sign in with GitHub"));
+    assert.ok(button(window, "Sign in with X"));
 
     // A slow answer does not land on top of a later one.
     let release;
@@ -133,6 +138,9 @@ test("direct sign-in preserves the destination and retries redemption after the 
     await delay(100);
     assert.ok(button(window, "Sign in with X"));
     assert.equal(button(window, "Sign in with GitHub"), undefined);
+    // The faucet knows nothing of the sign-in yet, but its key is young: it
+    // may still be at the provider, and is kept.
+    assert.deepEqual(keys(), [{ key: saved.key, provider: "github" }]);
   } finally {
     first.window.close();
   }
@@ -141,7 +149,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   const second = open("?faucet=issued&provider=github", async (url, options) => {
     if (url === `${faucet}/status`) return Response.json(status);
     if (url === `${faucet}/tokens`) {
-      assert.deepEqual(JSON.parse(options.body), { tokens: "blinded-github" });
+      assert.deepEqual(JSON.parse(options.body), { tokens: blinded("github", saved.key) });
       return Response.json({ start: 100, tokens: "signed" });
     }
     assert.equal(url, `${faucet}/redeem`);
@@ -161,29 +169,39 @@ test("direct sign-in preserves the destination and retries redemption after the 
     second.window.close();
   }
 
-  const issue = (url, options) => {
-    if (url === `${faucet}/status`) return Response.json({ ...status, places: 0 });
+  const issue = (url, options, extra = { places: 0 }) => {
+    if (url === `${faucet}/status`) return Response.json({ ...status, ...extra });
     if (url !== `${faucet}/tokens`) return null;
-    return JSON.parse(options.body).tokens === "blinded-github"
+    return JSON.parse(options.body).tokens.startsWith("blinded-github")
       ? Response.json({ start: 100, tokens: "signed" }) : new Response(null, { status: 404 });
   };
 
   // A sign-in the faucet recorded, whose tab closed before it came back, is
-  // recovered with the browser's key, with no place left for a new one.
+  // recovered with that sign-in's key, with no place left for a new one.
   // A lookup the faucet did not answer is made again when the tab is shown.
   let down = true, lookups = 0, rotated = false;
   const third = open("", async (url, options) => {
     if (url === `${faucet}/tokens` && (lookups++, down)) return new Response(null, { status: 503 });
     if (url === `${faucet}/status` && rotated) return Response.json({ ...status, places: 0, token_keys: [{ day: 0, key: "next-key" }] });
     return issue(url, options) ?? assert.fail(url);
-  }, { key: saved.key });
+  }, { key: saved.key, stray: [{ key: "ab".repeat(32), provider: "x", at: 1 }] });
   try {
     const labels = () => Array.from(third.window.document.querySelectorAll("button"), element => element.textContent);
-    await waitFor(() => lookups && third.window.document.body.textContent.includes("No claims are available right now."));
+    // Both sign-ins keep their buttons, never greyed, also with no place
+    // left: the faucet turns a sign-in away itself.
+    await waitFor(() => lookups && labels().length === 2);
+    assert.deepEqual(labels(), ["Sign in with GitHub", "Sign in with X"]);
+    const field = third.window.document.querySelector("input");
+    Object.getOwnPropertyDescriptor(third.window.HTMLInputElement.prototype, "value").set.call(field, address);
+    field.dispatchEvent(new third.window.Event("input", { bubbles: true }));
+    await waitFor(() => button(third.window, "Sign in with GitHub") && button(third.window, "Sign in with X"));
     down = false;
     third.window.document.dispatchEvent(new third.window.Event("visibilitychange"));
     await waitFor(() => labels().includes("Claim with GitHub"));
-    assert.deepEqual(labels(), ["Claim with GitHub"]);
+    assert.deepEqual(labels(), ["Claim with GitHub", "Sign in with X"]);
+    // An old key the faucet has nothing for is dropped; one with tokens stays.
+    await waitFor(() => JSON.parse(third.window.localStorage.getItem("glass_direct_faucet_keys")).length === 1);
+    assert.equal(JSON.parse(third.window.localStorage.getItem("glass_direct_faucet_keys"))[0].key, saved.key);
 
     // An answered lookup is not made again, until the signing key changes:
     // then the new key's tokens are kept apart from the old key's.
@@ -193,8 +211,8 @@ test("direct sign-in preserves the destination and retries redemption after the 
     assert.equal(lookups, answered);
     rotated = true;
     third.window.document.dispatchEvent(new third.window.Event("visibilitychange"));
-    await waitFor(() => third.window.localStorage.getItem("glass_direct_faucet_tokens_next-key"));
-    assert.equal(JSON.parse(third.window.localStorage.getItem("glass_direct_faucet_tokens_day-key")).owner, "day-key");
+    await waitFor(() => third.window.localStorage.getItem(kept(saved.key, "next-key")));
+    assert.equal(JSON.parse(third.window.localStorage.getItem(kept(saved.key))).owner, `day-key.${saved.key.slice(0, 16)}`);
   } finally {
     third.window.close();
   }
@@ -203,7 +221,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   // was paid here and nothing is left to retry.
   const refused = [];
   const fourth = open("?faucet=issued&provider=github", async (url, options) => {
-    const answer = issue(url, options);
+    const answer = issue(url, options, {});
     if (answer) return answer;
     refused.push(JSON.parse(options.body));
     return Response.json({ outcome: "spent" });
@@ -214,6 +232,15 @@ test("direct sign-in preserves the destination and retries redemption after the 
     assert.equal(window.sessionStorage.getItem(pendingKey), null);
     assert.equal(button(window, "Retry claim"), undefined);
     assert.equal(refused.length, 1);
+    // The claimed sign-in keeps its button, live: another account, with a
+    // claim key of its own, brings its own claims.
+    const again = await waitFor(() => button(window, "Sign in with GitHub"));
+    assert.ok(button(window, "Sign in with X"));
+    again.click();
+    const next = JSON.parse(await waitFor(() => window.sessionStorage.getItem(pendingKey)));
+    assert.match(next.key, /^[0-9a-f]{64}$/);
+    assert.notEqual(next.key, saved.key);
+    assert.deepEqual(JSON.parse(window.localStorage.getItem("glass_direct_faucet_keys")).map(entry => entry.key), [saved.key, next.key]);
   } finally {
     fourth.window.close();
   }
@@ -223,11 +250,14 @@ test("direct sign-in preserves the destination and retries redemption after the 
   const fifth = open("?faucet=issued&provider=github", async (url, options) => {
     if (url === `${faucet}/status`) return Response.json({ ...status, today: 101 });
     return issue(url, options) ?? assert.fail(url);
-  }, { ...saved, tokens: { owner: "day-key", issuer: faucet, held: { github: { campaign: 100, tokens: [], first: true } } } });
+  }, { ...saved, tokens: { issuer: faucet, held: { github: { campaign: 100, tokens: [], first: true } } } });
   try {
     const { window } = fifth;
     await waitFor(() => window.document.querySelector("strong")?.textContent === "Already claimed");
-    await waitFor(() => Array.from(window.document.querySelectorAll("option")).some(option => option.textContent === "Claim with GitHub"));
+    // Each method is a button of its own under the field, with no drop-down.
+    await waitFor(() => button(window, "Claim with GitHub"));
+    assert.ok(button(window, "Sign in with X"));
+    assert.equal(window.document.querySelector("select"), null);
     assert.equal(window.sessionStorage.getItem(pendingKey), null);
   } finally {
     fifth.window.close();

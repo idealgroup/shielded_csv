@@ -518,3 +518,33 @@ test("an error while a sign-in tab is open keeps the page busy, and another ask 
     assert.equal(busy.at(-1), false, "with the sign-in tab gone the page is free again");
   } finally { connection.dispose(); app.controller.dispose(); }
 });
+
+test("the connected faucet can read its selected address and confirm it when submitting", async () => {
+  const lookups = [];
+  const address = "4b".repeat(32);
+  const app = walletPage({ onDestination: async provider => { lookups.push(provider); return address; } });
+  const page = connectFaucetPage({ host: app.page, faucet: "/faucet", walletOrigin: app.wallet.location.origin,
+    onState() {}, onError: assert.fail, onDisconnected: assert.fail });
+  try {
+    await app.emit("destination", { provider: "github" }, "https://unrelated.test");
+    await app.emit("destination", { provider: "unknown" });
+    assert.deepEqual(lookups, []);
+
+    const filled = await new Promise(resolve => page.destination("x", resolve));
+    assert.equal(filled.address, address);
+    assert.deepEqual(lookups, ["x"]);
+    assert.equal((await new Promise(resolve => page.destination("direct", resolve))).address, address);
+    assert.deepEqual(lookups, ["x", "direct"]);
+    lookups.pop();
+    assert.equal(app.asks.length, 0);
+    assert.doesNotMatch(app.page.location.href, new RegExp(address));
+
+    page.ask("claim", "x", address);
+    await tick();
+    assert.equal(app.asks[0].expectedAddress, address);
+    assert.equal(app.asks[0].provider, "x");
+  } finally {
+    page.dispose();
+    app.controller.dispose();
+  }
+});

@@ -1,35 +1,49 @@
 import { useEffect, useRef, useState } from "react";
+import { FaucetClaimForm } from "./faucet-claim-form.jsx";
 import { readFaucetOutcome } from "./faucet.jsx";
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
-import { createFaucetActions, createTokenStore, discoverFaucetActions } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
 
-const KEY = "glass_direct_faucet_key";
+// Every sign-in has a claim key of its own, random and kept in this browser
+// with the provider it was for. A provider's token requests come from the
+// key, so a key used for two accounts would get both the same tokens: with a
+// key each, several accounts of one provider each bring their own claims.
+// `at` is when the sign-in set out, in milliseconds.
+const KEYS = "glass_direct_faucet_keys";
+// How long a key the faucet knows nothing of is kept: longer than a sign-in
+// can stay open at the provider.
+const UNUSED_KEY_MS = 60 * 60 * 1000;
 const CLAIM_LOCK = "glass_direct_faucet_claim";
 const PENDING = "glass_direct_faucet_signin";
 const hex = bytes => Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+const isKey = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 
-async function claimKey() {
-  return navigator.locks.request(KEY, () => {
-    let key = localStorage.getItem(KEY);
-    if (key === null) {
-      key = hex(crypto.getRandomValues(new Uint8Array(32)));
-      localStorage.setItem(KEY, key);
-    }
-    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("The saved faucet claim key is invalid.");
-    return { key, bytes: Uint8Array.from(key.match(/../g), byte => parseInt(byte, 16)) };
-  });
+function readKeys() {
+  try {
+    const kept = JSON.parse(localStorage.getItem(KEYS));
+    return Array.isArray(kept) ? kept.filter(entry => isKey(entry?.key) && isFaucetProvider(entry.provider)) : [];
+  } catch { return []; }
 }
+
+// Other tabs add and drop keys too: each change reads the list afresh.
+const changeKeys = change => navigator.locks.request(KEYS, () => {
+  localStorage.setItem(KEYS, JSON.stringify(change(readKeys())));
+});
 
 function destinationInput(input, walletOrigin) {
   if (!/^https?:\/\//i.test(input)) return input;
   const url = new URL(input);
-  if (url.origin !== walletOrigin) throw new Error("Use a link copied from the staging wallet.");
+  if (url.origin !== walletOrigin) throw new Error("Use a link copied from this network's wallet.");
   const fragment = new URLSearchParams(url.hash.slice(1));
   return fragment.get("pay") ?? url.searchParams.get("pay") ?? fragment.get("contact")?.split(",")[0] ?? "";
 }
 
-export function DirectFaucet({ network }) {
+// `address` fills the field in while it is empty, for a page a wallet
+// opened; `extra` are further buttons, shown after the sign-ins.
+export function DirectFaucet({ network, address = "", extra = [] }) {
   const [input, setInput] = useState("");
+  useEffect(() => { if (address) setInput(current => current || address); }, [address]);
   const [claims, setClaims] = useState(null);
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -43,10 +57,9 @@ export function DirectFaucet({ network }) {
         import("../pkg/glass_faucet.js"), import("../pkg/glass_faucet_bg.wasm"),
       ]);
       await init({ module_or_path: wasm });
-      const { key, bytes } = await claimKey();
       if (!live) return;
       const saved = JSON.parse(sessionStorage.getItem(PENDING) ?? "null");
-      let login = isFaucetProvider(saved?.provider) && typeof saved.request === "string" ? saved : null;
+      let login = isFaucetProvider(saved?.provider) && typeof saved.request === "string" && isKey(saved.key) ? saved : null;
       if (login) setInput(login.request);
       const outcome = readFaucetOutcome(location.search);
       const saveLogin = value => {
@@ -68,12 +81,12 @@ export function DirectFaucet({ network }) {
         setPending(login);
       }
 
-      // Staging resets its signing keys on deploy, including within a
-      // campaign, and the old browser's claims go with them: tokens are kept
-      // under the first day's key, the browser's own where none is published.
-      // Each key has a store of its own, so an answer that comes late for an
-      // old key leaves what was saved under the new one alone.
-      const ownerOf = status => status?.token_keys?.find(day => day.day === 0)?.key ?? key;
+      // A faucet may reset its signing keys within a campaign, as staging
+      // does on every deploy, and the old claims go with them: tokens are
+      // kept under the first day's signing key and the claim key, each pair
+      // with a store of its own, so an answer that comes late for an old
+      // signing key leaves what was saved under the new one alone.
+      const signing = status => status?.token_keys?.find(day => day.day === 0)?.key ?? "none";
       const stores = new Map();
       const store = new Proxy({}, {
         get: (_, method) => (owner, ...rest) => {
@@ -82,7 +95,7 @@ export function DirectFaucet({ network }) {
         },
       });
       if (login?.issued) setBusy(true);
-      let status, providers = [], candidate, leaving = false;
+      let status, providers = [], candidate, leaving = false, using = null, spare = newKey();
       // The faucet's day and signing keys change under an open tab, and a
       // claim reads them afresh: so does the view, keeping what it had when
       // the faucet does not answer.
@@ -93,63 +106,95 @@ export function DirectFaucet({ network }) {
         onWelcome: () => {},
         onFaucet: value => { status = value; },
       });
+      // What the page offers: the faucet's sign-ins, and for each the claim key of a kept token to claim with
+      // today. A sign-in is offered whatever was claimed before: another
+      // account brings claims of its own.
+      const look = async () => {
+        const tokens = {};
+        for (const entry of readKeys()) {
+          if (tokens[entry.provider]) continue;
+          if ((await claimer(entry.key).view(status, [entry.provider])).tokens[entry.provider]) tokens[entry.provider] = entry.key;
+        }
+        return { offered: providers, tokens };
+      };
       // One at a time, in the order asked: an answer from before the day
       // turned must not land on top of one from after.
       let refreshing = Promise.resolve();
       const refresh = () => refreshing = refreshing.catch(() => {}).then(async () => {
         await discover(() => {});
-        const view = await actions.view(status, providers);
+        const view = await look();
         if (live) setClaims(view);
       });
-      const actions = createFaucetActions({
-        faucet: network.faucet,
-        request: () => candidate,
-        tokens: {
-          owner: ownerOf,
-          requests: (issuer, provider, keys) => token_requests(bytes, issuer, provider, keys),
-          finish: (issuer, provider, keys, responses) => finish_tokens(bytes, issuer, provider, keys, responses),
-        },
-        store,
-        onBusy: () => {},
-        onResult: value => { if (live) setNotice(value); },
-        onTokens: () => refresh().catch(() => {}),
-        onPaid: () => { if (login?.issued) saveLogin(null); },
-        // The sign-in's first claim was made before, here or for another
-        // address: nothing is left to retry.
-        onAnswer: outcome => { if (outcome === "spent" && login?.issued) saveLogin(null); },
-        navigate: href => {
-          const provider = new URL(href).pathname.split("/").at(-1);
-          saveLogin({ provider, request: candidate });
-          location.assign(href);
-          leaving = true;
-        },
-      });
+      // The faucet's actions for one claim key.
+      const claimers = new Map();
+      const claimer = key => {
+        if (claimers.has(key)) return claimers.get(key);
+        const bytes = Uint8Array.from(key.match(/../g), byte => parseInt(byte, 16));
+        const actions = createFaucetActions({
+          faucet: network.faucet,
+          request: () => candidate,
+          tokens: {
+            owner: status => `${signing(status)}.${key.slice(0, 16)}`,
+            requests: (issuer, provider, keys) => token_requests(bytes, issuer, provider, keys),
+            finish: (issuer, provider, keys, responses) => finish_tokens(bytes, issuer, provider, keys, responses),
+          },
+          store,
+          onBusy: () => {},
+          onResult: value => { if (live) setNotice(value); },
+          onTokens: () => refresh().catch(() => {}),
+          onPaid: () => { if (login?.issued) saveLogin(null); },
+          // The sign-in's first claim was made before, here or for another
+          // address: nothing is left to retry.
+          onAnswer: outcome => { if (outcome === "spent" && login?.issued) saveLogin(null); },
+          navigate: href => {
+            const provider = new URL(href).pathname.split("/").at(-1);
+            saveLogin({ provider, request: candidate, key: using });
+            location.assign(href);
+            leaving = true;
+          },
+        });
+        claimers.set(key, actions);
+        return actions;
+      };
       const run = async operation => {
         setBusy(true);
         try { await navigator.locks.request(CLAIM_LOCK, () => live && operation()); }
         finally { if (live) setBusy(leaving); }
       };
-      const resume = () => run(() => {
+      const resume = () => run(async () => {
         if (!login?.issued) return;
         candidate = login.request;
+        const { key, provider } = login;
+        await changeKeys(list => list.some(entry => entry.key === key) ? list : [...list, { key, provider, at: Date.now() }]);
         // The sign-in's first token alone: a later day's is the user's to
         // claim, for an address they give then. A first token spent already
         // is not taken for this address's payment, since the faucet does not
         // say where it went.
-        return actions.resume(login.provider, { first: true });
+        return claimer(key).resume(provider, { first: true });
       });
       controller.current = {
         resume,
         cancelRetry: () => saveLogin(null),
         submit: (action, provider, value) => run(async () => {
           candidate = destination(destinationInput(value.trim(), network.faucet_wallet_origin), network.courier, network.chain);
-          if (action === "signin") await actions.signIn(provider);
-          else await actions.claim(provider);
+          if (action === "signin") {
+            // A key no sign-in has used, kept before the page leaves with
+            // it, and never used for another: the faucet may have recorded
+            // a sign-in that did not come back.
+            using = spare;
+            spare = newKey();
+            await changeKeys(list => [...list, { key: using, provider, at: Date.now() }]);
+            return claimer(using).signIn(provider);
+          }
+          const key = (await look()).tokens[provider];
+          if (key) return claimer(key).claim(provider);
+          setNotice({ title: "Nothing to claim today", description: "Sign in to claim.", error: true });
+          await refresh();
         }),
       };
       await discover(() => { if (live && !login?.issued) setNotice({ title: "The faucet is unavailable", error: true }); });
       if (!live) return;
-      const view = await actions.view(status, providers);
+      const view = await look();
       if (!live) return;
       setClaims(view);
       // Back from the provider restores this page as it was left, busy with
@@ -161,12 +206,15 @@ export function DirectFaucet({ network }) {
         setNotice(null);
       };
       // A sign-in the faucet recorded may never have come back here, its tab
-      // closed on the way: fetch its tokens with this browser's key, on every
-      // load, since nothing kept says whether one was started. The claims on
+      // closed on the way: fetch the tokens of every kept key, on every
+      // load, since nothing kept says which sign-ins finished. The claims on
       // offer do not wait for it. A lookup the faucet did not answer is made
       // again when the tab is shown or back online, at once if that came
-      // while it was still out; one that was answered is not made again
-      // until the faucet's signing key changes.
+      // while it was still out; once all were answered none is made again
+      // until the faucet's signing key or the kept keys change. A key the
+      // faucet has nothing for, in a campaign under way, is dropped once it
+      // is an hour old: its sign-in never finished. A younger one may still
+      // be at the provider in another tab.
       let recovered, recovering = false, wanted = false;
       const recover = async () => {
         if (login?.issued || !status) return;
@@ -175,9 +223,21 @@ export function DirectFaucet({ network }) {
         try {
           do {
             wanted = false;
-            const owner = ownerOf(status);
-            if (recovered === owner) break;
-            if (await actions.restore(status, providers, { force: true, timeout: 15_000 })) recovered = owner;
+            const asked = status;
+            // Done is told by the keys this pass looked up: one another tab
+            // adds meanwhile is not among them, and gets a pass of its own.
+            let checked = readKeys();
+            const mark = () => [signing(asked), ...checked.map(entry => entry.key)].join(" ");
+            if (recovered === mark()) break;
+            let answered = true;
+            for (const { key, provider, at } of checked) {
+              if (!(await claimer(key).restore(asked, [provider], { force: true, timeout: 15_000 }))) { answered = false; continue; }
+              if (Date.now() - at < UNUSED_KEY_MS || running(asked) === null) continue;
+              if ((await claimer(key).view(asked, [provider])).covered.includes(provider)) continue;
+              await changeKeys(list => list.filter(entry => entry.key !== key));
+              checked = checked.filter(entry => entry.key !== key);
+            }
+            if (answered) recovered = mark();
           } while (live && wanted);
         } finally { recovering = false; }
       };
@@ -214,33 +274,27 @@ export function DirectFaucet({ network }) {
       setNotice({ title: "Could not start the claim", description: error?.message ?? String(error), error: true });
     }
   };
-  const button = "rounded-xl border border-current px-3 py-2 text-sm disabled:opacity-45";
+  // Each of the faucet's sign-ins keeps its button, in the same place and
+  // never greyed: it claims with a token kept for today, and signs in
+  // otherwise. Another account may always sign in, and a sign-in the faucet
+  // cannot take just now is turned away by the faucet, which says why.
+  const actions = pending ? [{ id: "retry", label: "Retry claim", onClick: () => submit("retry") }]
+    : [...Object.keys(FAUCET_PROVIDERS).filter(provider => claims?.offered.includes(provider)).map(provider => {
+      const claim = Boolean(claims.tokens[provider]);
+      return { id: provider,
+        label: `${claim ? "Claim" : "Sign in"} with ${FAUCET_PROVIDERS[provider]}`,
+        onClick: () => submit(claim ? "claim" : "signin", provider) };
+    }), ...extra];
   return (
-    <>
-      <label className="flex flex-col gap-2 text-sm">
-        Staging wallet address or payment request
-        <input className="rounded-lg border border-current bg-transparent px-3 py-2" value={input}
-          onChange={event => setInput(event.target.value)} disabled={busy || Boolean(pending)}
-          autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={2048} />
-      </label>
-      <p className="text-[13px]">Use a staging receiving address or copy a payment request with no fixed amount. Check your wallet for the payment after claiming.</p>
+    <FaucetClaimForm actions={actions} value={input} onChange={pending ? undefined : setInput} busy={busy}>
+      <p className="text-[13px]">Use a receiving address or copy a payment request with no fixed amount. Check your wallet for the payment after claiming.</p>
       {!claims && !notice && !pending && <p role="status" className="text-sm">Checking available claims…</p>}
       {notice && <p role={notice.error ? "alert" : "status"} className="text-sm">
         <strong>{notice.title}</strong>{notice.description && <> {notice.description}</>}
       </p>}
-      {pending ? <>
-        <button type="button" className={button} disabled={busy} onClick={() => submit("retry")}>Retry claim</button>
-        <button type="button" className={button} disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>
-      </> :
-        claims && [...new Set([...claims.signable, ...Object.keys(claims.tokens)])].map(provider => {
-          const claim = Boolean(claims.tokens[provider]);
-          return <button type="button" className={button} key={provider} disabled={busy || !input.trim()}
-            onClick={() => submit(claim ? "claim" : "signin", provider)}>
-            {claim ? `Claim with ${FAUCET_PROVIDERS[provider]}` : `Sign in with ${FAUCET_PROVIDERS[provider]}`}
-          </button>;
-        })}
-      {claims && !notice && !pending && !claims.signable.length && !Object.keys(claims.tokens).length &&
-        <p role="status" className="text-sm">No claims are available right now.</p>}
-    </>
+      {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
+        disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
+      {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}
+    </FaucetClaimForm>
   );
 }

@@ -192,7 +192,7 @@ async function faucetStatus(faucet) {
 const signedIn = (status, day) => status.token_keys.filter(key => key.day === FIRST || key.day > day);
 
 // The campaign's first day, if `status` says one is running today.
-const running = status => {
+export const running = status => {
   const { start, days } = status?.campaign ?? {};
   return Number.isInteger(start) && status.today >= start && status.today < start + days ? start : null;
 };

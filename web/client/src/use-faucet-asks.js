@@ -321,9 +321,33 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const autoTried = useRef(new Set());
   const autoKey = (entry) => JSON.stringify([context.token, entry.attempt, entry.request, entry.created]);
 
+  const preferredClaim = (bound, provider) =>
+    provider && bound.read().find(item => item.faucet && item.provider === provider && item.isolated && !item.ambiguous);
+  const onDestination = async (provider) => {
+    const bound = await openContext();
+    requireCurrent(bound);
+    // The faucet page's own claims, which no ask of this wallet stands for,
+    // are paid to an address of their own: a payment to an ask's address
+    // would be taken for that ask's.
+    if (provider === "direct") {
+      const { address } = await wallet.parseRequest(await wallet.createRequest());
+      requireCurrent(bound);
+      return address;
+    }
+    // Keep the welcome address distinct even if the user previews a provider
+    // before the startup lookup finishes.
+    const canonical = await wallet.faucetRequest();
+    requireCurrent(bound);
+    const request = provider ? await wallet.faucetRequest({ provider, reuse: preferredClaim(bound, provider)?.request }) : canonical;
+    requireCurrent(bound);
+    const { address } = await wallet.parseRequest(request);
+    requireCurrent(bound);
+    return address;
+  };
+
   // A sign-in opens in the faucet page's tab (`navigate`, from its bridge):
   // the wallet's own tab never leaves for a provider.
-  const onAsk = async ({ provider = null, first = false, claim = false, auto = false, navigate = null } = {}) => {
+  const onAsk = async ({ provider = null, first = false, claim = false, auto = false, navigate = null, expectedAddress = null } = {}) => {
     // Asking again by itself needs the retry route, and says nothing when
     // there is none: the ask stays as it is.
     // Only a welcome is asked again this way. A sign-in's ask has its own
@@ -395,11 +419,16 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
           await settle(bound, previous, baseline);
           requireCurrent(bound);
         }
-        const preferred = provider && bound.read().find((item) => item.faucet && item.provider === provider && item.isolated && !item.ambiguous);
+        const preferred = preferredClaim(bound, provider);
         const request = provider ? await wallet.faucetRequest({ provider, reuse: preferred?.request }) : canonical;
         requireCurrent(bound);
         const { address } = provider ? await wallet.parseRequest(request) : { address: welcomeAddress };
         requireCurrent(bound);
+        if (expectedAddress && address !== expectedAddress) {
+          const error = new Error("The receiving address changed. Check the new address and try again.");
+          error.destinationChanged = true;
+          throw error;
+        }
         const logical = (item) => item.faucet && (item.provider ?? null) === provider && item.address === address;
         const previous = bound.read().find(logical);
         // Rendered state can lag another tab. Under the submission lock, ask
@@ -461,6 +490,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         title: "Faucet request in progress", description: "Another tab is submitting this wallet's request. Wait for it to finish.",
       });
     } catch (error) {
+      if (error?.destinationChanged) throw error;
       if (!error?.noted && (!bound || sameContext(bound))) report(error);
     } finally {
       // A sign-in keeps its marker until its return through the faucet
@@ -768,7 +798,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     if (going) goOn(bound, going.entry, going.resume).catch(() => {});
   };
 
-  return { ask, asks, address: activeAddress, welcomed, busy, coordinationAvailable, onAsk, onReturn, claims, notice, dismissNotice: () => {
+  return { ask, asks, address: activeAddress, welcomed, busy, coordinationAvailable, onAsk, onDestination, onReturn, claims, notice, dismissNotice: () => {
     if (notice?.inspection) dismissedInspections.current.set(notice.inspection, notice.description);
     if (notice?.history) dismissedHistory.current.set(notice.history, notice.description);
     setNotice(null);
