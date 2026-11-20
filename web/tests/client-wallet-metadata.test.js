@@ -131,11 +131,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     // `share`: the device's share sheet, taking every file.
     navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener() {}, setTimeout: () => 1, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
-    // `failReads` count makes that many reads fail. Without it the fixture
-    // has no IndexedDB.
-    indexedDB: { open() {
-      if (!sharedDb) {
-        const pending = { error: new Error("fixture has no IndexedDB") };
+    // `failReads` count makes that many reads fail, and its `failOpens`
+    // count that many opens. Without it the browser has no IndexedDB.
+    indexedDB: sharedDb ? { open() {
+      // `failOpens`: that many opens of the store fail.
+      if (sharedDb.failOpens > 0) {
+        sharedDb.failOpens -= 1;
+        const pending = { error: new Error("shared store did not open") };
         queueMicrotask(() => pending.onerror());
         return pending;
       }
@@ -147,7 +149,12 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
           return req;
         };
         tx.objectStore = () => ({
-          get: key => (mode === "readonly" && sharedDb.failReads > 0 ? (sharedDb.failReads -= 1, done(undefined, new Error("shared copy unreadable"))) : done(sharedDb.get(key))),
+          get: key => {
+            // `readPlan`: whether each coming read succeeds, in order; then `failReads`.
+            const planned = mode === "readonly" && sharedDb.readPlan?.length ? sharedDb.readPlan.shift() : null;
+            const fails = planned === null ? mode === "readonly" && sharedDb.failReads > 0 && (sharedDb.failReads -= 1, true) : !planned;
+            return fails ? done(undefined, new Error("shared copy unreadable")) : done(sharedDb.get(key));
+          },
           put: (value, key) => { sharedDb.set(key, value); return done(key); },
           delete: key => { sharedDb.delete(key); return done(undefined); },
         });
@@ -156,7 +163,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       const pending = { result: db };
       queueMicrotask(() => pending.onsuccess());
       return pending;
-    } },
+    } } : undefined,
     require(name) {
       if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
@@ -567,40 +574,47 @@ test("a previous network's wallet is removed only at the revision the user saved
 });
 
 test("a previous network's wallet is not removed while its shared copy is newer or cannot be read", async () => {
+  const UNREAD = (error) => error.code === "WalletUnreconciled";
   // This tab's storage holds an older revision than the copy shared between
   // tabs, and has not heard of the newer one.
   const sharedDb = new Map([["latest", { hex: "fixture-keyfile-a-newer", seq: 5 }]]);
   const app = harness({ previousNetwork: true, sharedDb });
   const { adapter, values } = app;
-  sharedDb.failReads = 1;
-  await assert.rejects(adapter.unlockStored(), /before the network was restarted/);
+  // While the shared copy cannot be read nothing is opened, and this tab's
+  // copy, which may not be the latest, is not judged.
+  sharedDb.failReads = 3;
+  await assert.rejects(adapter.unlockStored(), UNREAD);
   assert.equal(values.get(KEYFILE), "fixture-keyfile-a", "the failed read brought nothing in");
-  await adapter.savePreviousNetworkKeyfile();
-  adapter.askToDiscardPreviousNetworkWallet();
+  assert.equal(adapter.storedIsOtherNetwork(), false);
 
-  // The lock cannot read the shared copy, the removal can: the newer
-  // revision is found there and nothing is removed.
-  sharedDb.failReads = 1;
-  await assert.rejects(adapter.discardPreviousNetworkWallet(), /wallet has changed/);
-  assert.equal(values.get(KEYFILE), "fixture-keyfile-a");
-  assert.equal(sharedDb.get("latest").hex, "fixture-keyfile-a-newer");
-
-  // Neither can read it: the latest revision is unknown, nothing is removed.
-  values.set(KEYFILE, "fixture-keyfile-a");
-  values.delete("glass_keyfile_seq");
-  await adapter.savePreviousNetworkKeyfile();
-  adapter.askToDiscardPreviousNetworkWallet();
+  // A read that fails is tried again: the newer revision comes into this
+  // tab's storage, and is the one found to be the previous network's.
   sharedDb.failReads = 2;
-  await assert.rejects(adapter.discardPreviousNetworkWallet(), /Could not check for a newer copy/);
-  assert.equal(values.get(KEYFILE), "fixture-keyfile-a");
-  assert.equal(sharedDb.get("latest").hex, "fixture-keyfile-a-newer");
-
-  // Read, the newer revision comes into this tab's storage; saved and
-  // warned about, it is the one removed.
-  await assert.rejects(adapter.discardPreviousNetworkWallet(), /wallet has changed/);
+  await assert.rejects(adapter.unlockStored(), /before the network was restarted/);
   assert.equal(values.get(KEYFILE), "fixture-keyfile-a-newer");
+  assert.equal(adapter.storedIsOtherNetwork(), true);
   await adapter.savePreviousNetworkKeyfile();
   adapter.askToDiscardPreviousNetworkWallet();
+
+  // Another tab saves a newer revision still, which this tab's storage has
+  // not heard of. The removal finds it under the lock: nothing is removed.
+  sharedDb.set("latest", { hex: "fixture-keyfile-a-newest", seq: 9 });
+  await assert.rejects(adapter.discardPreviousNetworkWallet(), /wallet has changed/);
+  assert.equal(values.get(KEYFILE), "fixture-keyfile-a-newest");
+  assert.equal(sharedDb.get("latest").hex, "fixture-keyfile-a-newest");
+  await adapter.savePreviousNetworkKeyfile();
+  adapter.askToDiscardPreviousNetworkWallet();
+
+  // While the shared copy cannot be read, nothing is removed: not when the
+  // lock cannot read it, and not when the lock can and the removal cannot.
+  sharedDb.failReads = 3;
+  await assert.rejects(adapter.discardPreviousNetworkWallet(), UNREAD);
+  sharedDb.readPlan = [true, false];
+  await assert.rejects(adapter.discardPreviousNetworkWallet(), /Could not check for a newer copy/);
+  assert.equal(values.get(KEYFILE), "fixture-keyfile-a-newest");
+  assert.equal(sharedDb.get("latest").hex, "fixture-keyfile-a-newest");
+
+  // Read, the revision saved and warned about is the one removed.
   await adapter.discardPreviousNetworkWallet();
   assert.equal(values.has(KEYFILE), false);
   assert.equal(sharedDb.has("latest"), false);
@@ -719,7 +733,7 @@ test("requests issued ahead are handed out only by the wallet that issued them",
   const unread = harness({ sharedDb: unreadDb });
   await unread.adapter.unlockStored();
   const before = unread.session.get(NEXT);
-  unreadDb.failReads = 1;
+  unreadDb.failReads = 3;
   assert.equal(await unread.adapter.takeIssuedRequest(), null);
   assert.equal(unread.session.get(NEXT), before);
   const next = kept(unread.session).requests[0];
@@ -816,6 +830,112 @@ test("no request of a wallet made before the network restarted is handed out", a
   assert.equal(await restarted.adapter.takeIssuedRequest(), null);
   assert.equal(first.session.has(NEXT), false);
 });
+
+test("no wallet call runs while the copy shared between tabs cannot be read", async () => {
+  const UNREAD = (error) => error.code === "WalletUnreconciled";
+  // This tab has wallet a open, and its faucet requests kept. Another tab
+  // has replaced a with b and shared b's keyfile; this tab's localStorage
+  // still reads a's.
+  const stale = async () => {
+    const sharedDb = new Map();
+    const open = harness({ sharedDb });
+    await open.adapter.unlockStored();
+    const welcome = await open.adapter.faucetRequest();
+    const claim = await open.adapter.faucetRequest({ provider: "github" });
+    assert.equal(open.requestOwners.get(welcome), ownerA);
+    assert.equal(open.requestOwners.get(claim), ownerA);
+    await open.runLocked(async () => open.shareFromAnotherTab(ownerB));
+    assert.equal(open.adapter.metadata.identity, ownerA);
+    const issued = () => open.requestOwners.size;
+    return { sharedDb, open, issued, before: issued(), ofB: sharedDb.get("latest"), kept: open.values.get(KEYFILE) };
+  };
+  const calls = {
+    "a call on the wallet": (adapter) => adapter.getBalance(),
+    "a new request": (adapter) => adapter.createRequest(5, "note"),
+    "an invoice": (adapter) => adapter.createLightningInvoice(),
+    "the kept welcome request": (adapter) => adapter.faucetRequest(),
+    "a kept claim request": (adapter) => adapter.faucetRequest({ provider: "github" }),
+  };
+
+  // While the shared copy cannot be read, no call runs on wallet a: nothing
+  // is signed or saved from it, no address of it is issued, and none it
+  // kept is handed out. Neither copy is touched.
+  for (const [name, call] of Object.entries(calls)) {
+    const { sharedDb, open, issued, before, ofB, kept } = await stale();
+    sharedDb.failReads = 100;
+    await assert.rejects(call(open.adapter), UNREAD, name);
+    assert.equal(await open.adapter.takeIssuedRequest(), null, name);
+    assert.equal(issued(), before, name);
+    assert.equal(open.values.get(KEYFILE), kept, name);
+    assert.deepEqual(sharedDb.get("latest"), ofB, name);
+    assert.equal(open.adapter.metadata.identity, ownerA, name);
+  }
+
+  // A read that fails and then succeeds is tried again within the call: the
+  // copies are settled, wallet b is opened, and what the call gives is b's.
+  for (const [name, call] of Object.entries(calls).slice(1)) {
+    const { sharedDb, open, ofB } = await stale();
+    sharedDb.failReads = 2;
+    const given = await call(open.adapter);
+    assert.equal(open.requestOwners.get(given.encoded_invoice ?? given), ownerB, name);
+    assert.equal(open.adapter.metadata.identity, ownerB, name);
+    assert.equal(open.values.get(KEYFILE), ofB.hex, name);
+  }
+
+  // A stored wallet does not open while the shared copy cannot be read, and
+  // does once it can.
+  const unreadDb = new Map();
+  const first = harness({ sharedDb: unreadDb });
+  unreadDb.failReads = 100;
+  await assert.rejects(first.adapter.unlockStored(), UNREAD);
+  assert.equal(first.requestOwners.size, 0);
+  assert.equal(first.session.has("glass_next_request"), false);
+  unreadDb.failReads = 0;
+  await first.adapter.unlockStored();
+  assert.equal(first.adapter.metadata.identity, ownerA);
+});
+
+test("a store that does not open is tried again, and is not taken for a browser without one", async () => {
+  const NEXT = "glass_next_request";
+  const UNREAD = (error) => error.code === "WalletUnreconciled";
+  // A tab opens wallet a and issues its requests ahead. Another tab then
+  // saves wallet b in the shared store; localStorage still reads a's.
+  const sharedDb = new Map();
+  const first = harness({ sharedDb });
+  await first.adapter.unlockStored();
+  const ofA = first.session.get(NEXT);
+  await first.runLocked(async () => first.shareFromAnotherTab(ownerB));
+
+  // Reloaded, the tab cannot open the store. That is not a browser without
+  // one: this tab's copy is not taken for the latest, none of a's requests
+  // is handed out, and the wallet does not open.
+  const reloaded = harness({ sharedValues: first.values, currentOwner: ownerB, tabSession: first.session, sharedDb });
+  sharedDb.failOpens = 100;
+  assert.equal(await reloaded.adapter.storedOwner(), undefined);
+  assert.equal(await reloaded.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.get(NEXT), ofA);
+  await assert.rejects(reloaded.adapter.unlockStored(), UNREAD);
+
+  // An open that fails and then succeeds is tried again: wallet b is found,
+  // a's requests are dropped, and b opens.
+  sharedDb.failOpens = 2;
+  assert.equal(await reloaded.adapter.storedOwner(), ownerB);
+  assert.equal(await reloaded.adapter.takeIssuedRequest(), null);
+  assert.equal(first.session.has(NEXT), false);
+  sharedDb.failOpens = 1;
+  await reloaded.adapter.unlockStored();
+  assert.equal(reloaded.adapter.metadata.identity, ownerB);
+  assert.equal(reloaded.requestOwners.get(await reloaded.adapter.takeIssuedRequest()), ownerB);
+
+  // A browser with no IndexedDB has one copy, its own: the wallet opens
+  // from it, and its requests are issued and handed out.
+  const alone = harness();
+  await alone.adapter.unlockStored();
+  const ahead = JSON.parse(alone.session.get(NEXT)).requests;
+  assert.equal(await alone.adapter.takeIssuedRequest(), ahead[0]);
+  assert.equal(alone.requestOwners.get(await alone.adapter.createRequest(5, "note")), ownerA);
+});
+
 test("a request issued ahead is not handed out once an older file of its wallet is stored", async () => {
   const NEXT = "glass_next_request";
   const sharedDb = new Map();

@@ -130,18 +130,53 @@ function emitWalletEvent(event) {
 // wasm saved there in a call that never finished (its tab closed) is told
 // from one another tab has moved on from.
 const SEQ_KEY = "glass_keyfile_seq";
-const shared = new Promise((resolve, reject) => {
-  const open = indexedDB.open("glass-wallet", 1);
-  open.onupgradeneeded = () => open.result.createObjectStore("keyfile");
-  open.onsuccess = () => resolve(open.result);
-  open.onerror = () => reject(open.error);
-});
-shared.catch(() => {});
+
+// Whether this browser has no IndexedDB at all. No tab shares a copy then,
+// and this tab's localStorage holds the only one. A store that is there and
+// does not open, or does not read, says no such thing: another tab may have
+// saved a newer keyfile in it, even another wallet's.
+const sharedMissing = (() => {
+  try {
+    return typeof indexedDB === "undefined" || indexedDB === null;
+  } catch {
+    return true;
+  }
+})();
+
+// The store, opened once and kept. An open that fails is tried again by the
+// next use, and so is one whose connection the browser has since closed.
+let sharedOpen = null;
+function sharedStore() {
+  if (sharedMissing) return Promise.reject(new Error("This browser has no IndexedDB"));
+  if (!sharedOpen) {
+    const opening = new Promise((resolve, reject) => {
+      const open = indexedDB.open("glass-wallet", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("keyfile");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    }).then((db) => {
+      const closed = () => {
+        if (sharedOpen === opening) sharedOpen = null;
+      };
+      db.onclose = closed;
+      db.onversionchange = () => {
+        db.close();
+        closed();
+      };
+      return db;
+    });
+    opening.catch(() => {
+      if (sharedOpen === opening) sharedOpen = null;
+    });
+    sharedOpen = opening;
+  }
+  return sharedOpen;
+}
 
 // A record kept there: the keyfile (`"latest"`) or the mark of an unused
 // wallet (`UNUSED`); `write` puts it, or with `null` deletes it.
 function sharedRecord(key, write) {
-  return shared.then(
+  return sharedStore().then(
     (db) =>
       new Promise((resolve, reject) => {
         const tx = db.transaction("keyfile", write === undefined ? "readonly" : "readwrite");
@@ -174,12 +209,32 @@ function sharedIsNewer(latest, stored, seq) {
   return Boolean(latest) && latest.hex !== stored && latest.seq > seq;
 }
 
+// The keyfile shared between tabs, as every wallet call and every check of
+// the stored wallet starts by reading it; `undefined` when none is shared,
+// as in a browser without IndexedDB. A store that does not open or read is
+// tried a few times, and then this throws: the copy there may be newer than
+// this tab's, and nothing may be done or shown on the strength of this
+// tab's until it is read.
+const SHARED_READS = 3;
+async function readShared() {
+  if (sharedMissing) return undefined;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await sharedRecord("latest");
+    } catch {
+      if (attempt >= SHARED_READS) {
+        throw Object.assign(new Error("Could not read the saved wallet. Try again."), { code: "WalletUnreconciled" });
+      }
+    }
+  }
+}
+
 // The keyfile the wallet's lock would open now: the newer of this tab's
 // localStorage copy and the one shared between tabs, as `locked` settles
 // them, without taking the lock or writing either. `null` when none is
 // stored. Throws when the shared copy cannot be read: it may be the newer.
 async function newestKeyfile() {
-  const latest = await sharedRecord("latest");
+  const latest = await readShared();
   const stored = localStorage.getItem(KEYFILE_KEY);
   const seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
   return sharedIsNewer(latest, stored, seq) ? latest.hex : stored;
@@ -187,13 +242,16 @@ async function newestKeyfile() {
 
 // Run `fn` holding the wallet's lock, on the latest keyfile: when another
 // tab has saved since, the wallet is opened again from what it saved first.
+//
+// `fn` does not run at all while the shared copy cannot be read
+// (`readShared` throws). This tab's copy may then be older than the one
+// there, or a wallet another tab has replaced: a call run on it could sign
+// and publish from state another tab has moved on from, hand out an address
+// of a wallet no longer here, and save a keyfile the newer one then
+// replaces, losing what the call had to keep to finish a payment.
 function locked(fn) {
   const body = async () => {
-    // A shared copy that cannot be read is not known to be absent.
-    let unread = false;
-    const latest = await sharedRecord("latest").catch(() => {
-      unread = true;
-    });
+    const latest = await readShared();
     let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
     if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
       if (sharedIsNewer(latest, localStorage.getItem(KEYFILE_KEY), seq)) {
@@ -226,9 +284,8 @@ function locked(fn) {
       const now = localStorage.getItem(KEYFILE_KEY);
       loaded = now;
       // A wallet cleared and not made again is not shared: it would leave
-      // the other tabs nothing to open. Nor is an unchanged keyfile shared
-      // over a copy that could not be read, which may be a newer one.
-      if (now !== null && (now !== before || (!latest && !unread))) {
+      // the other tabs nothing to open.
+      if (now !== null && (now !== before || (!latest && !sharedMissing))) {
         // Counted in localStorage first: should the share fail, the next
         // call finds this keyfile the newer one and shares it then.
         if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
@@ -622,6 +679,9 @@ async function unlockStored() {
     await openStored();
     await takeWallet();
   } catch (err) {
+    // The shared copy could not be read, and nothing was opened: this tab's
+    // copy, which may not be the latest, is not judged either.
+    if (err?.code === "WalletUnreconciled") throw err;
     if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
       storedUnreadable = true;
       throw new Error("This wallet was saved by an older version of the app and can't be opened");
