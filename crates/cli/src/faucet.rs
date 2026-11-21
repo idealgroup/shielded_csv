@@ -2024,7 +2024,11 @@ async fn login(
         .get("sec-fetch-site")
         .is_some_and(|site| site != "same-origin" && site != "same-site")
     {
-        return (StatusCode::FORBIDDEN, "a login starts from the wallet app").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "a login starts from the wallet or faucet page",
+        )
+            .into_response();
     }
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();

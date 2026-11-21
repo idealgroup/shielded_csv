@@ -118,7 +118,7 @@ export function useFaucetStalled(asks) {
 // paid asks with Ask Faucet, which recovers an earlier payment to it just the
 // same, and an ask whose payment does not arrive asks again by itself
 // (use-faucet-asks.js, marked `auto`).
-export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, welcomed, welcomedAgo, busy, onWelcome, onSignIn, onClaim, claims, notice, coordinationAvailable = true }) {
+export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, welcomed, welcomedAgo, busy, onWelcome, onSignIn, onClaim, claims, notice, coordinationAvailable = true, renderActions }) {
   const canWelcome = offers.welcome && !welcomed;
   const claimable = Boolean(claims?.claimable);
   const signIns = signable(offers, claims);
@@ -129,8 +129,8 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   const providers = [...new Set([...offers.providers, ...Object.keys(tokens)])].filter((provider) => FAUCET_PROVIDERS[provider]);
   const signInButtons = providers.map((provider) => {
     const name = FAUCET_PROVIDERS[provider];
-    if (tokens[provider]) return { provider, label: `Claim today's ${name} coins`, onClick: () => onClaim(provider) };
-    if (signIns.includes(provider)) return { provider, label: `Ask with ${name}`, onClick: () => onSignIn(provider) };
+    if (tokens[provider]) return { provider, label: renderActions ? `Claim with ${name}` : `Claim today's ${name} coins`, onClick: address => onClaim(provider, address) };
+    if (signIns.includes(provider)) return { provider, label: renderActions ? `Sign in with ${name}` : `Ask with ${name}`, onClick: address => onSignIn(provider, address) };
     return { provider, label: claims?.covered?.includes(provider) ? `${name} coins claimed today` : `Ask with ${name}`, off: true };
   });
   // A claim whose sign-in is not known still has its button.
@@ -196,8 +196,21 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
         : welcomed
           ? `Welcomed ${welcomedAgo}, nothing more to ask`
           : "The faucet has nothing to pay right now.";
+  const welcomeLabel = welcome?.recovery ? "Retry recovery"
+    : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : "Ask Faucet";
+  const welcomeAction = canAskWelcome(welcome)
+    ? { id: "welcome", label: welcomeLabel, onClick: onWelcome }
+    : (offers.welcome || welcomed || offers.amounts.welcome) && {
+      id: "welcome", label: welcomed ? "Welcome coins claimed" : "Ask Faucet", off: true,
+    };
+  const actions = [
+    ...(namelessClaim ? [{ id: "claim", label: "Claim today's coins", onClick: address => onClaim(undefined, address) }] : []),
+    ...signInButtons.map(item => ({ ...item, id: item.provider })),
+    ...(welcomeAction ? [welcomeAction] : []),
+  ];
   return (
-    <div className="flex min-h-0 flex-1 flex-col justify-end">
+    <div className={renderActions ? "flex flex-col gap-4" : "flex min-h-0 flex-1 flex-col justify-end"}>
+      {renderActions?.(actions, busy || waiting || !coordinationAvailable)}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto px-3 text-center">
         {amount ? <div className="text-[34px] font-semibold leading-tight tracking-tight tabular-nums">{formatBtc(amount)}</div> : null}
         {notice && (
@@ -216,29 +229,15 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
         ))}
         {(!coordinationAvailable || !listed.some((state) => state.line)) && <p className="text-[13px] leading-snug">{line}</p>}
       </div>
-      {coordinationAvailable && !waiting && (
-        <div className="flex flex-col gap-2">
-          {namelessClaim && (
-            <PressDepth onClick={() => onClaim()} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              Claim today's coins
-            </PressDepth>
-          )}
-          {signInButtons.map(({ provider, label, onClick, off }) => (
-            <PressDepth key={provider} onClick={onClick} disabled={busy || Boolean(off)} wrapperClassName="w-full" className="h-10! w-full">
-              {label}
-            </PressDepth>
-          ))}
-          {canAskWelcome(welcome) ? (
-            <PressDepth onClick={onWelcome} disabled={busy} wrapperClassName="w-full" className="h-10! w-full">
-              {welcome?.recovery ? "Retry recovery" : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : "Ask Faucet"}
-            </PressDepth>
-          ) : (offers.welcome || welcomed || offers.amounts.welcome) ? (
-            <PressDepth disabled wrapperClassName="w-full" className="h-10! w-full">
-              {welcomed ? "Welcome coins claimed" : "Ask Faucet"}
-            </PressDepth>
-          ) : null}
-        </div>
-      )}
+      {!renderActions && coordinationAvailable && !waiting && (
+          <div className="flex flex-col gap-2">
+            {actions.map(({ id, label, onClick, off }) => (
+              <PressDepth key={id} onClick={() => onClick?.()} disabled={busy || Boolean(off)} wrapperClassName="w-full" className="h-10! w-full">
+                {label}
+              </PressDepth>
+            ))}
+          </div>
+        )}
     </div>
   );
 }
