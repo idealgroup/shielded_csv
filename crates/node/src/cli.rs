@@ -2222,11 +2222,15 @@ where
             publisher.lock().await.broadcast(bid, handle);
         }
     }
-    let next = publisher.lock().await.next_bundle();
-    if let Some((bid, bytes)) = next {
+    let mut remaining = publisher.lock().await.ready_items();
+    while remaining > 0 {
+        let Some((bid, bytes, items)) = publisher.lock().await.next_flush_payload() else {
+            break;
+        };
         let handle = da.publish(&bytes).await?;
         println!("published to the DA layer: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
+        remaining = remaining.saturating_sub(items);
     }
     Ok(())
 }
@@ -2550,6 +2554,41 @@ payout_secret = "{}"
         assert!(unknown.contains("sequencing must be"), "{unknown}");
     }
 
+    #[tokio::test]
+    async fn flush_round_resumes_an_interrupted_l1_flush_and_drains_the_queue() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        let da = MemoryDa::default();
+        let mut publisher = Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 1,
+                max_queue: 8,
+                uniqueness_window: 8,
+                max_anchor_age: 8,
+            },
+            test_publisher(),
+        );
+        for i in 1..=4 {
+            publisher.submit(sigil(i)).unwrap();
+        }
+        let (bid, first) = publisher.next_bundle().unwrap();
+        publisher.broadcast(bid, da.publish(&first).await.unwrap());
+        // The second payload is durable, but the broadcast failed.
+        let (_, second) = publisher.next_bundle().unwrap();
+        let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+        flush_round(&publisher, &da).await.unwrap();
+        assert_eq!(da.payloads(1).unwrap(), [second]);
+        assert_eq!(da.tip_height().await.unwrap(), Some(3));
+        let pending = publisher.lock().await.in_flight_bundles();
+        for (i, bundle) in pending.iter().enumerate() {
+            assert_eq!(bundle.handles[0].height, i as u32);
+            assert_eq!(bundle.nullifiers(), [sigil(i as u128 + 1).nullifier()]);
+        }
+        assert_eq!(pending.len(), 4);
+        flush_round(&publisher, &da).await.unwrap();
+        assert_eq!(da.tip_height().await.unwrap(), Some(3));
+    }
+
     /// Under validator sequencing, a block is in the validator's ledger and
     /// signable the moment it is sequenced, before any DA block; a node that
     /// only scans rebuilds the same root once the batch lands.
@@ -2600,7 +2639,11 @@ payout_secret = "{}"
         publisher.sequence().expect("a second block");
         let sent = publisher.flush().await.unwrap();
         assert_eq!(sent.len(), 1, "one batch holds both blocks");
-        assert_eq!(publisher.flush().await.unwrap().len(), 0, "one in flight");
+        assert_eq!(
+            publisher.flush().await.unwrap().len(),
+            0,
+            "all blocks already posted"
+        );
         let height = da.tip_height().await.unwrap().expect("the batch's block");
         scanned(&follower, &da, height).await;
         assert_eq!(root(&follower), ledger.lock().unwrap().root());

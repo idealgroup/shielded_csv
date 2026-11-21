@@ -169,14 +169,17 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     let l1 = Arc::new(Mutex::new(l1));
     let source = pending_from(l1.clone());
     let pending = serde_json::to_value(source().await).unwrap();
-    assert_eq!(pending["queued_count"], 1);
+    assert_eq!(pending["queued_count"], 0);
+    assert_eq!(pending["queued"], serde_json::json!([]));
     assert_eq!(
-        pending["queued"],
-        serde_json::json!([sigil(3).nullifier().to_string()])
+        pending["additional_in_flight"],
+        serde_json::json!([
+            {"txids": [handles[1]], "nullifiers": [sigil(3).nullifier().to_string()]}
+        ])
     );
     assert_eq!(
         pending["in_flight"]["txids"],
-        serde_json::to_value(&handles).unwrap()
+        serde_json::json!([handles[0]])
     );
     assert_eq!(
         pending["in_flight"]["nullifiers"],
@@ -194,7 +197,12 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
             l1_da.payloads(handle.height).unwrap(),
         )
         .unwrap();
-    assert!(serde_json::to_value(source().await).unwrap()["in_flight"].is_null());
+    let pending = serde_json::to_value(source().await).unwrap();
+    assert_eq!(
+        pending["in_flight"]["txids"],
+        serde_json::json!([handles[1]])
+    );
+    assert_eq!(pending["additional_in_flight"], serde_json::json!([]));
     drop(source);
     drop(l1);
     std::fs::remove_dir_all(base).unwrap();

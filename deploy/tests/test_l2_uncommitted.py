@@ -15,7 +15,7 @@ def startup_index(path):
     db = sqlite3.connect(path)
     db.executescript('''
         PRAGMA journal_mode=WAL;
-        PRAGMA user_version=5;
+        PRAGMA user_version=6;
         CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
         INSERT INTO progress VALUES (1,0);
         CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);

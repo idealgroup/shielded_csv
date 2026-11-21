@@ -16,8 +16,8 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { createBlockRefresh, refreshExplorer, createPublicationLookup, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
 import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
@@ -150,7 +150,8 @@ function useExplorer() {
   const queuedMore = useRef(false);
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
-  const [pending, setPending] = useState({ queued: [], in_flight: null });
+  // Until `/pending` first answers, what is pending is not known.
+  const [pending, setPending] = useState({ queued: [], in_flight: null, unread: true });
   const [more, setMore] = useState(true);
   const [catchingUp, setCatchingUp] = useState(false);
   const [error, setError] = useState("");
@@ -464,41 +465,42 @@ function Landed({ blocks, mine, more, onMore, validator, catchingUp }) {
 }
 
 function Pending({ pending, mine }) {
-  const { queued, in_flight } = pending;
-  const [open, setOpen] = useState(false);
-  if (!queued.length && !in_flight) {
+  const { queued } = pending;
+  const { bundles } = pendingSummary(pending);
+  const [open, setOpen] = useState(null);
+  if (!queued.length && !bundles.length) {
     return <Frame><Empty>Nothing pending</Empty></Frame>;
   }
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {in_flight && (
-            <Row key={`mempool-${in_flight.nullifiers.join()}`}>
-              {in_flight.txids.length ? (
-                <Opener open={open} onToggle={() => setOpen(!open)}>
+          {bundles.map((bundle) => (
+            <Row key={`mempool-${bundle.nullifiers[0]}`}>
+              {bundle.txids.length ? (
+                <Opener open={open === bundle.nullifiers[0]} onToggle={() => setOpen(open === bundle.nullifiers[0] ? null : bundle.nullifiers[0])}>
                   <span className="flex items-baseline justify-between gap-2">
                     <span className="text-[14px] font-medium">In the mempool</span>
-                    <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                    <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
                   </span>
                 </Opener>
               ) : (
                 <div className="flex items-baseline justify-between">
                   <span className="text-[14px] font-medium">Being sent</span>
-                  <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                  <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
                 </div>
               )}
               <div className="mt-1.5 flex flex-col gap-0.5">
-                {in_flight.txids.length ? (
-                  in_flight.txids.map((txid, i) => (
-                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? in_flight.nullifiers : []} mine={mine} open={open} />
+                {bundle.txids.length ? (
+                  bundle.txids.map((txid, i) => (
+                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? bundle.nullifiers : []} mine={mine} open={open === bundle.nullifiers[0]} />
                   ))
                 ) : (
-                  <YoursMark nullifiers={in_flight.nullifiers} mine={mine} />
+                  <YoursMark nullifiers={bundle.nullifiers} mine={mine} />
                 )}
               </div>
             </Row>
-          )}
+          ))}
           {queued.length > 0 && (
             <Row key="queued">
               <div className="flex items-baseline justify-between">
@@ -527,7 +529,8 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   const [open, setOpen] = useState(focus || null);
   const [bundles, setBundles] = useState({});
   const queued = new Set(pending.queued);
-  const flying = new Set(pending.in_flight?.nullifiers ?? []);
+  const { bundles: listed, partial } = pendingSummary(pending);
+  const flying = new Set(listed.flatMap((bundle) => bundle.nullifiers));
   const list = [...mine];
   const loaded = useMemo(() => {
     const at = {};
@@ -540,14 +543,23 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
     return at;
   }, [blocks]);
   const where = (n) => loaded[n] ?? lookup.current.position(n, sequencing);
-  // Each is asked once, so its answer is kept whenever it comes.
-  useEffect(() => {
-    (async () => {
-      for (const n of list) {
-        if (where(n) || queued.has(n) || flying.has(n)) continue;
-        if (await lookup.current.read(n)) setLookupRevision((revision) => revision + 1);
-      }
-    })();
+  // Each is asked once, so its answer is kept whenever it comes. Asking
+  // names the nullifier to the server, which is not done for one the
+  // publisher may still hold: while `/pending` leaves some out, a key absent
+  // from its lists may be among them, so nothing is asked until it lists all,
+  // nor before it has answered at all. A newer pending list replaces this
+  // effect, which stops the requests the older list would still have sent.
+  // It is a layout effect so that this happens as the newer list is shown: a
+  // passive effect is cleaned up later, and an answer arriving in between
+  // would let the older run send its next nullifier.
+  useLayoutEffect(() => {
+    if (partial) return;
+    let stopped = false;
+    const missing = list.filter((n) => !where(n) && !queued.has(n) && !flying.has(n));
+    readPublications(lookup.current, missing, () => stopped, () => setLookupRevision((revision) => revision + 1));
+    return () => {
+      stopped = true;
+    };
   }, [list.join(), loaded, pending, sequencing]);
   const state = (n) =>
     where(n)
@@ -556,7 +568,9 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
         ? "In the mempool"
         : queued.has(n)
           ? "Preconfirmed"
-          : "Not landed yet";
+          : partial
+            ? "Not located yet"
+            : "Not landed yet";
   // Where a sigil's payload is read: the annex of the transaction carrying
   // it, or the validator's block while no transaction does.
   const pathOf = (n) => (where(n)?.txid ? `/bundle/${where(n).txid}` : where(n)?.label ? `/block/${where(n).number}` : undefined);
@@ -635,7 +649,7 @@ function Explorer() {
     const order = (value) => TABS.findIndex((t) => t.value === value);
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   };
-  const waiting = pending.queued.length + (pending.in_flight?.nullifiers.length ?? 0);
+  const { count: waiting, atLeast } = pendingSummary(pending);
 
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
@@ -656,7 +670,7 @@ function Explorer() {
           </motion.div>
           <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
-              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA ${status.scanned_height === 0 ? "block" : "blocks"}`, waiting && `${waiting} pending`].filter(Boolean).join(" · ")}
+              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA ${status.scanned_height === 0 ? "block" : "blocks"}`, waiting && `${waiting}${atLeast ? "+" : ""} pending`].filter(Boolean).join(" · ")}
             </Swap>
           </div>
         </section>

@@ -73,7 +73,7 @@ def empty_index(path, log_size):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() != (5,):
+            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,)):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False

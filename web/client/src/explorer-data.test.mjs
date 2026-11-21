@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createBlockRefresh, refreshExplorer, createPublicationLookup, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
 const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
 const pageFrom = (chain, url, byteLimit = Infinity) => {
@@ -323,3 +323,47 @@ for (const responseFirst of [true, false]) {
     });
   }
 }
+
+test('a truncated pending list is a lower bound and is marked partial', () => {
+  const bundle = n => ({txids: [], nullifiers: [n]});
+  const whole = pendingSummary({queued: ['q'], queued_count: 1, in_flight: bundle('a'), additional_in_flight: [bundle('b')], in_flight_count: 2});
+  assert.deepEqual({count: whole.count, atLeast: whole.atLeast, partial: whole.partial}, {count: 3, atLeast: false, partial: false});
+  assert.deepEqual(whole.bundles.map(b => b.nullifiers[0]), ['a', 'b']);
+
+  // A ninth bundle is counted by the node and not listed: its size is unknown.
+  const cut = pendingSummary({queued: [], queued_count: 0, in_flight: bundle('a'), additional_in_flight: [], in_flight_count: 2});
+  assert.deepEqual({count: cut.count, atLeast: cut.atLeast, partial: cut.partial}, {count: 1, atLeast: true, partial: true});
+
+  // The queue's count is exact even when its list is cut.
+  const long = pendingSummary({queued: ['q'], queued_count: 150, in_flight: null});
+  assert.deepEqual({count: long.count, atLeast: long.atLeast, partial: long.partial}, {count: 150, atLeast: false, partial: true});
+
+  // An older node gives no counts: what it lists is taken as everything.
+  const old = pendingSummary({queued: ['q'], in_flight: bundle('a')});
+  assert.deepEqual({count: old.count, atLeast: old.atLeast, partial: old.partial}, {count: 2, atLeast: false, partial: false});
+});
+
+test('a pending list not read yet is partial', () => {
+  assert.equal(pendingSummary({queued: [], in_flight: null, unread: true}).partial, true);
+  assert.equal(pendingSummary({queued: [], in_flight: null}).partial, false);
+});
+
+test('a stopped lookup run sends no further nullifier', async () => {
+  const sent = [];
+  let release;
+  const get = path => {
+    sent.push(path);
+    return new Promise(resolve => { release = () => resolve({txid: 't', height: 1, number: 1}); });
+  };
+  let stopped = false;
+  let read = 0;
+  const run = readPublications(createPublicationLookup(get), ['a', 'b'], () => stopped, () => read++);
+  await Promise.resolve();
+  assert.deepEqual(sent, ['/publication/a']);
+  // A truncated pending list arrives while the first answer is in the air.
+  stopped = true;
+  release();
+  await run;
+  assert.deepEqual(sent, ['/publication/a']);
+  assert.equal(read, 1, 'the answer already asked for is kept');
+});
