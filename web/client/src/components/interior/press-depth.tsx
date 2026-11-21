@@ -149,6 +149,7 @@ export type PressDepthProps = {
   wrapperClassName?: string;
   "aria-label"?: string;
   "aria-expanded"?: boolean;
+  "aria-controls"?: string;
 };
 
 export function PressDepth({
@@ -162,6 +163,7 @@ export function PressDepth({
   wrapperClassName = "",
   "aria-label": ariaLabel,
   "aria-expanded": ariaExpanded,
+  "aria-controls": ariaControls,
 }: PressDepthProps) {
   const reduced = useReducedMotion();
   const { pressed, origin, ref, bind } = usePressDepth({ disabled });
@@ -175,6 +177,7 @@ export function PressDepth({
       disabled={disabled}
       aria-label={ariaLabel}
       aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
       data-pressed={pressed ? "" : undefined}
       onClick={onClick}
       style={{

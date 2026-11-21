@@ -522,4 +522,4 @@ export async function invoiceForLightningAddress(address, sats, { bridge, parse,
 }
 
 // What Withdraw asks for when it has no destination.
-export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or Lightning address";
+export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or name@domain";
