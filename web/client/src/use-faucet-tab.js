@@ -37,5 +37,6 @@ export function useFaucetTab({ scope, onAsk, onDestination, onReturn, ...state }
     return () => { tab.controller.dispose(); tab.controller = null; };
   }, [tab]);
   useEffect(() => { tab?.controller?.publish(); });
-  return { open: () => { setError(null); tab?.controller?.open(); }, error: error?.message ?? null, title: error?.title ?? null, dismiss: () => setError(null) };
+  // `direct`: the faucet's page also takes sign-ins without this wallet's tab.
+  return { direct: !!network.faucet && faucetHasOwnOrigin(network), open: () => { setError(null); tab?.controller?.open(); }, error: error?.message ?? null, title: error?.title ?? null, dismiss: () => setError(null) };
 }

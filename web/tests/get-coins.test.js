@@ -345,21 +345,23 @@ test("scheduled recovery remains retryable without offering another welcome", ()
 });
 
 test("a sign-in's first claim shows what it pays, and a later one the day's amount", () => {
-  const { faucetLine, claimAmount, tooNew } = components();
+  const { faucetOffer, claimAmount, tooNew } = components();
   const campaign = offers({ providers: ["github"], amounts: { welcome: null, claim: 230, first: 800 } });
-  assert.equal(faucetLine({ offers: campaign }), "Pays B 800, then B 230 a day, to each sign-in");
+  assert.equal(faucetOffer({ offers: campaign }), 800);
   assert.match(pane({ offers: campaign }), /B 800/);
   const first = { claimable: true, first: true, enrolled: true, signable: [] };
   const daily = { ...first, first: false };
   assert.equal(claimAmount(campaign, first), 800);
   assert.equal(claimAmount(campaign, daily), 230);
-  assert.equal(faucetLine({ offers: campaign, claims: first }), "B 800 to claim today");
+  assert.equal(faucetOffer({ offers: campaign, claims: first }), 800);
+  assert.equal(faucetOffer({ offers: campaign, claims: daily }), 230);
   assert.match(pane({ offers: campaign, claims: daily }), /B 230/);
   // A faucet that states one amount pays it for every claim.
   const flat = offers({ providers: ["github"], amounts: { welcome: null, claim: 100, first: 100 } });
-  assert.equal(faucetLine({ offers: flat }), "Pays B 100 a day to each sign-in");
-  assert.equal(faucetLine({ offers: campaign, claims: { claimable: false, enrolled: false, signable: [] } }), "Not taking sign-ins now");
-  assert.equal(faucetLine({ offers: campaign, claims: { claimable: false, enrolled: true, signable: [] } }), "Claimed today, more tomorrow");
+  assert.equal(faucetOffer({ offers: flat }), 100);
+  // Nothing left to ask for: no amount on offer.
+  assert.equal(faucetOffer({ offers: campaign, claims: { claimable: false, enrolled: false, signable: [] } }), null);
+  assert.equal(faucetOffer({ offers: campaign, claims: { claimable: false, enrolled: true, signable: [] } }), null);
   assert.equal(tooNew("2025-01-01"), "This account is too new: the faucet pays accounts made before 1 January 2025");
   assert.equal(tooNew("soon"), "This account is too new: the faucet pays accounts made before its cutoff date");
   assert.equal(tooNew(null), "This account is too new: the faucet pays accounts made before its cutoff date");
@@ -454,17 +456,20 @@ test("a browser without coordination offers neither initial requests nor retries
   }
 });
 
-test("the faucet's row leads while it has something to pay and says what", () => {
-  const { faucetLine, faucetPays } = components();
+test("the faucet's button shows while it has something to pay, with what", () => {
+  const { faucetOffer, faucetPays } = components();
   const welcome = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
   assert.equal(faucetPays({ offers: welcome, welcomed: null }), true);
-  assert.equal(faucetLine({ offers: welcome, welcomed: null }), "Pays B 5 to each new wallet");
+  assert.equal(faucetOffer({ offers: welcome, welcomed: null }), 5);
   assert.equal(faucetPays({ offers: welcome, welcomed: "2026-01-01T00:00:00Z" }), false);
-  assert.equal(faucetLine({ offers: welcome, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" }), "Welcomed yesterday");
+  assert.equal(faucetOffer({ offers: welcome, welcomed: "2026-01-01T00:00:00Z" }), null);
   const signIns = offers({ providers: ["github"], amounts: { welcome: null, claim: 100 } });
   assert.equal(faucetPays({ offers: signIns, welcomed: "2026-01-01T00:00:00Z" }), true);
-  assert.equal(faucetLine({ offers: signIns, welcomed: "2026-01-01T00:00:00Z" }), "Pays B 100 a day to each sign-in");
+  assert.equal(faucetOffer({ offers: signIns, welcomed: "2026-01-01T00:00:00Z" }), 100);
+  // A welcome comes before a sign-in, as on the faucet page.
+  assert.equal(faucetOffer({ offers: { ...signIns, welcome: true, amounts: { welcome: 5, claim: 100 } }, welcomed: null }), 5);
   assert.equal(faucetPays({ offers: offers(), welcomed: null }), false);
+  assert.equal(faucetOffer({ offers: offers(), welcomed: null }), null);
 });
 
 test("an accepted welcome reports the faucet's own status, and a failure none", async () => {

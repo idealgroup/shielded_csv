@@ -84,6 +84,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
     button: label => [...host.querySelectorAll("button")].find(b => b.textContent === label && !b.disabled),
     greyed: label => [...host.querySelectorAll("button")].find(b => b.textContent === label && b.disabled), navigations,
     async click(label) { const b = this.button(label); assert.ok(b, `button ${label}`); await act(async () => { b.click(); await tick(); }); },
+    offers: () => currentOffers,
     async online() { await act(async () => { window.dispatchEvent(new window.Event("online")); await tick(); }); },
     async unavailable(reason) { await act(async () => { currentOffers.onUnavailable(reason); await tick(); }); },
     async close() { await act(async () => root.unmount()); host.remove(); globalThis.fetch = priorFetch; },
@@ -105,6 +106,39 @@ test("real React: a welcome-only faucet is asked once, and the ask stands until 
     assert.match(app.text(), /Asked just now/);
     assert.equal(app.button("Ask Faucet"), undefined);
     assert.ok(app.button("Retry welcome"), "an admitted welcome remains retryable after submission finishes");
+  } finally { await app.close(); }
+});
+
+test("real React: a faucet that cannot be reached is not taken for one that answered", async () => {
+  let down = true;
+  const app = await harness({ fetch: async url => down
+    ? { ok: false, status: 503, json: async () => ({}) }
+    : response(url.endsWith("/status") ? { providers: ["github"], ...TOKENS } : { enabled: false }) });
+  try {
+    assert.equal(app.offers().checked, false, "a failed check leaves what it offers unknown");
+    down = false;
+    await app.online();
+    assert.equal(app.offers().checked, true);
+    down = true;
+    await app.online();
+    assert.equal(app.offers().checked, false, "a later outage is unknown again");
+    assert.deepEqual(app.offers().providers, ["github"], "and keeps the sign-ins it learned");
+  } finally { await app.close(); }
+});
+
+test("real React: a faucet whose welcome check fails is not taken for one with no welcome", async () => {
+  let down = true;
+  const app = await harness({ fetch: async url => url.endsWith("/status") ? response({ providers: [], welcome_amount: 5 })
+    : down ? { ok: false, status: 503, json: async () => ({}) } : response({ enabled: true }) });
+  try {
+    assert.equal(app.offers().checked, false, "status answered, but whether welcomes are passed on is unknown");
+    down = false;
+    await app.online();
+    assert.equal(app.offers().checked, true);
+    assert.equal(app.offers().welcome, true);
+    down = true;
+    await app.online();
+    assert.equal(app.offers().checked, false, "a later outage is unknown again, not a faucet with nothing");
   } finally { await app.close(); }
 });
 

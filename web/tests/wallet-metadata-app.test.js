@@ -237,7 +237,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "./login.jsx" && newWallet) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
         useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
-        FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
+        FaucetPane: () => null, faucetOffer: () => null, faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
       if (name === "./use-faucet-asks.js") return { useFaucetAsks: () => ({
@@ -417,8 +417,11 @@ test("real App: identity activation hydrates its stored requests and selected QR
     assert.match(app.host.textContent, /NEW WALLET REQUEST/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
     await app.click("Request");
-    assert.match(app.card().getAttribute("aria-label"), /₿ 7, NEW WALLET REQUEST/);
+    // Request opens on an empty pad; the visit leaves the request on show as it is.
+    assert.equal(app.host.querySelector('textarea[aria-label="Message"]').value, "");
+    assert.match(app.host.textContent, /Any amount/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+    assert.equal(app.issued(), 0, "opening Request issues none");
   } finally { await app.close(); }
 });
 
@@ -436,6 +439,7 @@ test("real App: Request shows no address until the wallet stored here is verifie
     let verify;
     app.wallet.storedOwner = () => new Promise(resolve => { verify = resolve; });
     await app.click("Request");
+    await app.click("Show QR");
     assert.equal(await offered(), null);
     await app.settle(() => verify("wallet-a"));
     assert.match(await offered(), /any-wallet-a/);
@@ -446,6 +450,7 @@ test("real App: Request shows no address until the wallet stored here is verifie
     app.wallet.issuedAhead = () => { taken++; return "issued-by-wallet-b"; };
     app.wallet.storedOwner = async () => "wallet-a";
     await app.click("Activity"); await app.click("Request");
+    await app.click("Show QR");
     assert.equal(taken, 0);
     assert.match(await offered(), /any-wallet-a/);
 
@@ -453,6 +458,7 @@ test("real App: Request shows no address until the wallet stored here is verifie
     // The request held is the replaced wallet's: it is not shown again.
     app.wallet.storedOwner = async () => "wallet-b";
     await app.click("Activity"); await app.click("Request");
+    await app.click("Show QR");
     assert.equal(taken, 1);
     assert.match(await offered(), /issued-by-wallet-b/);
 
@@ -461,6 +467,7 @@ test("real App: Request shows no address until the wallet stored here is verifie
     app.wallet.storedOwner = async () => null;
     app.wallet.issuedAhead = () => null;
     await app.click("Activity"); await app.click("Request");
+    await app.click("Show QR");
     assert.equal(await offered(), null);
   } finally { await app.close(); }
 });
@@ -482,7 +489,7 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     // While the check is pending the saved request is not on show.
     let verify;
     app.wallet.storedOwner = () => new Promise(resolve => { verify = resolve; });
-    await app.click("Request");
+    await app.click("Show this request");
     assert.equal(await offered(), null);
     assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
 
@@ -496,9 +503,12 @@ test("real App: a saved request picked to show waits on the wallet that saved it
 
     // With a verified to be stored, it is.
     app.wallet.storedOwner = async () => "wallet-a";
-    await app.click("Activity"); await app.click("Request");
+    await app.click("Activity"); await app.click("Show this request");
     assert.match(await offered(), /selected/);
     assert.match(app.card().getAttribute("aria-label"), /SAVED BY WALLET A/);
+    await app.click("Back");
+    assert.equal(app.host.querySelector('textarea[aria-label="Message"]').value, selected.memo);
+    assert.match(app.host.textContent, /₿ 7/);
 
     // The owner and the request come from one check. Here that check finds
     // b, where a second look at the stored wallet would find a again: what
@@ -506,7 +516,7 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     app.wallet.checkStored = async () => ({ owner: "wallet-b", holds: () => true, take: () => "issued-by-wallet-b" });
     app.wallet.storedOwner = async () => "wallet-a";
     app.wallet.takeIssuedRequest = async () => "issued-by-wallet-a";
-    await app.click("Activity"); await app.click("Request");
+    await app.click("Activity"); await app.click("Show this request");
     assert.match(await offered(), /issued-by-wallet-b/);
     assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
   } finally { await app.close(); }
@@ -517,6 +527,7 @@ test("real App: Copy pressed as a wallet change arrives, before it is rendered, 
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     await app.click("Copy");
     assert.equal(app.copied.length, 1);
     assert.match(app.copied[0], /any-wallet-a/);
@@ -539,6 +550,7 @@ test("real App: a request selected and not yet rendered is checked when the wall
     await app.pressThenEvent("Request", () => {
       app.wallet.checkStored = async () => ({ owner: "wallet-a", holds: () => false, take: () => null });
     }, { type: "wallet_changed" });
+    await app.click("Show QR");
     await app.click("Copy");
     assert.doesNotMatch(app.copied.join(" "), /any-wallet-a/);
   } finally { await app.close(); }
@@ -549,6 +561,7 @@ test("real App: Copy asks the stored wallet at the press, whatever this tab has 
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     await app.click("Copy");
     assert.match(app.copied.at(-1), /any-wallet-a/);
     assert.deepEqual(app.handedOut, ["any-wallet-a"]);
@@ -571,6 +584,7 @@ test("real App: a Copy that waited for the wallet's lock is dropped once its vie
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     // The lock is busy: the press waits for it.
     let release;
     app.wallet.handOutRequest = (request, start) => new Promise((resolve) => { release = () => { start(); resolve(); }; });
@@ -586,10 +600,12 @@ test("real App: a Copy that waited for the wallet's lock is dropped once the cod
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     let release;
     app.wallet.handOutRequest = (request, start) => new Promise((resolve) => { release = () => { start(); resolve(); }; });
     await app.click("Copy");
-    await app.click("Contacts");
+    await app.click("Back");
+    await app.click("Ask a contact");
     await app.settle(() => release());
     assert.deepEqual(app.copied, []);
   } finally { await app.close(); }
@@ -605,6 +621,7 @@ test("real App: a request on screen is replaced once another tab removes or repl
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     assert.match(await offered(), /any-wallet-a/);
 
     // Another tab removes the wallet: this tab's next refresh fails, and
@@ -638,6 +655,7 @@ test("real App: clearing the amount and message shows the held request only for 
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     assert.match(await offered(), /any-wallet-a/);
     await app.click(app.card()); await app.click("5"); await app.click("Show QR");
     assert.match(await offered(), /request-wallet-a/);
@@ -664,6 +682,7 @@ test("real App: an address on show is taken off as another tab changes the walle
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     assert.match(await offered(), /any-wallet-a/);
     // The wallet's queue is held up: the refresh the event starts never
     // settles. The check made at the event does not wait on it.
@@ -681,12 +700,14 @@ test("real App: a request held from before is not shown again once the stored ke
   try {
     await app.activate("wallet-a");
     await app.click("Request");
+    await app.click("Show QR");
     assert.match(await offered(), /any-wallet-a/);
     // Another tab restored an older file of the same wallet, without the
     // address of the request held.
     app.wallet.holds = (request) => request !== "any-wallet-a";
     app.wallet.issuedAhead = () => "issued-again";
     await app.click("Activity"); await app.click("Request");
+    await app.click("Show QR");
     assert.match(await offered(), /issued-again/);
   } finally { await app.close(); }
 });
@@ -704,6 +725,7 @@ test("real App: a change of wallet during Request's first check starts that chec
     let answer;
     app.wallet.checkStored = () => new Promise((resolve) => { answer = resolve; });
     await app.click("Request");
+    await app.click("Show QR");
     // Another tab replaces the wallet before that check answers.
     const first = answer;
     app.wallet.checkStored = async () => ({ owner: "wallet-b", holds: () => true, take: () => "issued-by-wallet-b" });
@@ -725,7 +747,7 @@ test("real App: a saved request on show is taken off once the stored keyfile doe
   const offered = async () => { await app.click("Copy"); return app.copied.at(-1); };
   try {
     await app.activate("wallet-a");
-    await app.click("Request");
+    await app.click("Show this request");
     assert.match(await offered(), /selected/);
     // Another tab restores an older file of wallet a, without that address;
     // this tab learns of it only from its next refresh.
@@ -751,6 +773,7 @@ test("real App: a request made on the pad leaves no other wallet's request on sc
     try {
       await app.activate("wallet-a");
       await app.click("Request");
+      await app.click("Show QR");
       assert.match(await offered(app), /any-wallet-a/);
       app.wallet.checkStored = found
         ? async () => ({ owner: found, holds: () => true, take: () => `issued-by-${found}` })
@@ -774,6 +797,7 @@ test("real App: a request that cannot be taken from its cache is made under the 
     await app.activate("wallet-a");
     app.wallet.checkStored = async () => ({ owner: "wallet-a", holds: () => true, take: () => { throw new DOMException("Session storage write denied", "QuotaExceededError"); } });
     await app.click("Request");
+    await app.click("Show QR");
     assert.equal(app.button("Copy").disabled, false);
     await app.click("Copy");
     assert.match(app.copied.at(-1), /invoice-wallet-a/);
@@ -803,7 +827,6 @@ for (const blockedReads of [false, true]) {
       await app.emit(); // The next SDK call retries activation under its lock.
       assert.equal(app.metadata.getItem("glass_payees"), null);
       await app.click("Request");
-      await app.click(app.card());
       await app.click("5");
       await app.click("Show QR");
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_requests")).map(row => row.request), ["request-new-wallet-1"]);
@@ -835,7 +858,7 @@ test("real App: a delayed Show QR cannot recreate a namespace retired by another
       startParse();
       return new Promise(resolve => { resumeParse = () => resolve({ address: request, courier: "https://courier.test" }); });
     };
-    await app.click("Request"); await app.click(app.card()); await app.click("5"); await app.click("Show QR");
+    await app.click("Request"); await app.click("5"); await app.click("Show QR");
     await parsing;
     const events = [];
     const sharedStorage = {
@@ -1154,7 +1177,7 @@ for (const replacement of ["identity", "generation"]) {
 test("real App: finishing initial wallet loading preserves a typed Request draft", async () => {
   const app = await harness();
   try {
-    await app.click("Request"); await app.click(app.card());
+    await app.click("Request");
     await app.fill("Message", "typed before loading"); await app.click("7");
     await app.activate("wallet-a");
     assert.equal(app.host.querySelector('textarea[aria-label="Message"]').value, "typed before loading");
@@ -1166,7 +1189,7 @@ test("real App: finishing initial wallet loading preserves a typed Request draft
 test("real App: Show QR tapped before initial activation saves once through the active namespace", async () => {
   const app = await harness();
   try {
-    await app.click("Request"); await app.click(app.card());
+    await app.click("Request");
     await app.fill("Message", "early QR"); await app.click("9"); await app.click("Show QR");
     assert.equal(app.issued(), 0, "loading must not issue through an inactive history binding");
     await app.activate("wallet-a");
@@ -1953,7 +1976,7 @@ test("real App: a queued old-wallet request removal cannot report a failure on t
     assert.ok(resume, "durable removal must wait for the transaction lock");
     assert.doesNotMatch(app.host.textContent, /OLD REQUEST/, "the local removal is visible before its save can run");
     await app.activate("new-wallet");
-    await app.click("Request"); await app.click(app.card()); await app.click("5"); await app.click("Show QR");
+    await app.click("Request"); await app.click("5"); await app.click("Show QR");
     await app.click("Activity");
     const saved = app.metadata.getItem("glass_requests");
     const finishRemoval = resume; resume = null;
@@ -2430,7 +2453,7 @@ const fromAlice = { request: "alice-asks", hash: "asked-hash", from: 1, fromName
 async function contactsMode(app) {
   await app.activate("wallet-a");
   await app.click("Request");
-  await app.click("Contacts");
+  await app.click("Ask a contact");
 }
 
 test("real App: My card shows the wallet's public card, and a new card needs a second tap", async () => {
@@ -2515,13 +2538,14 @@ test("real App: a request is sent to a contact and taken back", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
   try {
-    await contactsMode(app);
-    await app.click("Ask Alice");
+    await app.activate("wallet-a");
+    await app.click("Request");
     await app.click("5");
     await app.fill("Message", "dinner");
+    await app.click("Ask a contact");
     await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,"dinner"]');
-    await app.click("Activity"); await app.click("Request");
+    await app.click("Activity"); await app.click("Request"); await app.click("Ask a contact");
     assert.match(app.host.textContent, /1 request sent/);
     await app.click("Edit Alice");
     assert.match(app.host.textContent, /Requests sent/);
@@ -2634,6 +2658,7 @@ test("real App: Create shows no receiving address unless the wallet is taken as 
       await app.click("Create new wallet");
       await app.activate("new-wallet");
       await app.click("Request");
+      await app.click("Show QR");
       assert.doesNotMatch(await offered(), /any-new-wallet/, "no address while the take is pending");
       if (outcome === "taken") {
         await app.settle(() => settle.resolve(true));
@@ -2661,6 +2686,7 @@ test("real App: Request checks once where the unlock ended with no wallet open",
       return check();
     };
     await app.click("Request");
+    await app.click("Show QR");
     await app.settle(() => {});
     assert.ok(checks >= 1 && checks <= 4, `Request checked the stored wallet ${checks} times`);
     // No address shows, so there is nothing to copy.

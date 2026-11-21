@@ -1742,8 +1742,9 @@ The browser discovers support in the background: faucet `/status` supplies
 configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
 not carry a wallet request. An unsupported action stays hidden. The web wallet
-lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
-Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
+offers the faucet as a Faucet button under Request's number pad while it has
+something to pay, and the page it opens shows the amount; on a welcomes-only faucet, Ask
+Faucet on that page (or Retry on a failed or queued ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
 without checking balance or queue eligibility. The faucet answers a wallet
 it has already paid by delivering the existing proof again, without issuing

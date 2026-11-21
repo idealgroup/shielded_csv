@@ -45,7 +45,7 @@ export async function inspectFaucetPayment(request, url = "/welcome-status", sol
 // idempotent welcome recovery on balance or queue capacity. `onAmounts` hears
 // what the faucet says it pays, `{ welcome, claim, first }`, where it says,
 // and `onFaucet` its whole status, which the claim tokens are read from.
-export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome, onAmounts = () => {}, onFaucet = () => {} }) {
+export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome, onWelcomeUnknown = () => {}, onAmounts = () => {}, onFaucet = () => {} }) {
   await Promise.all([
     (async () => {
       if (!faucet) return onProviders([]);
@@ -63,8 +63,10 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
       if (!retry) return onWelcome(false);
       try {
         const res = await fetch(retry, { signal: AbortSignal.timeout(8000) });
+        // A server error says nothing of whether welcomes are passed on.
+        if (res.status >= 500) onWelcomeUnknown();
         onWelcome(Boolean(res.ok && (await res.json())?.enabled === true));
-      } catch { onWelcome(false); }
+      } catch { onWelcomeUnknown(); onWelcome(false); }
     })(),
   ]);
 }
