@@ -56,7 +56,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
-      <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV</h1>
+      <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV wallet</h1>
       <PressDepth onClick={create} className="h-11! w-full text-[15px]!">
         <Swap id={busy && challenge ? "verifying" : challenge ? "verify" : "create"}>
           {busy && challenge ? "Verifying…" : challenge ? "Verify you're human" : "Create new wallet"}
