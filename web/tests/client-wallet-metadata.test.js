@@ -2122,6 +2122,68 @@ test("a wallet call that finds the store back at the open wallet's keyfile tells
   assert.equal(changes(), before + 1);
 });
 
+test("Copy and Share start under the lock only for an address the stored wallet holds at the press", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  app.persistIssuedRequests();
+  await app.adapter.unlockStored();
+  const request = (await app.adapter.createLightningInvoice()).encoded_invoice;
+  const current = app.values.get(KEYFILE);
+  app.keyfileHolds(current, [request]);
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  const changes = () => events.filter((type) => type === "wallet_changed").length;
+  // Held: the hand-out starts while the lock is held, and what it starts
+  // (a clipboard write that never settles, here) is not waited for.
+  let started = 0;
+  await app.adapter.handOutRequest(request, () => { assert.equal(app.isLocked(), true); started += 1; return new Promise(() => {}); });
+  assert.equal(started, 1);
+  assert.equal(changes(), 0);
+  // The stored copies cannot be read: nothing starts.
+  sharedDb.failReads = 100;
+  await assert.rejects(app.adapter.handOutRequest(request, () => { started += 1; }), (error) => error.code === "WalletUnreconciled");
+  assert.equal(started, 1);
+  // Nor on a second press, which fails before the check is reached, as the
+  // first did: the app is told each time, so the views check again.
+  let told = changes();
+  await assert.rejects(app.adapter.handOutRequest(request, () => { started += 1; }), (error) => error.code === "WalletUnreconciled");
+  sharedDb.failReads = 0;
+  assert.equal(started, 1);
+  assert.ok(changes() > told);
+  // The lock reconciles, and the check made under it cannot read the
+  // store: nothing starts, and the app is told, so the views check again.
+  told = changes();
+  sharedDb.readPlan = [true, true, true, false, false, false];
+  await assert.rejects(app.adapter.handOutRequest(request, () => { started += 1; }), (error) => error.code === "WalletUnreconciled");
+  sharedDb.readPlan = null;
+  assert.equal(started, 1);
+  assert.equal(changes(), told + 1);
+  // Another tab restores an older file of the same wallet, without the
+  // address, and this tab hears nothing of it before the press. Nothing
+  // starts, and the app is told.
+  app.knowKeyfile("fixture-keyfile-a-older", ownerA);
+  app.keyfileHolds("fixture-keyfile-a-older", []);
+  sharedDb.set("latest", { hex: "fixture-keyfile-a-older", seq: sharedDb.get("latest").seq + 3 });
+  const before = changes();
+  await assert.rejects(app.adapter.handOutRequest(request, () => { started += 1; }), (error) => error.code === "RequestAddressMissing");
+  assert.equal(started, 1);
+  assert.ok(changes() > before);
+});
+
+test("nothing is handed out for a wallet still marked unused", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, stored: false });
+  app.persistIssuedRequests();
+  await app.adapter.createWallet({ ahead: true, mint: false });
+  const request = (await app.adapter.createLightningInvoice()).encoded_invoice;
+  app.keyfileHolds(app.values.get(KEYFILE), [request]);
+  let started = 0;
+  await assert.rejects(app.adapter.handOutRequest(request, () => { started += 1; }), (error) => error.code === "RequestAddressMissing");
+  await app.adapter.takeWallet();
+  await app.adapter.handOutRequest(request, () => { started += 1; });
+  assert.equal(started, 1);
+});
+
 test("a tab that has released its wallet is still told when a check finds the stored one gone or unreadable", async () => {
   const sharedDb = new Map();
   const app = harness({ sharedDb });

@@ -1683,6 +1683,38 @@ function sendRequest(to, request) {
   });
 }
 
+// Copy or Share pressed on `request`, or on a contact card made from it:
+// `start` begins the copy or the share, called while the wallet's lock is
+// held and only if the keyfile stored now, reconciled by that lock and in
+// the copy shared between tabs, holds the address `request` pays, in a
+// wallet taken as the user's. Asked of the stored wallet at the press, so
+// it does not rest on this tab having heard of a change since the address
+// was put on screen; and under the lock, so no tab restores another file
+// between the check and the start. What `start` begins is not waited for:
+// the clipboard or the share sheet must not hold up wallet calls. Where the
+// address is not held, the app is told, as for any change of wallet, and
+// its views check again; this throws, as it does where the stored wallet
+// cannot be read (`WalletUnreconciled`), and nothing is started.
+function handOutRequest(request, start) {
+  let checked = false;
+  return serialized(async () => {
+    if ((await storedUnused()) || !(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
+      throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
+        code: "RequestAddressMissing",
+      });
+    }
+    checked = true;
+    start();
+  }).catch((e) => {
+    // Whatever kept the check from passing, taking the lock and reading
+    // the stored copies included: an address not held is not told apart
+    // from one that could not be verified, for the views. What they show
+    // is not verified, and they check again.
+    if (!checked) emitWalletEvent({ type: "wallet_changed" });
+    throw e;
+  });
+}
+
 // Whether the keyfile stored now holds the address `request` pays, asked
 // under the wallet's lock; throws when it does not. For a request saved
 // earlier and about to be handed to someone who pays it (the faucet, back
@@ -1791,6 +1823,7 @@ export {
   shareProof,
   takeWallet,
   requireRequestHeld,
+  handOutRequest,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

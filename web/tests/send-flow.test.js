@@ -50,6 +50,7 @@ async function harness({ start = {}, draft = { current: null }, isGiftSecret = (
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
   const wallet = {
+    subscribeEvents: () => () => {},
     metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
@@ -96,7 +97,7 @@ async function harness({ start = {}, draft = { current: null }, isGiftSecret = (
         latest.current = onConfirm;
         return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, disabled, "data-confirmed-label": confirmedLabel }, label);
       } };
-      if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
+      if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");

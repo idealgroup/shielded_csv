@@ -89,6 +89,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   const providerRequests = new Map();
   // Everything Copy has copied, in order.
   const copied = [];
+  // Every request the stored wallet was asked about at a press, and held.
+  const handedOut = [];
   const sentRequests = [];
   const subscriptions = new Set();
   // Hold only the short Send-to-Activity transition. A pending wallet call
@@ -137,6 +139,17 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       finish: async (issuer, provider, keys) => keys.map(({ day }) => ({ day, token: `${provider}-${day}` })),
     },
     requireRequestHeld: async () => {},
+    // As the adapter's: the stored wallet is asked at the press, and the
+    // app told where it no longer holds the request.
+    handOutRequest: async (request, start) => {
+      await tick();
+      if (!wallet.holds(request)) {
+        for (const listener of subscriptions) listener({ type: "wallet_changed" });
+        throw new Error("The saved wallet no longer holds this request's receiving address");
+      }
+      handedOut.push(request);
+      start();
+    },
     faucetRequest: async ({ provider = null, reuse = null } = {}) => {
       assert.ok(metadata.identity, "faucetRequest needs an active wallet");
       let value = `faucet-${metadata.identity}`;
@@ -250,7 +263,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
           onClick: () => { if (onConfirm() !== false) setConfirmed(true); },
         }, confirmed ? confirmedLabel : label);
       } };
-      if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
+      if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
         WalletFrame: ({ top, foot, children, onSelect }) => React.createElement("main", null, top, children, foot,
@@ -287,12 +300,18 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let commits = 0;
   await act(async () => { root.render(React.createElement(React.Profiler, { id: "wallet", onRender: () => { commits++; } }, React.createElement(context.module.exports.App))); await tick(); });
   const app = {
-    host, metadata, stored, wallet, commits: () => commits, sentRequests, issued: () => issued, copied,
+    host, metadata, stored, wallet, commits: () => commits, sentRequests, issued: () => issued, copied, handedOut,
     faucetSubmissions, faucetRequests, faucetNavigations, faucetPages,
     // The faucet page's bridge: where a sign-in it is handed would open.
     faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
+    // A wallet event arrives and `label` is pressed before React has
+    // rendered what the event changes.
+    async pressAsEventArrives(label, event) {
+      const button = this.button(label); assert.ok(button, `button ${label}`);
+      await act(async () => { for (const listener of subscriptions) listener(event); button.click(); await tick(); });
+    },
     // `label` is pressed, and a wallet event arrives, after `between`,
     // before React has rendered what the press set.
     async pressThenEvent(label, between, event) {
@@ -493,6 +512,24 @@ test("real App: a saved request picked to show waits on the wallet that saved it
   } finally { await app.close(); }
 });
 
+test("real App: Copy pressed as a wallet change arrives, before it is rendered, hands out nothing", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request");
+    await app.click("Copy");
+    assert.equal(app.copied.length, 1);
+    assert.match(app.copied[0], /any-wallet-a/);
+    await app.pressAsEventArrives("Copy", { type: "wallet_changed" });
+    assert.equal(app.copied.length, 1);
+    // The same wallet is verified again, and its request is offered again.
+    await app.emit({ type: "wallet_reloaded" });
+    await app.click("Copy");
+    assert.equal(app.copied.length, 2);
+    assert.match(app.copied[1], /any-wallet-a/);
+  } finally { await app.close(); }
+});
+
 test("real App: a request selected and not yet rendered is checked when the wallet changes", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
@@ -504,6 +541,76 @@ test("real App: a request selected and not yet rendered is checked when the wall
     }, { type: "wallet_changed" });
     await app.click("Copy");
     assert.doesNotMatch(app.copied.join(" "), /any-wallet-a/);
+  } finally { await app.close(); }
+});
+
+test("real App: Copy asks the stored wallet at the press, whatever this tab has heard", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request");
+    await app.click("Copy");
+    assert.match(app.copied.at(-1), /any-wallet-a/);
+    assert.deepEqual(app.handedOut, ["any-wallet-a"]);
+    // Another tab restores a file that lacks the address, and nothing tells
+    // this tab: the request is still on screen. Copy hands out nothing, and
+    // Request checks again.
+    app.wallet.holds = () => false;
+    app.wallet.checkStored = async () => ({ owner: "wallet-a", holds: () => false, take: () => "issued-after-restore" });
+    await app.click("Copy");
+    assert.equal(app.copied.length, 1);
+    await app.emit();
+    app.wallet.holds = (request) => request === "issued-after-restore";
+    await app.click("Copy");
+    assert.match(app.copied.at(-1), /issued-after-restore/);
+  } finally { await app.close(); }
+});
+
+test("real App: a Copy that waited for the wallet's lock is dropped once its view has closed", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request");
+    // The lock is busy: the press waits for it.
+    let release;
+    app.wallet.handOutRequest = (request, start) => new Promise((resolve) => { release = () => { start(); resolve(); }; });
+    await app.click("Copy");
+    await app.click("Activity");
+    await app.settle(() => release());
+    assert.deepEqual(app.copied, []);
+  } finally { await app.close(); }
+});
+
+test("real App: a Copy that waited for the wallet's lock is dropped once the code gives way to the contacts", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request");
+    let release;
+    app.wallet.handOutRequest = (request, start) => new Promise((resolve) => { release = () => { start(); resolve(); }; });
+    await app.click("Copy");
+    await app.click("Contacts");
+    await app.settle(() => release());
+    assert.deepEqual(app.copied, []);
+  } finally { await app.close(); }
+});
+
+test("real App: Copy asks the stored wallet for the request a payment link has posted", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    app.wallet.issuedAhead = () => null;
+    await app.click("Request");
+    await app.click("Copy");
+    assert.match(app.copied.at(-1), /pay-link/);
+    assert.equal(app.paymentLinkPosts[0].message.request, "invoice-wallet-a");
+    assert.deepEqual(app.handedOut, ["invoice-wallet-a"]);
+    // An older file of wallet a is restored in another tab, without the
+    // address the link posted, and this tab hears nothing of it before the
+    // press: the link is withheld.
+    app.wallet.holds = (value) => value !== "invoice-wallet-a";
+    await app.click("Copy");
+    assert.equal(app.copied.length, 1);
   } finally { await app.close(); }
 });
 

@@ -43,7 +43,7 @@ import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
-import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
@@ -739,6 +739,55 @@ const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104
 
 // Pieces
 
+// Whether a view may still hand out `value`, a receiving address it shows
+// as verified: asked as Copy or Share is pressed, and again before a copy's
+// second try (`useCopyToClipboard`). The count of wallet changes is noted
+// when the view first renders the value, and moves as the wallet's event
+// arrives, before any view has rendered what the event changes: a press
+// in between, on a button still holding the old address, hands out nothing.
+// Nor does one from an earlier render, once the view offers something else.
+let walletChanges = 0;
+wallet.subscribeEvents((event) => {
+  if (event.type === "wallet_changed" || event.type === "wallet_reloaded") walletChanges += 1;
+});
+// `check`: what verified the value, where the view is given one; the same
+// value verified again after a change of wallet is offered again.
+//
+// That much is what this tab has heard. `handOut` asks the stored wallet
+// itself, at the press: `start` (the copy, or the share) is begun under the
+// wallet's lock only if the keyfile stored then holds the address `request`
+// pays (`handOutRequest`), and the view still offers what was pressed.
+// Otherwise nothing is handed out, and the wallet's event has the views
+// check again. `request`: the request, or a function giving it at each
+// step, for what can come to have one after it is put on screen: a payment
+// link carries no address until its request is posted (`postedLinks`), and
+// from then on leads its payer to that one. With none there is nothing to
+// ask.
+function handOut(request, offered, start) {
+  if (!offered()) return;
+  // `checked`: for a step `start` takes later (a copy's second try), which
+  // is checked the same way again.
+  const checked = (step) => {
+    const now = typeof request === "function" ? request() : request;
+    return now ? wallet.handOutRequest(now, () => offered() && step()) : Promise.resolve(offered() && step());
+  };
+  checked(() => start(checked)).catch(() => {});
+}
+// Not once the view has gone, either, or has stopped offering the value
+// for a while (the QR left for the contacts, and come back to): a press
+// that waited for the wallet's lock is dropped, whatever shows by then.
+function useOffered(value, check = null) {
+  const held = useRef({ value: "", check: null, at: walletChanges });
+  if (held.current.value !== value || held.current.check !== check) held.current = { value, check, at: walletChanges };
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => void (mounted.current = false);
+  }, []);
+  const mine = held.current;
+  return () => mounted.current && held.current === mine && walletChanges === mine.at;
+}
+
 // Copy as a PressDepth, like every other button; it says when it copied.
 // `copier`: a useCopyToClipboard shared with another way to copy the same.
 function CopyPress({ value, label = "Copy", disabled, copier }) {
@@ -1317,7 +1366,11 @@ function MyContact({ onBack }) {
   // The card as handed out, with its courier and contact key.
   const [shared, setShared] = useState("");
   const link = shared && contactUrl(shared, name);
-  const { copy, status } = useCopyToClipboard();
+  // By the card, not the link: a new name is the same card.
+  const offered = useOffered(shared);
+  const copier = useCopyToClipboard();
+  const { status } = copier;
+  const copy = (text) => handOut(card.current?.request, offered, (checked) => copier.copy(text, offered, checked));
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   const reload = (retry = false) => {
     loadVersion.current++;
@@ -1431,7 +1484,7 @@ function MyContact({ onBack }) {
             <TextAction
               icon={SHARE_ICON}
               disabled={!link}
-              onClick={() => navigator.share({ url: link }).catch(() => {})}
+              onClick={() => handOut(card.current?.request, offered, () => navigator.share({ url: link }).catch(() => {}))}
             >
               Share
             </TextAction>
@@ -2904,7 +2957,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, onContact, onAsk, faucet }) {
+export function RequestPanel({ request, link, shown, checked = null, contacts, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, onContact, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2974,7 +3027,17 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     const timer = setTimeout(() => onAsk(null), 450);
     return () => clearTimeout(timer);
   }, [asked, present]);
-  const uri = taking ? "" : current ? payUrl(current) : link;
+  // None once the tab starts to leave: this panel fades out with the
+  // request it last rendered, and its card and foot, in the frame's header
+  // and foot, are outside the pane that takes no taps while it leaves. The
+  // code comes off the card and Copy has nothing to copy.
+  const uri = !present || taking ? "" : current ? payUrl(current) : link;
+  // Offered by the code's own view alone: a press on its Copy that waited
+  // for the wallet is dropped once the contacts or the pad show instead.
+  const offered = useOffered(view === "show" && mode === "qr" ? uri : "", checked);
+  // What Copy and Share ask the stored wallet for: the request, or the one
+  // the link has posted, or may have.
+  const handed = () => current || postedLinks.get(link)?.invoice || "";
   const askedAmount = taking?.amount ?? shown?.amount ?? 0;
   const askedMemo = taking?.memo ?? shown?.memo ?? "";
 
@@ -3075,11 +3138,11 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     view === "show" && mode === "qr" ? (
       <div className="flex w-full justify-center">
         {canShare ? (
-          <TextAction icon={SHARE_ICON} onClick={() => uri && share()} disabled={!uri}>
+          <TextAction icon={SHARE_ICON} onClick={() => uri && handOut(handed, offered, () => share())} disabled={!uri}>
             Share
           </TextAction>
         ) : (
-          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!uri}>
+          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && handOut(handed, offered, (checked) => copy(uri, offered, checked))} disabled={!uri}>
             {status === "copied" ? "Copied" : "Copy"}
           </TextAction>
         )}
@@ -3176,6 +3239,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     ) : (
       <span className="min-w-0 flex-1" />
     );
+  // Both the top section and the foot fade out with the request they last
+  // rendered (`Fade`), which the wallet may no longer hold by then: they
+  // take no taps while they leave, and the card drops its code.
   // The top section: the field and the buttons, as on Send; in QR mode the
   // card instead, from the buttons' top down over the pane (`QrCard`).
   const room = useRef(null);
@@ -3213,9 +3279,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
       {header &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            <motion.div key={view === "show" && mode === "qr" ? "card" : "field"} {...FADE} className="absolute inset-0">
+            <Fade key={view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
               {top}
-            </motion.div>
+            </Fade>
           </AnimatePresence>,
           header,
         )}
@@ -3223,9 +3289,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
             {footContent && (
-              <motion.span key={`${view}-${mode}`} {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+              <Fade as="span" key={`${view}-${mode}`} className="flex w-full min-w-0 items-center justify-between gap-1">
                 {footContent}
-              </motion.span>
+              </Fade>
             )}
           </AnimatePresence>,
           foot,
@@ -3381,7 +3447,9 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
 // outline, which is one path with the notch cut out of it: the same border,
 // corners, depth, highlight, press and focus ring as the buttons beside
 // it, on a face that stays white for the code. A press opens the pad.
-function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
+function QrCard({ uri: current, amount, memo, price, room, buttons, onClick }) {
+  // A card fading out keeps the request it last rendered: no code to scan.
+  const uri = useIsPresent() ? current : "";
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [tagHeight, setTagHeight] = useState(0);
   const tag = useRef(null);
@@ -5790,6 +5858,7 @@ export function App() {
                       <RequestPanel
                         request={requestCheck ? request : ""}
                         link={requestCheck ? requestLink : ""}
+                        checked={requestCheck}
                         shown={(requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                         contacts={contacts}
                         price={price}
