@@ -1694,41 +1694,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     nameField.current?.focus({ preventScroll: true });
   };
 
-  const enter = (value = "", { preserveError = false } = {}) => {
+  // Focus in the tap so iOS brings up the keyboard and its paste menu.
+  const paste = () => {
     cancelRead();
-    if (!preserveError) {
+    flushSync(() => {
       setRecipientError("");
       setSendError("");
-    }
-    setTyped(value);
-    setListErrors(null);
-    setTyping(true);
-  };
-
-  // A withdrawal's Paste opens the field to paste into, focused in the
-  // tap so iOS raises the keyboard and its paste menu: an address or
-  // invoice is pasted by hand, not read from the clipboard behind a
-  // permission prompt.
-  const paste = async () => {
-    if (start.withdraw) {
-      flushSync(() => enter());
-      typedField.current?.focus({ preventScroll: true });
-      return;
-    }
-    const read = ++reads.current;
-    listRead.current = read;
-    dropPending();
-    setReading(true);
-    let text;
-    try {
-      text = await navigator.clipboard.readText();
-    } catch {
-      if (read === reads.current) enter();
-      return;
-    }
-    if (read !== reads.current) return;
-    const resolved = await submitRequests(text, { read });
-    if (resolved === false && read === reads.current) enter(text.trim(), { preserveError: true });
+      setTyped("");
+      setListErrors(null);
+      setTyping(true);
+    });
+    typedField.current?.focus({ preventScroll: true });
   };
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -1851,7 +1827,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     }
   };
 
-  const submitRequests = async (text, { read = ++reads.current, editingList = false } = {}) => {
+  const submitRequests = async (text, { editingList = false } = {}) => {
+    const read = ++reads.current;
     // One request to an entry, numbered as the editor lists them.
     const entries = (source) => {
       const { done, draft } = listParts(source);
@@ -1871,12 +1848,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         lines = entries(text);
       }
     }
-    const single = () => {
+    const single = async () => {
       listRead.current = null;
       setListErrors(null);
       setTyping(false);
       // The entry itself: a comma or line break typed after it is no part of it.
-      return resolve(lines[0]?.value ?? "", { read });
+      const resolved = await resolve(lines[0]?.value ?? "", { read });
+      if (resolved === false && read === reads.current) {
+        setListErrors(editingList ? [] : null);
+        setTyping(true);
+      }
     };
     if (!editingList && lines.length < 2) return single();
 
@@ -1917,12 +1898,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         // comes back to the field, still as a list being corrected: the
         // next attempt is checked against the draft, and its text is
         // kept if it fails too.
-        const resolved = await single();
-        if (resolved === false && read === reads.current) {
-          enter(text.trim(), { preserveError: true });
-          setListErrors([]);
-        }
-        return;
+        return single();
       }
       parsed[0] = wrapped;
       const card = !wrapped.error && !seen.has(wrapped.recipient.address) && contactFromLink(source);
@@ -2313,10 +2289,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
                 </PressDepth>
               )}
             </div>
-            <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
-              <TextAction icon={EDIT_ICON} onClick={() => enter()}>{start.withdraw ? "Enter address or invoice" : "Enter request"}</TextAction>
-              {reading && <span role="status">Reading request…</span>}
-            </div>
+            {(start.withdraw || reading) && (
+              <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
+                {start.withdraw && <TextAction icon={EDIT_ICON} onClick={paste}>Enter address or invoice</TextAction>}
+                {reading && <span role="status">Reading request…</span>}
+              </div>
+            )}
             <AnimatePresence initial={false}>
               {(recipientError || sendError) && (
                 <Collapse key={recipientError || sendError}>
@@ -4135,7 +4113,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
     amount: g.amount,
     status: "GIFT",
     created: g.created,
-    memo: g.status === "claimed" ? "" : "Copy the link until it is received",
+    memo: g.status === "claimed" ? "" : "Not claimed yet. Copy the link to share it.",
     gift: g,
   }));
   const rows = [...transfers];

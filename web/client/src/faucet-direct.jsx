@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FaucetClaimForm } from "./faucet-claim-form.jsx";
-import { readFaucetOutcome } from "./faucet.jsx";
+import { FaucetAmount, readFaucetOutcome } from "./faucet.jsx";
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
 
@@ -40,8 +40,8 @@ function destinationInput(input, walletOrigin) {
 }
 
 // `address` fills the field in while it is empty, for a page a wallet
-// opened; `extra` are further buttons, shown after the sign-ins.
-export function DirectFaucet({ network, address = "", extra = [] }) {
+// opened; `extra` are its own claim buttons, shown after the sign-ins.
+export function DirectFaucet({ network, address = "", extra = [], walletAmount }) {
   const [input, setInput] = useState("");
   useEffect(() => { if (address) setInput(current => current || address); }, [address]);
   const [claims, setClaims] = useState(null);
@@ -95,7 +95,7 @@ export function DirectFaucet({ network, address = "", extra = [] }) {
         },
       });
       if (login?.issued) setBusy(true);
-      let status, providers = [], candidate, leaving = false, using = null, spare = newKey();
+      let status, amounts, providers = [], candidate, leaving = false, using = null, spare = newKey();
       // The faucet's day and signing keys change under an open tab, and a
       // claim reads them afresh: so does the view, keeping what it had when
       // the faucet does not answer.
@@ -105,6 +105,7 @@ export function DirectFaucet({ network, address = "", extra = [] }) {
         onProvidersError,
         onWelcome: () => {},
         onFaucet: value => { status = value; },
+        onAmounts: value => { amounts = value; },
       });
       // What the page offers: the faucet's sign-ins, and for each the claim key of a kept token to claim with
       // today. A sign-in is offered whatever was claimed before: another
@@ -113,9 +114,13 @@ export function DirectFaucet({ network, address = "", extra = [] }) {
         const tokens = {};
         for (const entry of readKeys()) {
           if (tokens[entry.provider]) continue;
-          if ((await claimer(entry.key).view(status, [entry.provider])).tokens[entry.provider]) tokens[entry.provider] = entry.key;
+          const kind = (await claimer(entry.key).view(status, [entry.provider])).tokens[entry.provider];
+          if (kind) tokens[entry.provider] = { key: entry.key, kind };
         }
-        return { offered: providers, tokens };
+        const kinds = providers.map(provider => tokens[provider]?.kind).filter(Boolean);
+        const first = amounts?.first ?? amounts?.claim;
+        const amount = kinds.length && !kinds.includes("first") ? amounts?.claim : first;
+        return { offered: providers, tokens, first, amount: providers.length ? amount : null };
       };
       // One at a time, in the order asked: an answer from before the day
       // turned must not land on top of one from after.
@@ -186,7 +191,7 @@ export function DirectFaucet({ network, address = "", extra = [] }) {
             await changeKeys(list => [...list, { key: using, provider, at: Date.now() }]);
             return claimer(using).signIn(provider);
           }
-          const key = (await look()).tokens[provider];
+          const key = (await look()).tokens[provider]?.key;
           if (key) return claimer(key).claim(provider);
           setNotice({ title: "Nothing to claim today", description: "Sign in to claim.", error: true });
           await refresh();
@@ -286,15 +291,18 @@ export function DirectFaucet({ network, address = "", extra = [] }) {
         onClick: () => submit(claim ? "claim" : "signin", provider) };
     }), ...extra];
   return (
-    <FaucetClaimForm actions={actions} value={input} onChange={pending ? undefined : setInput} busy={busy}>
-      <p className="text-[13px]">Use a receiving address or copy a payment request with no fixed amount. Check your wallet for the payment after claiming.</p>
-      {!claims && !notice && !pending && <p role="status" className="text-sm">Checking available claims…</p>}
-      {notice && <p role={notice.error ? "alert" : "status"} className="text-sm">
-        <strong>{notice.title}</strong>{notice.description && <> {notice.description}</>}
-      </p>}
-      {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
-        disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
-      {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}
-    </FaucetClaimForm>
+    <>
+      <FaucetAmount amount={(pending ? claims?.first : claims?.amount) ?? walletAmount} />
+      <FaucetClaimForm actions={actions} value={input} onChange={pending ? undefined : setInput} busy={busy}>
+        <p className="text-[13px]">Use a receiving address or copy a payment request with no fixed amount. Check your wallet for the payment after claiming.</p>
+        {!claims && !notice && !pending && <p role="status" className="text-sm">Checking available claims…</p>}
+        {notice && <p role={notice.error ? "alert" : "status"} className="text-sm">
+          <strong>{notice.title}</strong>{notice.description && <> {notice.description}</>}
+        </p>}
+        {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
+          disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
+        {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}
+      </FaucetClaimForm>
+    </>
   );
 }

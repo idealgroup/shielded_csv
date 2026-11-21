@@ -57,7 +57,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   };
   const status = {
     issuer: faucet, campaign: { start: 100, days: 14 }, today: 100, providers: ["github", "x"],
-    token_keys: [{ day: 0, key: "day-key" }],
+    token_keys: [{ day: 0, key: "day-key" }], first_amount: 800, amount: 230,
   };
   // What the mocked claim crypto asks the faucet for with a claim key, and
   // where that key's tokens are kept under the status's signing key.
@@ -70,6 +70,13 @@ test("direct sign-in preserves the destination and retries redemption after the 
       await delay(10);
     }
     assert.fail("Expected faucet UI state did not appear");
+  };
+  const assertPayout = (window, amount) => {
+    const heading = window.document.querySelector("h1");
+    assert.equal(heading.textContent, "Shielded CSV Faucet");
+    const payout = heading.nextElementSibling;
+    assert.equal(payout.textContent, `₿ ${amount}`);
+    assert.ok(payout.nextElementSibling.querySelector("input"));
   };
   const button = (window, label) => Array.from(window.document.querySelectorAll("button"))
     .find(element => element.textContent === label && !element.disabled);
@@ -104,7 +111,9 @@ test("direct sign-in preserves the destination and retries redemption after the 
     const input = await waitFor(() => window.document.querySelector("input"));
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, address);
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
-    (await waitFor(() => button(window, "Sign in with GitHub"))).click();
+    const signIn = await waitFor(() => button(window, "Sign in with GitHub"));
+    assertPayout(window, 800);
+    signIn.click();
     saved = { pending: await waitFor(() => window.sessionStorage.getItem(pendingKey)) };
     saved.key = JSON.parse(saved.pending).key;
     assert.match(saved.key, /^[0-9a-f]{64}$/);
@@ -119,10 +128,11 @@ test("direct sign-in preserves the destination and retries redemption after the 
     await waitFor(() => button(window, "Sign in with GitHub"));
 
     // A tab shown again reads the faucet's status again.
-    offered = { ...status, providers: ["x"] };
+    offered = { ...status, providers: ["x"], first_amount: 900 };
     window.document.dispatchEvent(new window.Event("visibilitychange"));
     await waitFor(() => !button(window, "Sign in with GitHub"));
     assert.ok(button(window, "Sign in with X"));
+    assertPayout(window, 900);
 
     // A slow answer does not land on top of a later one.
     let release;
@@ -159,6 +169,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   try {
     const { window } = second;
     const retry = await waitFor(() => redemptions.length && button(window, "Retry claim"));
+    assertPayout(window, 800);
     assert.equal(window.document.querySelector("input").value, address);
     assert.equal(window.location.search, "");
     retry.click();
@@ -257,6 +268,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
     // Each method is a button of its own under the field, with no drop-down.
     await waitFor(() => button(window, "Claim with GitHub"));
     assert.ok(button(window, "Sign in with X"));
+    assertPayout(window, 230);
     assert.equal(window.document.querySelector("select"), null);
     assert.equal(window.sessionStorage.getItem(pendingKey), null);
   } finally {

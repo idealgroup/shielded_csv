@@ -107,6 +107,10 @@ export function useFaucetStalled(asks) {
   }, [next]);
 }
 
+export function FaucetAmount({ amount }) {
+  return amount ? <div className="text-center text-[34px] font-semibold leading-tight tracking-tight tabular-nums">{formatBtc(amount)}</div> : null;
+}
+
 // Retained welcomes and sign-ins have independent status and retry actions.
 // A queued ask whose payment has not arrived after a few minutes says so,
 // rather than reading as queued indefinitely.
@@ -210,9 +214,8 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   ];
   return (
     <div className={renderActions ? "flex flex-col gap-4" : "flex min-h-0 flex-1 flex-col justify-end"}>
-      {renderActions?.(actions, busy || waiting || !coordinationAvailable)}
+      {renderActions ? renderActions(actions, busy || waiting || !coordinationAvailable, amount) : <FaucetAmount amount={amount} />}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto px-3 text-center">
-        {amount ? <div className="text-[34px] font-semibold leading-tight tracking-tight tabular-nums">{formatBtc(amount)}</div> : null}
         {notice && (
           <div role={notice.error ? "alert" : "status"} className={`text-[13px] leading-snug ${notice.error ? "text-red-600 dark:text-red-400" : ""}`}>
             <p className="font-semibold">{notice.title}</p>
