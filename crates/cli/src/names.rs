@@ -429,10 +429,7 @@ impl Used {
             file.set_len(whole as u64)?;
             file.sync_all()?;
         }
-        let set = records
-            .chunks_exact(32)
-            .map(|c| c.try_into().expect("32 bytes"))
-            .collect();
+        let set = records.as_chunks::<32>().0.iter().copied().collect();
         let mut hash = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut hash, records);
         Ok(Self {
