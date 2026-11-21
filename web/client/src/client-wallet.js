@@ -110,17 +110,23 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
   signSweep: (issued, recipient, sign) =>
     serialized(async () => {
       const w = requireWallet();
-      const addresses = w.addresses();
+      const addresses = await savedAddresses();
       if (recipient != null) {
-        if (!addresses.includes(recipient)) {
+        if (!addresses.has(recipient)) {
           throw Object.assign(new Error("Restore the wallet this gift was prepared for to finish receiving it"), {
             giftCode: "GiftDestinationMissing",
           });
         }
         return sign(recipient);
       }
-      const held = addresses.includes(GlassWallet.parse_request(network, issued).address);
-      return sign(held ? issued : await w.new_request(undefined, undefined));
+      const held = addresses.has(GlassWallet.parse_request(network, issued).address);
+      if (held) return sign(issued);
+      // The keyfile that holds the fresh address is shared before anything
+      // is signed for it (`requireShared`): this call's own share comes
+      // only as it ends, after the signature, and may fail.
+      const fresh = await w.new_request(undefined, undefined);
+      await requireShared();
+      return sign(fresh);
     }),
 });
 
@@ -152,12 +158,15 @@ const SEQ_KEY = "glass_keyfile_seq";
 // Whether this browser has no IndexedDB at all. No tab shares a copy then,
 // and this tab's localStorage holds the only one. A store that is there and
 // does not open, or does not read, says no such thing: another tab may have
-// saved a newer keyfile in it, even another wallet's.
+// saved a newer keyfile in it, even another wallet's. Nor does one whose
+// very access throws: that is a store that could not be reached this time,
+// and every use tries it again (`sharedStore`), failing its call meanwhile.
 const sharedMissing = (() => {
   try {
-    return typeof indexedDB === "undefined" || indexedDB === null;
+    const db = globalThis.indexedDB;
+    return db === undefined || db === null;
   } catch {
-    return true;
+    return false;
   }
 })();
 
@@ -450,6 +459,8 @@ async function shareSave(hex, seq) {
 // and publish from state another tab has moved on from, hand out an address
 // of a wallet no longer here, and save a keyfile the newer one then
 // replaces, losing what the call had to keep to finish a payment.
+// The call holding the lock: the keyfile it started from, and its count.
+let turn = null;
 function locked(fn) {
   const body = async () => {
     // A restore staged by a call that did not get to commit it (its lock
@@ -515,9 +526,11 @@ function locked(fn) {
     // Retry under the wallet lock, including after another tab changed only
     // the metadata generation or storage recovered without a keyfile change.
     if (wallet) metadata.activate(wallet.identity());
+    turn = { before, seq };
     try {
       return await fn();
     } finally {
+      turn = null;
       // Taken and cleared before anything here that can throw: a staged
       // restore belongs to this call alone.
       const restore = restoring;
@@ -713,14 +726,48 @@ async function takeWallet() {
 // cleared.
 async function clearUnused() {
   const unused = await storedUnused();
-  if (unused) {
+  const hex = localStorage.getItem(KEYFILE_KEY);
+  // No mark, and no keyfile of this wallet shared either (none at all, or
+  // one of a wallet this one replaced): a wallet made while the store took
+  // no writes (Create goes on without the mark, and the keyfile's share
+  // fails with it). It is in the same position as a marked one.
+  let unshared = false;
+  if (!unused && !sharedMissing && hex !== null) {
+    const latest = await readShared();
+    if (latest && latest.hex !== hex) await ensureReady();
+    unshared = !latest || (latest.hex !== hex && keyfileIdentity(latest.hex) !== keyfileIdentity(hex));
+  }
+  if (unused || unshared) {
+    // The keyfile is shared in the transaction that clears the mark, at the
+    // count this call's own share would give it (`turn`). A take reported
+    // with no keyfile in the shared store would leave nothing there of the
+    // wallet just taken: a tab whose localStorage has not yet heard of it
+    // would read an empty browser, and restore another wallet over it.
     // Failed as an unread store is, so that what waits on the wallet's
     // opening tries the take again (`WalletUnreconciled`).
-    await sharedRecord(UNUSED, null).catch(() => {
+    const seq = turn && hex !== turn.before ? turn.seq + 1 : (turn?.seq ?? 0);
+    await takeShared(hex, seq).catch(() => {
       throw Object.assign(new Error("Could not save the wallet. Try again."), { code: "WalletUnreconciled" });
     });
   }
   return unused;
+}
+
+// The unused mark cleared, and the keyfile `hex` shared at count `seq`, in
+// one transaction.
+function takeShared(hex, seq) {
+  return sharedStore().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction("keyfile", "readwrite");
+        const store = tx.objectStore("keyfile");
+        if (hex !== null) store.put({ hex, seq }, "latest");
+        store.delete(UNUSED);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error("The transaction was aborted"));
+      }),
+  );
 }
 
 function stopBackground() {
@@ -785,8 +832,11 @@ async function createFresh(ahead, mint) {
   return serialized(async () => {
     // Again under the lock, which may have brought another tab's wallet in,
     // and read afresh: that wallet may have replaced an unreadable one since
-    // this tab looked.
-    if (hasStoredWallet() && storedReadable()) throw new Error("This browser holds a wallet already");
+    // this tab looked. Read once, and a read that fails stops the call: taken
+    // for no wallet, or for one that does not parse, it would let the clear
+    // below erase a wallet another tab has just restored.
+    const held = localStorage.getItem(KEYFILE_KEY);
+    if (held !== null && keyfileIdentity(held) !== null) throw new Error("This browser holds a wallet already");
     // Marked unused first. One made ahead is made only where the mark is
     // kept: elsewhere a restore could never replace it, and a reload would
     // take it as the user's, so there Create makes the wallet instead.
@@ -960,16 +1010,6 @@ async function createWallet({ ahead = false, mint = true } = {}) {
 // A stored keyfile in a format this app cannot read (an older one): it holds
 // nothing this app can spend, so a new wallet may replace it.
 let storedUnreadable = false;
-
-// Whether the stored keyfile parses now.
-function storedReadable() {
-  try {
-    GlassWallet.stored_mnemonic();
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function storedIsUnreadable() {
   return storedUnreadable;
@@ -1258,6 +1298,37 @@ async function checkStored() {
   return { owner, holds, take };
 }
 
+// Inside a wallet call: the addresses the keyfile stored now has issued, as
+// a Set. Read from the keyfile the lock opened the wallet from and each
+// save since wrote, not from the open wallet's memory: an address issued
+// there whose save failed is in neither stored copy, and a payment to it is
+// not received by the wallet a reload opens.
+//
+// That keyfile is in the copy shared between tabs before any of them is
+// acted on (`requireShared`): an address handed out, or paid to, from a
+// keyfile only this tab's localStorage holds is lost with it when a tab
+// that has not yet read that write goes on from the older shared copy.
+async function savedAddresses() {
+  await requireShared();
+  const stored = localStorage.getItem(KEYFILE_KEY);
+  return new Set(stored === null ? [] : (GlassWallet.keyfile_addresses(network, stored) ?? []));
+}
+
+// Inside a wallet call: the keyfile stored now is the one shared between
+// tabs, written there now if it is not (the lock's own share of it failed,
+// or this call saved it and has yet to end), at the count the call's own
+// share would give it (`turn`). Throws, as a store that cannot be read
+// does, where it cannot be written.
+async function requireShared() {
+  if (sharedMissing) return;
+  const hex = localStorage.getItem(KEYFILE_KEY);
+  if (hex === null || (await readShared())?.hex === hex) return;
+  const seq = turn && hex !== turn.before ? turn.seq + 1 : (turn?.seq ?? 0);
+  await sharedRecord("latest", { hex, seq }).catch(() => {
+    throw Object.assign(new Error("Could not save the wallet. Try again."), { code: "WalletUnreconciled" });
+  });
+}
+
 // A request issued ahead, handed out once. `null` when none is stored yet,
 // or the wallet stored here is not verified to be the one that issued them:
 // `createLightningInvoice` makes one then, under the wallet's lock.
@@ -1285,9 +1356,9 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
 // calls, so the promise from dispatch is awaited only after this turn.
 async function dispatchForRequest(owner, request, dispatch) {
   let response;
-  await serialized(() => {
+  await serialized(async () => {
     const w = requireWallet();
-    if (w.identity() !== owner || !w.addresses().includes(GlassWallet.parse_request(network, request).address)) {
+    if (w.identity() !== owner || !(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
       throw new Error("The wallet stored here changed");
     }
     response = dispatch();
@@ -1325,7 +1396,7 @@ function faucetRequest({ provider = null, reuse = null } = {}) {
       let welcomeAddress = null;
       try { welcomeAddress = canonical && GlassWallet.parse_request(network, canonical).address; } catch {}
       const pendingKey = JSON.stringify([metadata.bind().token, provider]);
-      const addresses = new Set(w.addresses());
+      const addresses = await savedAddresses();
       const paid = new Set([
         ...w.history().filter((transfer) => transfer.direction === "received").map((transfer) => transfer.counterparty),
         ...w.incoming().map((transfer) => transfer.address),
@@ -1359,7 +1430,7 @@ async function keptFaucetRequest() {
   let request = localStorage.getItem(FAUCET_REQUEST_KEY);
   // A kept request for another network does not parse.
   const address = request && (await parseRequest(request).catch(() => null))?.address;
-  if (!address || !(await serialized(() => requireWallet().addresses())).includes(address)) {
+  if (!address || !(await serialized(() => (requireWallet(), savedAddresses()))).has(address)) {
     request = (await takeIssuedRequest()) ?? (await createLightningInvoice()).encoded_invoice;
     localStorage.setItem(FAUCET_REQUEST_KEY, request);
   }
@@ -1438,9 +1509,9 @@ async function createRequest(amount, memo) {
 // courier chosen stays pulled from, so one an older card named still is.
 // An older restored keyfile may no longer hold the card's address.
 function contactRequest(request) {
-  return serialized(() => {
+  return serialized(async () => {
     const w = requireWallet();
-    if (!w.addresses().includes(GlassWallet.parse_request(network, request).address)) return null;
+    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) return null;
     return w.contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined);
   });
 }
@@ -1449,14 +1520,30 @@ function contactRequest(request) {
 // contact card: posted to the courier the contact's request `to` names, in
 // its address's mailbox.
 function sendRequest(to, request) {
-  return serialized(() => {
+  return serialized(async () => {
     const w = requireWallet();
-    if (!w.addresses().includes(GlassWallet.parse_request(network, request).address)) {
+    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
       throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
         code: "RequestAddressMissing",
       });
     }
     return w.send_request(to, request);
+  });
+}
+
+// Whether the keyfile stored now holds the address `request` pays, asked
+// under the wallet's lock; throws when it does not. For a request saved
+// earlier and about to be handed to someone who pays it (the faucet, back
+// from a sign-in): an older file of the same wallet, restored since, has
+// the same identity and may lack the address.
+function requireRequestHeld(request) {
+  return serialized(async () => {
+    requireWallet();
+    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
+      throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
+        code: "RequestAddressMissing",
+      });
+    }
   });
 }
 
@@ -1551,6 +1638,7 @@ export {
   pay,
   shareProof,
   takeWallet,
+  requireRequestHeld,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

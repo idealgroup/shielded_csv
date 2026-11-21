@@ -683,6 +683,21 @@ function walletOpened() {
     return opened;
   });
 }
+// Whether `opened` has settled with the wallet open, asked without waiting.
+// Told at the next microtask at the earliest: ask, pause, then read. An
+// unlock that found no wallet to open (`unlocked: false`: another tab
+// removed it meanwhile) opened nothing.
+const openedDone = new WeakSet();
+const openedAsked = new WeakSet();
+function walletIsOpen() {
+  const current = opened;
+  if (!current) return false;
+  if (!openedAsked.has(current)) {
+    openedAsked.add(current);
+    current.then((result) => result?.unlocked !== false && openedDone.add(current), () => {});
+  }
+  return openedDone.has(current);
+}
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued. Where
 // Create waits for the server, it makes the wallet once the server lets it,
@@ -4978,13 +4993,34 @@ export function App() {
   // find two wallets, and show one's request, or its saved list, as verified
   // for the other. A check that fails, or a request that cannot be taken
   // (its cache could not be written), shows no address either.
-  const showChecked = async (held, opening) => {
+  const showChecked = async (held, opening, again = false) => {
     let owner;
     let holds = () => false;
     let next = "";
     try {
+      walletIsOpen();
       const check = await wallet.checkStored();
       if (opening !== requestOpening.current) return;
+      // No address before the wallet is this tab's to use: Create shows the
+      // wallet while the one made ahead is still being taken as the user's
+      // (`takeWallet`), and until that succeeds a restore in another tab
+      // may replace it, and with it any address handed out here. A link
+      // shows meanwhile, which posts nothing until the wallet has opened,
+      // and the check is made again then (`again`: that link stays if
+      // there is still no request to show). A wallet that does not open
+      // shows no address.
+      if (!walletIsOpen()) {
+        // Once, and only when the opening awaited did open a wallet: one
+        // that ended with none open (`unlocked: false`) has already
+        // settled, and would bring this check straight back, over and over.
+        if (!again) {
+          walletOpened().then(
+            (result) => result?.unlocked !== false && opening === requestOpening.current && showChecked(held, opening, true),
+            () => {},
+          );
+        }
+        throw new Error("The wallet is not open yet");
+      }
       owner = check.owner;
       holds = check.holds;
       if (held && owner && owner === requestOwner.current && holds(held)) next = held;
@@ -5008,7 +5044,11 @@ export function App() {
     setRequest(next);
     // Without a request (the wallet cannot issue one yet) a payment link
     // shows instead. One offered before keeps trying for its own payer.
-    setRequestLink(next ? "" : offerPaymentLink(expireLink));
+    // (Noted at once, not at the next render: the check made again as the
+    // wallet opens can come before it, and would offer a second link.)
+    const link = next ? "" : (again && requestLinkNow.current) || offerPaymentLink(expireLink);
+    requestLinkNow.current = link;
+    setRequestLink(link);
     setCheck({ owner: owner ?? null, holds });
   };
 

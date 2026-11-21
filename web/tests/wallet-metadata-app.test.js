@@ -136,6 +136,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       requests: async (issuer, provider, keys) => `ask:${provider}:${keys.length}`,
       finish: async (issuer, provider, keys) => keys.map(({ day }) => ({ day, token: `${provider}-${day}` })),
     },
+    requireRequestHeld: async () => {},
     faucetRequest: async ({ provider = null, reuse = null } = {}) => {
       assert.ok(metadata.identity, "faucetRequest needs an active wallet");
       let value = `faucet-${metadata.identity}`;
@@ -3404,5 +3405,57 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
       "settling one of two same-request legacy asks leaves exactly the surviving Activity row");
     await app.emit();
     assert.deepEqual(inspected, [canonical], "a settled welcome is not inspected again on later refreshes");
+  } finally { await app.close(); }
+});
+
+test("real App: Create shows no receiving address unless the wallet is taken as the user's", async () => {
+  for (const outcome of ["taken", "not taken"]) {
+    const app = await harness({ newWallet: true });
+    const offered = async () => {
+      const copy = app.button("Copy");
+      if (!copy || copy.disabled) return "";
+      await app.click("Copy");
+      return app.copied.at(-1) ?? "";
+    };
+    try {
+      // The wallet made ahead is still being taken when the wallet shows.
+      let settle;
+      app.wallet.takeWallet = () => new Promise((resolve, reject) => { settle = { resolve, reject }; });
+      await app.click("Create new wallet");
+      await app.activate("new-wallet");
+      await app.click("Request");
+      assert.doesNotMatch(await offered(), /any-new-wallet/, "no address while the take is pending");
+      if (outcome === "taken") {
+        await app.settle(() => settle.resolve(true));
+        assert.match(await offered(), /any-new-wallet/);
+      } else {
+        // Its unused mark could not be read or cleared: a restore in
+        // another tab may still replace this wallet.
+        await app.settle(() => settle.reject(new Error("The unused mark could not be cleared")));
+        assert.doesNotMatch(await offered(), /any-new-wallet/);
+      }
+    } finally { await app.close(); }
+  }
+});
+
+test("real App: Request checks once where the unlock ended with no wallet open", async () => {
+  // Another tab removed the wallet during startup: the unlock settles, and
+  // nothing was opened.
+  const app = await harness({ initiallyActive: "wallet-a", unlockStored: async () => ({ unlocked: false }) });
+  try {
+    let checks = 0;
+    const check = app.wallet.checkStored;
+    // (Bounded, so that a check that keeps coming back ends.)
+    app.wallet.checkStored = () => {
+      if (++checks > 20) throw new Error("The stored wallet is checked without end");
+      return check();
+    };
+    await app.click("Request");
+    await app.settle(() => {});
+    // Request's own check, and the tries of the link it offers.
+    assert.ok(checks >= 1 && checks <= 4, `Request checked the stored wallet ${checks} times`);
+    // No address shows; what is offered is a link.
+    await app.click("Copy");
+    assert.doesNotMatch(app.copied.at(-1), /any-wallet-a/);
   } finally { await app.close(); }
 });
