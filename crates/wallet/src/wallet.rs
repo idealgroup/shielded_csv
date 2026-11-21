@@ -265,7 +265,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 24;
+const KEYFILE_FORMAT: u32 = 25;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -395,7 +395,7 @@ pub const PAYEE_USER_ID_BYTES: usize = 32;
 /// Whether `id` reads as an X account's numeric id, as a names service
 /// names one: 1 to [`PAYEE_USER_ID_BYTES`] ASCII digits, so it shows as
 /// itself wherever it is printed.
-pub(crate) fn is_x_id(id: &str) -> bool {
+pub fn is_x_id(id: &str) -> bool {
     (1..=PAYEE_USER_ID_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 /// The bundle a names service handed this wallet for a registered X handle:
@@ -429,6 +429,8 @@ pub struct TipPayee {
 /// account is ever paid twice, so its one coin is all a sweep of it moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Escrow {
+    /// A signup tip is claimable by this X account, even after a rename.
+    pub user_id: Option<String>,
     /// The handle, normalised ([`crate::names::normalise_handle`]).
     pub handle: String,
     pub epoch: u32,
@@ -846,6 +848,7 @@ impl Wallet {
                         .as_ref()
                         .is_some_and(|s| s.len() > ESCROW_SWEEP_BYTES)
                     || e.refund.is_some_and(|i| i >= wallet.addresses_issued)
+                    || e.user_id.as_deref().is_some_and(|id| !is_x_id(id))
                     || crate::names::normalise_handle(&e.handle).as_deref()
                         != Some(e.handle.as_str())
             })
@@ -6015,6 +6018,7 @@ mod tests {
 
     fn escrow(handle: &str, epoch: u32, address: Address, state: EscrowState) -> Escrow {
         Escrow {
+            user_id: None,
             handle: handle.into(),
             epoch,
             address,

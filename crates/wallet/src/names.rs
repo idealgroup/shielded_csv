@@ -21,6 +21,7 @@
 //! code in a call signed by its name key ([`NamesClient::register`]), which
 //! binds the account to the key that signed.
 
+pub use crate::wallet::is_x_id;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::HttpClient;
@@ -644,16 +645,16 @@ impl NamesClient {
         handle: &str,
         secret: &str,
         proof: &str,
+        user_id: Option<&str>,
     ) -> Result<Escrowed, ClientError> {
-        self.post(
-            "escrow",
-            serde_json::json!({
-                "handle": handle,
-                "secret": secret,
-                "proof": proof,
-            }),
-        )
-        .await
+        let mut body = serde_json::json!({ "handle": handle, "secret": secret, "proof": proof });
+        let route = if let Some(id) = user_id {
+            body["user_id"] = id.into();
+            "escrow/account"
+        } else {
+            "escrow"
+        };
+        self.post(route, body).await
     }
 
     /// One page of the tips held for the handle, those after `after`;

@@ -2497,7 +2497,16 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 24 add the escrow records of tips to X
+Wallet keyfile and backup format 25 add the verified X account ID to signup
+tip escrow records. A signed-up account can claim the escrow after a handle
+change. The sender keeps the ID with the escrow so handover after reload
+uses the same claimant identity. Signup batch digests also include the
+account IDs, so retrying with the same invitation ID either returns the
+original payments or refuses a changed batch. No ledger commitments,
+payment proof formats or consensus rules change. The names registry uses
+format 2 for the account-bound claims. Format 1 registries are refused.
+
+Format 24 added the escrow records of tips to X
 handles, one per tip with its coin proof, the count of escrow accounts
 opened and the coins of lost take-back sweeps, the bundles kept for
 registered ones, the handle a sent payment tipped and the tip list it
@@ -2511,7 +2520,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags; older formats lack the combined recovery state. All formats
-through 23 are recognised as older from their format prefix and refused without
+through 24 are recognised as older from their format prefix and refused without
 migration. Keyfiles and encrypted backups use the same versioned account record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in

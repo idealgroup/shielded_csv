@@ -60,7 +60,7 @@ async function harness({ props = {}, start = {}, draft = { current: null }, isGi
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    navigator: { userAgent: "Test", clipboard: { readText: clipboard } }, localStorage: storage, AbortController, URL, URLSearchParams,
+    navigator: { userAgent: "Test", clipboard: { readText: clipboard } }, localStorage: storage, sessionStorage: storage, AbortController, URL, URLSearchParams,
     matchMedia: () => ({ matches: false }),
     addEventListener() {}, removeEventListener() {},
     setTimeout(fn, delay, ...args) {
@@ -101,6 +101,7 @@ async function harness({ props = {}, start = {}, draft = { current: null }, isGi
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./invites.js") return require("../client/src/invites.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       return {};

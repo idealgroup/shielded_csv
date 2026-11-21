@@ -106,7 +106,7 @@ const DAY: u64 = 86_400;
 /// never claimed, is still listed before its record and keyfile go.
 pub const CLOSED_KEPT_SECS: u64 = 7 * DAY;
 /// The format of `names.json`; a registry in any other is refused.
-const BOOK_FORMAT: u32 = 1;
+const BOOK_FORMAT: u32 = 2;
 /// How many name keys' upload hints ([`Book::hints`]) are kept for one X
 /// account: those of the keys whose last upload was made under it. A key's
 /// hint goes once this many other keys have uploaded under that account
@@ -173,6 +173,8 @@ enum Custody {
 #[derive(Clone, Serialize, Deserialize)]
 struct EscrowRecord {
     handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
     /// The gift secret: spends the account.
     secret: String,
     /// The tip's coin identifier, hex, as its proof names it.
@@ -185,6 +187,14 @@ struct EscrowRecord {
     /// later change of `escrow_days` moves no deadline already given.
     expires_at: u64,
     held: Custody,
+}
+
+impl EscrowRecord {
+    fn belongs_to(&self, handle: &str, user_id: &str) -> bool {
+        self.user_id
+            .as_ref()
+            .map_or(self.handle == handle, |id| id == user_id)
+    }
 }
 
 /// Redacted: the secret is never printed.
@@ -599,6 +609,7 @@ type Answer<T> = Result<T, Refused>;
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Names {
+    pub(crate) invites: Option<crate::invites::Invites>,
     /// The escrow accounts' network: the faucet's, pulling from `courier`.
     network: Network,
     transport: SharedTransport,
@@ -852,6 +863,13 @@ impl Names {
                 (book, used)
             }
         };
+        let invites = match crate::invites::Invites::open(&data_dir.join("invites.json")).await {
+            Ok(invites) => Some(invites),
+            Err(error) => {
+                eprintln!("names: listener invitation storage is unavailable: {error}");
+                None
+            }
+        };
         Ok(Self {
             chain: network.chain,
             network: Network {
@@ -878,6 +896,7 @@ impl Names {
             clock: std::sync::RwLock::new(Box::new(system_now)),
             page: std::sync::atomic::AtomicUsize::new(TIPS_PAGE),
             profiles,
+            invites,
         })
     }
 
@@ -886,7 +905,7 @@ impl Names {
         *self.clock.write().unwrap() = clock;
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         (self.clock.read().unwrap())()
     }
 
@@ -973,6 +992,19 @@ impl Names {
             fragment
                 .append_pair("code", code)
                 .append_pair("handle", handle);
+        }
+        let mut url = self.app.clone();
+        url.set_fragment(Some(&fragment.finish()));
+        url.to_string()
+    }
+
+    pub(crate) fn back_invite(&self, id: &str, outcome: &str, verified: Option<&str>) -> String {
+        let mut fragment = oauth2::url::form_urlencoded::Serializer::new(String::new());
+        fragment
+            .append_pair("invite", id)
+            .append_pair("signup", outcome);
+        if let Some(code) = verified {
+            fragment.append_pair("join_code", code);
         }
         let mut url = self.app.clone();
         url.set_fragment(Some(&fragment.finish()));
@@ -1572,6 +1604,16 @@ impl Names {
     ///   `429 full` past `max_escrows_per_handle` held for the handle or
     ///   `max_escrows` kept in all.
     pub async fn upload_escrow(&self, handle: &str, secret: &str, proof: &str) -> Answer<Escrowed> {
+        self.upload_escrow_for(handle, secret, proof, None).await
+    }
+
+    async fn upload_escrow_for(
+        &self,
+        handle: &str,
+        secret: &str,
+        proof: &str,
+        user_id: Option<String>,
+    ) -> Answer<Escrowed> {
         let handle =
             names::normalise_handle(handle).ok_or(Refused(StatusCode::BAD_REQUEST, "handle"))?;
         let gift =
@@ -1587,7 +1629,7 @@ impl Names {
         {
             let book = self.book.lock().await;
             if let Some(record) = book.escrows.get(&address) {
-                if record.handle != handle {
+                if record.handle != handle || record.user_id != user_id {
                     return Err(Refused(StatusCode::CONFLICT, "handle"));
                 }
                 if matches!(record.held, Custody::TakenBack { .. }) {
@@ -1654,6 +1696,7 @@ impl Names {
         let now = self.now();
         let record = EscrowRecord {
             handle,
+            user_id,
             secret: gift.secret.clone(),
             coin,
             amount: proof.coin.amount.0,
@@ -1748,6 +1791,9 @@ impl Names {
     /// is taken for one account at a time, so a claim or an upload waits
     /// for at most one account's lookups, not for every claimed one's.
     pub async fn poll(&self) {
+        if let Some(invites) = &self.invites {
+            let _ = invites.prune(self.now()).await;
+        }
         let live: Vec<String> = self
             .book
             .lock()
@@ -1968,12 +2014,16 @@ impl Names {
         let book = self.book.lock().await;
         let (handle, key, bound) =
             self.caller(&book, signed, "tips", &names::tips_arguments(after))?;
-        let shown = |r: &EscrowRecord| {
-            handle.as_ref().is_none_or(|h| r.handle == *h)
-                && match &r.held {
-                    Custody::Claimed { key: by, .. } => *by == key,
-                    Custody::Held | Custody::TakenBack { .. } => bound,
-                }
+        let binding = handle
+            .as_ref()
+            .filter(|_| bound)
+            .and_then(|h| Self::by_handle(&book, h).map(|(id, _)| (h, id)));
+        let matches_binding = |r: &EscrowRecord| binding.is_some_and(|(h, id)| r.belongs_to(h, id));
+        let shown = |r: &EscrowRecord| match &r.held {
+            Custody::Claimed { key: by, .. } => {
+                *by == key && (handle.as_ref().is_none_or(|h| r.handle == *h) || matches_binding(r))
+            }
+            Custody::Held | Custody::TakenBack { .. } => matches_binding(r),
         };
         let from = match after {
             Some(after) => std::ops::Bound::Excluded(after.to_owned()),
@@ -2043,10 +2093,9 @@ impl Names {
         // Verified and recorded under one hold of the book: a listing,
         // which reads the book alone, shows a claim verified before it.
         let mut book = self.book.lock().await;
-        let (handle, key) = {
-            let (_, name) = self.authenticate(&book, signed, "claim", &[escrow, request, hint])?;
-            (signed.handle.clone(), name.key.clone())
-        };
+        let (user_id, name) =
+            self.authenticate(&book, signed, "claim", &[escrow, request, hint])?;
+        let key = name.key.clone();
         if hint.len() != 8 || !hint.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Refused(StatusCode::BAD_REQUEST, "hint"));
         }
@@ -2058,7 +2107,7 @@ impl Names {
         let record = book
             .escrows
             .get(escrow)
-            .filter(|r| r.handle == handle)
+            .filter(|r| r.belongs_to(&signed.handle, &user_id))
             .cloned()
             .ok_or(Refused(StatusCode::NOT_FOUND, "escrow"))?;
         match &record.held {
@@ -2148,12 +2197,17 @@ impl Names {
         let _accounts = self.accounts.lock().await;
         let arguments: Vec<&str> = escrows.iter().map(String::as_str).collect();
         let mut book = self.book.lock().await;
-        let (handle, key, _) = self.caller(&book, signed, "received", &arguments)?;
+        let (handle, key, bound) = self.caller(&book, signed, "received", &arguments)?;
+        let binding = handle
+            .as_ref()
+            .filter(|_| bound)
+            .and_then(|h| Self::by_handle(&book, h).map(|(id, _)| (h, id)));
         let dropped: Vec<String> = escrows
             .iter()
             .filter(|escrow| {
                 book.escrows.get(*escrow).is_some_and(|r| {
-                    handle.as_ref().is_none_or(|h| r.handle == *h)
+                    (handle.as_ref().is_none_or(|h| r.handle == *h)
+                        || binding.is_some_and(|(h, id)| r.belongs_to(h, id)))
                         && matches!(&r.held, Custody::Claimed { key: by, .. } if *by == key)
                 })
             })
@@ -2262,6 +2316,13 @@ pub struct LookupBody {
 }
 
 #[derive(Deserialize)]
+struct AccountEscrowBody {
+    #[serde(flatten)]
+    escrow: EscrowBody,
+    user_id: String,
+}
+
+#[derive(Deserialize)]
 pub struct EscrowBody {
     pub handle: String,
     pub secret: String,
@@ -2365,6 +2426,29 @@ pub fn routes(names: Arc<Names>) -> Router {
                         Ok(b) => n.upload_escrow(&b.handle, &b.secret, &b.proof).await,
                         Err(e) => Err(e),
                     }
+                });
+                answer(
+                    task.await
+                        .unwrap_or(Err(Refused(StatusCode::BAD_GATEWAY, "failed"))),
+                )
+            }),
+        )
+        .route(
+            "/names/escrow/account",
+            post(|State(n): State<Arc<Names>>, bytes: Bytes| async move {
+                // Complete a credit and its registry write if the sender disconnects.
+                let task = tokio::spawn(async move {
+                    let AccountEscrowBody { escrow, user_id } = body(&bytes)?;
+                    if !names::is_x_id(&user_id) {
+                        return Err(Refused(StatusCode::BAD_REQUEST, "account"));
+                    }
+                    n.upload_escrow_for(
+                        &escrow.handle,
+                        &escrow.secret,
+                        &escrow.proof,
+                        Some(user_id),
+                    )
+                    .await
                 });
                 answer(
                     task.await
@@ -3255,6 +3339,7 @@ mod tests {
     /// An escrow record taken at `now`, quoted the default 14 days.
     fn held(handle: &str, secret: u8, now: u64, held: Custody, amount: u64) -> EscrowRecord {
         EscrowRecord {
+            user_id: None,
             handle: handle.into(),
             secret: hex::encode([secret; 16]),
             coin: hex::encode([secret; 32]),
@@ -3554,7 +3639,7 @@ mod tests {
     async fn a_registry_of_another_format_is_refused() {
         for book in [
             &br#"{"names":{},"escrows":{}}"#[..],
-            &br#"{"format":2,"names":{},"escrows":{},"hints":{},"uploads":0}"#[..],
+            &br#"{"format":1,"names":{},"escrows":{},"hints":{},"uploads":0}"#[..],
         ] {
             let dir = temp("old-book");
             std::fs::create_dir_all(dir.join("names")).unwrap();
@@ -3572,7 +3657,7 @@ mod tests {
             )
             .await;
             let error = opened.err().unwrap().to_string();
-            assert!(error.contains("this one reads format 1"), "{error}");
+            assert!(error.contains("this one reads format 2"), "{error}");
             let _ = std::fs::remove_dir_all(dir);
         }
     }

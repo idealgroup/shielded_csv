@@ -39,7 +39,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, location: window.location, history: window.history,
-    navigator: { userAgent: "Test" }, matchMedia: () => ({ matches: false }), localStorage: storage,
+    navigator: { userAgent: "Test" }, matchMedia: () => ({ matches: false }), localStorage: storage, sessionStorage: storage,
     URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
     addEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
@@ -72,6 +72,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
+      if (name === "./invites.js") return require("../client/src/invites.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};
     },

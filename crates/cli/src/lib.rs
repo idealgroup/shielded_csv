@@ -6,6 +6,7 @@
 //! `glass_coins.toml`.
 
 pub mod faucet;
+mod invites;
 pub mod names;
 pub mod profiles;
 pub mod wallet;

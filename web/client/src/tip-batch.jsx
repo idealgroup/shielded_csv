@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { randomHex } from "./invites.js";
 import { PressDepth } from "./components/interior/press-depth";
 import { MAX_TIP_RECIPIENTS, parseTipList, tipBatchTotal } from "./tip-batch.js";
 import { namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
@@ -16,7 +17,7 @@ function deliveryLabel(route, row) {
   return "Awaiting delivery";
 }
 
-export function TipBatch({ names, onPaid, onActivity }) {
+export function TipBatch({ names, invite, onPaid, onActivity }) {
   const [text, setText] = useState("");
   const [amount, setAmount] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -29,13 +30,20 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [saved, setSaved] = useState(null);
   const [ids, setIds] = useState([]);
   const [delivery, setDelivery] = useState([]);
+  const [finished, setFinished] = useState(false);
   const { handles, invalid, overLimit } = parseTipList(text);
-  const total = tipBatchTotal(amount, handles.length);
+  const entries = invite?.recipients ?? handles.map((handle) => ({ handle }));
+  const total = tipBatchTotal(amount, entries.length);
 
   useEffect(() => {
     let current = true;
-    names.loadTipBatch().then(({ draft, ids, delivery, resumable }) => {
+    names.loadTipBatch(invite?.id).then(({ draft, ids, delivery, resumable, invitePaid }) => {
       if (!current) return;
+      if (invite && draft && draft.id !== invite.id) {
+        setError("Finish or clear your other saved tip list before reviewing this invitation.");
+        return;
+      }
+      if (invitePaid && !draft) setFinished(true);
       if (draft) {
         setText(draft.recipients.map(({ handle }) => `@${handle}`).join("\n"));
         setAmount(String(draft.amount));
@@ -48,7 +56,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
     }, (e) => { if (current) setError(namesErrorMessage(e)); })
       .finally(() => { if (current) setBusy(""); });
     return () => { current = false; };
-  }, [names]);
+  }, [names, invite]);
 
   async function checkRoutes() {
     setBusy("Checking tip routes…");
@@ -56,7 +64,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
     setKeyChanged(null);
     let handle;
     try {
-      const live = await Promise.all(handles.map((handle) =>
+      const live = invite ? [] : await Promise.all(handles.map((handle) =>
         Promise.resolve(names.profile?.(handle)).catch(() => null)));
       const missing = handles.filter((_, index) => live[index]?.state === "missing");
       if (missing.length) {
@@ -64,14 +72,16 @@ export function TipBatch({ names, onPaid, onActivity }) {
         return;
       }
       const recipients = [];
-      for (const [index, entry] of handles.entries()) {
-        handle = entry;
+      for (const [index, entry] of entries.entries()) {
+        handle = entry.handle;
         const found = await names.resolve(handle);
+        const registered = found.registered && (!entry.user_id || found.user_id === entry.user_id);
         recipients.push({
           handle,
-          route: found.registered ? "registered" : "escrow",
-          address: found.registered ? found.address : null,
-          name: tipProfile(found, live[index]).name || "",
+          route: registered ? "registered" : "escrow",
+          address: registered ? found.address : null,
+          ...(entry.user_id ? { user_id: entry.user_id } : {}),
+          name: entry.user_id ? entry.name : tipProfile(found, live[index]).name || "",
         });
       }
       const limits = await names.batchLimits();
@@ -103,7 +113,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
     let draft = saved;
     try {
       if (!draft) {
-        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const id = invite?.id ?? randomHex(16);
         draft = { id, recipients: review.recipients, amount: review.amount };
         await names.saveTipBatch(draft);
         setSaved(draft);
@@ -161,7 +171,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
         setSaved(null);
         setReview(null);
         setMustReview(false);
-        if (previousInstall) {
+        if (previousInstall || (!invite && saved?.recipients.some((row) => row.user_id))) {
           setText("");
           setAmount("");
           setPreviousInstall(false);
@@ -187,11 +197,13 @@ export function TipBatch({ names, onPaid, onActivity }) {
 
   return (
     <div className="space-y-3 text-sm">
-      {loaded && !shown && (
+      {finished && <p role="status">The wallet already created tips for this invitation.</p>}
+      {loaded && !shown && !finished && (
         <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault();
           if (total && !invalid.length && !overLimit && !busy && !keyChanged) checkRoutes();
         }}>
+          {invite ? <p>{entries.length} selected from the closed signup list</p> : <>
           <label className="block space-y-1">
             <span className="font-semibold">X handles</span>
             <textarea aria-label="X handles" className={fieldClass} rows={4} value={text}
@@ -201,12 +213,13 @@ export function TipBatch({ names, onPaid, onActivity }) {
           <p>Paste up to {MAX_TIP_RECIPIENTS} handles, separated by spaces, commas, or new lines. Each handle is included once.</p>
           {!!invalid.length && <p role="alert" className="max-h-24 overflow-auto break-words">Fix or remove invalid entries. {invalid.join(", ")}</p>}
           {overLimit && <p role="alert">There are {handles.length} unique handles. Remove {handles.length - MAX_TIP_RECIPIENTS} to continue.</p>}
+          </>}
           <label className="block space-y-1">
             <span className="font-semibold">Sats per person</span>
             <input aria-label="Sats per person" className={fieldClass} inputMode="numeric" value={amount}
               onChange={(event) => setAmount(event.target.value)} disabled={!!busy} />
           </label>
-          {!!amount && handles.length > 0 && total === null && <p role="alert">Enter a positive whole amount that fits the list.</p>}
+          {!!amount && entries.length > 0 && total === null && <p role="alert">Enter a positive whole amount that fits the list.</p>}
           <PressDepth type="submit" disabled={!total || !!invalid.length || overLimit || !!busy || !!keyChanged}>Review tips</PressDepth>
           {keyChanged && <PressDepth type="button" disabled={!!busy} onClick={forgetChangedKey}>Check @{keyChanged}'s new wallet</PressDepth>}
         </form>
@@ -218,8 +231,8 @@ export function TipBatch({ names, onPaid, onActivity }) {
           <p>{satsLabel(shown.amount)} per person · {count - claimable} direct · {claimable} claimable</p>
           {claimable > 0 && <p>Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
           <ul aria-label="Tip routes" className="max-h-44 divide-y divide-black/20 overflow-y-auto dark:divide-white/20">
-            {shown.recipients.map(({ handle, route, address, name }, index) => (
-              <li key={handle} className="flex justify-between gap-3 py-1.5">
+            {shown.recipients.map(({ handle, route, address, name, user_id }, index) => (
+              <li key={user_id ?? handle} className="flex justify-between gap-3 py-1.5">
                 <span className="min-w-0 break-words">
                   @{handle}{name ? ` · ${name}` : ""}
                   {ids.length > 0 && <span className="block text-xs">{deliveryLabel(route, delivery[index])}</span>}

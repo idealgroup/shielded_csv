@@ -1,11 +1,12 @@
 // These values belong to a wallet, not to the browser origin. Flat keys from
 // older builds have no reliable owner and are never read into a namespace.
 export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
+export const HOST_INVITE_KEY = "glass_x_host_invite";
 export const TIP_BATCH_KEY = "glass_x_tip_batch";
 export const WALLET_METADATA_KEYS = Object.freeze([
   "glass_queued", "glass_requests", "glass_requested", "glass_dismissed",
   "glass_contact_card", "glass_shown_request", FAUCET_WELCOME_KEY, "glass_x_handle",
-  "glass_x_owed", "glass_x_profiles", "glass_x_restore", "glass_x_couriers", TIP_BATCH_KEY,
+  "glass_x_owed", "glass_x_profiles", "glass_x_restore", "glass_x_couriers", TIP_BATCH_KEY, HOST_INVITE_KEY,
 ]);
 const owned = new Set(WALLET_METADATA_KEYS);
 const PREFIX = "glass_wallet_metadata:v1:";

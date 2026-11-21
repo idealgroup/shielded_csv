@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
-import { createWalletMetadata, TIP_BATCH_KEY } from "../client/src/wallet-metadata.js";
+import { createWalletMetadata, HOST_INVITE_KEY, TIP_BATCH_KEY } from "../client/src/wallet-metadata.js";
 
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/client-wallet.js", import.meta.url), "utf8"), { loader: "js", format: "cjs" }).code;
@@ -175,12 +175,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./invites.js") return require("../client/src/invites.js");
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
       if (name === "./gift-claims.js") return { createGiftClaims: () => ({}), isGiftSecret: () => false };
-      if (name === "./wallet-metadata.js") return { TIP_BATCH_KEY, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
+      if (name === "./wallet-metadata.js") return { HOST_INVITE_KEY, TIP_BATCH_KEY, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-driver.js" && driver === "real") return require("../client/src/wallet-driver.js");
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
         return { serialized: fn => locked(fn), requireWallet: () => getWallet(), cycle: async () => {} };

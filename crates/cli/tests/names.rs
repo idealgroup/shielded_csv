@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
 use secp256k1::SecretKey;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use glass_core::claim::sigil::PublisherKey;
@@ -35,7 +36,8 @@ use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::names::{Lookup, NamesClient, Registration, Signed, TipState};
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
-    ConfirmedRoute, Error, Origin, Payout, PayoutState, Resolved, TipChange, TipRoute, TipStatus,
+    ConfirmedRoute, Error, Origin, Payout, PayoutState, Resolved, TipChange, TipRecipient,
+    TipRoute, TipStatus,
 };
 use glass_wallet::storage::{FileStorage, MemoryStorage};
 use glass_wallet::transport::ReqwestTransport;
@@ -238,9 +240,13 @@ impl Browser {
     /// browser's `Sec-Fetch-Site`): where the faucet sends the browser back
     /// to.
     async fn sign_in_from(&self, site: &str, id: u64, handle: &str) -> String {
+        self.sign_in_at("/names/login/x", site, id, handle).await
+    }
+
+    async fn sign_in_at(&self, path: &str, site: &str, id: u64, handle: &str) -> String {
         let response = self
             .http
-            .get(format!("{}/names/login/x", self.faucet))
+            .get(format!("{}{path}", self.faucet))
             .header("sec-fetch-site", site)
             .send()
             .await
@@ -950,6 +956,219 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     assert_eq!(
         dave.waiting_tips("dave").await.unwrap()[0].state,
         TipState::Expired
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_freezes_verified_signups_until_the_host_explicitly_pays() {
+    let Setup {
+        mut nodes,
+        network,
+        browser,
+        url,
+        clock,
+        dir,
+        ..
+    } = setup("invite", COURIER_TTL).await;
+    let keyfile = dir.join("host-wallet");
+    let mut host_wallet = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(&keyfile).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    host_wallet.set_clock(clock.boxed());
+    host_wallet.mint(Value(100)).await.unwrap();
+    let secret = hex::encode([17; 32]);
+    let batch: [u8; 16] = Sha256::digest(secret.as_bytes())[..16].try_into().unwrap();
+    let id = hex::encode(batch);
+    let host = |action: &str, secret: &str| {
+        browser
+            .http
+            .post(format!("{url}/names/invites/host"))
+            .json(&serde_json::json!({ "id": id, "secret": secret, "action": action }))
+            .send()
+    };
+    let join = |id: &str, code: &str| {
+        browser
+            .http
+            .post(format!("{url}/names/invites/join"))
+            .json(&serde_json::json!({ "id": id, "code": code }))
+            .send()
+    };
+    let login_path = format!("/names/invites/{id}/login");
+    let code = |back: String| {
+        let back = reqwest::Url::parse(&back).unwrap();
+        assert_eq!(back.query(), None);
+        let fragment: HashMap<_, _> =
+            oauth2::url::form_urlencoded::parse(back.fragment().unwrap().as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(fragment["invite"], id);
+        assert_eq!(fragment["signup"], "verified");
+        fragment["join_code"].clone()
+    };
+
+    assert_eq!(
+        host("create", &secret).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        host("close", &id).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let bea = code(browser.sign_in_at(&login_path, "same-site", 7, "Bea").await);
+    let before = host("review", &secret)
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(before["count"], 0, "OAuth alone does not join");
+    assert_eq!(
+        join(&id, "forged").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let other_secret = hex::encode([18; 32]);
+    let other_id = hex::encode(&Sha256::digest(other_secret.as_bytes())[..16]);
+    assert_eq!(
+        browser
+            .http
+            .post(format!("{url}/names/invites/host"))
+            .json(
+                &serde_json::json!({ "id": other_id, "secret": other_secret, "action": "create" })
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        join(&other_id, &bea).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(join(&id, &bea).await.unwrap().status(), StatusCode::OK);
+    let renamed = code(
+        browser
+            .sign_in_at(&login_path, "same-site", 7, "Renamed")
+            .await,
+    );
+    assert_eq!(join(&id, &renamed).await.unwrap().status(), StatusCode::OK);
+    let late = code(
+        browser
+            .sign_in_at(&login_path, "same-site", 9, "Late")
+            .await,
+    );
+
+    let closed = host("close", &secret)
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["count"], 1);
+    assert_eq!(closed["signups"][0]["user_id"], "7");
+    assert_eq!(closed["signups"][0]["handle"], "bea");
+    assert_eq!(
+        join(&id, &late).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        host("review", &secret)
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        closed
+    );
+    assert_eq!(host_wallet.balance(), Value(100));
+    assert!(host_wallet.history().is_empty());
+
+    // The original handle now names a different account. Neither its
+    // registered wallet nor its claimant can receive the signed-up account's tip.
+    let mut new_holder = wallet(&network, &clock).await;
+    browser.join(&new_holder, 22, "bea").await;
+    new_holder.top_up_bundles("bea", 2).await.unwrap();
+    let Resolved::Registered { request, .. } = host_wallet.resolve_handle("bea").await.unwrap()
+    else {
+        panic!("new holder has a wallet");
+    };
+    let rows = |route, user: &str| {
+        vec![TipRecipient {
+            handle: "bea".into(),
+            user_id: Some(user.into()),
+            route,
+        }]
+    };
+    assert!(matches!(
+        host_wallet
+            .tip_many_with_accounts(
+                batch,
+                rows(
+                    ConfirmedRoute::Registered {
+                        address: request.address
+                    },
+                    "7"
+                ),
+                Value(10)
+            )
+            .await,
+        Err(Error::TipRouteChanged { .. })
+    ));
+    let ids = host_wallet
+        .tip_many_with_accounts(batch, rows(ConfirmedRoute::Escrow, "7"), Value(10))
+        .await
+        .unwrap();
+    assert_eq!(host_wallet.balance(), Value(90));
+    drop(host_wallet);
+    let mut host_wallet = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(&keyfile).unwrap()),
+    )
+    .await
+    .unwrap();
+    host_wallet.set_clock(clock.boxed());
+    assert_eq!(
+        host_wallet
+            .tip_many_with_accounts(batch, rows(ConfirmedRoute::Escrow, "7"), Value(10))
+            .await
+            .unwrap(),
+        ids
+    );
+    assert!(matches!(
+        host_wallet
+            .tip_many_with_accounts(batch, rows(ConfirmedRoute::Escrow, "8"), Value(10))
+            .await,
+        Err(Error::BadTipBatch(_))
+    ));
+    assert_eq!(
+        uploaded(&land(&mut nodes, &mut host_wallet).await, "bea"),
+        1
+    );
+    assert!(new_holder.waiting_tips("bea").await.unwrap().is_empty());
+
+    let mut recipient = wallet(&network, &clock).await;
+    browser.join(&recipient, 7, "renamed").await;
+    assert_eq!(
+        listed(
+            &recipient.waiting_tips("renamed").await.unwrap(),
+            TipState::Waiting
+        ),
+        [10]
+    );
+    let claims = recipient.claim_tips("renamed").await.unwrap();
+    assert_eq!(claims.attempts[0].result.as_ref().unwrap().amount, 10);
+    nodes.flush_and_scan().await;
+    assert_eq!(
+        credited(&recipient.collect_payouts("renamed").await.unwrap()),
+        [10]
     );
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -34,7 +34,8 @@ import { createWithdrawals } from "./withdraw.js";
 import { lookupProfile, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { readTipBatch, tipBatchDelivery } from "./tip-batch.js";
-import { createWalletMetadata, TIP_BATCH_KEY } from "./wallet-metadata.js";
+import { inviteApi, inviteCredentials, readHostedInvite } from "./invites.js";
+import { createWalletMetadata, HOST_INVITE_KEY, TIP_BATCH_KEY } from "./wallet-metadata.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // Browser-only UI metadata belongs to the public wallet identity and pinned
@@ -898,6 +899,8 @@ function walletChanged() {
   return Object.assign(new Error("The wallet changed since this began, so nothing was done. Check the wallet shown and try again."), { walletReplaced: true, walletChanged: true });
 }
 
+const invites = inviteApi(network.names);
+
 function namesBoundTo(binding) {
   const bound = () => binding ?? metadata.bind();
   // In the wallet's turn, after `locked` has installed the latest keyfile
@@ -936,10 +939,55 @@ function namesBoundTo(binding) {
       const view = bound();
       return tip(handle, sats, { ...options, beforePay: () => { check(view); options.beforePay?.(); } });
     },
+    invites,
+    // Store the capability before creating the link so a lost response can
+    // be retried. It is never part of the public invitation or keyfile.
+    hostInvite: async (action) => {
+      const view = metadataView();
+      const credentials = action === "create" ? await inviteCredentials() : null;
+      const saved = await view.transact((tx) => {
+        check(view);
+        const current = readHostedInvite(tx.getItem(HOST_INVITE_KEY));
+        if (current || action !== "create") return current;
+        const pending = { ...credentials, requestedAt: Date.now(),
+          created: false, install: storedInstall() };
+        tx.setItem(HOST_INVITE_KEY, JSON.stringify(pending));
+        return pending;
+      });
+      if (!saved) return null;
+      let review;
+      if (saved.install !== storedInstall() || (!saved.created && Date.now() - saved.requestedAt > 3_600_000)) {
+        review = { closed: true, expired: true, count: 0, signups: [] };
+      } else {
+        const command = !saved.created ? "create" : action === "close" ? "close" : "review";
+        try {
+          review = await invites.host(saved, command);
+        } catch (e) {
+          if (e.code !== "invite" || !saved.created) throw e;
+          review = { closed: true, expired: true, count: 0, signups: [] };
+        }
+      }
+      return view.transact((tx) => {
+        check(view);
+        const current = readHostedInvite(tx.getItem(HOST_INVITE_KEY));
+        if (current?.id !== saved.id) throw new Error("This invitation changed. Reopen Invite listeners.");
+        if (action === "clear" && review.closed) {
+          if (readTipBatch(tx.getItem(TIP_BATCH_KEY))?.draft.id === current.id) {
+            throw new Error("Open the saved tip list and clear it before starting another invitation.");
+          }
+          tx.removeItem(HOST_INVITE_KEY);
+          return null;
+        }
+        if (!current.created && !review.expired) {
+          tx.setItem(HOST_INVITE_KEY, JSON.stringify({ ...current, created: true }));
+        }
+        return { saved: { id: current.id }, review };
+      });
+    },
     // Batch drafts and spends share the wallet lock, including across tabs.
     batchAvailable: typeof navigator.locks?.request === "function",
     batchLimits: call((w) => ({ balance: Number(w.balance()), escrows: w.escrow_capacity() })),
-    loadTipBatch: () => {
+    loadTipBatch: (inviteId) => {
       const view = metadataView();
       return serialized(() => {
         const w = check(view);
@@ -948,6 +996,7 @@ function namesBoundTo(binding) {
         const ids = draft ? w.tip_batch_ids(draft.id) : [];
         return {
           draft, ids,
+          invitePaid: !!inviteId && w.tip_batch_ids(inviteId).length > 0,
           resumable: saved?.install === storedInstall(),
           delivery: ids.length ? tipBatchDelivery(ids, w.history(), w.tips()) : [],
         };
@@ -956,7 +1005,14 @@ function namesBoundTo(binding) {
     saveTipBatch: (draft) => {
       const view = metadataView();
       return view.transact((tx) => {
-        check(view);
+        const w = check(view);
+        if (draft.recipients.some((row) => row.user_id != null)) {
+          const invite = readHostedInvite(tx.getItem(HOST_INVITE_KEY));
+          if (invite?.id !== draft.id || invite.install !== storedInstall()) {
+            throw new Error("This invitation changed. Reopen Invite listeners.");
+          }
+          if (w.tip_batch_ids(draft.id).length) throw new Error("The wallet already created the tips for this invitation.");
+        }
         if (tx.getItem(TIP_BATCH_KEY) !== null) throw new Error("A tip list is already saved. Reopen it to continue.");
         const saved = JSON.stringify({ draft, install: storedInstall() });
         readTipBatch(saved);

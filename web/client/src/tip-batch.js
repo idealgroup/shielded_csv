@@ -30,9 +30,10 @@ export function readTipBatch(raw) {
       !Array.isArray(batch.recipients) || batch.recipients.length > MAX_TIP_RECIPIENTS ||
       typeof batch.amount !== "number" || tipBatchTotal(batch.amount, batch.recipients.length) === null ||
       !batch.recipients.every((row) => row?.handle && normaliseHandle(row.handle) === row.handle &&
+        (row.user_id === undefined || (typeof row.user_id === "string" && /^[0-9]{1,32}$/.test(row.user_id))) &&
         (row.route === "escrow" && row.address === null ||
          row.route === "registered" && typeof row.address === "string" && /^[0-9a-f]{64}$/.test(row.address))) ||
-      new Set(batch.recipients.map((row) => row.handle)).size !== batch.recipients.length) {
+      new Set(batch.recipients.map((row) => row.user_id ?? `@${row.handle}`)).size !== batch.recipients.length) {
     throw new Error("Saved tip list could not be read");
   }
   return saved;

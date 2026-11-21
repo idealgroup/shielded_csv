@@ -79,7 +79,7 @@ use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Checks, ConfirmedRoute, Delivered, Destination, Event, Gift, GiftStatus, Handoff,
     LedgerStateAdvance, Origin, PayoutState, Publication, RatchetOutcome, Ratcheted, Recipient,
-    Resolved, TakenBack, TipChange, TipRoute, TipStatus,
+    Resolved, TakenBack, TipChange, TipRecipient, TipRoute, TipStatus,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -2212,7 +2212,7 @@ impl GlassWallet {
         to_js(&self.service()?.tip_batch_ids(parse_tip_batch(&id)?))
     }
 
-    /// Pay confirmed { handle, route, address? } entries on a single sigil.
+    /// Pay confirmed { handle, route, address?, user_id? } entries on one sigil.
     /// Repeating a saved batch returns the original payment IDs.
     pub async fn tip_many(
         &self,
@@ -2225,16 +2225,18 @@ impl GlassWallet {
             handle: String,
             route: String,
             address: Option<String>,
+            user_id: Option<String>,
         }
         let batch = parse_tip_batch(&id)?;
         let inputs: Vec<TipInput> = serde_wasm_bindgen::from_value(recipients).map_err(error)?;
         let recipients = inputs
             .into_iter()
             .map(|input| {
-                Ok((
-                    input.handle,
-                    confirmed_tip_route(&input.route, input.address)?,
-                ))
+                Ok(TipRecipient {
+                    handle: input.handle,
+                    route: confirmed_tip_route(&input.route, input.address)?,
+                    user_id: input.user_id,
+                })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
         let turn = self.turn.clone();
@@ -2242,7 +2244,7 @@ impl GlassWallet {
         let service = self.service.clone();
         let ids = service
             .borrow_mut()
-            .tip_many(batch, recipients, Value(amount))
+            .tip_many_with_accounts(batch, recipients, Value(amount))
             .await
             .map_err(service_error)?;
         to_js(&ids)

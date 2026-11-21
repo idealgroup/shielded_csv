@@ -26,6 +26,8 @@ import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
+import { InviteListeners, JoinInvite } from "./invite-listeners.jsx";
+import { inviteLink, readInviteLink } from "./invites.js";
 import { TipBatch } from "./tip-batch.jsx";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
@@ -668,8 +670,11 @@ let pendingContact = contactFromLink(location.href);
 // where tips are on: the claim opens once a wallet is open, made here first
 // when there is none. Read before the address bar is cleared, and only a
 // sign-in this tab started is taken up without asking.
+const listenerInvite = readInviteLink(location.hash, sessionStorage);
+if (listenerInvite) history.replaceState(null, "", inviteLink(location.href, listenerInvite.id));
+
 let pendingClaim = null;
-if (NAMES) {
+if (NAMES && !listenerInvite) {
   const returned = signInReturn(location.hash);
   // `started`: the wallet the sign-in was begun for, a `metadata.mark()`
   // (`signInWithX`), or null when this tab did not begin it.
@@ -687,7 +692,8 @@ clearProtocolPayload();
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#contact=…`, `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
-  if (protocolPayload() || contactFromLink(location.href) || giftFromLink(location.href)) location.reload();
+  if (listenerInvite || new URLSearchParams(location.hash.slice(1)).has("invite")) location.reload();
+  else if (protocolPayload() || contactFromLink(location.href) || giftFromLink(location.href)) location.reload();
   else if (NAMES && (isClaimLink(location.hash) || signInReturn(location.hash))) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
@@ -1531,7 +1537,7 @@ function filterSendDraft(saved, keep) {
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked, onTipBatch, onInvite, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "tip" (Tip on X, a handle typed with the
@@ -2694,6 +2700,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
               onBack={() => { setRecipientError(""); go("to"); }}
               onPick={(handle) => resolve(`@${handle}`, { from: "tip" })}
               onTipBatch={onTipBatch}
+              onInvite={onInvite}
             />
           </Slide>
         )}
@@ -2896,7 +2903,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 // `tipSuggestions`; read from this browser, nothing asked of a server as it
 // is typed), then the handle typed itself. Enter, or a row, checks it
 // (`onPick`, the handle lowercase).
-function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPick, onTipBatch }) {
+function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPick, onTipBatch, onInvite }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed);
   // Typed, and no handle (too long, or anything but letters, digits and
   // _ after one `@`): refused as it is, never cut down to one.
@@ -2930,6 +2937,7 @@ function TipOnX({ typed, onType, tipped, profiles, reading, error, onBack, onPic
         <h2 className="text-[15px] font-bold">Tip on X</h2>
         {onTipBatch && <span className="ml-auto"><TextAction icon={PASTE_ICON} onClick={onTipBatch}>Paste a list</TextAction></span>}
       </div>
+      {onInvite && <div className="pt-2"><TextAction icon={SHARE_ICON} onClick={onInvite}>Invite listeners</TextAction></div>}
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -4933,7 +4941,13 @@ export function App() {
   const [walletFrameKey, setWalletFrameKey] = useState(0);
   const renderedGeneration = walletGeneration.current;
   const [tipBatch, setTipBatch] = useState(null);
-  const activeTipBatch = tipBatch?.generation === renderedGeneration ? tipBatch.names : null;
+  const activeTipBatch = tipBatch?.generation === renderedGeneration ? tipBatch : null;
+  const [hostInvite, setHostInvite] = useState(null);
+  const activeInvite = hostInvite?.generation === renderedGeneration ? hostInvite : null;
+  const [invitesAvailable, setInvitesAvailable] = useState(false);
+  useEffect(() => {
+    if (metadataIdentity && NAMES?.batchAvailable) NAMES.invites?.available().then(setInvitesAvailable);
+  }, [metadataIdentity]);
   // Local taps take effect while their durable mutations wait behind SDK
   // traffic. Keep these changes separate from saved state so rehydration
   // cannot resurrect a pending removal, and failure can restore the row.
@@ -6560,6 +6574,9 @@ export function App() {
                         onTipBatch={NAMES?.batchAvailable && metadataIdentity ? () => {
                           setTipBatch({ generation: renderedGeneration, names: NAMES.as(metadata.bind()) });
                         } : null}
+                        onInvite={invitesAvailable && metadataIdentity ? () => {
+                          setHostInvite({ generation: renderedGeneration, names: NAMES.as(metadata.bind()) });
+                        } : null}
                         tipped={tipped}
                         profiles={xProfiles}
                       />
@@ -6568,15 +6585,21 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
+            {activeInvite && !activeTipBatch && (
+              <Modal open onClose={() => setHostInvite(null)} title="Invite listeners">
+                <InviteListeners names={activeInvite.names}
+                  onReview={(invite) => setTipBatch({ ...activeInvite, invite })} />
+              </Modal>
+            )}
             {activeTipBatch && (
-              <Modal open onClose={() => setTipBatch(null)} title="Tip a list on X">
-                <TipBatch names={activeTipBatch}
+              <Modal open onClose={() => setTipBatch(null)} title={activeTipBatch.invite ? "Review signup tips" : "Tip a list on X"}>
+                <TipBatch names={activeTipBatch.names} invite={activeTipBatch.invite}
                   onPaid={() => {
                     if (renderedGeneration !== walletGeneration.current) return;
                     tipsChecked.current.checked = 0;
                     refresh().then(() => renderedGeneration === walletGeneration.current && wallet.deliverPending());
                   }}
-                  onActivity={() => { setTipBatch(null); showTab("activity"); }} />
+                  onActivity={() => { setTipBatch(null); setHostInvite(null); showTab("activity"); }} />
               </Modal>
             )}
             {NAMES && (
@@ -6614,6 +6637,6 @@ export function App() {
 // Reduced motion keeps the fades and drops the movement.
 createRoot(document.getElementById("root")).render(
   <MotionConfig reducedMotion="user">
-    <App />
+    {listenerInvite ? <JoinInvite api={wallet.names.invites} invite={listenerInvite} /> : <App />}
   </MotionConfig>,
 );

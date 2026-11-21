@@ -100,7 +100,8 @@ use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
 
-use crate::names::{Names, NamesOutcome};
+use crate::invites::{self, HostBody, JoinBody};
+use crate::names::{self, Names, NamesOutcome};
 use crate::wallet::NetworkArgs;
 use privacypass::Nonce;
 use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Secret};
@@ -144,6 +145,7 @@ const COOKIE: &str = "glass_faucet_state";
 /// back to, the wallet's or the faucet's, and nothing else: both are
 /// configured, and the state chooses between them only.
 const NAMES_STATE: &str = "names.";
+const INVITE_STATE: &str = "invite.";
 /// The days a campaign runs, unless the config says.
 const CAMPAIGN_DAYS: u32 = 14;
 
@@ -284,9 +286,13 @@ struct Login {
 enum LoginKind {
     /// A campaign sign-in: the wallet's token requests, of a sign-in on
     /// `first`.
-    Faucet { requests: Vec<u8>, first: u32 },
+    Faucet {
+        requests: Vec<u8>,
+        first: u32,
+    },
     /// A names sign-in, verifying the account for a one-time code.
     Names,
+    Invite(String),
 }
 
 /// The logins under way, at most [`MAX_LOGINS`], each until it expires.
@@ -320,14 +326,21 @@ impl Logins {
 /// Which sign-in a callback's state says started it ([`NAMES_STATE`]),
 /// for choosing the app to go back to when no login is on record for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Started {
+enum Started<'a> {
+    Invite(&'a str),
     Names,
     Faucet,
 }
 
-impl Started {
-    fn of(state: Option<&str>) -> Self {
-        if state.is_some_and(|state| state.starts_with(NAMES_STATE)) {
+impl<'a> Started<'a> {
+    fn of(state: Option<&'a str>) -> Self {
+        if let Some((id, _)) = state
+            .and_then(|s| s.strip_prefix(INVITE_STATE))
+            .and_then(|s| s.split_once('.'))
+            .filter(|(id, _)| invites::valid_id(id))
+        {
+            Started::Invite(id)
+        } else if state.is_some_and(|state| state.starts_with(NAMES_STATE)) {
             Started::Names
         } else {
             Started::Faucet
@@ -883,6 +896,17 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
     if faucet.names.is_some() {
         router = router.route("/names/login/{provider}", get(names_login));
     }
+    if faucet.invites().is_some() && faucet.provider("x").is_some() {
+        router = router
+            .route(
+                "/names/invites",
+                get(|| async { Json(serde_json::json!({ "enabled": true })) }),
+            )
+            .route("/names/invites/host", post(invite_host))
+            .route("/names/invites/join", post(invite_join))
+            .route("/names/invites/{id}", get(invite_status))
+            .route("/names/invites/{id}/login", get(invite_login));
+    }
     let mut router = router
         // The routes above; the claim's own limit is on its route.
         .layer(glass_node::rpc::timeout())
@@ -1254,6 +1278,11 @@ impl Faucet {
         self.names.as_ref()
     }
 
+    fn invites(&self) -> Option<(&Names, &invites::Invites)> {
+        let names = self.names.as_deref()?;
+        Some((names, names.invites.as_ref()?))
+    }
+
     fn provider(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|p| p.name == name)
     }
@@ -1402,6 +1431,7 @@ impl Faucet {
         let Some(provider) = self.provider(provider).filter(|p| p.name == login.provider) else {
             return match login.kind {
                 LoginKind::Names => self.back_names(NamesOutcome::Expired, None),
+                LoginKind::Invite(id) => self.back_invite(&id, "expired", None),
                 LoginKind::Faucet { .. } => self.back_url(Outcome::Expired),
             };
         };
@@ -1411,6 +1441,10 @@ impl Faucet {
                     .finish_faucet(provider, login.verifier, query, &requests, first)
                     .await;
                 self.back_url(outcome)
+            }
+            LoginKind::Invite(id) => {
+                self.finish_invite(&id, provider, login.verifier, query)
+                    .await
             }
             LoginKind::Names => {
                 let (outcome, signed_in) = self.finish_names(provider, login.verifier, query).await;
@@ -1436,8 +1470,9 @@ impl Faucet {
     /// app with `names` where its state says a names sign-in started it,
     /// else to the faucet's with `faucet`. Only the choice between the two
     /// configured apps is the state's.
-    fn back_unknown(&self, started: Started, names: NamesOutcome, faucet: Outcome) -> String {
+    fn back_unknown(&self, started: Started<'_>, names: NamesOutcome, faucet: Outcome) -> String {
         match started {
+            Started::Invite(id) => self.back_invite(id, "expired", None),
             Started::Names => self.back_names(names, None),
             Started::Faucet => self.back_url(faucet),
         }
@@ -1447,6 +1482,48 @@ impl Faucet {
         match &self.names {
             Some(names) => names.back(outcome, signed_in),
             None => self.back_url(Outcome::Expired),
+        }
+    }
+
+    fn back_invite(&self, id: &str, outcome: &str, code: Option<&str>) -> String {
+        match &self.names {
+            Some(names) => names.back_invite(id, outcome, code),
+            None => self.back_url(Outcome::Expired),
+        }
+    }
+
+    async fn finish_invite(
+        &self,
+        id: &str,
+        provider: &Provider,
+        verifier: PkceCodeVerifier,
+        query: CallbackQuery,
+    ) -> String {
+        let (None, Some(code)) = (query.error, query.code) else {
+            return self.back_invite(id, "denied", None);
+        };
+        let Some((names, invites)) = self.invites() else {
+            return self.back_invite(id, "expired", None);
+        };
+        let Ok(account) = self.account(provider, code, verifier).await else {
+            return self.back_invite(id, "failed", None);
+        };
+        let Some(handle) = account.handle else {
+            return self.back_invite(id, "failed", None);
+        };
+        match invites
+            .verify(
+                id,
+                &account.id,
+                &handle,
+                &account.name.unwrap_or_default(),
+                names.now(),
+            )
+            .await
+        {
+            Ok(code) => self.back_invite(id, "verified", Some(&code)),
+            Err(names::Refused(StatusCode::CONFLICT, _)) => self.back_invite(id, "closed", None),
+            Err(_) => self.back_invite(id, "failed", None),
         }
     }
 
@@ -2325,11 +2402,79 @@ async fn names_login(State(faucet): State<Arc<Faucet>>, Path(provider): Path<Str
     let Some(provider) = faucet.provider(&provider).filter(|p| p.name == "x") else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
+    start_names_login(&faucet, provider, NAMES_STATE, LoginKind::Names)
+}
+
+async fn invite_host(State(faucet): State<Arc<Faucet>>, Json(body): Json<HostBody>) -> Response {
+    let (names, invites) = faucet
+        .invites()
+        .expect("invitation routes require invitation storage");
+    names::answer(
+        invites
+            .host(&body.id, &body.secret, body.action, names.now())
+            .await,
+    )
+}
+
+async fn invite_status(State(faucet): State<Arc<Faucet>>, Path(id): Path<String>) -> Response {
+    let (names, invites) = faucet
+        .invites()
+        .expect("invitation routes require invitation storage");
+    names::answer(
+        invites
+            .is_open(&id, names.now())
+            .await
+            .map(|()| serde_json::json!({ "open": true })),
+    )
+}
+
+async fn invite_join(State(faucet): State<Arc<Faucet>>, Json(body): Json<JoinBody>) -> Response {
+    let (names, invites) = faucet
+        .invites()
+        .expect("invitation routes require invitation storage");
+    names::answer(
+        invites
+            .join(&body.id, &body.code, names.now())
+            .await
+            .map(|()| serde_json::json!({ "joined": true })),
+    )
+}
+
+async fn invite_login(State(faucet): State<Arc<Faucet>>, Path(id): Path<String>) -> Response {
+    let (names, invites) = faucet
+        .invites()
+        .expect("invitation routes require invitation storage");
+    if !invites::valid_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(names::Refused(status, _)) = invites.is_open(&id, names.now()).await {
+        let outcome = if status == StatusCode::CONFLICT {
+            "closed"
+        } else {
+            "expired"
+        };
+        return Redirect::to(&faucet.back_invite(&id, outcome, None)).into_response();
+    }
+    let provider = faucet.provider("x").expect("invite routes require X");
+    start_names_login(
+        &faucet,
+        provider,
+        &format!("{INVITE_STATE}{id}."),
+        LoginKind::Invite(id),
+    )
+}
+
+fn start_names_login(
+    faucet: &Faucet,
+    provider: &Provider,
+    prefix: &str,
+    kind: LoginKind,
+) -> Response {
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, state) = provider.authorize_url(challenge, NAMES_STATE);
+    let (url, state) = provider.authorize_url(challenge, prefix);
     let login = Login {
         provider: provider.name,
-        kind: LoginKind::Names,
+        kind,
         verifier,
         expires: Instant::now() + LOGIN_TTL,
     };
@@ -2388,7 +2533,8 @@ async fn callback(
     // In a task of its own, so a browser that leaves does not cancel the
     // login halfway through its record.
     let cookie = cookie.map(str::to_owned);
-    let started = Started::of(query.state.as_deref());
+    let state = query.state.clone();
+    let started = Started::of(state.as_deref());
     let finishing = faucet.clone();
     let back =
         tokio::spawn(async move { finishing.finish(&provider, cookie.as_deref(), query).await })

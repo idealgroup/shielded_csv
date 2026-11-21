@@ -911,7 +911,7 @@ mod tips;
 use tips::Tipping;
 pub use tips::{
     ClaimAttempt, Claims, ConfirmedRoute, MAX_TIP_RECIPIENTS, Payout, PayoutState, Recovered,
-    Resolved, TakenBack, Tip, TipChange, TipRoute, TipStatus, Tipped,
+    Resolved, TakenBack, Tip, TipChange, TipRecipient, TipRoute, TipStatus, Tipped,
 };
 
 /// The proof services, and the validator that attests the roots their

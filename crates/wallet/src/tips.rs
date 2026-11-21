@@ -66,6 +66,13 @@ pub enum ConfirmedRoute {
     Registered { address: Address },
 }
 
+/// A reviewed tip batch row. Signups pin the verified X account.
+pub struct TipRecipient {
+    pub handle: String,
+    pub route: ConfirmedRoute,
+    pub user_id: Option<String>,
+}
+
 /// Who a handle names ([`WalletService::resolve_handle`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
@@ -486,7 +493,8 @@ impl WalletService {
                 if !self.wallet.can_add_escrow() {
                     return Err(Error::EscrowsFull);
                 }
-                let escrow = self.new_escrow(&handle, &status, self.wallet.next_escrow_epoch())?;
+                let escrow =
+                    self.new_escrow(&handle, None, &status, self.wallet.next_escrow_epoch())?;
                 let request = PaymentRequest {
                     courier: Some(escrow.courier.clone()),
                     ..PaymentRequest::new(self.network.chain, escrow.address)
@@ -574,20 +582,47 @@ impl WalletService {
         recipients: Vec<(String, ConfirmedRoute)>,
         amount: Value,
     ) -> Result<Vec<u64>, Error> {
+        let rows = recipients
+            .into_iter()
+            .map(|(handle, route)| TipRecipient {
+                handle,
+                route,
+                user_id: None,
+            })
+            .collect();
+        self.tip_many_with_accounts(batch, rows, amount).await
+    }
+
+    /// Run the same batch flow with optional X account IDs from signups.
+    /// Direct routes must belong to the verified account. Escrow preserves
+    /// the account ID until the proof reaches the names service.
+    pub async fn tip_many_with_accounts(
+        &mut self,
+        batch: [u8; 16],
+        mut recipients: Vec<TipRecipient>,
+        amount: Value,
+    ) -> Result<Vec<u64>, Error> {
         if recipients.is_empty() || recipients.len() > MAX_TIP_RECIPIENTS {
             return Err(Error::BadTipBatch("expected 1 to 25 recipients"));
         }
         let mut seen = std::collections::HashSet::new();
-        let recipients = recipients
-            .into_iter()
-            .map(|(handle, route)| {
-                let handle = Self::handle(&handle)?;
-                if !seen.insert(handle.clone()) {
-                    return Err(Error::BadTipBatch("duplicate handle"));
-                }
-                Ok((handle, route))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+        for row in &mut recipients {
+            row.handle = Self::handle(&row.handle)?;
+            if row
+                .user_id
+                .as_deref()
+                .is_some_and(|id| !crate::wallet::is_x_id(id))
+            {
+                return Err(Error::BadTipBatch("invalid X account"));
+            }
+            if !seen.insert(
+                row.user_id
+                    .clone()
+                    .unwrap_or_else(|| format!("@{}", row.handle)),
+            ) {
+                return Err(Error::BadTipBatch("duplicate recipient"));
+            }
+        }
         if amount.0 == 0 {
             return Err(Error::BadTipBatch("tip amount must be positive"));
         }
@@ -601,9 +636,9 @@ impl WalletService {
             // Only the very list the token was paid for: every row's handle,
             // route and address, the amount and the order.
             if ids.len() != recipients.len()
-                || !ids.iter().zip(&recipients).all(|(&id, (handle, _))| {
+                || !ids.iter().zip(&recipients).all(|(&id, row)| {
                     self.transfer(id).is_some_and(|transfer| {
-                        transfer.tip.as_ref() == Some(handle)
+                        transfer.tip.as_ref() == Some(&row.handle)
                             && transfer.amount == amount
                             && transfer.tip_batch == Some(mark)
                     })
@@ -618,7 +653,7 @@ impl WalletService {
 
         let escrow_count = recipients
             .iter()
-            .filter(|(_, route)| *route == ConfirmedRoute::Escrow)
+            .filter(|row| row.route == ConfirmedRoute::Escrow)
             .count();
         if escrow_count > self.escrow_capacity() {
             return Err(Error::EscrowsFull);
@@ -639,14 +674,30 @@ impl WalletService {
         let mut epoch = self.wallet.next_escrow_epoch();
         let mut payments = Vec::with_capacity(recipients.len());
         let mut tips = Vec::with_capacity(recipients.len());
-        for (handle, confirmed) in &recipients {
-            let resolved = self.resolve_handle(handle).await?;
-            Self::check_tip_route(handle, &resolved, *confirmed)?;
+        for TipRecipient {
+            handle,
+            route,
+            user_id,
+        } in &recipients
+        {
+            let mut resolved = self.resolve_handle(handle).await?;
+            if let (Some(id), Resolved::Registered { payee, .. }) = (user_id, &resolved)
+                && payee.user_id != *id
+            {
+                resolved = Resolved::NotRegistered {
+                    handle: handle.clone(),
+                };
+            }
+            Self::check_tip_route(handle, &resolved, *route)?;
             let (request, escrow) = match resolved {
                 Resolved::Registered { request, .. } => (*request, None),
                 Resolved::NotRegistered { .. } => {
-                    let escrow =
-                        self.new_escrow(handle, status.as_ref().expect("confirmed escrow"), epoch)?;
+                    let escrow = self.new_escrow(
+                        handle,
+                        user_id.clone(),
+                        status.as_ref().expect("confirmed escrow"),
+                        epoch,
+                    )?;
                     epoch += 1;
                     let request = PaymentRequest {
                         courier: Some(escrow.courier.clone()),
@@ -676,12 +727,14 @@ impl WalletService {
     fn new_escrow(
         &self,
         handle: &str,
+        user_id: Option<String>,
         status: &names::Status,
         epoch: u32,
     ) -> Result<Escrow, Error> {
         let now = self.now();
         let gift = Gift::from_secret(&self.wallet.escrow_secret(handle, epoch))?;
         Ok(Escrow {
+            user_id,
             handle: handle.to_owned(),
             epoch,
             address: gift.address,
@@ -725,7 +778,7 @@ impl WalletService {
         let secret = self.wallet.escrow_secret(&escrow.handle, escrow.epoch);
         let escrowed = self
             .names_client()?
-            .upload_escrow(&escrow.handle, &secret, &proof)
+            .upload_escrow(&escrow.handle, &secret, &proof, escrow.user_id.as_deref())
             .await?;
         let before = self.wallet.clone();
         let record = &mut self.wallet.escrows_mut()[at];
@@ -1939,19 +1992,27 @@ fn acknowledgements(credited: &[String]) -> std::slice::Chunks<'_, String> {
 
 /// The digest a tip list's payments record ([`crate::history::TipBatch`]):
 /// the token, then each row's handle (normalised), route (0 escrow, 1 a
-/// direct tip with the address it pays) and the amount, in order.
-fn tip_list_digest(
-    batch: [u8; 16],
-    recipients: &[(String, ConfirmedRoute)],
-    amount: Value,
-) -> [u8; 32] {
+/// direct tip with the address it pays) and the amount, in order. Signup
+/// rows prefix their route with tag 2 and the length-prefixed account ID.
+/// Existing pasted-list digests retain their byte encoding.
+fn tip_list_digest(batch: [u8; 16], recipients: &[TipRecipient], amount: Value) -> [u8; 32] {
     let mut bytes = b"glass tip list".to_vec();
     bytes.extend_from_slice(&batch);
     bytes.extend_from_slice(&amount.0.to_le_bytes());
     bytes.extend_from_slice(&(recipients.len() as u64).to_le_bytes());
-    for (handle, route) in recipients {
+    for TipRecipient {
+        handle,
+        route,
+        user_id,
+    } in recipients
+    {
         bytes.extend_from_slice(&(handle.len() as u64).to_le_bytes());
         bytes.extend_from_slice(handle.as_bytes());
+        if let Some(id) = user_id {
+            bytes.push(2);
+            bytes.extend_from_slice(&(id.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+        }
         match route {
             ConfirmedRoute::Escrow => bytes.push(0),
             ConfirmedRoute::Registered { address } => {
@@ -2507,6 +2568,7 @@ mod tests {
         let gift = Gift::from_secret(&erin.wallet().escrow_secret("erin", 0)).unwrap();
         let unreadable = vec![7u8; 40];
         assert!(erin.wallet.add_escrow(Escrow {
+            user_id: None,
             handle: "erin".into(),
             epoch: 0,
             address: gift.address,
@@ -3232,6 +3294,7 @@ mod tests {
         erin.set_courier(None);
         let gift = Gift::from_secret(&erin.wallet().escrow_secret("erin", 0)).unwrap();
         assert!(erin.wallet.add_escrow(Escrow {
+            user_id: None,
             handle: "erin".into(),
             epoch: 0,
             address: gift.address,

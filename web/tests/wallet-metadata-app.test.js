@@ -250,6 +250,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         vm.runInNewContext(tipBatchCode, batchContext);
         return batchContext.module.exports;
       }
+      if (name === "./invites.js") return require("../client/src/invites.js");
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
