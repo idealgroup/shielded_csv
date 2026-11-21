@@ -80,7 +80,7 @@ const entryOf = (entryPoint) => {
   return { js: url(file), preload };
 };
 const { js, preload: modulepreload } = entryOf(ENTRY);
-const wasm = url(outputs.find(([file]) => path.basename(file).startsWith("glass_wallet_bg-") && file.endsWith(".wasm"))[0]);
+const wasm = url(outputs.find(([file]) => file.endsWith(".wasm"))[0]);
 
 const cssTmp = path.join(DIST, "app.css");
 execFileSync(path.join("node_modules", ".bin", "tailwindcss"), ["-i", "client/src/styles.css", "-o", cssTmp, "--minify"], {

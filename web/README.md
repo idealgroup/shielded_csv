@@ -183,53 +183,8 @@ main once social login is enabled) the browser's origin boundary also keeps it
 from the wallet's stored keyfile, which matters because a provider sends users
 back to that page. On the wallet's own origin (main's welcomes-only mode, and
 local development) there is no such boundary: only the page's own code keeps
-it away from wallet storage, and no sign-in returns there.
-
-A faucet with a host of its own, apart from `faucet_wallet_origin` (staging,
-and main once social login is enabled), shows the same claim form when opened
-from a wallet or directly: the address, then a button for each sign-in. Opened
-from a wallet, the form is the direct visitor's with a fresh receiving address
-of the wallet's filled in, which the user may change and which none of the
-wallet's own faucet asks is paid to, and it claims as a
-direct visitor does: the sign-in happens in the faucet tab, with claim keys
-the faucet page keeps, and the coins arrive in the wallet as a payment to that
-address. What the wallet itself still has to ask for stays a button of its
-own, disabled while the wallet is busy: its welcome, and "Claim with … from
-your wallet" for tokens it holds from sign-ins made through it.
-
-Direct visitors can paste a 64-hex receiving address, an amountless payment
-request, or a payment/contact link from that network's wallet, then press one
-of the buttons under the field, one for each claim method, to sign in with
-GitHub or X and claim to that destination. Each sign-in the faucet offers
-keeps its button, in the same place and never greyed: it reads "Claim with …"
-while a token for today is kept, and "Sign in with …" otherwise. A sign-in
-the faucet cannot take just now, with no place left or no campaign running,
-is turned away by the faucet, and the page says why. A sign-in stays on offer
-after a claim, since
-several accounts of one provider may each claim, to the same wallet too: the
-faucet's limits are per account. The faucet
-adds its courier to bare addresses and rejects requests for a different
-courier or chain. The receiving wallet can be closed during the claim and
-receives the proof through the network's courier. The faucet page uses a
-claim-only WASM module and a random claim key for every sign-in, kept in the
-browser (`glass_direct_faucet_keys`): token requests come from the key, so
-each account gets tokens of its own. An account that signs in a second time
-is refused by the faucet, being bound to its first key. The tab keeps the
-destination through the OAuth redirect and a first-claim retry. The return
-from a sign-in spends its first token only, never a later day's. If that token
-was spent already the page says so without reporting a payment, since the
-faucet does not say which address it paid. Later claims from a sign-in use
-tokens kept in that browser. Each load asks the faucet, in the background
-and for at most 15 seconds a key, for tokens of the sign-in it recorded for
-each kept key, so one whose tab closed on the way back is still claimable,
-also when no places are left. A lookup the faucet did not answer is made again
-when the tab is shown or the browser comes back online, and a new signing key
-is looked up afresh. A key the faucet has nothing for is dropped once it is an
-hour old. Tokens are kept per signing key and claim key, so a late answer for
-an old signing key does not replace those saved under the new one. Keep its
-site data for the campaign: a provider account enrolled through the wallet,
-another browser, or before clearing the current browser's site data remains
-bound to its original token requests.
+it away from wallet storage, and no sign-in returns there. Direct visitors are
+told to open it from their wallet.
 
 `faucet_wallet_origin` in the faucet page's built network configuration is the
 only wallet origin allowed to connect. Main and staging deployments set it
@@ -242,12 +197,9 @@ with their own token requests through the trusted faucet page.
 
 The page exchanges presentation state and a fixed set of faucet actions with
 the wallet through `postMessage`, checking both the exact window and origin
-and a random session identifier. With direct claims on, the connected page receives a
-receiving address over this checked channel and claims to it itself, as a
-direct visitor does, so only the wallet's welcome and the claims of tokens
-it already holds still run in the wallet tab. The full request, seed, keyfile, bearer tokens and wallet identity stay
-with the wallet. Without direct claims, all preflight, browser locks, durable
-Activity updates, token completion and redemption run in the original
+and a random session identifier. It receives no seed, keyfile, bearer token,
+wallet identity or receiving request. All preflight, browser locks, durable
+Activity updates, token completion and redemption still run in the original
 wallet tab. Keep that tab open: closing it disconnects the faucet page, and
 Faucet has to be opened again from the wallet. A reload of the wallet tab
 (as when a phone discards it in the background during a sign-in) reattaches
@@ -480,9 +432,7 @@ To activate main social login, change that single workflow line to
 client IDs and secrets supply the configuration; DNS and provider callbacks
 must already be ready as described below. The build renderer
 (`deploy/configure-main-faucet.py`) selects matching browser/server URLs and
-appends `deploy/faucet.caddy` only when enabled. With the faucet on a host of
-its own, the main faucet page then takes direct claims as staging's does. The
-token issuer stays the
+appends `deploy/faucet.caddy` only when enabled. The token issuer stays the
 same in both modes, and neither mode uses browser minting for new wallets.
 
 To try a change on staging before it merges, dispatch `Deploy staging` by hand

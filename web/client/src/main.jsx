@@ -4690,12 +4690,12 @@ export function App() {
   // The faucet's ask stays on record until an actual payment answers it;
   // admission and proof recovery alone do not establish receipt.
   const offers = useFaucetOffers(wallet.FAUCET, WELCOME_RETRY);
-  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
     offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
   });
   const faucetTab = useFaucetTab({
-    scope: faucetContext.token, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet,
+    scope: faucetContext.token, onAsk: askFaucet, onReturn: returnToFaucet,
     offers, asks: faucetAsks, welcomed, busy: faucetBusy,
     coordinationAvailable: canCoordinateFaucet, claims: faucetClaims, notice: faucetNotice,
   });

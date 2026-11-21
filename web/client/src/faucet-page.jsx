@@ -2,41 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import { FaucetPane, readFaucetOutcome } from "./faucet.jsx";
-import { FaucetClaimForm } from "./faucet-claim-form.jsx";
-import { DirectFaucet } from "./faucet-direct.jsx";
-import { FAUCET_PROVIDERS, faucetHasOwnOrigin, isFaucetProvider } from "./faucet-providers.js";
+import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 import { connectFaucetPage, relayFaucetCallback } from "./faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
-
-// Keep the standalone flow on a faucet origin of its own, where configured.
-const network = JSON.parse(document.getElementById("network").textContent);
-const directAvailable = window.top === window && faucetHasOwnOrigin(network)
-  && new URL(network.faucet).origin === location.origin;
-
-// Opened from a wallet, the page shows the direct visitor's form with a
-// fresh receiving address of the wallet's filled in, and claims as a direct
-// visitor does: the wallet only supplies the address, which stays the user's
-// to change, and which no claim of the wallet's own is paid to. What the
-// wallet itself still has to ask for stays its own to do, as further
-// buttons: its welcome, and the claims of tokens it holds from sign-ins made
-// through it. Those wait while the wallet is busy (`locked`).
-function WalletDirectForm({ actions, bridge, claims, locked }) {
-  const [address, setAddress] = useState("");
-  useEffect(() => {
-    let active = true;
-    bridge.current?.destination("direct", result => { if (active && result.address) setAddress(result.address); });
-    return () => { active = false; };
-  }, [bridge]);
-  const own = actions.filter(item => !item.off && (item.id === "welcome" || item.id === "claim" || claims?.tokens?.[item.id]))
-    .map(item => ({ id: `wallet-${item.id}`, own: true, off: locked, onClick: () => item.onClick(),
-      label: item.id === "welcome" ? item.label : `${item.label} from your wallet` }));
-  return <DirectFaucet network={network} address={address} extra={own} />;
-}
 
 function FaucetPage() {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
-  const [direct, setDirect] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Connecting to your wallet…");
   const bridge = useRef(null);
@@ -60,6 +32,7 @@ function FaucetPage() {
       setStatus(refused ? "Saving this result to your wallet… Keep the wallet and faucet tabs open." : "Finishing sign-in… Keep the wallet and faucet tabs open.");
       return callback;
     }
+    const network = JSON.parse(document.getElementById("network").textContent);
     bridge.current = connectFaucetPage({
       faucet: network.faucet,
       walletOrigin: network.faucet_wallet_origin,
@@ -68,32 +41,21 @@ function FaucetPage() {
       onDisconnected: () => {
         setBusy(false);
         setState(null);
-        if (directAvailable && !new URLSearchParams(location.hash.slice(1)).has("session")) {
-          setDirect(true);
-          setStatus(null);
-        } else {
-          setStatus("Open Faucet from your wallet to receive coins. Keep that wallet tab open while you use the faucet.");
-        }
+        setStatus("Open Faucet from your wallet to receive coins. Keep that wallet tab open while you use the faucet.");
       },
     });
     return () => { bridge.current?.dispose(); bridge.current = null; };
   }, []);
-  const ask = (action, provider, address) => { setError(null); bridge.current?.ask(action, provider, address); };
+  const ask = (action, provider) => { setError(null); bridge.current?.ask(action, provider); };
   return (
     <main className="mx-auto flex h-svh max-w-[364px] flex-col gap-4 px-4 py-8">
       <h1 className="text-center text-2xl font-semibold">Faucet</h1>
-      {direct ? <DirectFaucet network={network} /> : (!directAvailable || !state) &&
-        <p className="text-center text-[13px]">Coins arrive in your wallet. Keep its tab open.</p>}
+      <p className="text-center text-[13px]">Coins arrive in your wallet. Keep its tab open.</p>
       {error && <p role="alert" className="text-center text-[13px] text-red-600 dark:text-red-400">{error}</p>}
       {status && <p role="status" className="text-center text-[13px]">{status}</p>}
       {state && <FaucetPane {...state} busy={state.busy || busy} askedAgo={timeAgo}
         welcomedAgo={state.welcomed ? timeAgo(state.welcomed) : null}
-        onWelcome={address => ask("welcome", null, address)}
-        onSignIn={(provider, address) => ask("signin", provider, address)}
-        onClaim={(provider, address) => ask("claim", provider, address)}
-        renderActions={directAvailable ? (actions, locked) => (
-          <WalletDirectForm actions={actions} bridge={bridge} claims={state.claims} locked={locked} />
-        ) : undefined} />}
+        onWelcome={() => ask("welcome")} onSignIn={(provider) => ask("signin", provider)} onClaim={(provider) => ask("claim", provider)} />}
       <p className="text-center text-[11px]">Experimental, unaudited software. Demo coins have no BTC backing. Use test funds only.</p>
     </main>
   );

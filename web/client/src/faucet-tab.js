@@ -7,9 +7,8 @@ export const callbackChannel = (id) => `${PROTOCOL}:${id}`;
 const packet = (session, type, body = {}) => ({ protocol: PROTOCOL, session, type, ...body });
 const matches = (data, session) => data?.protocol === PROTOCOL && data.session === session;
 
-// State snapshots carry only presentation metadata. The ready faucet tab
-// can separately ask for the chosen receiving address, never its full
-// payment request, bearer token, wallet identity, keyfile or SDK methods.
+// Only presentation metadata crosses origins. In particular, no payment
+// request, bearer token, wallet identity, keyfile or SDK method is exposed.
 export function faucetPageState({ offers, asks = [], welcomed, busy, coordinationAvailable, claims, notice }) {
   return {
     offers: { providers: offers.providers, welcome: offers.welcome, amounts: offers.amounts },
@@ -55,7 +54,7 @@ export function pendingFaucetLogin(storage, scope) {
 // After a reload, that tab is known again by its session, which only the
 // wallet and the page it opened have: the first packet from the faucet's
 // origin carrying it names the window to adopt.
-export function createFaucetTab({ url, faucet, scope = null, host = window, getState, onDestination, onAsk, onReturn, onError }) {
+export function createFaucetTab({ url, faucet, scope = null, host = window, getState, onAsk, onReturn, onError }) {
   const page = new URL(url, host.location.href);
   const api = new URL(faucet, host.location.href);
   let child = null, session = null, login = null, returning = false, returned = null, asking = false;
@@ -81,17 +80,6 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
     const data = event.data;
     const activeSession = session;
     if (data.type === "ready") return publish();
-    if (data.type === "destination" && onDestination) {
-      // "direct" asks for an address no claim of the wallet's own is paid to.
-      if (data.provider !== null && data.provider !== "direct" && !isFaucetProvider(data.provider)) return;
-      let result;
-      try { result = { address: await onDestination(data.provider) }; }
-      catch (error) { result = { error: error.message }; }
-      if (session === activeSession && child === event.source && !child.closed) {
-        send("destination", { id: data.id, ...result });
-      }
-      return;
-    }
     if (data.type === "ask") {
       // A refused ask is still answered: the page is already busy with it,
       // and holds a blank tab for a sign-in, until it hears `done`.
@@ -105,7 +93,6 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
       try {
         // A claim may name the sign-in whose coins it is for.
         await onAsk({ provider: data.action !== "welcome" && isFaucetProvider(data.provider) ? data.provider : null, claim: data.action === "claim",
-          expectedAddress: typeof data.address === "string" && /^[0-9a-f]{64}$/.test(data.address) ? data.address : null,
           navigate: (href, binding) => {
             if (session !== activeSession || !child || child.closed) throw new Error("Open Faucet again to continue sign-in.");
             const target = new URL(href);
@@ -180,7 +167,7 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
     }
   } catch { onDisconnected(); return null; }
   const api = new URL(faucet, host.location.href);
-  let auth = null, channel = null, lastReturn = null, destination = null, received = false, lastSeen = Date.now();
+  let auth = null, channel = null, lastReturn = null, received = false, lastSeen = Date.now();
   const send = (type, body) => host.opener.postMessage(packet(session, type, body), origin);
   const clearAuth = () => {
     auth = null;
@@ -208,11 +195,6 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
     const data = event.data;
     lastSeen = Date.now();
     if (data.type === "state") { received = true; onState(data.state); }
-    if (data.type === "destination" && destination?.id === data.id) {
-      const { resolve } = destination;
-      destination = null;
-      resolve(data);
-    }
     if (data.type === "disconnected") { received = false; onDisconnected(); }
     // A sign-in tab still open keeps the page busy: it still holds the ask.
     if (data.type === "error") { onError(data.message); onBusy(Boolean(auth?.tab && !auth.tab.closed)); }
@@ -255,13 +237,7 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
     send("ready");
   }, 1000);
   return {
-    destination(provider, resolve) {
-      if (!received) return;
-      const id = host.crypto.randomUUID();
-      destination = { id, resolve };
-      send("destination", { provider, id });
-    },
-    ask(action, provider, address) {
+    ask(action, provider) {
       if (!received) return;
       if (auth?.tab && !auth.tab.closed) { onError("Finish or close the sign-in tab first."); return; }
       const id = host.crypto.randomUUID();
@@ -291,7 +267,7 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
         }
       }
       onBusy(true);
-      send("ask", { action, provider, id, ...(address ? { address } : {}) });
+      send("ask", { action, provider, id });
     },
     dispose() { host.clearInterval(timer); host.removeEventListener("message", receive); channel?.close(); },
   };

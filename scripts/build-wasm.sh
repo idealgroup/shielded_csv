@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the browser wallet and the stand-alone faucet wasm-bindgen packages.
+# Build the browser wallet (crates/wallet-wasm) into a wasm-bindgen package.
 #
 #   scripts/build-wasm.sh [out-dir]      # default: target/pkg
 #
@@ -28,15 +28,11 @@ if [ -z "$WASM_BINDGEN" ] || [ "$("$WASM_BINDGEN" --version 2>/dev/null)" != "wa
   fi
 fi
 
-cargo build --locked -p glass-wallet-wasm -p glass-faucet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
+cargo build -p glass-wallet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
 mkdir -p "$OUT"
 "$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_wallet_wasm.wasm \
   --out-dir "$OUT" --out-name glass_wallet --target web --no-typescript
-"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_faucet_wasm.wasm \
-  --out-dir "$OUT" --out-name glass_faucet --target web --no-typescript
 if command -v wasm-opt >/dev/null; then
-  for module in glass_wallet glass_faucet; do
-    wasm-opt -Oz -o "$OUT/${module}_bg.wasm" "$OUT/${module}_bg.wasm"
-  done
+  wasm-opt -Oz -o "$OUT/glass_wallet_bg.wasm" "$OUT/glass_wallet_bg.wasm"
 fi
 ls -la "$OUT"

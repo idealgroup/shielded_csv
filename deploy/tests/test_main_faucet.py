@@ -41,8 +41,6 @@ class MainFaucet(unittest.TestCase):
                 self.assertEqual(network['faucet'], origin + '/faucet')
                 self.assertEqual(network['faucet_page'], page)
                 self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.ideal.group')
-                # The faucet page takes direct claims where its origin is not the wallet's.
-                self.assertEqual(network['faucet'].startswith(network['faucet_wallet_origin'] + '/'), enabled == 'false')
                 for key, value in original.items():
                     self.assertEqual(network[key], value, 'unrelated network settings must be retained')
                 config = (root / 'deploy/glass_coins.toml').read_text()

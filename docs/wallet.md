@@ -1091,11 +1091,7 @@ invalidates that compatibility.
 
 The web UI opens the separate faucet page from its wallet tab. It retains
 keys, claim tokens, receiving requests and durable ask state in the wallet;
-the faucet page relays selected actions and public login outcomes. Where the
-faucet takes direct claims (staging, and main with social login enabled) the
-connected page shows the direct visitor's claim form with one of the wallet's
-receiving addresses filled in, and claims to it as a direct visitor does, with
-claim keys of the faucet page's own. See
+the faucet page relays only selected actions and public login outcomes. See
 [the web faucet](../web/README.md#the-faucet) for tab recovery and deployment.
 
 The tokens are Privacy Pass privately verifiable tokens

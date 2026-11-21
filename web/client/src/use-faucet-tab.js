@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { faucetHasOwnOrigin } from "./faucet-providers.js";
 import { createFaucetTab, faucetPageState } from "./faucet-tab.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 
-export function useFaucetTab({ scope, onAsk, onDestination, onReturn, ...state }) {
+export function useFaucetTab({ scope, onAsk, onReturn, ...state }) {
   const live = useRef(null);
-  live.current = { scope, onAsk, onDestination, onReturn, state };
+  live.current = { scope, onAsk, onReturn, state };
   // Only a tab that could not open is "Could not open Faucet"; an ask or a
   // returned sign-in that failed is a failed request.
   const [error, setError] = useState(null);
@@ -22,7 +21,6 @@ export function useFaucetTab({ scope, onAsk, onDestination, onReturn, ...state }
       faucet: network.faucet,
       scope,
       getState: () => faucetPageState(current().state),
-      onDestination: faucetHasOwnOrigin(network) ? provider => current().onDestination(provider) : null,
       onAsk: (options) => current().onAsk(options),
       onReturn: (result) => current().onReturn(result),
       onError: (failure, kind) => {
