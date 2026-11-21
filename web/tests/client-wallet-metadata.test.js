@@ -119,6 +119,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   });
   // Whether the wasm is in: nothing of it can be called before.
   let wasmIn = false;
+  // The page's own listeners, by event type.
+  const windowListeners = {};
   // What the adapter gives the gift claims, `signSweep` among them.
   let giftDeps = null;
   const GlassWallet = {
@@ -196,7 +198,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
     // `share`: the device's share sheet, taking every file.
-    navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener() {}, setTimeout: () => 1, clearTimeout() {},
+    navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); }, setTimeout: () => 1, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
     // `failReads` count makes that many reads fail, and its `failOpens`
     // count that many opens. Without it the browser has no IndexedDB.
@@ -311,6 +313,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     failKeyfileReadAt(n) { failKeyfileReadAt = n; },
     keyfileWords(hex, words) { (fixture.keyfileWords ??= new Map()).set(hex, words); },
     persistIssuedRequests() { persistRequests = true; },
+    // Another tab changed localStorage: `key`, or the whole store with null.
+    storageEvent(key) { for (const listener of windowListeners.storage ?? []) listener({ key }); },
     signSweep: (...args) => giftDeps.signSweep(...args),
     knowKeyfile(hex, owner) { keyfileOwners.set(hex, owner); },
     failNextRequest(error = new Error("Could not save the issued address")) { requestFailure = error; },
@@ -2007,3 +2011,303 @@ test("a tab whose first access to IndexedDB throws does not take the shared stor
   assert.equal(app.adapter.metadata.identity, ownerB);
 });
 
+test("the app is told of a replacement the lock saw even when this tab cannot take it in", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  // Another tab shares a newer keyfile, which this tab's localStorage has
+  // not heard of: an older file of the same wallet, without its addresses.
+  const newer = "fixture-keyfile-shared-by-another-tab";
+  app.knowKeyfile(newer, ownerA);
+  app.keyfileHolds(newer, []);
+  sharedDb.set("latest", { hex: newer, seq: sharedDb.get("latest").seq + 3 });
+  // This tab's next call sees it, and cannot write it to localStorage.
+  app.failKeyfileWrites((hex) => hex === newer);
+  await assert.rejects(app.adapter.getBalance());
+  // The app is told at once, so that what it shows comes off the screen;
+  // and the check it then makes answers for the newer keyfile.
+  assert.ok(events.includes("wallet_changed"), `events: ${events}`);
+  app.failKeyfileWrites(null);
+});
+
+test("the app is told when both stored copies already hold a replacement and the lock's own read fails", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  // Another tab's replacement is in the shared copy and in this tab's
+  // localStorage alike; the wallet open here was loaded from the keyfile
+  // before it.
+  const newer = "fixture-keyfile-shared-by-another-tab";
+  app.knowKeyfile(newer, ownerA);
+  app.keyfileHolds(newer, []);
+  sharedDb.set("latest", { hex: newer, seq: sharedDb.get("latest").seq + 3 });
+  app.values.set(KEYFILE, newer);
+  app.values.set("glass_keyfile_seq", String(sharedDb.get("latest").seq));
+  // The call reads the replacement, and its second read of localStorage fails.
+  app.failKeyfileReadAt(2);
+  await assert.rejects(app.adapter.getBalance());
+  assert.ok(events.includes("wallet_changed"), `events: ${events}`);
+});
+
+test("the app is told, once, when the lock cannot read this tab's stored copies", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  // Both stored copies hold another tab's replacement; the call reads the
+  // keyfile, and its read of the count of saves then fails.
+  const newer = "fixture-keyfile-shared-by-another-tab";
+  app.knowKeyfile(newer, ownerA);
+  sharedDb.set("latest", { hex: newer, seq: sharedDb.get("latest").seq + 3 });
+  app.values.set(KEYFILE, newer);
+  const read = app.storage.getItem.bind(app.storage);
+  app.storage.getItem = (key) => {
+    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    return read(key);
+  };
+  await assert.rejects(app.adapter.getBalance());
+  assert.deepEqual(events.filter((type) => type === "wallet_changed"), ["wallet_changed"]);
+  // While the failure lasts the app is not told again at every call: its
+  // refresh follows the event, and would call again without end.
+  await assert.rejects(app.adapter.getBalance());
+  await assert.rejects(app.adapter.getBalance());
+  assert.equal(events.filter((type) => type === "wallet_changed").length, 1);
+  // A call that reconciles ends the run, and reopens from the replacement.
+  app.storage.getItem = read;
+  await app.adapter.getBalance().catch(() => {});
+  assert.ok(events.includes("wallet_reloaded"), `events: ${events}`);
+});
+
+test("a wallet call that finds the store back at the open wallet's keyfile tells the app of addresses checked since", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const opened = app.values.get(KEYFILE);
+  const issued = JSON.parse(app.session.get("glass_next_request")).requests;
+  app.keyfileHolds(opened, issued);
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  const changes = () => events.filter((type) => type === "wallet_changed").length;
+  // Another tab saves a newer keyfile of this wallet, with one more
+  // address. A view here checks it, and may show that address; no wallet
+  // call has taken the keyfile in.
+  app.knowKeyfile("fixture-keyfile-a-newer", ownerA);
+  app.keyfileHolds("fixture-keyfile-a-newer", [...issued, "issued-in-another-tab"]);
+  sharedDb.set("latest", { hex: "fixture-keyfile-a-newer", seq: sharedDb.get("latest").seq + 3 });
+  const check = await app.adapter.checkStored();
+  assert.equal(check.holds("issued-in-another-tab"), true);
+  assert.equal(changes(), 0);
+  // The backup this tab opened is restored: the store is back at the open
+  // wallet's own keyfile, which lacks that address. A wallet call finds
+  // nothing changed for the open wallet, and tells the app all the same.
+  sharedDb.set("latest", { hex: opened, seq: sharedDb.get("latest").seq + 3 });
+  await app.adapter.getBalance();
+  assert.equal(changes(), 1);
+  await app.adapter.getBalance();
+  assert.equal(changes(), 1);
+  // The same again, with the call failing as it takes the change in (its
+  // count cannot be written): the app is told all the same, since the
+  // views show addresses of the keyfile checked, not of the open wallet's.
+  sharedDb.set("latest", { hex: "fixture-keyfile-a-newer", seq: sharedDb.get("latest").seq + 3 });
+  await app.adapter.checkStored();
+  sharedDb.set("latest", { hex: opened, seq: sharedDb.get("latest").seq + 3 });
+  const before = changes();
+  app.failNextSequenceWrite();
+  await assert.rejects(app.adapter.getBalance());
+  assert.equal(changes(), before + 1);
+});
+
+test("a tab that has released its wallet is still told when a check finds the stored one gone or unreadable", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const keyfile = app.values.get(KEYFILE);
+  const shared = { ...sharedDb.get("latest") };
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  const changes = () => events.filter((type) => type === "wallet_changed").length;
+  const clear = () => { app.values.delete(KEYFILE); sharedDb.delete("latest"); };
+  // The browser's storage is cleared, and this tab's next call releases
+  // the wallet it had open.
+  clear();
+  await app.adapter.getBalance().catch(() => {});
+  await assert.rejects(app.adapter.getBalance());
+  // Another tab restores the same backup, and a view here checks it: the
+  // app, which remembers its unlock, may show an address of it again.
+  app.values.set(KEYFILE, keyfile);
+  sharedDb.set("latest", { hex: keyfile, seq: shared.seq + 3 });
+  assert.equal((await app.adapter.checkStored()).owner, ownerA);
+  // The stored wallet goes again. The check that finds it gone tells the
+  // app, though no wallet is open here for it to have replaced.
+  let before = changes();
+  clear();
+  assert.equal((await app.adapter.checkStored()).owner, null);
+  assert.equal(changes(), before + 1);
+  // A wallet call that finds it gone tells the app as well. Restored and
+  // checked once more, then removed, with no check in between this time.
+  app.values.set(KEYFILE, keyfile);
+  sharedDb.set("latest", { hex: keyfile, seq: shared.seq + 4 });
+  assert.equal((await app.adapter.checkStored()).owner, ownerA);
+  before = changes();
+  clear();
+  await assert.rejects(app.adapter.getBalance());
+  assert.equal(changes(), before + 1);
+  // Told once: the app's refresh calls again, and is not told at each call.
+  await assert.rejects(app.adapter.getBalance());
+  assert.equal(changes(), before + 1);
+  // Another tab's change of the keyfile, or its clearing of the whole
+  // store (an event with no key), is passed on too; other keys are not.
+  before = changes();
+  app.storageEvent(KEYFILE);
+  app.storageEvent(null);
+  app.storageEvent("glass_contacts");
+  assert.equal(changes(), before + 2);
+  // So does a check that cannot read the stored copies at all.
+  app.values.set(KEYFILE, keyfile);
+  sharedDb.set("latest", { hex: keyfile, seq: shared.seq + 6 });
+  await app.adapter.checkStored();
+  before = changes();
+  sharedDb.failReads = 100;
+  assert.equal(await app.adapter.storedOwner(), undefined);
+  assert.equal(changes(), before + 1);
+});
+
+test("a read-only check that finds the open wallet replaced tells the app, once", async () => {
+  const NEXT = "glass_next_request";
+  const fresh = async () => {
+    const sharedDb = new Map();
+    const app = harness({ sharedDb });
+    await app.adapter.unlockStored();
+    const events = [];
+    app.adapter.subscribeEvents((event) => events.push(event.type));
+    const share = (hex, owner, addresses) => {
+      app.knowKeyfile(hex, owner);
+      if (addresses) app.keyfileHolds(hex, addresses);
+      sharedDb.set("latest", { hex, seq: sharedDb.get("latest").seq + 3 });
+    };
+    const changes = () => events.filter((type) => type === "wallet_changed").length;
+    return { app, share, changes, issued: JSON.parse(app.session.get(NEXT)).requests };
+  };
+  // Another tab puts another wallet in place. One view's check finds it:
+  // every view is told, and a second check of the same keyfile says no more.
+  {
+    const { app, share, changes } = await fresh();
+    share("fixture-keyfile-b", ownerB);
+    assert.equal((await app.adapter.checkStored()).owner, ownerB);
+    assert.equal(changes(), 1);
+    await app.adapter.checkStored();
+    await app.adapter.storedOwner();
+    assert.equal(changes(), 1);
+  }
+  // An older file of the same wallet, without an address the open wallet's
+  // keyfile holds, is a replacement too.
+  {
+    const { app, share, changes, issued } = await fresh();
+    share("fixture-keyfile-a-older", ownerA, issued.slice(0, 1));
+    await app.adapter.checkStored();
+    assert.equal(changes(), 1);
+    // This tab takes that file in, and the wallet issues addresses again.
+    app.persistIssuedRequests();
+    const later = (await app.adapter.createLightningInvoice()).encoded_invoice;
+    assert.notEqual(app.values.get(KEYFILE), "fixture-keyfile-a-older");
+    const before = changes();
+    // The same backup is restored a second time. It is a replacement of the
+    // wallet as it is now, lacking the address issued since: told again.
+    share("fixture-keyfile-a-older", ownerA, issued.slice(0, 1));
+    const check = await app.adapter.checkStored();
+    assert.equal(check.holds(later), false);
+    assert.equal(changes(), before + 1);
+    await app.adapter.checkStored();
+    assert.equal(changes(), before + 1);
+  }
+  // A check has verified an address another tab issued, which the wallet
+  // open here was never loaded with. An older file restored after it lacks
+  // that address: told, though the file is the one this wallet was loaded
+  // from.
+  {
+    const { app, share, changes, issued } = await fresh();
+    const loadedFrom = app.values.get(KEYFILE);
+    app.keyfileHolds(loadedFrom, issued);
+    share("fixture-keyfile-a-newer", ownerA, [...issued, "issued-in-another-tab"]);
+    assert.equal((await app.adapter.checkStored()).holds("issued-in-another-tab"), true);
+    assert.equal(changes(), 0);
+    share(loadedFrom, ownerA, issued);
+    assert.equal((await app.adapter.checkStored()).holds("issued-in-another-tab"), false);
+    assert.equal(changes(), 1);
+  }
+  // The same backup and the same later keyfile both recur, byte for byte:
+  // each time the backup comes back after the later one was checked, the
+  // address has gone again, and the app is told again.
+  {
+    const { app, share, changes, issued } = await fresh();
+    const loadedFrom = app.values.get(KEYFILE);
+    app.keyfileHolds(loadedFrom, issued);
+    for (let round = 1; round <= 2; round++) {
+      share("fixture-keyfile-a-later", ownerA, [...issued, "issued-since"]);
+      await app.adapter.checkStored();
+      assert.equal(changes(), round - 1);
+      share(loadedFrom, ownerA, issued);
+      await app.adapter.checkStored();
+      assert.equal(changes(), round);
+    }
+  }
+  // A keyfile of the same wallet that only adds addresses is its own save,
+  // made in another tab: nothing is taken off the screen for it.
+  {
+    const { app, share, changes, issued } = await fresh();
+    share("fixture-keyfile-a-newer", ownerA, [...issued, "an-address-issued-since"]);
+    await app.adapter.checkStored();
+    assert.equal(changes(), 0);
+  }
+});
+
+test("a read-only check that cannot tell the stored wallet tells the app, once for a run of failures", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  const changes = () => events.filter((type) => type === "wallet_changed").length;
+  // One view's check reads the stored copies, and its read of the count of
+  // saves fails: it cannot tell the wallet, and the other views are told.
+  const read = app.storage.getItem.bind(app.storage);
+  const failing = (key) => {
+    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    return read(key);
+  };
+  app.storage.getItem = failing;
+  assert.equal((await app.adapter.checkStored()).owner, undefined);
+  assert.equal(changes(), 1);
+  // The checks they then make fail too, and say nothing more.
+  await app.adapter.checkStored();
+  await app.adapter.storedOwner();
+  assert.equal(changes(), 1);
+  // A check that answers ends the run; a later failure is told again.
+  app.storage.getItem = read;
+  assert.equal((await app.adapter.checkStored()).owner, ownerA);
+  assert.equal(changes(), 1);
+  app.storage.getItem = failing;
+  await app.adapter.checkStored();
+  assert.equal(changes(), 2);
+});
+
+test("a replacement is told whatever the number of addresses compared", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const events = [];
+  app.adapter.subscribeEvents((event) => events.push(event.type));
+  // More addresses than a call takes arguments.
+  const many = Array.from({ length: 150_000 }, (_, index) => `address-${index}`);
+  app.keyfileHolds(app.values.get(KEYFILE), many);
+  app.knowKeyfile("fixture-keyfile-a-older", ownerA);
+  app.keyfileHolds("fixture-keyfile-a-older", many.slice(0, 10));
+  sharedDb.set("latest", { hex: "fixture-keyfile-a-older", seq: sharedDb.get("latest").seq + 3 });
+  assert.equal((await app.adapter.checkStored()).owner, ownerA);
+  assert.equal(events.filter((type) => type === "wallet_changed").length, 1);
+});

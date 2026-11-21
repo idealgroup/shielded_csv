@@ -218,6 +218,14 @@ function sharedRecord(key, write) {
 
 // The keyfile this tab's wallet was opened from or last saved.
 let loaded = null;
+// Counts the changes of `loaded`: the same keyfile text can come back after
+// another (the same addresses issued again after a restore), and is then a
+// later state of the wallet all the same.
+let loadedChanges = 0;
+function setLoaded(hex) {
+  if (hex !== loaded) loadedChanges += 1;
+  loaded = hex;
+}
 
 // A wallet made here (on the login screen, ahead of Create) is unused until
 // a tab takes it as the user's (`takeWallet`): only then is it backed up, and
@@ -459,69 +467,148 @@ async function shareSave(hex, seq) {
 // and publish from state another tab has moved on from, hand out an address
 // of a wallet no longer here, and save a keyfile the newer one then
 // replaces, losing what the call had to keep to finish a payment.
+// Tell the app, once, that the wallet open here is no longer verified to be
+// the one stored: what it shows for that wallet comes off the screen until
+// it has checked again. Once per run of failed calls, not at each: the
+// app's refresh follows a wallet event, and would otherwise call, fail and
+// be told again, over and over, for as long as the failure lasts. A call
+// that reconciles, or a check of the stored wallet that answers, ends the
+// run.
+//
+// Told with no wallet open here too, as `announceReplaced` tells: a tab
+// that released its wallet (the stored one was removed) still has the app
+// that unlocked it, which shows an address again once a check finds the
+// wallet restored, and must take it off when a later check does not.
+let toldUnverified = false;
 // The call holding the lock: the keyfile it started from, and its count.
 let turn = null;
+function unverified() {
+  if (toldUnverified) return;
+  toldUnverified = true;
+  emitWalletEvent({ type: "wallet_changed" });
+}
+
 function locked(fn) {
   const body = async () => {
     // A restore staged by a call that did not get to commit it (its lock
     // was lost, or its cleanup threw) is not this call's to commit.
     restoring = null;
-    let { latest, stored, seq, removedStored, removedLatest } = await walletCopies();
-    if (removedStored || removedLatest) {
-      // Record the highest known revision of each rejected wallet before
-      // dropping copies. A later restore of it must outrank any parked tab.
-      const revisions = new Map();
-      for (const [removed, saved] of [[removedStored, seq], [removedLatest, latest?.seq]]) {
-        if (removed && saved > (revisions.get(removed.owner) ?? removed.seq)) revisions.set(removed.owner, saved);
-      }
-      for (const [owner, saved] of revisions) await writeRemoval(owner, saved);
-      const rejected = Math.max(seq, latest?.seq ?? 0, removedStored?.seq ?? 0, removedLatest?.seq ?? 0);
-      if (removedLatest) {
-        await sharedRecord("latest", null);
-        latest = undefined;
-      }
-      if (removedStored) {
-        localStorage.removeItem(KEYFILE_KEY);
-        stored = null;
-      }
-      if (!latest) {
-        seq = rejected + 1;
-        countSave(seq);
-      }
+    let copies;
+    try {
+      copies = await walletCopies();
+    } catch (e) {
+      // The stored copies could not be read, so the wallet open here is not
+      // known to be the one stored: one read can have found a replacement
+      // and the next one failed.
+      unverified();
+      throw e;
     }
-    if (latest && latest.hex !== stored) {
-      if (sharedIsNewer(latest, stored, seq)) {
-        // Another tab saved since this one's localStorage last heard.
-        localStorage.setItem(KEYFILE_KEY, latest.hex);
+    let { latest, stored, seq, removedStored, removedLatest } = copies;
+    // Whether this call has seen that the wallet open here is no longer the
+    // one stored: removed, or the keyfile this call selects (another tab's
+    // newer one, or what this tab's storage has since heard) is not the one
+    // the open wallet was loaded from.
+    const selected = sharedIsNewer(latest, stored, seq) ? latest.hex : stored;
+    // With none open (this tab released it when the stored one was removed)
+    // the app may still show an address, of the keyfile a check last read
+    // (`lastChecked`): the wallet restored since. That one is compared.
+    const shown = wallet ? loaded : (lastChecked.keyfile ?? null);
+    // With one open, the keyfile a check last read counts as well: it may
+    // be a newer one than the open wallet's, whose addresses the views show.
+    const checkedLast = lastChecked.keyfile ?? null;
+    const observed =
+      (Boolean(wallet) || shown !== null) &&
+      (Boolean(removedStored) || selected !== shown || (checkedLast !== null && selected !== checkedLast));
+    let before;
+    try {
+      if (removedStored || removedLatest) {
+        // Record the highest known revision of each rejected wallet before
+        // dropping copies. A later restore of it must outrank any parked tab.
+        const revisions = new Map();
+        for (const [removed, saved] of [[removedStored, seq], [removedLatest, latest?.seq]]) {
+          if (removed && saved > (revisions.get(removed.owner) ?? removed.seq)) revisions.set(removed.owner, saved);
+        }
+        for (const [owner, saved] of revisions) await writeRemoval(owner, saved);
+        const rejected = Math.max(seq, latest?.seq ?? 0, removedStored?.seq ?? 0, removedLatest?.seq ?? 0);
+        if (removedLatest) {
+          await sharedRecord("latest", null);
+          latest = undefined;
+        }
+        if (removedStored) {
+          localStorage.removeItem(KEYFILE_KEY);
+          stored = null;
+        }
+        if (!latest) {
+          seq = rejected + 1;
+          countSave(seq);
+        }
+      }
+      if (latest && latest.hex !== stored) {
+        if (sharedIsNewer(latest, stored, seq)) {
+          // Another tab saved since this one's localStorage last heard.
+          localStorage.setItem(KEYFILE_KEY, latest.hex);
+          seq = latest.seq;
+          mirrorSharedSequence(seq);
+        } else {
+          // Saved here by a call that did not get to share it: still the newest.
+          seq = Math.max(seq, latest.seq) + 1;
+          mirrorSharedSequence(seq);
+          await shareSave(stored, seq);
+        }
+      } else if (latest && latest.seq > seq) {
+        // A restore or save can commit in IndexedDB even when the local
+        // sequence write failed. Recover it before saving another revision.
         seq = latest.seq;
         mirrorSharedSequence(seq);
-      } else {
-        // Saved here by a call that did not get to share it: still the newest.
-        seq = Math.max(seq, latest.seq) + 1;
-        mirrorSharedSequence(seq);
-        await shareSave(stored, seq);
       }
-    } else if (latest && latest.seq > seq) {
-      // A restore or save can commit in IndexedDB even when the local
-      // sequence write failed. Recover it before saving another revision.
-      seq = latest.seq;
-      mirrorSharedSequence(seq);
+      before = localStorage.getItem(KEYFILE_KEY);
+      if (wallet && before === null) {
+        // No keyfile is left to open: this call found the wallet removed, or
+        // this tab's storage had already heard of its removal in another tab.
+        // The wallet open here is released, not reopened from nothing.
+        wallet.free();
+        wallet = null;
+        emitWalletEvent({ type: "wallet_changed" });
+      } else if (wallet && before !== loaded) {
+        const previous = wallet;
+        load(await previous.reopen());
+        previous.free();
+        emitWalletEvent({ type: "wallet_reloaded" });
+      } else if (!wallet && shown !== null && before !== shown) {
+        // No wallet is open, and the keyfile a check last read for display
+        // is not the one stored now: the app is told, as a check that found
+        // this would tell it (`announceReplaced`), and the next check
+        // compares afresh.
+        lastChecked = { keyfile: undefined, owner: null, addresses: null, changes: loadedChanges };
+        emitWalletEvent({ type: "wallet_changed" });
+      } else if (wallet && lastChecked.addresses && before !== lastChecked.keyfile) {
+        // The open wallet's own keyfile is the one stored, and a check has
+        // since read another: a newer one another tab saved, whose addresses
+        // the views may show, before the store went back to this one (the
+        // same backup restored). Where this one lacks an address that one
+        // held, the app is told; a keyfile that only adds to what was
+        // checked is this wallet's own save, and says nothing.
+        if (loadedAddresses.keyfile !== before) {
+          loadedAddresses = { keyfile: before, addresses: GlassWallet.keyfile_addresses(network, before) ?? [] };
+        }
+        const held = (loadedAddresses.set ??= new Set(loadedAddresses.addresses));
+        for (const address of lastChecked.addresses) {
+          if (held.has(address)) continue;
+          lastChecked = { keyfile: undefined, owner: null, addresses: null, changes: loadedChanges };
+          emitWalletEvent({ type: "wallet_changed" });
+          break;
+        }
+      }
+    } catch (e) {
+      // The change was seen, and taking it in failed (a write to this
+      // tab's storage, say): the app is told all the same, so that what it
+      // shows for the wallet open here comes off the screen until it has
+      // been verified again. The next call tries the reconciliation again.
+      if (observed) unverified();
+      throw e;
     }
-    const before = localStorage.getItem(KEYFILE_KEY);
-    if (wallet && before === null) {
-      // No keyfile is left to open: this call found the wallet removed, or
-      // this tab's storage had already heard of its removal in another tab.
-      // The wallet open here is released, not reopened from nothing.
-      wallet.free();
-      wallet = null;
-      emitWalletEvent({ type: "wallet_changed" });
-    } else if (wallet && before !== loaded) {
-      const previous = wallet;
-      load(await previous.reopen());
-      previous.free();
-      emitWalletEvent({ type: "wallet_reloaded" });
-    }
-    loaded = before;
+    toldUnverified = false;
+    setLoaded(before);
     // Metadata activation may have failed while this keyfile still opened.
     // Retry under the wallet lock, including after another tab changed only
     // the metadata generation or storage recovered without a keyfile change.
@@ -567,13 +654,13 @@ function locked(fn) {
         // Should the open fail, `loaded` still names the old keyfile, and
         // the next call opens the wallet again from the restored one.
         const restored = await GlassWallet.open(network);
-        loaded = restore.hex;
+        setLoaded(restore.hex);
         const priorWallet = wallet;
         attach(restored);
         priorWallet?.free();
         serialized(() => wallet === restored && issueAhead(restored)).catch(() => {});
       } else {
-        loaded = now;
+        setLoaded(now);
         if (now !== null && (now !== before || (!latest && !sharedMissing))) {
           if (now !== before) {
             seq += 1;
@@ -588,8 +675,11 @@ function locked(fn) {
 }
 
 // Another tab saved the wallet: show what it did.
+// A whole-store clear comes with no key. Told with no wallet open here too:
+// a tab that released its wallet can show an address again once a check
+// finds the wallet restored.
 addEventListener("storage", (event) => {
-  if (event.key === KEYFILE_KEY && wallet) emitWalletEvent({ type: "wallet_changed" });
+  if (event.key === KEYFILE_KEY || event.key === null) emitWalletEvent({ type: "wallet_changed" });
 });
 
 async function ensureReady() {
@@ -1155,6 +1245,57 @@ const AHEAD = 3;
 // The last keyfile verified, and the owner it gave.
 let verified = { keyfile: null, owner: null };
 
+// A check of the stored wallet, which reads and changes nothing, can be the
+// first to find the wallet replaced: the view that asked withholds its own
+// address, and every other view still shows one of the wallet from before.
+// The app is told, and all of them check again.
+//
+// Each check is compared with what was verified before it: the keyfile the
+// last check read, which is what the views show addresses of, and the
+// keyfile the open wallet was loaded from, where a wallet call has handed
+// one out since. Replaced means another wallet's keyfile, none at all, or a
+// file of the same wallet lacking an address either of those holds (an
+// older file restored). A keyfile that only adds to them is this wallet's
+// own save, still under way in a call here or made in another tab, and no
+// replacement. A check that reads the same keyfile as the last, with the
+// open wallet's keyfile unchanged since, says nothing more; the same keyfile
+// coming back after another was read, or after the open wallet reloaded or
+// saved (the same backup restored a second time), is compared afresh.
+let lastChecked = { keyfile: undefined, owner: null, addresses: null, changes: 0 };
+let loadedAddresses = { keyfile: null, addresses: [] };
+function announceReplaced(stored, owner, addresses) {
+  const last = lastChecked;
+  if (last.keyfile === stored && last.changes === loadedChanges) return;
+  const changes = loadedChanges;
+  let replaced = false;
+  // Whether `stored` lacks an address of `held`. Iterated: a wallet can
+  // have issued more addresses than a call takes arguments.
+  const lacks = (held) => {
+    for (const address of held) if (!addresses?.has(address)) return true;
+    return false;
+  };
+  let was = null;
+  let compared = false;
+  if (last.keyfile != null && last.keyfile !== stored) {
+    compared = true;
+    was = last.owner;
+    replaced = last.addresses ? lacks(last.addresses) : false;
+  }
+  if (loaded !== null && loaded !== stored) {
+    compared = true;
+    was ??= metadata.identity;
+    if (loadedAddresses.keyfile !== loaded) {
+      loadedAddresses = { keyfile: loaded, addresses: GlassWallet.keyfile_addresses(network, loaded) ?? [] };
+    }
+    replaced ||= lacks(loadedAddresses.addresses);
+  }
+  replaced = compared && (replaced || stored === null || (was !== null && owner !== was));
+  // Recorded once the comparison is made, not before: one that throws
+  // partway is made again by the next check, not taken for done.
+  lastChecked = { keyfile: stored, owner, addresses, changes };
+  if (replaced) emitWalletEvent({ type: "wallet_changed" });
+}
+
 // The wallet whose requests may be handed out: the identity of the wallet
 // stored here, read from its keyfile and checked to be of this network. The
 // keyfile is the one the wallet's lock would open (`newestKeyfile`), so a
@@ -1177,7 +1318,11 @@ async function storedWallet() {
   try {
     await ensureReady();
     const { hex: stored, unused, unshared } = await newestKeyfile();
-    if (stored === null) return { owner: null, addresses: null };
+    if (stored === null) {
+      announceReplaced(stored, null, null);
+      toldUnverified = false;
+      return { owner: null, addresses: null };
+    }
     if (verified.keyfile !== stored) {
       verified = { keyfile: stored, owner: GlassWallet.keyfile_owner(network, stored) ?? null };
     }
@@ -1185,8 +1330,15 @@ async function storedWallet() {
     // Read at each check from the same keyfile text the owner was read
     // from, so the two come from one reading.
     const addresses = owner ? new Set(GlassWallet.keyfile_addresses(network, stored) ?? []) : null;
+    announceReplaced(stored, owner, addresses);
+    toldUnverified = false;
     return { owner, addresses, unused, unshared };
   } catch {
+    // The stored wallet could not be told this time, so nothing shown for
+    // the wallet open here is verified any longer: the view that asked
+    // withholds its own address, and the others are told, once for a run
+    // of failures (`unverified`), to do the same.
+    unverified();
     return { owner: undefined, addresses: null };
   }
 }

@@ -293,6 +293,17 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
     button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
     card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
+    // `label` is pressed, and a wallet event arrives, after `between`,
+    // before React has rendered what the press set.
+    async pressThenEvent(label, between, event) {
+      const button = this.button(label); assert.ok(button, `button ${label}`);
+      await act(async () => {
+        button.click(); await tick();
+        between();
+        for (const listener of subscriptions) listener(event);
+        await new Promise(resolve => setTimeout(resolve, 310)); await tick();
+      });
+    },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async activate(identity) { await act(async () => { metadata.activate(identity); finishOpen(); await tick(); }); },
     async fill(label, value) {
@@ -479,6 +490,20 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     await app.click("Activity"); await app.click("Request");
     assert.match(await offered(), /issued-by-wallet-b/);
     assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request selected and not yet rendered is checked when the wallet changes", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.activate("wallet-a");
+    // Request selects the wallet's address. Before that is rendered, another
+    // tab restores an older file of the same wallet, which lacks it.
+    await app.pressThenEvent("Request", () => {
+      app.wallet.checkStored = async () => ({ owner: "wallet-a", holds: () => false, take: () => null });
+    }, { type: "wallet_changed" });
+    await app.click("Copy");
+    assert.doesNotMatch(app.copied.join(" "), /any-wallet-a/);
   } finally { await app.close(); }
 });
 

@@ -5041,6 +5041,10 @@ export function App() {
     }
     if (next !== held) requestUsed.current = false;
     requestOwner.current = next ? owner : null;
+    // Noted at once, as the link below is: a check made again before the
+    // next render (the wallet changed in another tab) must test the address
+    // just selected, not find none and keep it for the owner's sake.
+    requestNow.current = next;
     setRequest(next);
     // Without a request (the wallet cannot issue one yet) a payment link
     // shows instead. One offered before keeps trying for its own payer.
