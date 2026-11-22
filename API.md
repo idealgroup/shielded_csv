@@ -275,9 +275,12 @@ is over leaves nothing that can be tested against a handle. A different
 Broadcast mode requires `[bridge] data_dir` so paid keys and signed transactions
 survive restarts. This is checked before backend startup and catch-up.
 The bridge holds an exclusive lock on `withdrawals.lock` in that directory
-before reading or repairing `withdrawals.jsonl`. A second opener fails at once;
-the lock is released when the store closes, including on startup errors. The
-lock file remains on disk and must not be removed while a bridge is running.
+before reading or repairing `withdrawals.jsonl`. A second opener fails after
+waiting about a second, which covers a lock whose release lags the previous
+holder's close (a child process may briefly hold a copy of the lock's file
+descriptor). The lock is released when the store closes, including on startup
+errors. The lock file remains on disk and must not be removed while a bridge is
+running.
 The bridge payout key must derive a different P2TR funding script from the DA
 key. Opposite secret scalars are rejected too: they derive the same address.
 

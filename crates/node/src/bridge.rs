@@ -71,7 +71,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json, Router,
@@ -106,6 +106,14 @@ use std::collections::HashSet;
 pub const LOG_FILE: &str = "withdrawals.jsonl";
 /// Stable lock file, held for the lifetime of a persistent bridge store.
 const LOCK_FILE: &str = "withdrawals.lock";
+/// How long an opener waits for a busy lock before reporting another bridge.
+/// The lock belongs to the open file, not the descriptor: a child process
+/// created by another thread holds a copy of the descriptor until its exec
+/// closes it, so a directory whose store was just closed can look busy for a
+/// moment. A real second bridge still fails, after this wait.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// Interval between attempts while waiting for the lock.
+const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 1 introduces typed withdrawal destinations and durable LN intent.
 const STORE_FORMAT: u32 = 1;
 const FORMAT_FILE: &str = "withdrawals.format";
@@ -254,6 +262,26 @@ struct Store {
     _lock: Option<File>,
 }
 
+/// Takes the exclusive store lock, waiting up to [`LOCK_WAIT`] for a release.
+fn lock_exclusive(lock: &File, dir: &Path) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("another bridge is using {}", dir.display()),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 impl Store {
     fn open(dir: Option<&Path>) -> io::Result<Self> {
         let Some(dir) = dir else {
@@ -271,13 +299,7 @@ impl Store {
             options.mode(0o600);
         }
         let lock = options.open(dir.join(LOCK_FILE))?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("another bridge is using {}", dir.display()),
-            ),
-            std::fs::TryLockError::Error(error) => error,
-        })?;
+        lock_exclusive(&lock, dir)?;
         let format_path = dir.join(FORMAT_FILE);
         match std::fs::read_to_string(&format_path) {
             Ok(format) if format.trim() == STORE_FORMAT.to_string() => {}
@@ -3430,6 +3452,36 @@ mod tests {
             dir.join(LOCK_FILE).exists(),
             "the stable lock file is retained after release"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopens_while_other_threads_spawn_children() {
+        let dir = temp_dir("reopen-during-spawns");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawners: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", "no-such-test"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        drop(Store::open(Some(&dir)).unwrap());
+        for _ in 0..300 {
+            drop(Store::open(Some(&dir)).unwrap());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
