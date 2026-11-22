@@ -3226,9 +3226,14 @@ async fn a_dismissed_request_is_declined_and_only_a_genuine_decline_counts() {
     let listed = alice.received_requests();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|r| r.state == RequestState::Open));
-    assert_eq!(listed[0].memo.as_deref(), Some("a"));
-    assert_eq!(listed[0].amount, Some(Value(1)));
-    assert_eq!(listed[0].from, alices_id);
+    // Two requests posted in one second may be listed in either order.
+    let a = listed
+        .iter()
+        .find(|r| r.hash == hash(&first))
+        .expect("the first request is listed");
+    assert_eq!(a.memo.as_deref(), Some("a"));
+    assert_eq!(a.amount, Some(Value(1)));
+    assert_eq!(a.from, alices_id);
 
     alice.dismiss_request(hash(&first)).await.unwrap();
     assert_eq!(
