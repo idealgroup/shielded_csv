@@ -2375,6 +2375,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
                   contacts={contacts}
                   introductions={book.introductions}
                   sent={book.sent}
+                  empty={contacts.length === 0}
                   verb="Pay"
                   message={(recipientError || sendError) && !reuseChoice ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
                   allContacts={book.contacts}
