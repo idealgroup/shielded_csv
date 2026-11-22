@@ -1236,7 +1236,7 @@ An unsuccessful publication executes no account transition; a published candidat
 
 The wallet accepts a receipt only if it verifies under the receipt key it pins and over its exact live sigil. It keeps the receipt with that sigil and reports the payment as preconfirmed only while it holds one. A sigil found already in the ledger, after a submission whose answer was lost, has no receipt and is not reported as preconfirmed. It reports the payment as L2-confirmed once a publication proof for its sigil verifies under an authenticated ledger root.
 
-A receiving wallet verifies the prepared-sigil proof, the coin’s membership at an index below the exposed accumulator length, and the receipt over the prepared sigil under its pinned receipt key. It checks that the coin is addressed to its account and has not already been received. It reports the incoming payment as preconfirmed while it holds one, and as received once $\mathsf{Receive}$ credits the coin.
+A receiving wallet verifies the prepared-sigil proof, the coin’s membership at an index below the exposed accumulator length, and the receipt over the prepared sigil under its pinned receipt key. It checks that the coin is addressed to its account and has not already been received. It runs the cheap checks first, so that junk posted to its mailboxes costs little to refuse: it opens the envelope, verifies the receipt, checks the recipient and that the coin is new, then checks the membership opening, and verifies $\pi_{\mathsf{prep}}$ last. It caches a verified $\pi_{\mathsf{prep}}$ by its sigil, so later handoffs on that sigil need no proof work, and remembers a proof that failed by its hash, so an identical copy is refused at once. It never rejects a sigil for one failed proof: anyone holding that sigil’s receipt, such as another of its recipients, could otherwise attach it to junk and block the genuine handoff. It reports the incoming payment as preconfirmed while it holds one, and as received once $\mathsf{Receive}$ credits the coin.
 
 ### Security considerations
 
@@ -1270,7 +1270,6 @@ A [courier](#courier) cannot read courier messages, but sees every mailbox’s a
 * Forward secrecy for recipients of courier messages, which needs interactive key ratchets.
 * Padding courier messages so that their sizes do not reveal their kinds.
 * Network-level anonymity towards couriers, so that a courier cannot link the addresses one client collects or posts to.
-* Limiting spam to mailboxes, which accept posts from anyone.
+* Limiting spam to mailboxes, which accept posts from anyone. A sender holding one genuine receipt can still make a wallet verify a proof for each distinct junk handoff.
 * Proving ownership of an address in zero knowledge instead of revealing its public opening.
 * Wallets on several devices, whose contact updates could fork.
-* Checking a coin handoff’s receipt before its proofs, so that junk handoffs are cheap to refuse.
