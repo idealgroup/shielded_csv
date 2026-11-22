@@ -76,6 +76,9 @@ impl RequestState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivedRequest {
     pub hash: Digest,
+    /// The mailbox of the address the request pays, which a payment to it
+    /// answers: a payment whose handoff went there.
+    pub mailbox: MailboxId,
     pub from: ContactId,
     pub amount: Option<Value>,
     pub memo: Option<String>,
@@ -481,6 +484,7 @@ impl Contacts {
     pub(crate) fn record_received(
         &mut self,
         hash: Digest,
+        mailbox: MailboxId,
         from: ContactId,
         amount: Option<Value>,
         memo: Option<String>,
@@ -495,6 +499,7 @@ impl Contacts {
         }
         self.received.push(ReceivedRequest {
             hash,
+            mailbox,
             from,
             amount,
             memo,

@@ -1228,7 +1228,7 @@ to a contact (`sent_requests`, with the contact) has a time and a state: `Open`,
 end of each pull and credit, and it overrides any other state, since the coin
 arrived), `Declined` when the contact sends a decline, and `Cancelled` when this
 wallet cancels it (`cancel_contact_request`). Each request listed to this wallet
-(`received_requests`: hash, contact, amount, memo, time received, state, time of
+(`received_requests`: hash, mailbox a payment to it goes to, contact, amount, memo, time received, state, time of
 the last change; the newest 100 are kept, so the history no longer depends on the
 courier still holding the entry) is `Open`, `Paid` by this wallet, `Dismissed` by
 it, or `Cancelled` by the contact. Only an open request moves to `Declined`,

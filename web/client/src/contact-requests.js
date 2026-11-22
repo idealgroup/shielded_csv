@@ -28,17 +28,22 @@ function outcome(row) {
 // `{ rows, paid }`: `rows` the requests to show, newest first, each `{ id,
 // kind: "sent" | "received", state, name, amount, memo, hash, created,
 // request (a received one that can be paid), label, phrase, muted }`; `paid` maps the id of a payment among `transfers` that
-// answered a sent request to `{ name, memo }`, which labels that payment's
-// own row instead of a second row for the request. `requested` is the
+// answered a sent request to `{ name, memo, kind }`, which labels that payment's
+// own row instead of a second row for the request (an incoming payment for
+// one sent, an outgoing payment for one received). `requested` is the
 // listed incoming requests that can be paid (`request` among them); `hidden`
 // the hashes removed from view.
 export function contactRequestRows({ sent = [], received = [], requested = [], transfers = [], hidden = [] }) {
   const rows = [];
   const paid = {};
   const hide = new Set(hidden);
-  const byAddress = new Map(
-    transfers.filter((t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty).map((t) => [t.counterparty, t]),
+  const answering = (direction, key) => new Map(
+    transfers.filter((t) => t.direction === direction && t.status !== "PRECONFIRMED" && t[key]).map((t) => [t[key], t]),
   );
+  const byAddress = answering("INCOMING", "counterparty");
+  // An outgoing payment answers a request received by the mailbox its handoff
+  // went to: anyone can pair the request's address with a mailbox of their own.
+  const paidMailbox = answering("OUTGOING", "recipientMailbox");
   for (const r of sent) {
     const name = r.contact_name ?? "a contact";
     const row = {
@@ -47,7 +52,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
     };
     const payment = r.state === "paid" ? byAddress.get(r.address) : undefined;
     if (payment) {
-      paid[payment.id] = { name, memo: row.memo };
+      paid[payment.id] = { name, memo: row.memo, kind: "sent" };
       continue;
     }
     if (SETTLED.has(r.state) && hide.has(r.hash)) continue;
@@ -60,6 +65,11 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
     // A listed request this wallet has paid by address may be ahead of its record.
     const state = r.state === "open" && q?.paid ? "paid" : r.state;
     if (SETTLED.has(state) && hide.has(r.hash)) continue;
+    const payment = state === "paid" && r.mailbox ? paidMailbox.get(r.mailbox) : undefined;
+    if (payment) {
+      paid[payment.id] = { name: r.contact_name ?? q?.fromName ?? "A contact", memo: r.memo ?? "", kind: "received" };
+      continue;
+    }
     rows.push({
       id: `from-${r.hash}`, kind: "received", hash: r.hash, contact: r.contact, state,
       name: r.contact_name ?? q?.fromName ?? "A contact", request: q?.request ?? null,

@@ -5154,6 +5154,7 @@ impl<P: AccountProver> WalletService<P> {
                 {
                     self.wallet.contacts_mut().record_received(
                         hash,
+                        request.mailbox(),
                         from,
                         request.amount,
                         request.memo.clone(),

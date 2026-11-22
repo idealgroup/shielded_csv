@@ -3088,7 +3088,8 @@ mod tests {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
         let hash = [7; 32];
-        w.contacts_mut().record_received(hash, 0, None, None, 1);
+        w.contacts_mut()
+            .record_received(hash, MailboxId([1; 32]), 0, None, None, 1);
         let before = w.clone();
         w.send(wallet(2).address(), Value(3)).unwrap();
         w.contacts_mut().tombstone(None, hash);
