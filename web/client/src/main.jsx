@@ -357,7 +357,7 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = nameOf?.(tx.counterparty);
-  if (tx.paidRequest) return `${tx.paidRequest.name} paid your request`;
+  if (tx.paidRequest) return tx.paidRequest.kind === "sent" ? `${tx.paidRequest.name} paid your request` : `Paid ${tx.paidRequest.name}'s request`;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (tx.ownRequest) return "Request paid";

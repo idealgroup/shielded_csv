@@ -56,7 +56,7 @@ test("a paid sent request labels the payment to its address instead of a second 
   const payment = { id: "7", direction: "INCOMING", status: "COMPLETED", counterparty: "address-p" };
   const result = contactRequestRows({ sent: [sent("p", "paid")], transfers: [payment] });
   assert.deepEqual(result.rows, []);
-  assert.deepEqual(result.paid, { 7: { name: "Alice", memo: "Rent" } });
+  assert.deepEqual(result.paid, { 7: { name: "Alice", memo: "Rent", kind: "sent" } });
   // Without the payment on hand the request still reads Paid.
   assert.equal(rows({ sent: [sent("p", "paid")], transfers: [] })[0].label, "Paid");
   // Another address, an outgoing payment, or a preconfirmed one answers nothing.
@@ -78,4 +78,16 @@ test("only a request that ended unpaid can be hidden, by its hash", () => {
 test("a contact since removed is named plainly", () => {
   assert.equal(requestTitle(rows({ sent: [sent("a", "open", { contact_name: null })] })[0]), "You asked a contact");
   assert.equal(requestTitle(rows({ received: [received("a", "open", { contact_name: null })] })[0]), "A contact requests");
+});
+
+test("a paid received request labels the outgoing payment to its address instead of a second row", () => {
+  const payment = { id: "9", direction: "OUTGOING", status: "COMPLETED", counterparty: "pays-b" };
+  const input = { received: [received("b", "paid", { address: "pays-b" })], transfers: [payment] };
+  const result = contactRequestRows(input);
+  assert.deepEqual(result.rows, []);
+  assert.deepEqual(result.paid, { 9: { name: "Alice", memo: "Pizza", kind: "received" } });
+  // Without the payment among the transfers the request still reads Paid.
+  assert.equal(rows({ ...input, transfers: [] })[0].label, "Paid");
+  // An incoming payment to that address answers nothing.
+  assert.equal(rows({ ...input, transfers: [{ ...payment, direction: "INCOMING" }] }).length, 1);
 });

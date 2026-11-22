@@ -4599,6 +4599,7 @@ impl WalletService {
                 {
                     self.wallet.contacts_mut().record_received(
                         hash,
+                        request.address().to_bytes(),
                         from,
                         request.amount,
                         request.memo.clone(),

@@ -1296,7 +1296,7 @@ impl GlassWallet {
 
     /// The requests contacts sent this wallet that it listed, oldest first
     /// (the newest 100), kept after the courier no longer holds them: `[{
-    /// contact, contact_name, hash, amount, memo, received, state,
+    /// contact, contact_name, hash, address, amount, memo, received, state,
     /// changed_at }]`. `state` is `"open"`, `"paid"` (by this wallet),
     /// `"dismissed"` (by this wallet) or `"cancelled"` (by the contact).
     /// `received` and `changed_at` are unix seconds.
@@ -1306,6 +1306,7 @@ impl GlassWallet {
             contact: u32,
             contact_name: Option<String>,
             hash: String,
+            address: String,
             amount: Option<u64>,
             memo: Option<String>,
             received: u64,
@@ -1320,6 +1321,7 @@ impl GlassWallet {
                 contact: r.from,
                 contact_name: service.contact(r.from).ok().map(|c| c.name.clone()),
                 hash: hex::encode(r.hash),
+                address: hex::encode(r.address),
                 amount: r.amount.map(|a| a.0),
                 memo: r.memo.clone(),
                 received: r.received_at,
