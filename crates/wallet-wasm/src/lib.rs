@@ -71,7 +71,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use glass_core::claim::withdrawal::{
-    L1Network, ScriptType, parse_lightning_invoice, script_of_address,
+    L1Network, ScriptType, address_of_script, parse_lightning_invoice, script_of_address,
 };
 use glass_core::parameters::NetworkId;
 use glass_core::resource::value::Value;
@@ -545,6 +545,9 @@ struct WithdrawalView {
     script: String,
     kind: &'static str,
     invoice: Option<String>,
+    /// For an on-chain withdrawal, the address its script pays (on a local
+    /// chain, which has no L1, as a signet address), for showing it.
+    address: Option<String>,
     reason: Option<String>,
     /// `unclaimed`, `acknowledged`, `payout_recorded`, `lightning_pending`,
     /// `paid`, `expired` or `rejected`.
@@ -565,6 +568,7 @@ impl From<&glass_wallet::Withdrawal> for WithdrawalView {
                 "onchain"
             },
             invoice: w.opening.lightning_invoice().map(str::to_owned),
+            address: None,
             reason: match &w.outcome {
                 Some(glass_wallet::WithdrawalOutcome::LightningPending { reason }) => {
                     reason.clone()
@@ -1151,12 +1155,19 @@ impl GlassWallet {
     /// The transfer history, newest first.
     pub fn history(&self) -> Result<JsValue, JsValue> {
         let service = self.service()?;
+        let l1 = l1_network(service.network().chain).unwrap_or(L1Network::Signet);
         let views: Vec<TransferView> = service
             .history()
             .iter()
             .rev()
             .map(|t| TransferView {
-                withdrawal: service.wallet().withdrawal(t.id).map(Into::into),
+                withdrawal: service.wallet().withdrawal(t.id).map(|w| WithdrawalView {
+                    address: w
+                        .opening
+                        .onchain_script()
+                        .and_then(|script| address_of_script(script, l1)),
+                    ..WithdrawalView::from(w)
+                }),
                 ..t.into()
             })
             .collect();

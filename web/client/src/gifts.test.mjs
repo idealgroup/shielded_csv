@@ -320,7 +320,7 @@ test("a given gift's link is offered only on the network it was made on", async 
   assert.equal(loading.givenHere(record), undefined);
   assert.equal(loading.givenHere({ secret: SECRET_A }), false);
   // Unknown offers nothing: neither the link nor Remove.
-  assert.match(main, /\{!\(unverified && !received\) && <BarAction icon=\{DELETE_ICON\}/);
+  assert.match(main, /\{!\(unverified && !received\) && \(\s+<BarAction\s+icon=\{DELETE_ICON\}/);
   assert.match(main, /<CopyLinkAction value=\{giftUrl\(tx\.gift\.secret\)\} disabled=\{unverified\} \/>/);
   // The Activity row offers the link only for a gift made here.
   assert.match(main, /const received = tx\.gift\.status === "claimed" \|\| tx\.giftHere === false;\s+const unverified = tx\.giftHere === undefined;/);
