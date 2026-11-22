@@ -45,7 +45,7 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, EmptyState, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -892,15 +892,15 @@ function ImportProof() {
     }
   };
   return (
-    <PressDepth depth={0} onClick={pick} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
-      <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+    <PressDepth depth={0} onClick={pick} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
+      <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
         <span className="flex items-center gap-2">
           <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[16px]" />
           Import a handoff file
         </span>
-        <Swap id={status}>{status && <span className="text-[12.5px] font-normal">{status}</span>}</Swap>
+        <Swap id={status}>{status && <span className="text-[12px] font-normal">{status}</span>}</Swap>
       </span>
-      <span className="w-full truncate text-[11.5px]">A payer can share a sealed handoff directly</span>
+      <span className="w-full truncate text-[12px]">A payer can share a sealed handoff directly</span>
     </PressDepth>
   );
 }
@@ -1051,7 +1051,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.mailbox)} asked to be your contact. Name them to accept.</p>}
+      {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1087,17 +1087,17 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
           }
         />
       )}
-      <div className="flex gap-2 pt-1">
-        <PressDepth type="submit" disabled={busy}>
-          {introduction ? "Accept" : "Add"}
+      <div className="flex justify-end gap-2 pt-1">
+        <PressDepth onClick={onBack}>
+          Back
         </PressDepth>
         {introduction ? (
           <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
         ) : (
           <PressDepth onClick={() => setScanning(true)} aria-label="Scan a contact card">Scan</PressDepth>
         )}
-        <PressDepth onClick={onBack} wrapperClassName="ml-auto">
-          Back
+        <PressDepth type="submit" disabled={busy}>
+          {introduction ? "Accept" : "Add"}
         </PressDepth>
       </div>
     </form>
@@ -1133,7 +1133,7 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
   const Choice = ({ value, title }) => {
     const on = (contact.courier ?? undefined) === value;
     return (
-      <PressDepth depth={on ? 2 : 1} onClick={() => !on && run(() => actions.setContactCourier(contact.id, value), "Could not change the courier")} disabled={busy} aria-pressed={on} className="h-8! gap-1! px-2! text-[11.5px]!">
+      <PressDepth depth={on ? 2 : 1} onClick={() => !on && run(() => actions.setContactCourier(contact.id, value), "Could not change the courier")} disabled={busy} aria-pressed={on} className="h-8! gap-1! px-2! text-[12px]!">
         {on && <Icon path={CHECK_ICON} className="size-[12px]" />}
         {title}
       </PressDepth>
@@ -1155,9 +1155,9 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
         {!contact.pending && !contact.card_courier && (
           <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
         )}
-        <div className="flex gap-2 pt-1">
+        <div className="flex justify-end gap-2 pt-1">
+          <PressDepth onClick={onBack}>Back</PressDepth>
           <PressDepth type="submit" disabled={busy}>Save</PressDepth>
-          <PressDepth onClick={onBack} wrapperClassName="ml-auto">Back</PressDepth>
         </div>
       </form>
       <div className="flex flex-col gap-1.5">
@@ -1171,19 +1171,19 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
           {contact.requests.map((r) => (
-            <div key={r.hash} className="flex items-center justify-between gap-2 text-[12.5px]">
+            <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
               <span className="min-w-0 truncate">
                 {r.amount ? formatBtc(r.amount) : "Any amount"}
                 {r.memo ? ` · ${r.memo}` : ""}
               </span>
-              <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[11.5px]!">
+              <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[12px]!">
                 Cancel
               </PressDepth>
             </div>
           ))}
         </div>
       )}
-      {error && <p role="alert" className="text-[12.5px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
     </div>
   );
 }
@@ -1235,14 +1235,14 @@ function MyCard({ actions, onBack }) {
   return (
     <div className="flex flex-col gap-2">
       {error && (
-        <div role="alert" className="flex flex-col gap-2 text-[12.5px] leading-snug">
+        <div role="alert" className="flex flex-col gap-2 text-[12px] leading-snug">
           <p>{error}</p>
           <PressDepth onClick={() => setAttempt((value) => value + 1)}>Retry contact card</PressDepth>
         </div>
       )}
       <div className="flex flex-col items-center gap-2.5 pt-1">
         <QrCanvas text={card} onClick={() => card && copy(card)} label="Copy contact card" size={200} />
-        <div className="flex items-center gap-3 whitespace-nowrap text-[12.5px]">
+        <div className="flex items-center gap-3 whitespace-nowrap text-[12px]">
           {canShare ? (
             <TextAction icon={SHARE_ICON} disabled={!card} onClick={() => handOut(card, offered, () => navigator.share({ text: card }).catch(() => {}))}>
               Share
@@ -1256,7 +1256,7 @@ function MyCard({ actions, onBack }) {
             {replacing ? "Tap again to replace" : "New card"}
           </TextAction>
         </div>
-        {replacing && <p className="text-center text-[11.5px] leading-snug">A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected.</p>}
+        {replacing && <p className="text-center text-[12px] leading-snug">A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected.</p>}
       </div>
       <PressDepth onClick={onBack} wrapperClassName="self-end">
         Back
@@ -1272,7 +1272,7 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
-  const title = shown?.card ? "My contact card" : shown?.introduction ? "Introduction" : shown?.contact ? "Contact" : "Add contact";
+  const title = shown?.card ? "My contact card" : shown?.introduction ? "Someone wants to be your contact" : shown?.contact ? "Contact" : "Add contact";
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
       {shown?.card ? (
@@ -1315,7 +1315,7 @@ function Steps({ items }) {
   return (
     <ol className="flex flex-col gap-2">
       {items.map((item, i) => (
-        <li key={item} className="flex items-center gap-3 text-[13.5px]">
+        <li key={item} className="flex items-center gap-3 text-[14px]">
           <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums dark:border-white">{i + 1}</span>
           <span>{item}</span>
         </li>
@@ -1326,6 +1326,10 @@ function Steps({ items }) {
 
 // A mode's place in Send, so a change of mode slides forward (from the
 // right) or back.
+// Where every tab's pane starts below the frame's top: its top section (92px)
+// and the gap under it (8px).
+const PANE_TOP = 100;
+
 const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, unlock: 2, link: 3 };
 
 // Filtering a draft keeps its selected survivor, or the next surviving
@@ -1419,6 +1423,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const room = useRef(null);
   const frame = useRef(null);
   const [listHeight, setListHeight] = useState(undefined);
+  // How far down the pad's list starts: at the pane's top, under the balance,
+  // as every other view's pane does, or from the frame's top where there is
+  // no room for that.
+  const [listTop, setListTop] = useState(0);
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -1652,13 +1660,18 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   }, [mode]);
 
   // The list's height: from the top of the top section to 8px above the
-  // amount line, which the spacer's bottom is.
+  // amount line, which the spacer's bottom is. It starts at the pane's top
+  // (the top section and its gap, 100px down) when two rows still fit.
   useLayoutEffect(() => {
     if (mode !== "pad") return;
     const measure = () => {
       const pane = room.current?.getBoundingClientRect();
       const top = frame.current?.getBoundingClientRect();
-      if (pane && top) setListHeight(Math.round(pane.bottom - top.top - 8));
+      if (pane && top) {
+        const height = Math.round(pane.bottom - top.top - 8);
+        setListHeight(height);
+        setListTop(height - PANE_TOP >= 112 ? PANE_TOP : 0);
+      }
     };
     measure();
     const watch = new ResizeObserver(measure);
@@ -2146,7 +2159,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     <div inert={submitting || undefined} className="no-scrollbar h-full overflow-y-auto rounded-[12px] border border-black dark:border-white">
       <AnimatePresence initial={false} mode="popLayout">
         {listed.map((p) => (
-          <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+          <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
             <PressDepth
               depth={0}
               aria-label={`Change the payment to ${label(p)}`}
@@ -2154,8 +2167,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
               wrapperClassName="min-w-0 flex-1"
               className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
             >
-              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-semibold"}`}>{label(p)}</span>
-              <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
+              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-medium"}`}>{label(p)}</span>
+              <span className="w-full truncate text-[12px] tabular-nums">{details(p)}</span>
             </PressDepth>
             <div className="text-right tabular-nums">
               {p.pasted && !p.amount ? <div className="text-[12px]">Enter amount</div> : (
@@ -2176,8 +2189,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
 
   const top =
     mode === "pad" ? (
-      <Slide key="pad-list" dir={side} className="absolute inset-0">
-        <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight }}>
+      <Slide key={listTop ? "balance" : "pad-list"} dir={side} className="absolute inset-0">
+        {listTop > 0 && <Balance balance={balance} usd={formatUsd(balance, price)} />}
+        <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight, paddingTop: listTop }}>
           {paymentList}
         </div>
       </Slide>
@@ -2245,25 +2259,25 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         {mode === "to" && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
             <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
-              <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+              <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
                 <Icon path={SCAN_ICON} className="size-[26px]" />
                 Scan
               </PressDepth>
-              <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+              <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
                 <Icon path={PASTE_ICON} className="size-[26px]" />
                 Paste
               </PressDepth>
               {/* A gift is made on its own, not among payments kept, and
                   not when Send is opened for a withdrawal. */}
               {!listed.length && !start.withdraw && (
-                <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
                   <Icon path={QR_ICON} className="size-[26px]" />
                   Gift
                 </PressDepth>
               )}
             </div>
             {(start.withdraw || reading) && (
-              <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
+              <div className="flex items-center justify-between gap-2 pt-2 text-[12px]">
                 {start.withdraw && <TextAction icon={EDIT_ICON} onClick={paste}>Enter address or invoice</TextAction>}
                 {reading && <span role="status">Reading request…</span>}
               </div>
@@ -2271,7 +2285,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
             <AnimatePresence initial={false}>
               {(recipientError || sendError) && (
                 <Collapse key={recipientError || sendError}>
-                  <p role="alert" className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                  <p role="alert" className="pt-3 text-[12px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
                   {reuseChoice}
                 </Collapse>
               )}
@@ -2318,7 +2332,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           <Slide key="unlock-loading" dir={side} className="flex flex-1 flex-col items-center justify-center gap-3">
             {recipientError ? (
               <>
-                <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>
+                <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>
                 <PressDepth onClick={loadUnlock}>Retry</PressDepth>
               </>
             ) : <p role="status">Checking the bridge</p>}
@@ -2327,24 +2341,24 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
-            {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
+            {sendError && <p role="alert" className="pb-2 text-[12px] text-red-600 dark:text-red-400">{sendError}</p>}
             <div inert={submitting || undefined}>
               {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
                 <div className="flex pb-2">
-                  <TextAction icon={tell ? CHECK_ICON : PERSON_ICON} onClick={() => setTell(!tell)} label={`Tell ${recipient.contact.name} it was me`} pressed={tell}>
+                  <Switch on={tell} onClick={() => setTell(!tell)} label={`Tell ${recipient.contact.name} it was me`}>
                     Tell {recipient.contact.name} it was me
-                  </TextAction>
+                  </Switch>
                 </div>
               )}
               {/* What a Lightning address's service says the payment is
                   for, in full: the slide confirms it, and its invoice must
                   carry exactly these details. */}
               {mode === "pad" && recipient?.lightning?.address && recipient.lightning.description && (
-                <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-snug">
+                <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[12px] leading-snug">
                   “{recipient.lightning.description}”
                 </p>
               )}
-              {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
+              {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[12px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
               <AmountLine
                 amount={amount}
                 price={price}
@@ -2397,10 +2411,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           }}
           className="flex flex-col gap-2"
         >
-          {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
+          {recipientError && <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
           {reuseChoice}
           {listErrors?.length > 0 && (
-            <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12.5px] text-red-600 dark:text-red-400">
+            <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
               {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
             </ul>
           )}
@@ -2492,7 +2506,7 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
   };
   return (
     <div className="flex flex-1 flex-col justify-center gap-4 px-1">
-      <div className="text-center text-[13.5px]">
+      <div className="text-center text-[14px]">
         Withdrawals open with one public post. It must contain <span className="font-semibold">{code}</span>
         {gate.require?.length ? <> and {gate.require.join(", ")}</> : null}; the rest is yours to write.
       </div>
@@ -2599,7 +2613,7 @@ function AmountLine({ amount, price, side, sub }) {
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
-        <div className="flex items-center gap-1 text-[12.5px] text-black dark:text-white">{sub}</div>
+        <div className="flex items-center gap-1 text-[12px] text-black dark:text-white">{sub}</div>
       </div>
       {side}
       {price ? (
@@ -3182,9 +3196,11 @@ function QrCard({ uri: current, amount, memo, price, room, buttons, onClick }) {
   const band = Math.max(NOTCH.height, CARD_PAD + tagHeight);
   const size = Math.max(0, Math.floor(Math.min(width - 2 - 2 * CARD_PAD, box.height - depth - 2 - band - 2 * CARD_PAD) / 4) * 4);
   const ready = width > 0 && size >= 64;
-  // The card is as tall as its code needs; room the pane has left over
-  // stays under it.
-  const height = ready ? band + size + 2 * CARD_PAD + 2 : 0;
+  // The card is as tall as the pane, less its depth, with the code centred
+  // in the room under the tag (as tall as it needs on a small phone).
+  const needed = band + size + 2 * CARD_PAD + 2;
+  const height = ready ? Math.max(needed, box.height - depth) : 0;
+  const slack = ready ? Math.floor((height - needed) / 2) : 0;
   // The tag's left edge is the code's.
   const left = ready ? (width - size) / 2 : 1 + CARD_PAD;
   const { pressed, origin, ref, bind } = usePressDepth();
@@ -3265,7 +3281,7 @@ function QrCard({ uri: current, amount, memo, price, room, buttons, onClick }) {
             </span>
           </div>
           {ready && (
-            <div className="absolute" style={{ left: (width - size) / 2, top: band + CARD_PAD + 1 }}>
+            <div className="absolute" style={{ left: (width - size) / 2, top: band + CARD_PAD + 1 + slack }}>
               <QrImage text={uri} size={size} />
             </div>
           )}
@@ -3288,6 +3304,23 @@ function notchedPath(w, h, nw, nh, r, inset) {
   return (
     `M${r} ${i}H${wall - out}A${out} ${out} 0 0 1 ${wall} ${r}V${nh - r}A${r + i} ${r + i} 0 0 0 ${w - nw + r} ${floor}H${w - r}` +
     `A${out} ${out} 0 0 1 ${w - i} ${floor + out}V${h - r}A${out} ${out} 0 0 1 ${w - r} ${h - i}H${r}A${out} ${out} 0 0 1 ${i} ${h - r}V${r}A${out} ${out} 0 0 1 ${r} ${i}Z`
+  );
+}
+
+// An on/off choice: a switch before its label, filled when on.
+function Switch({ on, onClick, label, children }) {
+  return (
+    <PressDepth depth={0} onClick={onClick} aria-label={label} aria-pressed={on} wrapperClassName="shrink-0" className={`${TEXT_ACTION} gap-2.5!`}>
+      <span aria-hidden className={`relative h-5 w-9 shrink-0 rounded-full border border-black transition-colors duration-150 dark:border-white ${on ? "bg-black dark:bg-white" : ""}`}>
+        <motion.span
+          initial={false}
+          animate={{ x: on ? 16 : 0 }}
+          transition={SPRING}
+          className={`absolute left-[2px] top-[2px] size-3 rounded-full transition-colors duration-150 ${on ? "bg-white dark:bg-black" : "bg-black dark:bg-white"}`}
+        />
+      </span>
+      {children}
+    </PressDepth>
   );
 }
 
@@ -3363,7 +3396,7 @@ function MessageBox({ value, onChange }) {
 // with no pen.
 function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit, onIntroduction }) {
   const faucetRow = faucet && (
-    <div key="faucet" className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+    <div key="faucet" className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
       <PressDepth
         depth={0}
         onClick={onPickFaucet}
@@ -3371,15 +3404,15 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
-        <span className="w-full truncate text-[14px] font-semibold">Faucet</span>
-        <span className="w-full truncate text-[11.5px]">{faucet.line}</span>
+        <span className="w-full truncate text-[14px] font-medium">Faucet</span>
+        <span className="w-full truncate text-[12px]">{faucet.line}</span>
       </PressDepth>
     </div>
   );
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {introductions.map((intro) => (
-        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
             depth={0}
             onClick={() => onIntroduction(intro)}
@@ -3387,14 +3420,14 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
-            <span className="w-full truncate text-[14px] font-semibold">Wants to be your contact</span>
-            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[14px] font-medium">Someone wants to be your contact</span>
+            <span className="w-full truncate text-[12px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
           </PressDepth>
         </div>
       ))}
       {faucet?.first && faucetRow}
       {contacts.map((c) => (
-        <div key={c.id} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+        <div key={c.id} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
             depth={0}
             onClick={() => (c.pending ? onEdit(c) : onPick(c))}
@@ -3403,8 +3436,8 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
             wrapperClassName="min-w-0 flex-1"
             className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending || (!c.card_courier && verb === "Ask") ? "opacity-50" : ""}`}
           >
-            <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-            <span className="w-full truncate text-[11.5px]">
+            <span className="w-full truncate text-[14px] font-medium">{c.name}</span>
+            <span className="w-full truncate text-[12px]">
               {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
             </span>
           </PressDepth>
@@ -3415,9 +3448,9 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
       ))}
       {faucet && !faucet.first && faucetRow}
       {empty && !introductions.length ? (
-        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact card, or share yours so they can add you.</p>
+        <EmptyState icon={PERSON_ICON}>No contacts yet. Add one with their contact card, or share yours so they can add you.</EmptyState>
       ) : contacts.length === 0 && !introductions.length && !faucet ? (
-        <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
+        <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ) : null}
     </div>
   );
@@ -3429,18 +3462,18 @@ function SettingsList({ courier, onCourier }) {
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       <div className="border-b border-black dark:border-white">
-        <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
-          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+        <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
+          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
             <span className="flex items-center gap-2">
               <Icon path={COURIER_ICON} className="size-[16px]" />
               Courier
             </span>
-            <span className="flex items-center gap-1 text-[12.5px] font-normal">
+            <span className="flex items-center gap-1 text-[12px] font-normal">
               {courier.current ? hostOf(courier.current) : "No courier"}
               <Icon path={CHEVRON_RIGHT_ICON} className="size-[14px]" />
             </span>
           </span>
-          <span className="w-full truncate text-[11.5px]">Where your requests say the proof should go</span>
+          <span className="w-full truncate text-[12px]">Where your requests say the proof should go</span>
         </PressDepth>
       </div>
       <div className="border-b border-black dark:border-white">
@@ -3478,13 +3511,13 @@ function CourierList({ courier, onPick }) {
           disabled={busy}
           aria-pressed={on}
           wrapperClassName="w-full"
-          className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal! ${on ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+          className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal! ${on ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
         >
-          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
             <span className="truncate">{title}</span>
             {on && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
           </span>
-          {hint && <span className="w-full truncate text-[11.5px]">{hint}</span>}
+          {hint && <span className="w-full truncate text-[12px]">{hint}</span>}
         </PressDepth>
       </div>
     );
@@ -3571,7 +3604,7 @@ function GiftQr({ gift, onBack }) {
       <div {...slot}>
         <QrCanvas text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" size={size} />
       </div>
-      <p className="text-center text-[12.5px] text-black dark:text-white">
+      <p className="text-center text-[12px] text-black dark:text-white">
         {status || "Treat this link like cash: anyone who sees it can take the coins."}
       </p>
       <div className="flex gap-2">
@@ -3689,14 +3722,14 @@ function GiftLanding({ secret, onCreate }) {
       )}
       {status === "not_ready" && (
         <>
-          <p className="text-center text-[12.5px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
+          <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
           <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
             Retry
           </PressDepth>
         </>
       )}
       {status === "ready" && inApp && (
-        <p className="text-center text-[12.5px] leading-snug">
+        <p className="text-center text-[12px] leading-snug">
           This page opened inside the messenger. A wallet created here can be lost, along with the gift.
           {!android && " Tap Open in browser, then choose Safari in the sheet."}
         </p>
@@ -3706,7 +3739,7 @@ function GiftLanding({ secret, onCreate }) {
           <motion.div key={have ? "have" : "choose"} {...FADE} className={`flex flex-col gap-3 ${have ? "items-center" : ""}`}>
             {have ? (
               <>
-                <p className="text-center text-[12.5px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
+                <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
                 <CopyPress value={giftUrl(secret)} label="Copy link" />
                 <PressDepth onClick={() => setHave(false)}>Back</PressDepth>
               </>
@@ -3723,7 +3756,7 @@ function GiftLanding({ secret, onCreate }) {
                 <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
                   Create a new wallet here
                 </PressDepth>
-                {copied && <p className="text-center text-[12.5px] leading-snug">Link copied. Open your browser and paste it there.</p>}
+                {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
               </>
             )}
           </motion.div>
@@ -3772,7 +3805,7 @@ function PreviousNetworkWallet({ onRemoved }) {
   // The warning takes the explanation's place, so the banner stays short.
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-[12.5px] leading-relaxed text-black dark:text-white">
+      <p className="text-[12px] leading-relaxed text-black dark:text-white">
         {confirming
           ? "This removes the previous wallet from this browser. Without its saved file or its 12 words, it can't be recovered."
           : "The network was restarted, so this wallet's coins can't be used here. Save its file to keep it, then start a new wallet."}
@@ -3783,7 +3816,7 @@ function PreviousNetworkWallet({ onRemoved }) {
           {confirming ? "Remove it and start new" : "Start new wallet"}
         </PressDepth>
       </div>
-      {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p className="text-[12px] text-red-600 dark:text-red-400">{error}</p>}
     </div>
   );
 }
@@ -3977,8 +4010,7 @@ function RequestRow({ entry, onShow, onRemove }) {
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
         <span className="text-[14px] font-medium">Request</span>
-        {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
-        <span className="text-[12px]">{timeAgo(entry.created)}</span>
+        <span className="w-full truncate text-[12px]">{[entry.memo, timeAgo(entry.created)].filter(Boolean).join(" · ")}</span>
       </PressDepth>
       <div className="flex shrink-0 items-center gap-3">
         <PressDepth aria-label="Remove this request" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -4054,8 +4086,7 @@ function RequestedRow({ entry, onPay, onDismiss }) {
       <span className="w-full truncate text-[14px] font-medium">
         {who} requests {entry.amount ? formatBtc(entry.amount) : "a payment"}
       </span>
-      {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
-      <span className="text-[12px]">{timeAgo(entry.created)}</span>
+      <span className="w-full truncate text-[12px]">{[entry.memo, timeAgo(entry.created)].filter(Boolean).join(" · ")}</span>
     </>
   );
   return (
@@ -4168,8 +4199,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
                         )}
                       </div>
-                      {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
-                      <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
+                      <div className="truncate text-[12px] text-black dark:text-white">{[desc, tx.created && timeAgo(tx.created)].filter(Boolean).join(" · ") || "\u00a0"}</div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
                       {/* Only the payer hands a proof on. */}

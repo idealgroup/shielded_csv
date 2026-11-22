@@ -49,24 +49,26 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-// The frame's height on a small phone, and what its width may be at most
-// for the height it gets: one width rules the page (the tab bar, Request's
-// card, the lists, the pads), so on a screen too short for the frame it
-// narrows as a whole, Request's code with it, rather than scrolling. The
+// The frame's height on the smallest phone it is made for, and what its width
+// may be at most for the height it gets: one width rules the page (the tab
+// bar, Request's card, the lists, the pads), so on a screen too short for the
+// frame it narrows as a whole, Request's code with it, rather than scrolling.
+// A taller screen gives the extra height to the pane. The
 // card takes the frame's height less the buttons' top (20 px), the foot
 // row, the tab bar and the gaps (108 px), and holds its code under a notch
 // of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
 // `h - 178` a side, in a card 18 px wider.
 const FRAME_HEIGHT = 524;
-const widthFor = (height) => Math.max(260, height - 160);
+const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
 export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
-  // The page never scrolls: the wallet is a block as tall as a small phone's
-  // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. Each tab's top section, its pane, the tab's own two
+  // The page never scrolls: the wallet fills the screen (up to 900 px, centred
+  // beyond that), and what a taller screen adds goes to the pane, not to the
+  // padding above and below; the top section, the foot and the tab bar keep
+  // their sizes. Each tab's top section, its pane, the tab's own two
   // actions left and right (`foot`: Activity's backup and withdrawal, Request's
   // share or contacts), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The frame's fixed height keeps the bar in place
+  // with nothing under it. The frame's height keeps the bar in place
   // whatever the foot takes; a pane scrolls inside if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
@@ -80,7 +82,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   }, []);
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[524px] min-h-0 flex-col">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[900px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
@@ -93,7 +95,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
         <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
           <AnimatePresence initial={false} custom={dir}>
             {foot && (
-              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
+              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
                 {foot}
               </Slide>
             )}
@@ -149,8 +151,9 @@ export function Balance({ balance, usd }) {
   return (
     <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
-      {/* The ₿ sits in a slot as wide as ValueFlash's arrow slot on the
-          right, so the digits themselves are centred over the fiat value. */}
+      {/* The ₿ and the digits are one unit, centred over the fiat value:
+          ValueFlash's arrow slot on the right is taken out of the unit's
+          width (the arrow shows beside it for a moment). */}
       <motion.div
         initial={false}
         animate={{ opacity: balance === null ? 0 : 1 }}
@@ -159,10 +162,10 @@ export function Balance({ balance, usd }) {
         ref={figure}
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
-        <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
+        <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
           ₿
         </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
@@ -186,13 +189,29 @@ export function ActivityLayout({ top, history, foot }) {
   );
 }
 
+// An empty list: an icon, one line and, if there is something to do, an action.
+export function EmptyState({ icon, children, action }) {
+  return (
+    <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-[14px] text-black dark:text-white">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-7">
+        <path d={icon} />
+      </svg>
+      <p>{children}</p>
+      {action}
+    </div>
+  );
+}
+
+const HISTORY_ICON =
+  "M480-120q-138 0-240.5-91.5T122-440h82q14 104 92.5 172T480-200q117 0 198.5-81.5T760-480q0-117-81.5-198.5T480-760q-69 0-129 32t-101 88h110v80H120v-240h80v94q51-64 124.5-99T480-840q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-480q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z";
+
 export function NoTransactions() {
-  return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
+  return <EmptyState icon={HISTORY_ICON}>No transactions yet</EmptyState>;
 }
 
 // A PressDepth without its border or depth, so an action reads as text and
 // still gives under the finger.
-export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
+export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12px]! font-semibold!";
 
 // Activity's foot: the backup on the left, and on the right `right`, the
 // withdrawal where the network has a bridge.
@@ -243,7 +262,7 @@ export function BackupWordsButton({ onClick }) {
       duration={1000}
       resetAfter={600}
       confirmLabel="Backup"
-      className="h-7! border-0! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:bg-transparent!"
+      className="h-7! border-0! bg-transparent! px-1.5! text-[12px]! font-semibold! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
