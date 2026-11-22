@@ -293,11 +293,11 @@ pub struct CourierSection {
     pub enable: Option<bool>,
     /// Address the courier binds its REST API on.
     pub addr: Option<String>,
-    /// The origin wallets reach this courier at, in RFC 6454 ASCII form
-    /// (`https://host`: lowercase, the port only if not the scheme's default,
-    /// no path): signatures are bound to it. Defaults to `http://{addr}`;
-    /// set it behind a proxy.
-    pub origin: Option<String>,
+    /// The public base URL wallets reach this courier at, e.g.
+    /// `https://host/courier` behind a proxy that strips `/courier`: lowercase
+    /// `http(s)://host[:port][/path]`. Signatures cover its origin and path
+    /// prefix. Defaults to `http://{addr}`.
+    pub url: Option<String>,
     /// Directory holding the mailboxes; required when enabled.
     pub data_dir: Option<PathBuf>,
     /// Entries per mailbox (default 64).

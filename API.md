@@ -460,7 +460,7 @@ stored envelope. Posts are open; every other mailbox route, and backup reads,
 carry `Authorization: Mailbox <hex(subject ‖ t ‖ sig)>` (`glass_core::courier`,
 spec "Mailbox access"): `subject` is the address's 64-byte opening `Q ‖ b`
 (the backup key for a backup read), `t` the Unix time as 8 big-endian bytes,
-and `sig` a BIP340 signature by `Q` over the courier's `origin`, the
+and `sig` a BIP340 signature by `Q` over the courier's origin, the
 uppercase method, the request's path and query as received, and `t`. The
 courier answers `401` unless `H_addr(Q, b)` is the path's address, `t` is
 within 300 s of its clock and the signature verifies; it keeps no state for
@@ -478,12 +478,15 @@ disagrees.
 | `PUT /backup/{key}` | Signed in the body, no header; octet-stream body: the 32-byte SHA-256 digest of the backup it replaces (all zero for the first), a 64-byte BIP340 signature by `key` over `backup_message(origin, previous, backup)`, then the backup. `204` stored; `400` bad key or short body; `403` bad signature; `409` the courier holds another backup than the one named; `413` backup over `MAX_BACKUP_BYTES`; `507` backup cap reached; `500` I/O error. |
 | `GET /backup/{key}` | Signed by `key` (the subject is the 32-byte key). `200` octet-stream backup or `404` none or expired. `400` bad key; `401`; `500` I/O error. |
 
-`[courier] origin` is the origin wallets reach the courier at, in RFC 6454
-ASCII form (`https://host`: lowercase, port only if not the scheme's default,
-no path), and defaults to `http://{addr}`. Set it behind a proxy: signatures
-cover it, and it is never taken from the request's `Host`. A proxy that strips
-a path prefix (`/courier`) leaves the courier signing the stripped target, so
-a wallet signs the path relative to its courier URL. List envelopes use the
+`[courier] url` is the public base URL wallets reach the courier at, in
+lowercase `http(s)://host[:port][/path]` form (no userinfo, query, fragment or
+default port), and defaults to `http://{addr}`. Signatures cover its origin
+(RFC 6454 ASCII: `https://host`) and the target a wallet sends, which is the
+URL's path prefix followed by the route. A proxy that strips the prefix
+(Caddy's `/courier`, so `url = "https://host/courier"`) leaves the courier
+receiving the bare route, so it verifies over the prefix plus the path and query
+it received, and over prefix `/list` for the batch route. The URL is never taken
+from the request's `Host`. List envelopes use the
 network prefix of `da`: `rscsv` for `memory`, `tscsv` otherwise.
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB

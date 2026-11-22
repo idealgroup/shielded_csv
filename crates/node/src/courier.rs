@@ -488,35 +488,78 @@ struct ListsResponse {
     lists: Vec<String>,
 }
 
-/// What every handler needs: the store, and the origin and network prefix
+/// Where wallets reach the courier: the public base URL, split into what
+/// signatures cover. Configured, never taken from a request's `Host`, which a
+/// relaying courier could choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl {
+    /// The origin in RFC 6454 ASCII form: `scheme://host[:port]`, lowercase,
+    /// the port only if not the scheme's default.
+    pub origin: String,
+    /// The path a proxy serves the courier under, without a trailing slash;
+    /// empty if none. A wallet signs the targets it sends, prefix included,
+    /// while the courier receives them with the prefix stripped.
+    pub prefix: String,
+}
+
+impl PublicUrl {
+    /// Split `url`, which must be lowercase ASCII `http(s)://host[:port]` and
+    /// an optional path, with no userinfo, query or fragment.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "[courier] url must be a lowercase `http(s)://host[:port][/path]` with no \
+                 userinfo, query or fragment, and no default port: {url}"
+            )
+        };
+        let (scheme, rest) = url
+            .split_once("://")
+            .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
+            .ok_or_else(invalid)?;
+        let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+        let default_port = if scheme == "http" { ":80" } else { ":443" };
+        if authority.is_empty()
+            || authority.ends_with(default_port)
+            || url != url.to_ascii_lowercase()
+            || !url.is_ascii()
+            || url.contains(['?', '#', '@', ' '])
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            origin: format!("{scheme}://{authority}"),
+            prefix: path.trim_end_matches('/').to_string(),
+        })
+    }
+}
+
+/// What every handler needs: the store, and the public URL and network prefix
 /// that signatures and list envelopes are bound to.
 struct Courier {
     store: Arc<CourierStore>,
-    /// The courier's public origin, as wallets sign it (RFC 6454 ASCII).
-    /// Configured, never taken from a request's `Host`, which a relaying
-    /// courier could choose.
-    origin: String,
+    url: PublicUrl,
     /// The network's request prefix, for list envelopes.
     hrp: &'static str,
 }
 
 impl Courier {
-    /// Whether `signature` is `key`'s over this request: `method`, `target`
-    /// (path and query as received) and `t`, at this courier's origin, with
-    /// `t` within the window of `now`.
+    /// Whether `signature` is `key`'s over this request: `method`, its
+    /// target (the URL prefix, then the path and query as received) and `t`,
+    /// at this courier's origin, with `t` within the window of `now`.
     fn signed(
         &self,
         key: &PublicKey,
         method: &str,
-        target: &str,
+        uri: &Uri,
         t: u64,
         signature: &Signature,
         now: u64,
     ) -> bool {
+        let target = format!("{}{}", self.url.prefix, target(uri));
         fresh(t, now)
             && verify(
                 key,
-                &mailbox_message(&self.origin, method, target, t),
+                &mailbox_message(&self.url.origin, method, &target, t),
                 signature,
             )
     }
@@ -536,14 +579,7 @@ impl Courier {
         let opening = AddressOpening::from_bytes(&subject.try_into().expect("64 bytes"))
             .map_err(|_| unauthorized())?;
         if opening.address() != *address
-            || !self.signed(
-                &opening.key,
-                method.as_str(),
-                target(uri),
-                t,
-                &signature,
-                now,
-            )
+            || !self.signed(&opening.key, method.as_str(), uri, t, &signature, now)
         {
             return Err(unauthorized());
         }
@@ -592,9 +628,9 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// The courier's HTTP API, for the courier at `origin` on the network whose
+/// The courier's HTTP API, for the courier at `url` on the network whose
 /// request prefix is `hrp`.
-pub fn router(store: Arc<CourierStore>, origin: String, hrp: &'static str) -> Router {
+pub fn router(store: Arc<CourierStore>, url: PublicUrl, hrp: &'static str) -> Router {
     Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/list", post(list_many))
@@ -606,7 +642,7 @@ pub fn router(store: Arc<CourierStore>, origin: String, hrp: &'static str) -> Ro
                 .put(put_backup)
                 .layer(DefaultBodyLimit::max(BACKUP_HEADER + MAX_BACKUP_BYTES)),
         )
-        .with_state(Arc::new(Courier { store, origin, hrp }))
+        .with_state(Arc::new(Courier { store, url, hrp }))
         .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
         .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
@@ -622,11 +658,11 @@ pub fn hrp_for_da(da: &str) -> &'static str {
 pub async fn serve(
     store: Arc<CourierStore>,
     addr: &str,
-    origin: String,
+    url: PublicUrl,
     hrp: &'static str,
 ) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    crate::rpc::serve(listener, router(store, origin, hrp)).await
+    crate::rpc::serve(listener, router(store, url, hrp)).await
 }
 
 /// Sweep expired entries now, and again every [`SWEEP_SECS`]: a node
@@ -786,7 +822,7 @@ async fn list_many(
         if !courier.signed(
             &opening.key,
             method.as_str(),
-            target(&uri),
+            &uri,
             t,
             &Signature(signature),
             now,
@@ -910,7 +946,7 @@ async fn put_backup(
             .into_response();
     };
     let backup = body.slice(BACKUP_HEADER..);
-    let origin = courier.origin.clone();
+    let origin = courier.url.origin.clone();
     match blocking(courier.store.clone(), move |s| {
         s.put_backup(
             &key,
@@ -957,8 +993,7 @@ async fn backup(
     let Some((subject, t, signature)) = authorization_header(&headers, 32) else {
         return unauthorized();
     };
-    if subject != key.to_bytes()
-        || !courier.signed(&key, method.as_str(), target(&uri), t, &signature, now)
+    if subject != key.to_bytes() || !courier.signed(&key, method.as_str(), &uri, t, &signature, now)
     {
         return unauthorized();
     }
@@ -1322,17 +1357,22 @@ mod tests {
     }
 
     async fn serve(limits: CourierLimits) -> Server {
+        serve_at(limits, ORIGIN).await
+    }
+
+    async fn serve_at(limits: CourierLimits, url: &str) -> Server {
+        let url = PublicUrl::parse(url).unwrap();
         let dir = scratch();
         let store = Arc::new(CourierStore::open(dir.clone(), limits).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            axum::serve(listener, router(store, ORIGIN.into(), HRP))
+            axum::serve(listener, router(store, url, HRP))
                 .await
                 .unwrap()
         });
         Server {
-            url,
+            url: base,
             dir,
             http: reqwest::Client::new(),
             task,
@@ -1751,5 +1791,65 @@ mod tests {
                 .await,
             400
         );
+    }
+
+    #[test]
+    fn the_public_url_splits_into_origin_and_prefix() {
+        let parse = |url| PublicUrl::parse(url).unwrap();
+        let url = parse("https://c.example/courier/");
+        assert_eq!(
+            (url.origin.as_str(), url.prefix.as_str()),
+            ("https://c.example", "/courier")
+        );
+        let url = parse("http://127.0.0.1:8110");
+        assert_eq!(
+            (url.origin.as_str(), url.prefix.as_str()),
+            ("http://127.0.0.1:8110", "")
+        );
+        assert_eq!(parse("https://c.example/a/b").prefix, "/a/b");
+        for bad in [
+            "ftp://c.example",
+            "c.example",
+            "https://",
+            "https://C.example",
+            "https://c.example/Courier",
+            "https://c.example:443",
+            "http://c.example:80/x",
+            "https://u@c.example",
+            "https://c.example/x?q=1",
+            "https://c.example/x#f",
+        ] {
+            assert!(PublicUrl::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Behind a proxy that strips `/courier`, the courier receives bare
+    /// paths but verifies what the wallet signed: the prefixed target.
+    #[tokio::test]
+    async fn signatures_cover_the_public_prefix() {
+        let server = serve_at(CourierLimits::default(), "https://c.example/courier/").await;
+        let alice = owner(1);
+        let origin = "https://c.example";
+        let t = now();
+        let bare = format!("/{}", alice.address());
+        let public = format!("/courier{bare}");
+        let header = |target: &str| Some(alice.auth_at(origin, "GET", target, t));
+        assert_eq!(
+            server.status("GET", &bare, header(&public), vec![]).await,
+            200
+        );
+        assert_eq!(
+            server.status("GET", &bare, header(&bare), vec![]).await,
+            401
+        );
+
+        let entry = |target: &str| {
+            let signature = sign(&alice.key, &mailbox_message(origin, "POST", target, t));
+            [&alice.opening.to_bytes()[..], &signature.0.serialize()].concat()
+        };
+        let body = |target: &str| [&t.to_be_bytes()[..], &entry(target)].concat();
+        let status = |body| server.status("POST", "/list", None, body);
+        assert_eq!(status(body("/courier/list")).await, 200);
+        assert_eq!(status(body("/list")).await, 401);
     }
 }

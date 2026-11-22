@@ -194,7 +194,7 @@ struct ValidatorSettings {
 
 struct CourierSettings {
     addr: String,
-    origin: String,
+    url: courier::PublicUrl,
     data_dir: PathBuf,
     limits: CourierLimits,
 }
@@ -385,22 +385,13 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         };
         let defaults = CourierLimits::default();
         let addr = file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into());
-        let origin = file
-            .courier
-            .origin
-            .unwrap_or_else(|| format!("http://{addr}"));
-        anyhow::ensure!(
-            origin
-                .strip_prefix("http://")
-                .or_else(|| origin.strip_prefix("https://"))
-                .is_some_and(|host| !host.is_empty() && !host.contains('/'))
-                && origin.is_ascii()
-                && origin == origin.to_ascii_lowercase(),
-            "[courier] origin must be a lowercase `scheme://host[:port]` with no path"
-        );
+        let url = courier::PublicUrl::parse(
+            &file.courier.url.unwrap_or_else(|| format!("http://{addr}")),
+        )
+        .map_err(anyhow::Error::msg)?;
         Some(CourierSettings {
             addr,
-            origin,
+            url,
             data_dir,
             limits: CourierLimits {
                 mailbox_cap: file.courier.mailbox_cap.unwrap_or(defaults.mailbox_cap),
@@ -2154,8 +2145,8 @@ fn spawn_courier(
     courier::spawn_sweeper(store.clone());
     let addr = cfg.addr.clone();
     println!("courier listening on http://{addr}");
-    let (origin, hrp) = (cfg.origin.clone(), courier::hrp_for_da(da));
-    set.spawn(async move { courier::serve(store, &addr, origin, hrp).await });
+    let (url, hrp) = (cfg.url.clone(), courier::hrp_for_da(da));
+    set.spawn(async move { courier::serve(store, &addr, url, hrp).await });
     Ok(())
 }
 

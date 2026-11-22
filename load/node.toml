@@ -33,7 +33,7 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 [courier]
 enable = true
 addr = "127.0.0.1:18110"
-origin = "http://127.0.0.1:18110"
+url = "http://127.0.0.1:18110"
 data_dir = "courier"
 # The defaults; load/profile.sh overrides them with LOAD_STORE_MB and LOAD_BACKUP_MB.
 store_cap_mb = 1024
