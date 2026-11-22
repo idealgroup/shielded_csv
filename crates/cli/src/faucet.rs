@@ -1483,6 +1483,7 @@ impl Faucet {
             to: request.clone(),
             amount: Some(amount),
             destination: None,
+            tell_sender: false,
         };
         let result = wallet.pay_deferred(vec![recipient]).await;
         let paid = wallet.history().len() > made;
@@ -1644,6 +1645,7 @@ impl Faucet {
                     to: to.clone(),
                     amount: Some(self.welcome_amount),
                     destination: None,
+                    tell_sender: false,
                 })
                 .collect()
         };

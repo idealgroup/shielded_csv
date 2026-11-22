@@ -32,7 +32,7 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
-    Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
+    Origin, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -401,6 +401,7 @@ fn recipient(
         to: request.clone(),
         amount: amount.map(Value),
         destination,
+        tell_sender: false,
     }
 }
 
@@ -1442,11 +1443,16 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     assert_eq!(held(), first);
 
     // Restored from the words: the same account, balance, addresses,
-    // history and pending sigil with its receipt.
+    // history and pending sigil with its receipt, counting two addresses
+    // beyond the backup's as issued.
     let mut restored = restore(&words).await.unwrap();
-    assert_eq!(restored.wallet(), alice.wallet());
+    assert_eq!(restored.wallet().mnemonic(), alice.wallet().mnemonic());
+    assert_eq!(
+        restored.wallet().pending_sigil(),
+        alice.wallet().pending_sigil()
+    );
     assert_eq!(restored.balance(), Value(7));
-    assert_eq!(restored.wallet().addresses_issued(), 2);
+    assert_eq!(restored.wallet().addresses_issued(), 4);
     assert_eq!(
         restored.address_at(1).unwrap(),
         alice.address_at(1).unwrap()
@@ -1481,7 +1487,12 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     alice.ratchet().await.unwrap();
     alice.mint(Value(1)).await.unwrap();
     assert!(matches!(alice.back_up().await, Err(Error::BackupConflict)));
-    assert_eq!(restore(&words).await.unwrap().wallet(), restored.wallet());
+    let again = restore(&words).await.unwrap();
+    assert_eq!(
+        again.wallet().addresses_issued(),
+        restored.wallet().addresses_issued() + 2
+    );
+    assert_eq!(again.history(), restored.history());
 
     // A later state, opened afresh, replaces the older backup it finds.
     let storage = MemoryStorage::new();
@@ -1495,7 +1506,12 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     .unwrap();
     reopened.new_address().await.unwrap();
     reopened.back_up().await.unwrap();
-    assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
+    let latest = restore(&words).await.unwrap();
+    assert_eq!(
+        latest.wallet().addresses_issued(),
+        reopened.wallet().addresses_issued() + 2
+    );
+    assert_eq!(latest.history(), reopened.history());
 
     // A session uploads the backup once even when nothing changed, so the
     // courier keeps it.
@@ -1511,7 +1527,12 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     .unwrap();
     unchanged.back_up().await.unwrap();
     assert_ne!(held(), before, "uploaded again");
-    assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
+    let restored = restore(&words).await.unwrap();
+    assert_eq!(
+        restored.wallet().addresses_issued(),
+        reopened.wallet().addresses_issued() + 2
+    );
+    assert_eq!(restored.history(), reopened.history());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1643,116 +1664,541 @@ async fn a_wallet_restored_from_a_stale_backup_says_so() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
-async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
+/// Two wallets that are contacts of each other, on one courier: `bob` has
+/// introduced himself to `alice`'s public card and she accepted. Returns
+/// each one's id for the other.
+async fn befriend(alice: &mut WalletService, bob: &mut WalletService) -> (u32, u32) {
+    let card = bob.public_card().await.unwrap();
+    let alices_id = alice.add_contact("bob".into(), &card).await.unwrap();
+    assert!(alice.contact(alices_id).unwrap().pending);
+    bob.receive(Origin::Courier).await.unwrap();
+    let from = alice.contact(alices_id).unwrap().mine[0];
+    let [introduction] = bob.introductions() else {
+        panic!("one introduction");
+    };
+    // It carries the card Alice issued for Bob.
+    assert_eq!(introduction.card.address(), alice.address_at(from).unwrap());
+    let address = introduction.card.address();
+    let bobs_id = bob
+        .accept_introduction(address, "alice".into())
+        .await
+        .unwrap();
+    assert!(bob.introductions().is_empty());
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(!alice.contact(alices_id).unwrap().pending);
+    (alices_id, bobs_id)
+}
+
+/// The envelopes in `owner`'s mailbox at `address`.
+fn envelopes(courier: &CourierStore, address: &glass_core::resource::id::Address) -> Vec<Vec<u8>> {
+    courier
+        .list(address, 0)
+        .unwrap()
+        .iter()
+        .map(|e| courier.fetch(address, &e.id, 0).unwrap().unwrap())
+        .collect()
+}
+
+/// A recipient of `to` that is told who paid.
+fn tell(to: &PaymentRequest, amount: Option<u64>) -> Recipient {
+    Recipient {
+        tell_sender: true,
+        ..recipient(to, amount, None)
+    }
+}
+
+async fn contact_fixture() -> (Nodes, Arc<CourierStore>, std::path::PathBuf, Network) {
     let nodes = Nodes::start().await;
     let (url, courier, dir) = nodes.courier_url().await;
     let network = Network {
         courier: Some(url),
         ..nodes.network.clone()
     };
-    let open = async || {
-        WalletService::create(
-            network.clone(),
-            ReqwestTransport::shared(),
-            Box::new(MemoryStorage::new()),
-        )
-        .await
-        .unwrap()
-        .0
-    };
-    let mut alice = open().await;
-    let mut bob = open().await;
+    (nodes, courier, dir, network)
+}
+
+/// A contact is introduced through a public card and accepted, asks the
+/// other to pay, and is paid, the payer telling who paid.
+#[tokio::test]
+async fn contacts_introduce_each_other_request_and_pay() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
     alice.mint(Value(10)).await.unwrap();
-
-    // Each one's contact card is an any-amount request on an address; Bob
-    // asks Alice through hers, with a request on an address of his own.
-    let alice_card = alice.request_at(0, None, None).unwrap();
-    let bob_card = bob.request_at(0, None, None).unwrap();
-    let request = bob
-        .new_request(Some(Value(7)), Some("lunch".into()))
-        .await
-        .unwrap();
-
-    // Sent twice, and once to another of Alice's addresses: each send is its
-    // own entry, and the request is listed once.
-    bob.send_request(&alice_card, &request).await.unwrap();
-    bob.send_request(&alice_card, &request).await.unwrap();
-    let other = alice.new_request(None, None).await.unwrap();
-    bob.send_request(&other, &request).await.unwrap();
-    assert_eq!(courier.list(&alice_card.address(), 0).unwrap().len(), 2);
-    // A request for another network is not listed, and junk is rejected.
-    let foreign = bob
-        .resign(&PaymentRequest {
-            chain: Chain::Test,
-            ..request.clone()
-        })
-        .unwrap();
-    bob.send_request(&alice_card, &foreign).await.unwrap();
-    courier
-        .post(
-            &alice_card.address(),
-            b"junk",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap();
-    // A contact whose request names no courier cannot be asked.
-    assert!(matches!(
-        bob.send_request(
-            &PaymentRequest::new(Chain::Local, alice_card.opening, [0; 16]),
-            &request
-        )
-        .await,
-        Err(Error::NoCourier)
-    ));
-
-    let receipts = alice.receive(Origin::Courier).await.unwrap();
-    assert!(receipts.received.is_empty());
-    assert_eq!(receipts.rejected, 1);
-    assert_eq!(alice.requests().len(), 1);
-    let listed = &alice.requests()[0].request;
-    assert_eq!(listed, &request);
-    alice.receive(Origin::Courier).await.unwrap();
-    assert_eq!(alice.requests().len(), 1);
-
-    // Only the newest requests are kept: past the bound, the one pulled
-    // first goes.
-    for amount in 100..100 + REQUESTS_KEPT as u64 {
-        let request = bob
-            .resign(&PaymentRequest {
-                amount: Some(Value(amount)),
-                ..request.clone()
-            })
-            .unwrap();
-        bob.send_request(&alice_card, &request).await.unwrap();
-    }
-    alice.receive(Origin::Courier).await.unwrap();
-    let mut amounts: Vec<_> = alice
-        .requests()
-        .iter()
-        .map(|r| r.request.amount.unwrap().0)
-        .collect();
-    amounts.sort();
+    // Bob's public card is any-amount, stable until it is rotated.
+    let card = bob.public_card().await.unwrap();
+    assert_eq!(card.amount, None);
+    assert_eq!(bob.public_card().await.unwrap().address(), card.address());
+    // The introduction is anonymous, to Bob's public card.
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    assert_eq!(alice.contact(alices_id).unwrap().name, "bob");
+    assert_eq!(bob.contact(bobs_id).unwrap().name, "alice");
+    // Each one's contact is the other's current card.
+    assert_ne!(
+        alice.contact_card(alices_id).unwrap().address(),
+        card.address()
+    );
     assert_eq!(
-        amounts,
-        (100..100 + REQUESTS_KEPT as u64).collect::<Vec<_>>()
+        alice.contact_card(alices_id).unwrap().address(),
+        bob.address_at(bob.contact(bobs_id).unwrap().my_card())
+            .unwrap()
     );
 
-    // Paying it marks it paid.
-    assert!(!alice.has_paid(&request.address()));
+    // Bob asks Alice for 7, authenticated, and she lists it with his name.
+    let request = bob
+        .send_contact_request(bobs_id, Some(Value(7)), Some("lunch".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let [listed] = alice.requests() else {
+        panic!("one request");
+    };
+    assert_eq!(listed.request, request);
+    assert_eq!(alice.contact(listed.from).unwrap().name, "bob");
+    // Pulling again lists it once.
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+
+    // Alice pays it, telling Bob: the handoff is authenticated under her
+    // card for him, which opens it only in that mode. The request is
+    // settled and deleted from her courier mailbox.
+    alice
+        .pay(vec![tell(&request, None)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(alice.requests().is_empty());
+    let hrp = Chain::Local.hrp();
+    let index = bob.wallet().index_of(request.address()).unwrap();
+    let key = bob.wallet().address_key(index);
+    let alices_card_key = alice
+        .wallet()
+        .address_key(alice.contact(alices_id).unwrap().my_card())
+        .derive_pubkey();
+    let [envelope] = &envelopes(&courier, &request.address())[..] else {
+        panic!("one handoff");
+    };
+    let open =
+        |sender| glass_wallet::message::open_message(hrp, &request.opening, &key, sender, envelope);
+    assert!(open(None).is_none());
+    assert!(matches!(
+        open(Some(&alices_card_key)),
+        Some(CourierMessage::Handoff { .. })
+    ));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+
+    // Paid without telling, the handoff is anonymous, and Bob takes it too.
+    let second = bob
+        .send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
     alice
         .pay(
-            vec![recipient(&request, None, None)],
+            vec![recipient(&second, None, None)],
             Duration::ZERO,
             |_| async {},
         )
         .await
         .unwrap();
-    assert!(alice.has_paid(&request.address()));
-    assert!(!alice.has_paid(&bob_card.address()));
+    let index = bob.wallet().index_of(second.address()).unwrap();
+    let key = bob.wallet().address_key(index);
+    let [envelope] = &envelopes(&courier, &second.address())[..] else {
+        panic!("one handoff");
+    };
+    assert!(
+        glass_wallet::message::open_message(hrp, &second.opening, &key, None, envelope).is_some()
+    );
+    assert!(
+        glass_wallet::message::open_message(
+            hrp,
+            &second.opening,
+            &key,
+            Some(&alices_card_key),
+            envelope
+        )
+        .is_none()
+    );
+    // The first coin landed meanwhile, and is credited with this pull.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.received.len()), (1, 1));
+    // Nothing but an introduction can be sent a contact that has not
+    // accepted yet.
+    let carol = fresh_wallet(&network).await;
+    let mut dave = fresh_wallet(&network).await;
+    let pending = dave
+        .add_contact("carol".into(), &carol.request_at(0, None, None).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        dave.send_contact_request(pending, None, None).await,
+        Err(Error::ContactPending(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A message sealed under a card a contact has since replaced still opens.
+#[tokio::test]
+async fn a_message_sealed_before_a_contact_update_still_opens_after_it() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let card_before = alice.contact_card(alices_id).unwrap();
+    let alices_card = bob.contact_card(bobs_id).unwrap();
+
+    // Sealed under Bob's card key now, held back from Alice, who then
+    // learns a fresh card from him.
+    let old = bob
+        .send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    let held = envelopes(&courier, &alices_card.address());
+    assert_eq!(held.len(), 1);
+    let id = courier.list(&alices_card.address(), 0).unwrap()[0].id;
+    courier.delete(&alices_card.address(), &id, 0).unwrap();
+    bob.new_contact_card(bobs_id).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let card_after = alice.contact_card(alices_id).unwrap();
+    assert_ne!(card_after.address(), card_before.address());
+    assert_eq!(
+        alice.contact(alices_id).unwrap().earlier[0].0.address(),
+        card_before.address()
+    );
+    assert!(alice.requests().is_empty());
+
+    // The held message arrives late, and opens under the earlier card.
+    courier
+        .post(&alices_card.address(), &held[0], unix_now())
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let [listed] = alice.requests() else {
+        panic!("the late request is listed");
+    };
+    assert_eq!(listed.request, old);
+    // And Bob's next message, under his new card, opens too.
+    let newer = bob
+        .send_contact_request(bobs_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.requests().iter().any(|r| r.request == newer));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A contact's key is tried only on the mailboxes kept for it: its message
+/// on another contact's mailbox is refused, as junk would be.
+#[tokio::test]
+async fn an_authenticated_message_on_another_contacts_mailbox_is_refused() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let (_, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let (_, carols_id) = befriend(&mut alice, &mut carol).await;
+    let for_bob = bob.contact_card(bobs_id).unwrap();
+    let for_carol = carol.contact_card(carols_id).unwrap();
+    assert_ne!(for_bob.address(), for_carol.address());
+    let request = bob.new_request(Some(Value(1)), None).await.unwrap();
+    let bobs_key = bob
+        .wallet()
+        .address_key(bob.contact(bobs_id).unwrap().my_card());
+    let hrp = Chain::Local.hrp();
+    let message = CourierMessage::Request {
+        request: request.clone(),
+    };
+
+    // Bob's message on Carol's mailbox does not open: the courier holds it,
+    // it is refused and deleted, and nothing is listed.
+    let misplaced =
+        glass_wallet::message::seal_message(hrp, &for_carol.opening, Some(&bobs_key), &message)
+            .unwrap();
+    courier
+        .post(&for_carol.address(), &misplaced, unix_now())
+        .unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.rejected, 1);
+    assert!(alice.requests().is_empty());
+    assert!(courier.list(&for_carol.address(), 0).unwrap().is_empty());
+    // The same message on his own mailbox is listed.
+    let proper =
+        glass_wallet::message::seal_message(hrp, &for_bob.opening, Some(&bobs_key), &message)
+            .unwrap();
+    courier
+        .post(&for_bob.address(), &proper, unix_now())
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+    // An anonymous request, or one on the public card or another address, is
+    // refused too.
+    let anonymous = sealed_message(&for_bob.opening, &message);
+    courier
+        .post(&for_bob.address(), &anonymous, unix_now())
+        .unwrap();
+    let public = alice.public_card().await.unwrap();
+    courier
+        .post(
+            &public.address(),
+            &glass_wallet::message::seal_message(hrp, &public.opening, Some(&bobs_key), &message)
+                .unwrap(),
+            unix_now(),
+        )
+        .unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.rejected, 2);
+    assert_eq!(alice.requests().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request posted again after it was paid, dismissed or cancelled is
+/// ignored, even by a later session; one with the same terms and a new nonce
+/// is a new request.
+#[tokio::test]
+async fn a_reposted_request_is_ignored_after_pay_dismiss_and_cancel() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let (_, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let card = bob.contact_card(bobs_id).unwrap();
+    let mut sent = Vec::new();
+    for amount in 1..=3 {
+        let request = bob
+            .send_contact_request(bobs_id, Some(Value(amount)), None)
+            .await
+            .unwrap();
+        sent.push(request);
+    }
+    let copies = envelopes(&courier, &card.address());
+    assert_eq!(copies.len(), 3);
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 3);
+
+    // The first is dismissed, the second cancelled by Bob, the third paid.
+    alice
+        .dismiss_request(sent[0].request_hash().unwrap())
+        .await
+        .unwrap();
+    bob.cancel_contact_request(bobs_id, sent[1].request_hash().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        bob.cancel_contact_request(bobs_id, [7; 32]).await,
+        Err(Error::NoSuchRequest)
+    ));
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        alice
+            .requests()
+            .iter()
+            .map(|r| r.request.clone())
+            .collect::<Vec<_>>(),
+        vec![sent[2].clone()]
+    );
+    alice
+        .pay(
+            vec![recipient(&sent[2], None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.requests().is_empty());
+    assert!(courier.list(&card.address(), 0).unwrap().is_empty());
+
+    // All three are posted again, to a later session: ignored and deleted.
+    for copy in &copies {
+        courier.post(&card.address(), copy, unix_now()).unwrap();
+    }
+    assert_eq!(courier.list(&card.address(), 0).unwrap().len(), 3);
+    let mut later = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    later.receive(Origin::Courier).await.unwrap();
+    assert!(later.requests().is_empty());
+    assert!(courier.list(&card.address(), 0).unwrap().is_empty());
+
+    // The dismissed request with a new nonce is listed again.
+    let again = bob.resign(&sent[0]).unwrap();
+    assert_ne!(
+        again.request_hash().unwrap(),
+        sent[0].request_hash().unwrap()
+    );
+    let bobs_key = bob
+        .wallet()
+        .address_key(bob.contact(bobs_id).unwrap().my_card());
+    courier
+        .post(
+            &card.address(),
+            &glass_wallet::message::seal_message(
+                Chain::Local.hrp(),
+                &card.opening,
+                Some(&bobs_key),
+                &CourierMessage::Request {
+                    request: again.clone(),
+                },
+            )
+            .unwrap(),
+            unix_now(),
+        )
+        .unwrap();
+    later.receive(Origin::Courier).await.unwrap();
+    assert_eq!(later.requests().len(), 1);
+    assert_eq!(later.requests()[0].request, again);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A contact update applies once, in time order: a replayed or older one
+/// does nothing, and the time moves on even when the clock does not.
+#[tokio::test]
+async fn a_replayed_or_older_contact_update_does_nothing() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let card = bob.contact_card(bobs_id).unwrap();
+    let sent_at = bob.contact(bobs_id).unwrap().sent_at;
+    assert_eq!(alice.contact(alices_id).unwrap().applied_at, sent_at);
+
+    bob.new_contact_card(bobs_id).await.unwrap();
+    let first = envelopes(&courier, &card.address());
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.new_contact_card(bobs_id).await.unwrap();
+    // Two updates within a second still have strictly later times.
+    let (t1, t2) = (
+        alice.contact(alices_id).unwrap().applied_at,
+        bob.contact(bobs_id).unwrap().sent_at,
+    );
+    assert!(sent_at < t1 && t1 < t2);
+    alice.receive(Origin::Courier).await.unwrap();
+    let current = alice.contact_card(alices_id).unwrap();
+    assert_eq!(alice.contact(alices_id).unwrap().applied_at, t2);
+
+    // The first update again, as a later session sees it, is old.
+    for copy in &first {
+        courier.post(&card.address(), copy, unix_now()).unwrap();
+    }
+    let mut later = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    later.receive(Origin::Courier).await.unwrap();
+    assert_eq!(later.contact_card(alices_id).unwrap(), current);
+    assert_eq!(later.contact(alices_id).unwrap().applied_at, t2);
+    assert!(courier.list(&card.address(), 0).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stale public card takes no introductions; a wallet's courier change
+/// reaches a contact, which then posts where the wallet collects.
+#[tokio::test]
+async fn a_rotated_public_card_goes_stale_and_a_courier_change_is_told() {
+    let (nodes, _courier, dir, network) = contact_fixture().await;
+    let (url2, courier2, dir2) = nodes.courier_url().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let old = alice.public_card().await.unwrap();
+    let fresh = alice.rotate_public_card().await.unwrap();
+    assert_ne!(old.address(), fresh.address());
+    // Carol still holds the old card: its introduction is refused.
+    carol.add_contact("alice".into(), &old).await.unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.rejected, 1);
+    assert!(alice.introductions().is_empty());
+    // The fresh card takes introductions, and one can be dismissed.
+    bob.add_contact("alice".into(), &fresh).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let address = alice.introductions()[0].card.address();
+    alice.dismiss_introduction(address).await.unwrap();
+    assert!(alice.introductions().is_empty());
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.introductions().is_empty());
+
+    // Bob and Alice are contacts; Alice moves his card to the second courier.
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let before = bob.contact_card(bobs_id).unwrap();
+    alice
+        .set_contacts_courier(Some(alices_id), Some(url2.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let moved = bob.contact_card(bobs_id).unwrap();
+    // The card is kept, its courier changed.
+    assert_eq!(moved.address(), before.address());
+    assert_eq!(moved.courier, Some(url2));
+    assert!(bob.contact(bobs_id).unwrap().earlier.is_empty());
+    bob.send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    assert_eq!(courier2.list(&moved.address(), 0).unwrap().len(), 1);
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir2).unwrap();
+}
+
+/// A restored wallet collects two addresses beyond its backup's count, and
+/// sends every contact a fresh update, which applies.
+#[tokio::test]
+async fn a_restored_wallet_collects_two_beyond_the_backup_and_updates_its_contacts() {
+    let mut nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url.clone()),
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+    let n = alice.wallet().addresses_issued();
+    // Two more are issued and paid after the backup.
+    let beyond = [
+        alice.new_request(None, None).await.unwrap(),
+        alice.new_request(None, None).await.unwrap(),
+    ];
+    // A third is out of reach of a restore.
+    let lost = alice.new_request(None, None).await.unwrap();
+    assert_eq!(alice.wallet().index_of(lost.address()), Some(n + 2));
+    let all = [&beyond[0], &beyond[1], &lost];
+    bob.pay(
+        all.iter().map(|r| recipient(r, Some(1), None)).collect(),
+        Duration::ZERO,
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    let sent_before = bob.contact(bobs_id).unwrap().applied_at;
+    drop(alice);
+
+    let mut restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.wallet().addresses_issued(), n + 2);
+    assert!(restored.wallet().contacts().updates_due());
+    // It collects n and n + 1, and not n + 2.
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 2);
+    assert!(!restored.wallet().contacts().updates_due());
+    nodes.flush_and_scan().await;
+    // Its contact applies the fresh update, which is later than the last.
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.contact(bobs_id).unwrap().applied_at > sent_before);
+    assert!(!restored.contact(alices_id).unwrap().pending);
+    // And can still be asked, under the card it kept.
+    bob.send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(restored.requests().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -5341,16 +5787,14 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
         )
         .unwrap();
     let mut busy = open_saved_wallet(network.clone(), &full).await;
-    let other = busy.new_request(None, None).await.unwrap();
-    let request_mail = alice.request_at(0, None, None).unwrap();
+    let other = busy.public_card().await.unwrap();
+    let introduction = alice.request_at(0, None, None).unwrap();
     courier
         .post(
             &other.address(),
             &sealed_message(
                 &other.opening,
-                &CourierMessage::Request {
-                    request: request_mail,
-                },
+                &CourierMessage::Introduction { card: introduction },
             ),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5366,9 +5810,9 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
         assert!(receipts.received.is_empty());
         assert_eq!(receipts.pending, glass_wallet::INCOMING_KEPT);
         assert_eq!(
-            busy.requests().len(),
+            busy.introductions().len(),
             1,
-            "later mailbox requests are still processed"
+            "later mailbox messages are still processed"
         );
         assert_eq!(busy.wallet().pending_transaction(), Some(frozen.clone()));
     }

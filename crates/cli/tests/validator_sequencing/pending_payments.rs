@@ -390,6 +390,7 @@ async fn l2_failed_pending_delivery_retries_after_reopen_before_ratchet() {
                 to: fixture.request(&bob),
                 amount: Some(Value(3)),
                 destination: None,
+                tell_sender: false,
             }],
             Duration::ZERO,
             |_| async {},
@@ -535,6 +536,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
                 to: fixture.request(&bob),
                 amount: Some(Value(3)),
                 destination: None,
+                tell_sender: false,
             }],
             Duration::ZERO,
             |_| async {},
@@ -606,7 +608,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .unwrap();
 
     // Both pending handoffs and whole proofs remain retryable while the
-    // receiver's own signed state is frozen; later mailbox requests proceed.
+    // receiver's own signed state is frozen; later mailbox messages proceed.
     alice.ratchet().await.unwrap();
     alice
         .deliver(
@@ -616,7 +618,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .await
         .unwrap();
     let mut busy = fixture.open(&saved, ReqwestTransport::shared()).await;
-    let other = busy.new_request(None, None).await.unwrap();
+    let other = busy.public_card().await.unwrap();
     fixture
         .courier
         .post(
@@ -625,8 +627,8 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
                 "rscsv",
                 &other.opening,
                 None,
-                &glass_wallet::message::CourierMessage::Request {
-                    request: fixture.request(&alice),
+                &glass_wallet::message::CourierMessage::Introduction {
+                    card: fixture.request(&alice),
                 },
             )
             .unwrap(),
@@ -641,7 +643,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     let receipts = busy.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.deferred, 2);
     assert!(receipts.received.is_empty());
-    assert_eq!(busy.requests().len(), 1);
+    assert_eq!(busy.introductions().len(), 1);
     assert_eq!(busy.wallet().pending_transaction(), Some(frozen));
     busy = fixture
         .open(&busy.wallet().to_keyfile(), ReqwestTransport::shared())
@@ -669,6 +671,7 @@ async fn l2_completed_proof_follows_pending_delivery_for_an_offline_recipient() 
                 to: fixture.request(&bob),
                 amount: Some(Value(3)),
                 destination: None,
+                tell_sender: false,
             }],
             Duration::ZERO,
             |_| async {},

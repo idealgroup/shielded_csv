@@ -10,6 +10,13 @@
 //!    with --courier configured, the courier to deliver to; --amount and
 //!    --memo add those. --new issues a fresh diversified address; addresses
 //!    are unlinkable, so give each payer its own)
+//! wallet contact card [--rotate]               # print the public card, new with --rotate
+//! wallet contact add <name> <card>             # introduce yourself to a public card
+//! wallet contact list｜introductions            # contacts, and who asked to be one
+//! wallet contact accept <address> <name>｜dismiss <address>
+//! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
+//! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
+//! wallet request cancel <contact> <hash>｜list｜dismiss <hash>
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet pay --to <request> [amount] [courier｜file] ...
 //!   (the whole sender side for every --to on one sigil: coins, publish,
@@ -48,6 +55,7 @@ use secp256k1::XOnlyPublicKey;
 use glass_core::claim::withdrawal::{L1Network, script_of_address};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
+use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
@@ -248,6 +256,21 @@ enum Commands {
         /// Seconds to wait for the sigil's block.
         #[arg(long, default_value_t = 60)]
         timeout: u64,
+        /// Tell a payee that is a contact who paid: its proof is
+        /// authenticated under the card given to that contact. Anonymous
+        /// without it.
+        #[arg(long)]
+        tell: bool,
+    },
+    /// Contacts: people whose cards this wallet holds, and who hold its own.
+    Contact {
+        #[command(subcommand)]
+        command: ContactCommand,
+    },
+    /// Payment requests between contacts.
+    Request {
+        #[command(subcommand)]
+        command: RequestCommand,
     },
     /// Make one coin for a payee, offline: the spec's Send. The coin is not
     /// transferable until `publish` and `ratchet` have run; any number of
@@ -347,6 +370,73 @@ enum Commands {
     Status,
 }
 
+#[derive(Subcommand, Debug)]
+enum ContactCommand {
+    /// Print the public card, a request for any amount that people who have
+    /// not met this wallet can introduce themselves to.
+    Card {
+        /// Move the public card to a fresh address; cards shared before go
+        /// stale.
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Add the owner of a public card as a contact: issue a card for them and
+    /// send them an introduction carrying it. They are pending until they
+    /// accept.
+    Add { name: String, card: String },
+    /// List the contacts and the card to pay each.
+    List,
+    /// Pull the courier and list the introductions waiting for a decision.
+    Introductions,
+    /// Accept the introduction from a card's address (hex, from
+    /// `introductions`) as a contact.
+    Accept { address: String, name: String },
+    /// Dismiss the introduction from a card's address.
+    Dismiss { address: String },
+    /// Tell a contact, or every contact, which courier this wallet's cards
+    /// for them name: `--courier`, none with `--no-courier`, else the
+    /// wallet's configured courier. The card is kept, unless `--new-card`
+    /// gives the contact a fresh one, for instance after a key leak.
+    Update {
+        /// One contact, by its number in `list`; every contact by default.
+        #[arg(long)]
+        contact: Option<u32>,
+        /// The courier this wallet's cards for them now name.
+        #[arg(long, conflicts_with_all = ["no_courier", "new_card"])]
+        courier: Option<String>,
+        /// Name no courier.
+        #[arg(long, conflicts_with = "new_card")]
+        no_courier: bool,
+        /// A fresh card for the contact, for instance after a key leak.
+        #[arg(long, requires = "contact")]
+        new_card: bool,
+    },
+    /// Change the name of a contact.
+    Rename { contact: u32, name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum RequestCommand {
+    /// Ask a contact to pay: a signed request on a fresh address, sent
+    /// authenticated.
+    Send {
+        contact: u32,
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        memo: Option<String>,
+    },
+    /// Take back a request sent to a contact, by its request hash (hex, as
+    /// `send` printed it).
+    Cancel { contact: u32, hash: String },
+    /// Pull the courier and list the requests contacts sent, with their
+    /// hash and the contact's name.
+    List,
+    /// Pull the courier and dismiss a request by its hash: it is not offered
+    /// again, even if posted again.
+    Dismiss { hash: String },
+}
+
 /// Run a wallet command. `matches` are the wallet subcommand's own: `pay`
 /// reads each `--to` group from them, since the derived `to` is flattened.
 pub fn run(args: WalletArgs, matches: &ArgMatches) -> anyhow::Result<()> {
@@ -409,7 +499,9 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             println!("minted {amount}; balance is now {}", balance.0);
             Ok(())
         }
-        Commands::Pay { timeout, .. } => pay(&mut wallet, to_groups, timeout).await,
+        Commands::Pay { timeout, tell, .. } => pay(&mut wallet, to_groups, timeout, tell).await,
+        Commands::Contact { command } => contact(&mut wallet, command).await,
+        Commands::Request { command } => request(&mut wallet, command).await,
         Commands::CreateCoin { to, amount } => create_coin(&mut wallet, &to, amount).await,
         Commands::Publish => publish(&mut wallet).await,
         Commands::Ratchet => ratchet(&mut wallet).await,
@@ -575,6 +667,135 @@ async fn address(
     Ok(())
 }
 
+fn parse_hash(hash: &str) -> anyhow::Result<[u8; 32]> {
+    hex::decode(hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .context("a hash is 64 hex digits")
+}
+
+fn parse_address(address: &str) -> anyhow::Result<Address> {
+    Ok(Address(parse_hash(address)?))
+}
+
+async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow::Result<()> {
+    match command {
+        ContactCommand::Card { rotate } => {
+            let card = if rotate {
+                wallet.rotate_public_card().await?
+            } else {
+                wallet.public_card().await?
+            };
+            println!("{}", card.encode()?);
+        }
+        ContactCommand::Add { name, card } => {
+            let card = wallet.parse_request(&card)?;
+            let id = wallet.add_contact(name, &card).await?;
+            println!("introduced to contact {id}; it is pending until they accept");
+        }
+        ContactCommand::List => {
+            if wallet.contacts().is_empty() {
+                println!("no contacts yet");
+            }
+            for c in wallet.contacts() {
+                let state = if c.pending { "pending" } else { "" };
+                println!(
+                    "{:>3}  {:<8} {}  {}",
+                    c.id,
+                    state,
+                    c.name,
+                    c.card.0.encode()?
+                );
+            }
+        }
+        ContactCommand::Introductions => {
+            wallet.receive(Origin::Courier).await?;
+            if wallet.introductions().is_empty() {
+                println!("no introductions waiting");
+            }
+            for i in wallet.introductions() {
+                println!(
+                    "{}  {}",
+                    hex::encode(i.card.address().to_bytes()),
+                    i.posted_at
+                );
+            }
+        }
+        ContactCommand::Accept { address, name } => {
+            let address = parse_address(&address)?;
+            wallet.receive(Origin::Courier).await?;
+            let id = wallet.accept_introduction(address, name).await?;
+            println!("contact {id} added");
+        }
+        ContactCommand::Dismiss { address } => {
+            let address = parse_address(&address)?;
+            wallet.receive(Origin::Courier).await?;
+            wallet.dismiss_introduction(address).await?;
+        }
+        ContactCommand::Update {
+            contact,
+            courier,
+            no_courier,
+            new_card,
+        } => match (contact, new_card) {
+            (Some(id), true) => wallet.new_contact_card(id).await?,
+            _ => {
+                let courier = match (courier, no_courier) {
+                    (Some(courier), _) => Some(courier),
+                    (None, true) => None,
+                    (None, false) => wallet.network().courier.clone(),
+                };
+                wallet.set_contacts_courier(contact, courier).await?
+            }
+        },
+        ContactCommand::Rename { contact, name } => wallet.rename_contact(contact, name).await?,
+    }
+    Ok(())
+}
+
+async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow::Result<()> {
+    match command {
+        RequestCommand::Send {
+            contact,
+            amount,
+            memo,
+        } => {
+            let request = wallet
+                .send_contact_request(contact, amount.map(Value), memo)
+                .await?;
+            println!("{}", hex::encode(request.request_hash()?));
+        }
+        RequestCommand::Cancel { contact, hash } => {
+            wallet
+                .cancel_contact_request(contact, parse_hash(&hash)?)
+                .await?
+        }
+        RequestCommand::List => {
+            wallet.receive(Origin::Courier).await?;
+            if wallet.requests().is_empty() {
+                println!("no requests waiting");
+            }
+            for r in wallet.requests() {
+                let from = wallet.contact(r.from).map_or("?", |c| c.name.as_str());
+                println!(
+                    "{}  from {from}  {}  {}  {}",
+                    hex::encode(r.hash()),
+                    r.request
+                        .amount
+                        .map_or("any amount".to_string(), |a| a.0.to_string()),
+                    r.request.memo.as_deref().unwrap_or(""),
+                    r.request.encode()?
+                );
+            }
+        }
+        RequestCommand::Dismiss { hash } => {
+            wallet.receive(Origin::Courier).await?;
+            wallet.dismiss_request(parse_hash(&hash)?).await?
+        }
+    }
+    Ok(())
+}
+
 fn history(wallet: &WalletService) {
     if wallet.history().is_empty() {
         println!("no transfers yet");
@@ -611,7 +832,11 @@ fn history(wallet: &WalletService) {
 /// (digits) and a destination (a courier URL, `-` for stdout, else a file),
 /// each at most once. A file, or stdout, may be named by one group only: a
 /// second proof would overwrite it or run into it.
-fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Result<Vec<Recipient>> {
+fn recipients(
+    wallet: &WalletService,
+    groups: Vec<Vec<String>>,
+    tell_sender: bool,
+) -> anyhow::Result<Vec<Recipient>> {
     let recipients = groups
         .into_iter()
         .map(|group| {
@@ -646,6 +871,7 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
                 to,
                 amount,
                 destination,
+                tell_sender,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -671,8 +897,13 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
     Ok(recipients)
 }
 
-async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> anyhow::Result<()> {
-    let recipients = recipients(wallet, to)?;
+async fn pay(
+    wallet: &mut WalletService,
+    to: Vec<Vec<String>>,
+    timeout: u64,
+    tell: bool,
+) -> anyhow::Result<()> {
+    let recipients = recipients(wallet, to, tell)?;
     // A handoff on stdout stays alone there, as with `deliver <id> -`.
     let to_stdout = recipients
         .iter()

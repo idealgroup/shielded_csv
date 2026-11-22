@@ -119,6 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
+use crate::contacts::Contacts;
 use crate::request::{Chain, PaymentRequest, RequestError};
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +174,8 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
+    /// The contacts, the public card and the request tombstones.
+    contacts: Contacts,
     /// The sigil [`Self::finalise`] signed over `state`, prepared, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
     /// account is refused meanwhile ([`WalletError::PublicationPending`]),
@@ -231,6 +234,8 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 26 adds the contacts, the public card and the request tombstones,
+// and the card that tells a payee who paid.
 // Format 25 keeps the opening of the address each sent payment paid, which a
 // post to its courier carries. Format 24 follows the address-key preimage: old
 // addresses no longer open.
@@ -242,7 +247,11 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 25;
+const KEYFILE_FORMAT: u32 = 26;
+
+/// How many addresses beyond a backup's count a wallet restored from it
+/// collects: cards revealed after its last upload (spec: Address keys).
+const RESTORE_LOOKAHEAD: u32 = 2;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -406,6 +415,8 @@ struct AccountRecord {
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
     addresses_issued: u32,
+    /// The contacts, the public card and the request tombstones.
+    contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending>,
     /// The last finalisation ratcheted on.
@@ -510,6 +521,7 @@ impl Wallet {
                 ratcheted: Vec::new(),
                 id_accumulator,
                 addresses_issued: 1,
+                contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,
                 incoming: Vec::new(),
@@ -568,6 +580,7 @@ impl Wallet {
             id_accumulator: p.id_accumulator,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
+            contacts: p.contacts,
             pending: p.pending,
             finalisation: p.finalisation,
             incoming: p.incoming,
@@ -751,6 +764,15 @@ impl Wallet {
         let index = self.addresses_issued;
         self.addresses_issued += 1;
         self.address_at(index)
+    }
+
+    /// The contacts, the public card and the request tombstones.
+    pub fn contacts(&self) -> &Contacts {
+        &self.contacts
+    }
+
+    pub(crate) fn contacts_mut(&mut self) -> &mut Contacts {
+        &mut self.contacts
     }
 
     /// How many addresses this wallet has issued — the only address state the
@@ -937,6 +959,7 @@ impl Wallet {
             courier: None,
             request_courier: None,
             recipient_opening: None,
+            sender_card: None,
         });
         Ok(())
     }
@@ -1057,11 +1080,13 @@ impl Wallet {
         courier: Option<String>,
         requested: Option<String>,
         recipient: AddressOpening,
+        sender_card: Option<u32>,
     ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
             last.recipient_opening = Some(recipient);
+            last.sender_card = sender_card;
         }
     }
 
@@ -1468,6 +1493,7 @@ impl Wallet {
             courier: None,
             request_courier: None,
             recipient_opening: None,
+            sender_card: None,
         });
         Ok(coin)
     }
@@ -1986,6 +2012,7 @@ impl Wallet {
             ratcheted: self.ratcheted.clone(),
             id_accumulator: self.id_accumulator,
             addresses_issued: self.addresses_issued,
+            contacts: self.contacts.clone(),
             pending: self.pending.clone(),
             finalisation: self.finalisation.clone(),
             incoming: self.incoming.clone(),
@@ -2137,10 +2164,16 @@ impl Wallet {
 
     /// Restore the wallet `mnemonic` backed up in `backup`: the account the
     /// backup holds, with identity, keys and addresses derived from the seed
-    /// and the backup's ID accumulator, checked as a keyfile is.
+    /// and the backup's ID accumulator, checked as a keyfile is. It counts
+    /// two more addresses issued than the backup does ([`RESTORE_LOOKAHEAD`]).
     pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
         let entropy = entropy_of(mnemonic)?;
-        Self::restore(seed_of(entropy), Some(entropy), backup)
+        let mut wallet = Self::restore(seed_of(entropy), Some(entropy), backup)?;
+        // Up to two cards revealed since the backup are collected too, and
+        // each contact is sent an update, which the backup may predate.
+        wallet.addresses_issued += RESTORE_LOOKAHEAD;
+        wallet.contacts.set_updates_due(true);
+        Ok(wallet)
     }
 
     /// The wallet a backup by this wallet's seed holds: an earlier or later
@@ -2664,6 +2697,7 @@ mod tests {
                 id_accumulator: accumulator,
                 ratcheted: Vec::new(),
                 addresses_issued: 1,
+                contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,
                 incoming: Vec::new(),
@@ -2780,7 +2814,12 @@ mod tests {
 
         let backup = w.seal_backup(&mut rng);
         assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
-        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), w);
+        // A restore collects two addresses beyond the backup's, and owes
+        // every contact an update.
+        let mut restored = w.clone();
+        restored.addresses_issued += RESTORE_LOOKAHEAD;
+        restored.contacts.set_updates_due(true);
+        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), restored);
         assert_eq!(w.open_backup(&backup).unwrap(), w);
         // Other words cannot open it, nor can a changed backup be opened.
         let other = Wallet::generate(&mut rng).mnemonic().unwrap();

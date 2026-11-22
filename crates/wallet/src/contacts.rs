@@ -1,0 +1,324 @@
+//! Contacts: the people a wallet exchanges cards with (spec: Contact cards,
+//! Courier messages). A contact's cards for this wallet name where to reach
+//! it, and the wallet's cards for the contact are addresses it issued and
+//! keeps for that contact alone; the card keys on both sides authenticate
+//! their messages. Everything here is persisted in the keyfile and its
+//! backup.
+
+use glass_core::hash::Digest;
+use glass_core::resource::id::Address;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+
+use crate::request::PaymentRequest;
+
+/// A contact's stable identifier within one wallet.
+pub type ContactId = u32;
+
+/// How many earlier cards of a contact are kept, the newest, so that a
+/// contact moving its card over and over cannot grow the list, or the keys a
+/// mailbox is tried under, without end.
+const EARLIER_CARDS_KEPT: usize = 16;
+
+/// How many request hashes are kept as tombstones, the newest.
+const TOMBSTONES_KEPT: usize = 1000;
+
+/// A card: a signed request, persisted as its bech32m text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card(pub PaymentRequest);
+
+impl Serialize for Card {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.encode().map_err(ser::Error::custom)?)
+    }
+}
+
+impl<'de> Deserialize<'de> for Card {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        PaymentRequest::decode(&text)
+            .map(Card)
+            .map_err(de::Error::custom)
+    }
+}
+
+/// A request this wallet sent a contact, on an address that counts as one of
+/// its cards for that contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentRequest {
+    /// The blind index of the address the request asks to be paid at.
+    pub index: u32,
+    pub request: Card,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub id: ContactId,
+    pub name: String,
+    /// The contact's current card for this wallet: where its messages go.
+    pub card: Card,
+    /// Its earlier cards, newest first, whose keys still open its older
+    /// messages.
+    pub earlier: Vec<Card>,
+    /// Whether `card` is the public card this wallet introduced itself to,
+    /// until the contact accepts: its mailbox takes introductions only.
+    pub pending: bool,
+    /// The blind indices of this wallet's cards for the contact, oldest
+    /// first: the last is the one the contact currently knows.
+    pub mine: Vec<u32>,
+    /// The courier this wallet's cards for the contact name, where it
+    /// differs from the wallet's own.
+    pub courier: Option<String>,
+    /// The requests sent to the contact.
+    pub requests: Vec<SentRequest>,
+    /// When the last contact update applied was sent, in seconds.
+    pub applied_at: u64,
+    /// When the last update sent to the contact was sent, in seconds.
+    pub sent_at: u64,
+}
+
+impl Contact {
+    /// The blind index of this wallet's current card for the contact.
+    pub fn my_card(&self) -> u32 {
+        *self.mine.last().expect("a contact has a card of ours")
+    }
+
+    /// The contact's cards, current first.
+    pub fn cards(&self) -> impl Iterator<Item = &PaymentRequest> {
+        std::iter::once(&self.card.0).chain(self.earlier.iter().map(|card| &card.0))
+    }
+
+    fn holds(&self, address: Address) -> bool {
+        self.cards().any(|card| card.address() == address)
+    }
+
+    fn keeps_mailbox(&self, index: u32) -> bool {
+        self.mine.contains(&index) || self.requests.iter().any(|sent| sent.index == index)
+    }
+}
+
+/// What kind of mailbox an address of this wallet is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The current public card.
+    Public,
+    /// A card, or the address of a request, kept for this contact.
+    Contact(ContactId),
+    Other,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contacts {
+    /// The blind index of the public card.
+    public: Option<u32>,
+    contacts: Vec<Contact>,
+    next_id: ContactId,
+    /// Request hashes this wallet has paid, dismissed or seen cancelled,
+    /// oldest first.
+    tombstones: Vec<Digest>,
+    /// Set by a restore from backup: the contacts are each sent a fresh
+    /// update, since the backup may predate the last one.
+    updates_due: bool,
+}
+
+impl Contacts {
+    pub fn public_card(&self) -> Option<u32> {
+        self.public
+    }
+
+    pub(crate) fn set_public_card(&mut self, index: u32) {
+        self.public = Some(index);
+    }
+
+    pub fn list(&self) -> &[Contact] {
+        &self.contacts
+    }
+
+    pub fn get(&self, id: ContactId) -> Option<&Contact> {
+        self.contacts.iter().find(|c| c.id == id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: ContactId) -> Option<&mut Contact> {
+        self.contacts.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The contact one of whose cards, current or earlier, is at `address`.
+    pub fn holding(&self, address: Address) -> Option<&Contact> {
+        self.contacts.iter().find(|c| c.holds(address))
+    }
+
+    /// What the mailbox of the address at blind index `index` is kept for.
+    pub fn role(&self, index: u32) -> Role {
+        if self.public == Some(index) {
+            return Role::Public;
+        }
+        self.contacts
+            .iter()
+            .find(|c| c.keeps_mailbox(index))
+            .map_or(Role::Other, |c| Role::Contact(c.id))
+    }
+
+    /// Whether the address at `index` is a card kept for a contact, not just
+    /// the address of a request sent to one.
+    pub fn is_card(&self, index: u32) -> bool {
+        self.contacts.iter().any(|c| c.mine.contains(&index))
+    }
+
+    /// A new contact whose current card is `card`, given the card of this
+    /// wallet's at `mine` for it.
+    pub(crate) fn add(
+        &mut self,
+        name: String,
+        card: PaymentRequest,
+        mine: u32,
+        pending: bool,
+        sent_at: u64,
+    ) -> ContactId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.contacts.push(Contact {
+            id,
+            name,
+            card: Card(card),
+            earlier: Vec::new(),
+            pending,
+            mine: vec![mine],
+            courier: None,
+            requests: Vec::new(),
+            applied_at: 0,
+            sent_at,
+        });
+        id
+    }
+
+    /// Apply a contact update from contact `id`, sent at `time`, carrying its
+    /// new card: only if `time` is later than the last applied. A card at
+    /// the address of the current one only changes its courier; another
+    /// becomes current and the one it replaces is kept as an earlier card.
+    /// Whether it applied.
+    pub(crate) fn apply_update(&mut self, id: ContactId, card: PaymentRequest, time: u64) -> bool {
+        let Some(contact) = self.get_mut(id) else {
+            return false;
+        };
+        if time <= contact.applied_at {
+            return false;
+        }
+        contact.applied_at = time;
+        contact.pending = false;
+        if card.address() != contact.card.0.address() {
+            let old = std::mem::replace(&mut contact.card, Card(card));
+            let (new, old_address) = (contact.card.0.address(), old.0.address());
+            contact
+                .earlier
+                .retain(|c| c.0.address() != new && c.0.address() != old_address);
+            contact.earlier.insert(0, old);
+            contact.earlier.truncate(EARLIER_CARDS_KEPT);
+        } else {
+            contact.card = Card(card);
+        }
+        true
+    }
+
+    /// The time an update to contact `id` is sent at: `now`, or one second
+    /// after the last update sent to it if the clock has not advanced.
+    pub(crate) fn update_time(&self, id: ContactId, now: u64) -> u64 {
+        now.max(self.get(id).map_or(0, |c| c.sent_at + 1))
+    }
+
+    pub fn is_tombstoned(&self, request_hash: &Digest) -> bool {
+        self.tombstones.contains(request_hash)
+    }
+
+    pub(crate) fn tombstone(&mut self, request_hash: Digest) {
+        if !self.is_tombstoned(&request_hash) {
+            self.tombstones.push(request_hash);
+            if self.tombstones.len() > TOMBSTONES_KEPT {
+                self.tombstones.remove(0);
+            }
+        }
+    }
+
+    pub(crate) fn clear_couriers(&mut self) {
+        for contact in &mut self.contacts {
+            contact.courier = None;
+        }
+    }
+
+    pub fn updates_due(&self) -> bool {
+        self.updates_due
+    }
+
+    pub(crate) fn set_updates_due(&mut self, due: bool) {
+        self.updates_due = due;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::Chain;
+    use glass_core::resource::id::{AddressOpening, IDSeed};
+
+    fn card(n: u8) -> PaymentRequest {
+        let key = IDSeed([n; 32]).address_key(0);
+        let opening = AddressOpening {
+            key: key.derive_pubkey(),
+            binding: [n; 32],
+        };
+        PaymentRequest::new(Chain::Local, opening, [n; 16])
+            .signed(&key)
+            .unwrap()
+    }
+
+    #[test]
+    fn updates_apply_once_in_time_order_and_keep_earlier_cards() {
+        let mut contacts = Contacts::default();
+        let id = contacts.add("bob".into(), card(1), 3, true, 0);
+        assert_eq!(contacts.role(3), Role::Contact(id));
+        assert_eq!(contacts.role(4), Role::Other);
+        assert!(contacts.apply_update(id, card(2), 10));
+        let bob = contacts.get(id).unwrap();
+        assert!(!bob.pending);
+        assert_eq!(bob.card.0, card(2));
+        assert_eq!(bob.earlier, vec![Card(card(1))]);
+        // A replay and an older update do nothing.
+        assert!(!contacts.apply_update(id, card(2), 10));
+        assert!(!contacts.apply_update(id, card(1), 9));
+        assert_eq!(contacts.get(id).unwrap().card.0, card(2));
+        // The same address again only replaces the card, keeping the rest.
+        let mut again = card(2);
+        again.courier = Some("http://courier.test".into());
+        assert!(contacts.apply_update(id, again.clone(), 11));
+        let bob = contacts.get(id).unwrap();
+        assert_eq!(bob.card.0, again);
+        assert_eq!(bob.earlier, vec![Card(card(1))]);
+        // Going back to an earlier card moves it out of the earlier list.
+        assert!(contacts.apply_update(id, card(1), 12));
+        let bob = contacts.get(id).unwrap();
+        assert_eq!(bob.card.0, card(1));
+        assert_eq!(bob.earlier, vec![Card(again)]);
+    }
+
+    #[test]
+    fn update_times_are_strictly_increasing() {
+        let mut contacts = Contacts::default();
+        let id = contacts.add("bob".into(), card(1), 3, false, 100);
+        assert_eq!(contacts.update_time(id, 50), 101);
+        assert_eq!(contacts.update_time(id, 500), 500);
+    }
+
+    #[test]
+    fn tombstones_keep_the_newest() {
+        let mut contacts = Contacts::default();
+        for n in 0..=TOMBSTONES_KEPT as u32 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            contacts.tombstone(hash);
+        }
+        assert!(!contacts.is_tombstoned(&[0; 32]));
+        assert!(contacts.is_tombstoned(&{
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&1u32.to_be_bytes());
+            hash
+        }));
+    }
+}

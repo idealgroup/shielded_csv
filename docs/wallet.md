@@ -481,13 +481,15 @@ addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address in one signed batch request (256 mailboxes at most per
 request), since a request carries no expiry and a payment may arrive on an old
 one. The courier answers each listing sealed to that address's key, and
-every entry is an HPKE envelope the wallet opens in anonymous mode under that
-address's key into a [courier message](spec.md#courier-messages)
-(`CourierMessage`): a handoff is acted on, a request listed, and any other
-kind or an envelope that does not open is refused. A pull credits, keeps or
-refuses an entry, then deletes it from the courier once the wallet is saved.
-Deferred entries stay, and so do requests, which the session keeps only in
-memory. An entry that fails for a reason of its own (a coin
+every entry is an HPKE envelope the wallet opens under that address's key
+(anonymously, or authenticated under a contact's card keys; see
+[Contacts](#contacts-and-authenticated-messages)) into a
+[courier message](spec.md#courier-messages) (`CourierMessage`): a handoff is
+acted on, a request or introduction listed, a cancellation or contact update
+applied, and any other kind or an envelope that does not open is refused. A pull
+credits, keeps or refuses an entry, then deletes it from the courier once the
+wallet is saved. Deferred entries stay, and so do requests and introductions,
+which the session keeps only in memory until the user acts on them. An entry that fails for a reason of its own (a coin
 that overflows the balance, an invalid sender coin proof, or junk) is counted
 rejected and deleted, so one bad entry never blocks the entries after it.
 These entry-specific failures are classified explicitly. A failure of the
@@ -657,39 +659,114 @@ protocol shows who held the secret. The courier sees the gift account's
 address and the size of its sealed proof, like any payee's. Send only small amounts
 this way, and by a channel you trust.
 
-## Requests from contacts
+## Contacts and authenticated messages
 
-A contact is a name and a payment request of theirs for any amount (their
-contact card: `WalletService::request_at` on an issued address, with no
-amount), which names an address and its courier: enough both to pay them and
-to ask them to pay. `WalletService::send_request` posts a request of the
-wallet's own to the courier a contact's request names, in the mailbox of its
-address, as a `Request` [courier message](spec.md#courier-messages) sealed to
-that address's key; every request is signed by the key of the
-address it pays ([signed requests](protocol.md#payment-requests)), checked
-when read. Which key a message is sealed under is one choice of the service
-(`WalletService::sender_key`): it sends every message anonymously (HPKE base
-mode) until contacts give a wallet cards to send authenticated messages from. The payer's pull
-lists every issued address, the contact card's included, and keeps each
-request for this wallet's network it finds there
-(`WalletService::requests`, the newest 50 kept for the session, listed
-once however often or wherever it was posted); `WalletService::has_paid` says
-whether this wallet has paid a request's address, which is the request's own.
+Contacts, cards and the authenticated courier messages are the spec's
+[Contact cards](spec.md#address-keys) and [Courier messages](spec.md#courier-messages);
+the state is `crates/wallet/src/contacts.rs` (persisted in the keyfile and its
+backup) and the flows are `WalletService`'s (`crates/wallet/src/service/contacts.rs`).
 
-A request is named only by the address it pays: the web app shows a
-contact's name only when that address is the one saved for the contact, so
-paying a request named after a contact pays that contact's saved address, and
-a request can never borrow a contact's name for another address. A name is the
-user's own note on an address and decides nothing else; a request's
-signature names no sender. A request a contact sends on a fresh address is
-therefore listed by that address, like any other. Anyone who has one of the
-wallet's addresses can post a request, and a request sent anonymously names no
-sender. The courier sees only the sealed envelope's size and the mailbox it is
-posted to, and can withhold it. A signed request can be posted again by anyone
-who has it. Spam and unencrypted requests are accepted
-for now; a request is only ever paid by the user. Listing a request changes
-no account state, so new requests are listed while a finalisation awaits its
-ratchet, while the same pull defers its credits.
+**State.** The keyfile holds the index of the **public card**, the contacts,
+and the request tombstones. A contact has a name, its current **card** and its
+earlier cards (the newest 16), the blind indices of this wallet's own cards for it
+(the last is the one it knows), the requests sent it, the times of the last
+update applied and of the last update sent, an optional courier for this wallet's
+cards for it, and `pending` while it has not accepted. A card is a signed
+any-amount request, persisted as its bech32m text.
+
+**Public card.** `public_card` signs an any-amount request on an issued address
+the wallet marks as its public card, issuing one on first use;
+`rotate_public_card` moves it to a fresh address. The old address stays issued, so
+it is still collected, but it is no longer the public card: an introduction posted
+to it is refused.
+
+**Introduction.** `add_contact(name, card)` issues a fresh address as this
+wallet's card for the owner of a public card and posts an anonymous
+`Introduction` carrying it to the public card's mailbox; the contact is `pending`,
+and nothing but an introduction can be sent it (`Error::ContactPending`), since
+the mailbox it is known by takes anonymous messages only. A pull lists the
+introductions on the public card (`introductions`, session memory like requests;
+the entries stay at the courier until decided). `accept_introduction(card, name)`
+issues a card for the introducer and posts a `ContactUpdate` to the card the
+introduction carried, authenticated under the public card's key, with the current
+time; `dismiss_introduction` deletes the entry. The introducer applies the update
+as the contact's first update, which ends `pending`. The sender's card in an
+introduction or update must be for this network, name a courier, and be neither
+an address of the wallet's own nor another contact's.
+
+**Opening entries.** A pull groups the issued addresses by the courier they are
+collected at (the wallet's, or the one a contact's card names), cards kept for
+contacts first, so that an update is applied before messages sealed under the card
+it brings. An entry on the mailbox of a card kept for a contact, or of a request
+sent to one, is tried in authenticated mode under that contact's cards, current
+first and then the earlier ones, and then anonymously. Any other mailbox,
+the public card included, is tried anonymously only, and one contact's keys are
+never tried on another's mailbox, so no contact can tell whether another address is
+the wallet's. Authenticated mode takes handoffs, requests, cancellations and
+updates; anonymous mode takes handoffs, and introductions on the public card. Any
+other message is refused like junk.
+
+**Sending.** `send_contact_request`, `cancel_contact_request` and updates are
+always authenticated, under this wallet's current card for the contact, to the
+contact's current card at its courier. A handoff is authenticated only when the
+payment opted in (`Recipient::tell_sender`, `glass wallet pay --tell`) and the
+payee is a confirmed contact's card or the address of a request the contact sent
+that is listed; the card is recorded with the payment
+(`Transfer::sender_card`), so a later delivery uses the same key. The default is
+anonymous.
+
+**Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
+fresh address naming the courier this wallet's cards for that contact name, and
+keeps it with the contact: its address counts as one of the wallet's cards for
+the contact, so the contact's authenticated handoff to it opens. The recipient
+lists it with the contact whose key authenticated it (`requests`,
+`Requested::from`). Paying a request, `dismiss_request(hash)` and a cancellation
+from the contact each add its request hash to the tombstones (the newest 1000,
+saved with the payment, so an unmade payment unmakes its tombstone) and delete its
+entry from the courier. A tombstoned request that arrives again, in this or a later
+session, is deleted unlisted. A request with the same terms and a new nonce has
+another hash and is listed again.
+
+**Contact updates.** An update carries the sender's card for the recipient, with
+its courier, and a time in seconds: the clock, or one second past the last update
+sent to that contact if the clock has not advanced, so times strictly increase.
+The recipient applies it only if its time is later than that of the last it
+applied: a replay or a delayed older update does nothing. A card at the address of
+the current one only changes its courier; another becomes current and the old one
+is kept as an earlier card. `set_contacts_courier(contact, courier)` changes the
+courier this wallet's cards for one contact, or for all (also the wallet's own),
+name, and tells each in an update that keeps the card; cards given earlier at a
+courier the wallet left are no longer collected there. `new_contact_card(contact)`
+issues a fresh address for it, sent in an update authenticated under the card it
+replaces, and only on the user's request. A pull first sends the updates that
+are due (`send_contact_updates`): after a restore, and after a courier change that
+could not be sent; a failure leaves them due and does not stop the pull.
+
+**Restore.** The keyfile and backup hold the issued count and which addresses are
+the public card and each contact's cards. A restore counts two more addresses as
+issued than the backup does, so it collects the mailboxes of indices `0` to
+`n + 1`, and marks every contact due an update. A card revealed beyond that
+before the next upload is not collected after a restore. The wallet has no deposit
+addresses, so none are excluded from collection ([status](status.md)).
+
+**Names.** The name shown for a request or payer is the contact whose card key
+authenticated the message. A name is the user's own note and decides nothing else.
+A handoff credited at once reports the contact (`Received::from`); one kept pending
+and credited later does not yet. A signed request can still be posted again by
+anyone who has it, which the tombstones handle once the wallet has dealt with it.
+Listing a request or introduction changes no account state, so they are listed while
+a finalisation awaits its ratchet, while the same pull defers its credits.
+
+**Clock.** Mailbox signatures and update times use the platform clock: the
+system's on native builds, the browser's (`Date.now`) in wasm.
+
+The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
+`add_contact(name, card)`, `contacts`, `rename_contact`, `introductions`,
+`accept_introduction(address, name)`, `dismiss_introduction(address)`,
+`send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
+`requests` (each with `hash`, `from`, `from_name`), `dismiss_request(hash)`,
+`set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
+`tell_sender`.
 
 
 ## Courier client

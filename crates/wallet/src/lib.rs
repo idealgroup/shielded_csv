@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod bridge;
+pub mod contacts;
 pub mod courier;
 pub mod faucet_tokens;
 pub mod history;

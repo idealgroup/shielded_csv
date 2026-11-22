@@ -298,6 +298,7 @@ async fn pay(
                 to,
                 amount: Some(Value(amount)),
                 destination: Some(Destination::FileDownload),
+                tell_sender: false,
             }],
             Duration::from_secs(60),
             |_| {

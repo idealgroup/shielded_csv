@@ -526,10 +526,12 @@ A payment reaches the mailbox as a `CoinHandoff` (tagged bincode): a
 **pending coin** — the payer's prepared sigil, the coin's opening in the sent
 coins it commits to, and the publisher's receipt — posted as soon as the
 publisher has accepted the sigil, or the whole **coin proof**, posted once the
-payer has ratcheted on the sigil. A wallet also posts a
-[payment request](docs/protocol.md#payment-requests), as its bech32m text, to a
-contact's mailbox, asking that contact to pay it. The wallet reads an entry as
-a handoff first, then as a payment request; it keeps a pending coin only if
+payer has ratcheted on the sigil. A wallet also posts other
+[courier messages](docs/spec.md#courier-messages) (introductions, payment
+requests, cancellations and contact updates, carrying cards and requests as
+bech32m text) to a contact's mailbox. The wallet opens an entry anonymously or,
+on a mailbox kept for a contact, under that contact's card keys, and acts on the
+message it holds; it keeps a pending coin only if
 its prepared sigil and opening verify and its receipt verifies under the
 network's receipt key, and the pinned validator attests its exclusion endpoint.
 The wallet retains separate replacement candidates within local count and byte

@@ -345,10 +345,9 @@ the `#`, never reaches the site's server; the web app reads that form and the
 `?pay=<request>` one earlier versions handed out, the CLI neither. A payer refuses a
 request for another network, and a bare address is no request: it carries no
 key to check a signature by. Without a courier the payer hands the coin proof
-over itself. A payee can also send a request to a contact: its
-bech32m text is posted to the courier the contact's own request names, in
-that request's address's mailbox, where the contact's wallet finds it
-([incoming requests](wallet.md#requests-from-contacts)).
+over itself. A payee can also send a request to a contact, as an authenticated
+courier message to the card the contact gave it, where the contact's wallet finds
+it ([incoming requests](wallet.md#contacts-and-authenticated-messages)).
 
 **Signed requests.** A request is signed by the key `Q` of the address it
 pays, `IDSeed::address_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340

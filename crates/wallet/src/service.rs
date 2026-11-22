@@ -39,6 +39,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
+use crate::contacts::{ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
 use crate::message::{CourierMessage, open_message};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
@@ -49,11 +50,13 @@ use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use crate::wallet::PublicationKey;
+mod contacts;
 use crate::withdrawal_tokens::{self, Gate};
 use crate::{
     CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
     WithdrawalOutcome,
 };
+pub use contacts::Introduction;
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::coin::CoinAccumulatorRoot;
@@ -331,6 +334,10 @@ pub struct Recipient {
     /// Where the proof goes. `None` is the courier `to` names; a different
     /// courier is refused, since the payee pulls only from its own.
     pub destination: Option<Destination>,
+    /// Whether to tell the payee, if it is a contact, who paid: its handoff
+    /// is then authenticated under the card this wallet gave it. Anonymous
+    /// otherwise.
+    pub tell_sender: bool,
 }
 
 /// What a [`WalletService::pay`] did.
@@ -433,6 +440,9 @@ pub struct Proven {
 /// A coin credited.
 #[derive(Debug, Clone)]
 pub struct Received {
+    /// The contact whose card key authenticated the handoff, if it was
+    /// authenticated and credited at once.
+    pub from: Option<ContactId>,
     pub amount: Value,
     pub balance: Value,
     /// How this wallet's ledger state moved to attest the sender's anchor.
@@ -622,6 +632,21 @@ pub enum Error {
     NoDestination,
     /// A contact's request names no courier to send a request through.
     NoCourier,
+    /// No contact with this id.
+    NoSuchContact(ContactId),
+    /// The contact has not accepted this wallet's introduction yet, so only
+    /// its public card is known, which takes introductions alone.
+    ContactPending(ContactId),
+    /// The card is already the contact's.
+    AlreadyContact(ContactId),
+    /// The card is an address of this wallet's own.
+    OwnCard,
+    /// No introduction from this card is waiting.
+    NoSuchIntroduction,
+    /// This wallet has sent the contact no request with this hash.
+    NoSuchRequest,
+    /// The card is for another network.
+    WrongNetwork,
     /// The payment made no request, so the opening of the address it paid,
     /// which a post to a courier carries, is not known.
     NoOpening(u64),
@@ -777,6 +802,16 @@ impl std::fmt::Display for Error {
                 f,
                 "the contact's request names no courier to send a request through"
             ),
+            Error::NoSuchContact(id) => write!(f, "no contact {id}"),
+            Error::ContactPending(id) => write!(
+                f,
+                "contact {id} has not accepted the introduction yet; wait for it"
+            ),
+            Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
+            Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
+            Error::NoSuchIntroduction => write!(f, "no introduction from this card is waiting"),
+            Error::NoSuchRequest => write!(f, "no request with this hash was sent to the contact"),
+            Error::WrongNetwork => write!(f, "the card is for another network"),
             Error::CourierMismatch { requested, given } => write!(
                 f,
                 "the payee pulls from {requested}, not {given}; a proof posted there never \
@@ -893,6 +928,9 @@ pub struct WalletService {
     seen: HashSet<Digest>,
     /// Payment requests posted to this wallet's mailboxes.
     requests: Vec<Requested>,
+    /// Introductions posted to this wallet's public card, waiting for its
+    /// user's decision.
+    introductions: Vec<Introduction>,
     /// Whether the publisher's consensus has matched the [`Network`]'s,
     /// which [`Self::publish`] checks once.
     consensus_checked: bool,
@@ -936,6 +974,31 @@ pub struct Requested {
     pub request: PaymentRequest,
     /// When the courier took the request, in Unix seconds.
     pub posted_at: u64,
+    /// The contact whose card key authenticated it.
+    pub from: ContactId,
+    /// The mailbox it was posted to, at `courier`, as entry `entry`.
+    mailbox: Address,
+    courier: String,
+    entry: Digest,
+}
+
+impl Requested {
+    /// The request hash, which names the request in tombstones and
+    /// cancellations.
+    pub fn hash(&self) -> Digest {
+        self.request
+            .request_hash()
+            .expect("a request read from a message is encodable")
+    }
+}
+
+/// What a pull did with an entry it opened.
+enum Taken {
+    /// Listed for the user, and left in the courier meanwhile.
+    Kept,
+    /// Dealt with, and to be deleted from the courier: the coin it handed
+    /// over, if it was credited at once.
+    Done(Option<Box<Received>>),
 }
 
 /// How many payment requests [`WalletService::requests`] keeps, the newest,
@@ -1249,6 +1312,7 @@ impl WalletService {
             listeners: Vec::new(),
             seen: HashSet::new(),
             requests: Vec::new(),
+            introductions: Vec::new(),
             consensus_checked: false,
             backed_up: None,
             // A change saved by an earlier session may not have reached the
@@ -1259,7 +1323,7 @@ impl WalletService {
     }
 
     /// Supply the clock transfers are timestamped with (unix seconds).
-    /// Native builds default to the system clock; wasm has none.
+    /// Native builds default to the system clock, wasm to the browser's.
     pub fn set_clock(&mut self, clock: Clock) {
         self.clock = Some(Arc::from(clock));
     }
@@ -1291,21 +1355,57 @@ impl WalletService {
         )
     }
 
-    /// The mailbox of each address this wallet has issued, which it pulls.
-    fn mailboxes(&self) -> Vec<Mailbox> {
-        (0..self.wallet.addresses_issued())
-            .map(|index| Mailbox {
-                opening: self.wallet.opening_at(index),
-                key: self.wallet.address_key(index),
-            })
-            .collect()
+    fn mailbox(&self, index: u32) -> Mailbox {
+        Mailbox {
+            opening: self.wallet.opening_at(index),
+            key: self.wallet.address_key(index),
+        }
     }
 
-    /// The card key to authenticate a message to `recipient` under; `None`
-    /// sends it anonymously. Every message is anonymous until contacts give
-    /// a wallet cards of its own to send under.
-    fn sender_key(&self, _recipient: &AddressOpening) -> Option<PrivateKey> {
-        None
+    /// The mailbox of each address this wallet has issued, which it pulls,
+    /// with its blind index, grouped by the courier it is collected at: the
+    /// wallet's own, or the one a contact's card or request names. The
+    /// cards kept for contacts come first, so that a contact update is
+    /// applied before the messages sealed under the card it brings.
+    fn mailboxes(&self, default: &str) -> Vec<(String, Vec<(u32, Mailbox)>)> {
+        let contacts = self.wallet.contacts();
+        let mut indices: Vec<u32> = (0..self.wallet.addresses_issued()).collect();
+        indices.sort_by_key(|&index| !contacts.is_card(index));
+        let mut groups: Vec<(String, Vec<(u32, Mailbox)>)> = Vec::new();
+        for index in indices {
+            let courier = match contacts.role(index) {
+                Role::Contact(id) => contacts.get(id).and_then(|c| c.courier.as_deref()),
+                _ => None,
+            }
+            .unwrap_or(default);
+            let mailbox = self.mailbox(index);
+            match groups.iter_mut().find(|(url, _)| url == courier) {
+                Some((_, mailboxes)) => mailboxes.push((index, mailbox)),
+                None => groups.push((courier.to_string(), vec![(index, mailbox)])),
+            }
+        }
+        groups
+    }
+
+    /// The blind index of this wallet's current card for the contact whose
+    /// card, or whose request address, `recipient` is, whose key
+    /// authenticates a message to it. `None` sends it anonymously: the
+    /// recipient is no contact, or one that has not accepted the
+    /// introduction, whose public card takes anonymous messages only.
+    fn sender_card(&self, recipient: &AddressOpening) -> Option<u32> {
+        let address = recipient.address();
+        let contacts = self.wallet.contacts();
+        let contact = match contacts.holding(address) {
+            Some(contact) => contact,
+            None => {
+                let listed = self
+                    .requests
+                    .iter()
+                    .find(|r| r.request.address() == address);
+                contacts.get(listed?.from)?
+            }
+        };
+        (!contact.pending).then(|| contact.my_card())
     }
 
     fn now(&self) -> Option<u64> {
@@ -1514,6 +1614,7 @@ impl WalletService {
             to: gift.request(self.network.chain, Some(courier))?,
             amount: Some(amount),
             destination: None,
+            tell_sender: false,
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -1597,6 +1698,7 @@ impl WalletService {
                 to: to.clone(),
                 amount: Some(amount),
                 destination: None,
+                tell_sender: false,
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
@@ -1766,8 +1868,16 @@ impl WalletService {
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
-        let code = self.create_coin(to.opening, amount, to.courier.clone(), to.courier.clone())?;
+        let code = self.create_coin(
+            to.opening,
+            amount,
+            to.courier.clone(),
+            to.courier.clone(),
+            false,
+        )?;
+        self.tombstone_paid(to);
         self.persist_or_restore(before).await?;
+        self.forget_requests().await;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
             code,
@@ -1784,11 +1894,14 @@ impl WalletService {
         amount: Value,
         courier: Option<String>,
         requested: Option<String>,
+        tell_sender: bool,
     ) -> Result<CoinCode, Error> {
         let coin = self.wallet.send(to.address(), amount)?;
         let now = self.now();
+        let sender_card = tell_sender.then(|| self.sender_card(&to)).flatten();
         self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(courier, requested, to);
+        self.wallet
+            .route_last_transfer(courier, requested, to, sender_card);
         Ok(CoinCode::new(&coin))
     }
 
@@ -1955,10 +2068,12 @@ impl WalletService {
                 *amount,
                 courier,
                 recipient.to.courier.clone(),
+                recipient.tell_sender,
             ) {
                 self.wallet = snapshot;
                 return Err(e);
             }
+            self.tombstone_paid(&recipient.to);
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
         // From the save on the payments are in this wallet, unless they are
@@ -1969,6 +2084,7 @@ impl WalletService {
             return Err(self.payment_error(&ids, e));
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
+        self.forget_requests().await;
         let published = loop {
             match self.publish().await {
                 Ok(published) => break published,
@@ -2869,28 +2985,6 @@ impl WalletService {
         deliveries
     }
 
-    /// Ask whoever `to` belongs to — a contact's payment request — to pay
-    /// `request`, one of this wallet's own: post it to the courier `to`
-    /// names, in the mailbox of `to`'s address, which that wallet pulls with
-    /// the rest of its own.
-    pub async fn send_request(
-        &self,
-        to: &PaymentRequest,
-        request: &PaymentRequest,
-    ) -> Result<(), Error> {
-        let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
-        self.courier_client(courier)?
-            .send(
-                &to.opening,
-                self.sender_key(&to.opening).as_ref(),
-                &CourierMessage::Request {
-                    request: request.clone(),
-                },
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Upload the account's backup to the network's backup courier once a
     /// session, and again whenever the wallet has changed since the last
     /// upload: everything the keyfile holds but the seed, encrypted under a
@@ -3290,11 +3384,14 @@ impl WalletService {
                 let opening = transfer
                     .recipient_opening
                     .ok_or(Error::NoOpening(payment))?;
+                let sender = transfer
+                    .sender_card
+                    .map(|index| self.wallet.address_key(index));
                 let posted = self
                     .courier_client(&url)?
                     .send(
                         &opening,
-                        self.sender_key(&opening).as_ref(),
+                        sender.as_ref(),
                         &CourierMessage::Handoff {
                             handoff: handoff.clone(),
                         },
@@ -3434,13 +3531,14 @@ impl WalletService {
                         .as_ref()
                         .and_then(|t| t.courier.clone())
                         .ok_or(Error::NoCourier)?;
+                    let sender_card = transfer.as_ref().and_then(|t| t.sender_card);
                     let opening = transfer
                         .and_then(|t| t.recipient_opening)
                         .ok_or(Error::NoOpening(id))?;
                     Ok::<_, Error>(PreparedDelivery {
                         proof: wallet.delivery_proof(id)?,
                         client: wallet.courier_client(&courier)?,
-                        sender: wallet.sender_key(&opening),
+                        sender: sender_card.map(|index| wallet.wallet.address_key(index)),
                         opening,
                     })
                 })();
@@ -3481,14 +3579,23 @@ impl WalletService {
         failures
     }
 
-    /// Pull every issued address's mailbox from this wallet's courier, in one
-    /// batch listing, open each entry in anonymous mode under that address's
-    /// key and act on it: a coin proof is credited at once, a pending coin
-    /// once its sigil has landed ([`Self::complete_incoming`], run at the
-    /// end) and kept meanwhile ([`Self::incoming`]). Payment requests found
-    /// there are listed ([`Self::requests`]) and left in the mailbox, since
-    /// the list is not kept; any other message, and an entry that does not
-    /// open, is refused. An entry that fails for a reason of its own is
+    /// Pull every issued address's mailbox, in one batch listing per
+    /// courier, open each entry under that address's key and act on it. An
+    /// entry on the mailbox of a card kept for a contact, or of a request
+    /// sent to one, is opened in authenticated mode under that contact's
+    /// card keys, current first, and else in anonymous mode; on any other
+    /// mailbox, the public card included, in anonymous mode only. Anonymous
+    /// mode takes coin handoffs, and introductions on the public card;
+    /// authenticated mode takes handoffs, requests, cancellations and
+    /// contact updates, so a message of any other kind, or an entry that
+    /// does not open, is refused. A coin proof is credited at once, a
+    /// pending coin once its sigil has landed ([`Self::complete_incoming`],
+    /// run at the end) and kept meanwhile ([`Self::incoming`]). Requests
+    /// and introductions are listed ([`Self::requests`],
+    /// [`Self::introductions`]) and left in the mailbox until the user acts
+    /// on them, since the lists are not kept; a request whose hash is
+    /// tombstoned is deleted unlisted. A cancellation or contact update is
+    /// applied and deleted. An entry that fails for a reason of its own is
     /// counted rejected, one whose anchor or time no proof service can chain
     /// yet is counted deferred and tried again. An entry credited, kept or
     /// rejected is deleted from the courier once the wallet is saved, and not
@@ -3497,88 +3604,71 @@ impl WalletService {
     /// that cannot list or serve a mailbox, or a failure of the wallet's own
     /// services or storage, ends the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
-        let url = self.network.courier.clone().ok_or(Error::MissingConfig(
+        let default = self.network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to pull coin proofs",
         ))?;
         let mut receipts = Receipts::default();
-        let client = self.courier_client(&url)?;
-        let mailboxes = self.mailboxes();
-        let lists = client.list(&mailboxes).await?;
-        for (mailbox, entries) in mailboxes.iter().zip(lists) {
-            for entry in entries {
-                if self.seen.contains(&entry.id) {
-                    continue;
-                }
-                let Some(envelope) = client.fetch(mailbox, &entry.id).await? else {
-                    continue;
-                };
-                let message = open_message(
-                    self.network.chain.hrp(),
-                    &mailbox.opening,
-                    &mailbox.key,
-                    None,
-                    &envelope,
-                );
-                let outcome = match message {
-                    Some(CourierMessage::Handoff { handoff }) => {
-                        self.take_handoff(handoff, mailbox.address(), entry.posted_at)
-                            .await
-                    }
-                    Some(CourierMessage::Request { request }) => {
-                        self.seen.insert(entry.id);
-                        if request.chain == self.network.chain
-                            && !self.requests.iter().any(|r| r.request == request)
-                        {
-                            self.requests.push(Requested {
-                                request,
-                                posted_at: entry.posted_at,
-                            });
-                            if self.requests.len() > REQUESTS_KEPT {
-                                self.requests.remove(0);
-                            }
-                        }
+        for (url, group) in self.mailboxes(&default) {
+            let client = self.courier_client(&url)?;
+            let mailboxes: Vec<Mailbox> = group.iter().map(|(_, mailbox)| *mailbox).collect();
+            let lists = client.list(&mailboxes).await?;
+            for ((index, mailbox), entries) in group.iter().zip(lists) {
+                for entry in entries {
+                    if self.seen.contains(&entry.id) {
                         continue;
                     }
-                    _ => Err(Error::Courier(courier::ClientError::Malformed)),
-                };
-                match outcome {
-                    Ok(received) => {
-                        receipts.received.extend(received);
-                        self.consume(&client, mailbox, &entry.id).await;
-                    }
-                    Err(
-                        Error::Pruned(_)
-                        | Error::Unattested
-                        | Error::Wallet(WalletError::PublicationPending | WalletError::IncomingFull),
-                    ) => receipts.deferred += 1,
-                    // Only failures intrinsic to the entry consume it. In
-                    // particular, a failed node-supplied history proof must
-                    // remain retryable even though it is a WalletError.
-                    Err(
-                        Error::PendingReceiptRejected
-                        | Error::Courier(courier::ClientError::Malformed)
-                        | Error::Wallet(
-                            WalletError::BadCoinProof
-                            | WalletError::CoinProofRejected
-                            | WalletError::Unfinalised
-                            | WalletError::Balance(
+                    let Some(envelope) = client.fetch(mailbox, &entry.id).await? else {
+                        continue;
+                    };
+                    let outcome = match self.open_entry(*index, mailbox, &envelope) {
+                        Some((sender, message)) => {
+                            self.take_message(*index, sender, message, &url, mailbox, &entry)
+                                .await
+                        }
+                        None => Err(Error::Courier(courier::ClientError::Malformed)),
+                    };
+                    match outcome {
+                        Ok(Taken::Kept) => continue,
+                        Ok(Taken::Done(received)) => {
+                            receipts.received.extend(received.map(|r| *r));
+                            self.consume(&client, mailbox, &entry.id).await;
+                        }
+                        Err(
+                            Error::Pruned(_)
+                            | Error::Unattested
+                            | Error::Wallet(
+                                WalletError::PublicationPending | WalletError::IncomingFull,
+                            ),
+                        ) => receipts.deferred += 1,
+                        // Only failures intrinsic to the entry consume it. In
+                        // particular, a failed node-supplied history proof must
+                        // remain retryable even though it is a WalletError.
+                        Err(
+                            Error::PendingReceiptRejected
+                            | Error::Courier(courier::ClientError::Malformed)
+                            | Error::Wallet(
+                                WalletError::BadCoinProof
+                                | WalletError::CoinProofRejected
+                                | WalletError::Unfinalised
+                                | WalletError::Balance(
+                                    BalanceError::WrongRecipient
+                                    | BalanceError::AlreadyReceived
+                                    | BalanceError::Overflow,
+                                ),
+                            )
+                            | Error::Balance(
                                 BalanceError::WrongRecipient
                                 | BalanceError::AlreadyReceived
                                 | BalanceError::Overflow,
                             ),
-                        )
-                        | Error::Balance(
-                            BalanceError::WrongRecipient
-                            | BalanceError::AlreadyReceived
-                            | BalanceError::Overflow,
-                        ),
-                    ) => {
-                        self.consume(&client, mailbox, &entry.id).await;
-                        receipts.rejected += 1;
+                        ) => {
+                            self.consume(&client, mailbox, &entry.id).await;
+                            receipts.rejected += 1;
+                        }
+                        // Service, storage and proof-verification failures say
+                        // nothing about this entry. Keep it for a later pull.
+                        Err(e) => return Err(e),
                     }
-                    // Service, storage and proof-verification failures say
-                    // nothing about this entry. Keep it for a later pull.
-                    Err(e) => return Err(e),
                 }
             }
         }
@@ -3589,6 +3679,132 @@ impl WalletService {
         receipts.rejected += completed.rejected;
         receipts.deferred += completed.deferred;
         Ok(receipts)
+    }
+
+    /// The message `envelope` holds in the mailbox at blind index `index`,
+    /// and the contact whose card key authenticated it: tried in
+    /// authenticated mode under the cards of the contact the mailbox is kept
+    /// for, current first, then in anonymous mode. Never under another
+    /// contact's keys, so that no contact can tell which other addresses are
+    /// this wallet's.
+    fn open_entry(
+        &self,
+        index: u32,
+        mailbox: &Mailbox,
+        envelope: &[u8],
+    ) -> Option<(Option<ContactId>, CourierMessage)> {
+        let hrp = self.network.chain.hrp();
+        let contacts = self.wallet.contacts();
+        if let Role::Contact(id) = contacts.role(index) {
+            let contact = contacts.get(id)?;
+            for card in contact.cards() {
+                if let Some(message) = open_message(
+                    hrp,
+                    &mailbox.opening,
+                    &mailbox.key,
+                    Some(&card.opening.key),
+                    envelope,
+                ) {
+                    return Some((Some(id), message));
+                }
+            }
+        }
+        open_message(hrp, &mailbox.opening, &mailbox.key, None, envelope)
+            .map(|message| (None, message))
+    }
+
+    /// Act on `message`, found as `entry` in the mailbox at `index`, opened
+    /// in the mode `sender` says.
+    async fn take_message(
+        &mut self,
+        index: u32,
+        sender: Option<ContactId>,
+        message: CourierMessage,
+        courier: &str,
+        mailbox: &Mailbox,
+        entry: &courier::Entry,
+    ) -> Result<Taken, Error> {
+        let role = self.wallet.contacts().role(index);
+        match (sender, message) {
+            (_, CourierMessage::Handoff { handoff }) => {
+                let mut received = self
+                    .take_handoff(handoff, mailbox.address(), entry.posted_at)
+                    .await?;
+                if let Some(received) = &mut received {
+                    received.from = sender;
+                }
+                Ok(Taken::Done(received.map(Box::new)))
+            }
+            (Some(from), CourierMessage::Request { request }) => {
+                let hash = request.request_hash().map_err(Error::Request)?;
+                if request.chain != self.network.chain
+                    || self.wallet.contacts().is_tombstoned(&hash)
+                {
+                    return Ok(Taken::Done(None));
+                }
+                self.seen.insert(entry.id);
+                if !self.requests.iter().any(|r| r.request == request) {
+                    self.requests.push(Requested {
+                        request,
+                        posted_at: entry.posted_at,
+                        from,
+                        mailbox: mailbox.address(),
+                        courier: courier.to_string(),
+                        entry: entry.id,
+                    });
+                    if self.requests.len() > REQUESTS_KEPT {
+                        self.requests.remove(0);
+                    }
+                }
+                Ok(Taken::Kept)
+            }
+            (Some(_), CourierMessage::Cancel { request_hash }) => {
+                self.wallet.contacts_mut().tombstone(request_hash);
+                self.persist().await?;
+                self.forget_requests().await;
+                Ok(Taken::Done(None))
+            }
+            (Some(from), CourierMessage::ContactUpdate { card, time }) => {
+                if card.chain == self.network.chain
+                    && card.courier.is_some()
+                    && self.wallet.index_of(card.address()).is_none()
+                    && self
+                        .wallet
+                        .contacts()
+                        .holding(card.address())
+                        .is_none_or(|c| c.id == from)
+                    && self.wallet.contacts_mut().apply_update(from, card, time)
+                {
+                    self.persist().await?;
+                }
+                Ok(Taken::Done(None))
+            }
+            (None, CourierMessage::Introduction { card }) if role == Role::Public => {
+                if card.chain != self.network.chain
+                    || self.wallet.index_of(card.address()).is_some()
+                {
+                    return Err(Error::Courier(courier::ClientError::Malformed));
+                }
+                if self.wallet.contacts().holding(card.address()).is_some() {
+                    return Ok(Taken::Done(None));
+                }
+                self.seen.insert(entry.id);
+                if !self.introductions.iter().any(|i| i.card == card) {
+                    self.introductions.push(Introduction {
+                        card,
+                        posted_at: entry.posted_at,
+                        mailbox: mailbox.address(),
+                        courier: courier.to_string(),
+                        entry: entry.id,
+                    });
+                    if self.introductions.len() > REQUESTS_KEPT {
+                        self.introductions.remove(0);
+                    }
+                }
+                Ok(Taken::Kept)
+            }
+            _ => Err(Error::Courier(courier::ClientError::Malformed)),
+        }
     }
 
     /// Done with entry `id` of `mailbox`: skip it for the rest of the
@@ -4164,7 +4380,11 @@ impl WalletService {
     /// by hand, or a file holding one, is credited, kept or refused as one.
     pub async fn receive(&mut self, origin: Origin) -> Result<Receipts, Error> {
         let handoff = match origin {
-            Origin::Courier => return self.pull().await,
+            Origin::Courier => {
+                // Best effort: the update stays due until it is sent.
+                let _ = self.send_contact_updates().await;
+                return self.pull().await;
+            }
             Origin::Handoff(handoff) => handoff,
             #[cfg(not(target_arch = "wasm32"))]
             Origin::File(path) => std::fs::read_to_string(&path)
@@ -4251,6 +4471,7 @@ impl WalletService {
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Received {
+            from: None,
             amount,
             balance: self.wallet.balance(),
             ledger_state,
@@ -4430,7 +4651,7 @@ fn default_clock() -> Option<SharedClock> {
 
 #[cfg(target_arch = "wasm32")]
 fn default_clock() -> Option<SharedClock> {
-    None
+    Some(Arc::new(|| (js_sys::Date::now() / 1000.0) as u64))
 }
 
 /// The wallet's record of how the bridge settled a claim, if it has.

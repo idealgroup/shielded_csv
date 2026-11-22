@@ -1070,6 +1070,7 @@ dependencies = [
  "glass-node",
  "hex",
  "idna_adapter",
+ "js-sys",
  "p384",
  "privacypass",
  "rand 0.10.3",
