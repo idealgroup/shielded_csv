@@ -398,7 +398,9 @@ function trackReceivedTransfers(transfers, seen) {
 // a contact asked, the faucet's page opened): it floats over the bottom of
 // the pane, takes the taps only on itself, and goes by itself. With `onOpen`
 // a tap opens Activity.
-function ReceivedNotice({ text, onOpen, onDismiss }) {
+// `bottom` lifts it over the foot bar of the card it sits on.
+function ReceivedNotice({ text, onOpen, onDismiss, bottom }) {
+  const reduced = useReducedMotion();
   const body = (
     <>
       <span className="min-w-0 flex-1 truncate">{text}</span>
@@ -407,12 +409,12 @@ function ReceivedNotice({ text, onOpen, onDismiss }) {
   );
   return (
     <motion.div
-      initial={{ opacity: 0, y: 12 }}
+      initial={{ opacity: 0, y: reduced ? 0 : 12 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 12 }}
+      exit={{ opacity: 0, y: reduced ? 0 : 12 }}
       transition={SPRING}
       role="status"
-      className="absolute inset-x-0 bottom-2 z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black"
+      className={`absolute inset-x-0 ${bottom} z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black`}
     >
       {onOpen ? (
         <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
@@ -1479,6 +1481,10 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
   const [requested, setRequested] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [sendError, setSendError] = useState("");
+  // The refusal's Queue, when it is one that Queue answers (the last payment
+  // still landing), offered beside its reason; after it Send is done.
+  const [queueOffer, setQueueOffer] = useState(null);
+  const [queued, setQueued] = useState(false);
   const [confirmation, setConfirmation] = useState(0);
   // The slide control now on screen. A pointer drag outlives the control
   // it began on, and its release still calls that control's `confirm`.
@@ -1813,7 +1819,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
   // during its first render, before this one is gone.
   useEffect(() => {
     if (!present) return;
-    const leaving = submitting ? null : { list: withPad(), at };
+    const leaving = submitting || queued ? null : { list: withPad(), at };
     draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
   });
 
@@ -2070,7 +2076,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
     const reject = (failure) => {
       if (current.closed || attempt.current !== current) return;
       current.closed = true;
-      const { reason, removedQueued, payeeChanged, scriptReused } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      const { reason, removedQueued, payeeChanged, scriptReused, queue } = typeof failure === "string" ? { reason: failure } : failure ?? {};
       removeQueuedPayments(removedQueued);
       setSubmitting(false);
       // The wallet refused a Bitcoin address as already withdrawn to, which
@@ -2088,6 +2094,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
       // to slide for.
       if (payeeChanged && payment.withdraw?.metadata != null) resolve(payment.withdraw.to, { preserve: true });
       setSendError(reason || "Could not send payment");
+      setQueueOffer(queue ? { error: reason, run: queue } : null);
       setConfirmation((value) => value + 1);
     };
     const result = onSend(payment, reject);
@@ -2282,6 +2289,17 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         {listTop > 0 && <Balance balance={balance} usd={formatUsd(balance, price)} />}
         <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight, paddingTop: listTop }}>
           {paymentList}
+          {/* Over the list's foot, inside its frame, so a tap reaches it. */}
+          <AnimatePresence initial={false}>
+            {sendError && (
+              <motion.div key={sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
+                <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(sendError)}</p>
+                {queueOffer?.error === sendError && (
+                  <PressDepth depth={2} onClick={() => { queueOffer.run(); setQueued(true); onDone(); }} className="h-8! shrink-0 text-[12px]!">Queue it</PressDepth>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </Slide>
     ) : mode === "to" ? (
@@ -2437,14 +2455,6 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
-            {sendError && (
-              <div className="mb-2 flex items-center gap-2 rounded-[12px] border border-red-600 py-2 pl-3.5 pr-2 dark:border-red-400">
-                <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(sendError)}</p>
-                <PressDepth depth={0} aria-label="Dismiss" onClick={() => setSendError("")} className="h-8! w-8! shrink-0 border-0! px-0!">
-                  <Icon path={CLOSE_ICON} className="size-[12px]" />
-                </PressDepth>
-              </div>
-            )}
             <div inert={submitting || undefined}>
               {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
                 <div className="flex pb-2">
@@ -3390,7 +3400,7 @@ function MessageBox({ value, onChange }) {
           </span>
         </div>
         <label
-          className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-black transition-[top,font-size] duration-150 dark:text-white ${
+          className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-black transition-[top,font-size] duration-150 motion-reduce:transition-none dark:text-white ${
             raised ? "top-0" : "top-[32px]"
           }`}
         >
@@ -5351,19 +5361,20 @@ export function App() {
         report({ key: Date.now(), title: "Payment outcome unavailable", detail, actionLabel: "Refresh", action: () => current() && refresh() }, "unknown");
       } else {
         const queueable = batch || (landing && !items[0].queued);
+        const queue = queueable ? queuePayments(items, context) : null;
         report({
           key: Date.now(),
           landing,
           title: landing ? "Last payment still landing" : `${title} failed`,
           detail: landing ? "" : detail,
           actionLabel: queueable ? "Queue" : "Retry",
-          action: queueable ? queuePayments(items, context) : () => {
+          action: queue ?? (() => {
             if (!current()) return;
             setFailure(null);
             const payment = items[0];
             openSend(payment.address, payment.amount, payment.queued);
-          },
-        }, outcome);
+          }),
+        }, outcome, queue && landing ? { queue } : {});
       }
     }
     if (current()) refresh();
@@ -5780,7 +5791,7 @@ export function App() {
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false}>
                   {notice && (tab !== "activity" || notice.anywhere) && (
-                    <ReceivedNotice key={notice.key} text={notice.text} onOpen={notice.plain ? undefined : () => { setNotice(null); showTab("activity"); }} onDismiss={() => setNotice(null)} />
+                    <ReceivedNotice key={notice.key} bottom={tab === "activity" ? "bottom-[3rem]" : "bottom-4"} text={notice.text} onOpen={notice.plain ? undefined : () => { setNotice(null); showTab("activity"); }} onDismiss={() => setNotice(null)} />
                   )}
                 </AnimatePresence>
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
@@ -5860,7 +5871,7 @@ export function App() {
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}
-                                  onRetryFaucet={() => faucetTab.open()}
+                                  onRetryFaucet={openFaucet}
                                 />
                               ) : (
                                 <NoTransactions onGetCoins={wallet.FAUCET ? openFaucet : undefined} />

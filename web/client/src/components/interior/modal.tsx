@@ -347,18 +347,12 @@ export function Modal({
 
   const variants = useMemo(() => {
     if (reduced) {
-      return {
-        backdrop: {
-          closed: { opacity: 0 },
-          open: { opacity: 1, transition: { duration: 0 } },
-          gone: { opacity: 0, transition: { duration: 0 } },
-        },
-        panel: {
-          closed: { opacity: 0 },
-          open: { opacity: 1, transition: { duration: 0 } },
-          gone: { opacity: 0, transition: { duration: 0 } },
-        },
+      const fade = {
+        closed: { opacity: 0 },
+        open: { opacity: 1, transition: { duration: 0.18, ease: EASE } },
+        gone: { opacity: 0, transition: { duration: 0.12, ease: LEAVE } },
       };
+      return { backdrop: fade, panel: fade };
     }
     return {
       backdrop: {
