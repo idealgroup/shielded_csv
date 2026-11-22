@@ -248,7 +248,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ask: null, welcomed: null, busy: false, coordinationAvailable: false,
         onAsk: async () => {}, notice: null, dismissNotice() {},
       }) };
-      if (name === "./use-faucet-tab.js") return { useFaucetTab: props => { faucetPage = props; return { open: () => faucetPages.push(props), error: null, dismiss() {} }; } };
+      if (name === "./use-faucet-tab.js") return { useFaucetTab: props => { faucetPage = props; return { open: () => { faucetPages.push(props); return !faucet?.blocked; }, error: null, dismiss() {} }; } };
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
@@ -1284,6 +1284,36 @@ test("real App: Queue takes a refused payment at the amount its draft was change
   } finally { await app.close(); }
 });
 
+test("real App: a refusal for the last payment still landing offers Queue it on the pad and leaves for Activity", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.match(app.host.textContent, /Last payment still landing/);
+    assert.ok(app.button("Queue it"), "the pad offers the queue where the refusal is");
+    await app.click("Queue it");
+    assert.equal(Boolean(app.button("Slide to send")), false, "queueing finishes Send");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+    assert.equal(app.button("Queue"), undefined, "the banner's Queue is spent with it");
+    await app.click("Send");
+    assert.equal(Boolean(app.button("Change the payment to alice…alice")), false, "the queued payment does not stay in the draft");
+  } finally { await app.close(); }
+});
+
+test("real App: a refusal that is not the last payment landing offers no Queue it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("The publisher refused the payment"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.ok(app.button("Slide to send"));
+    assert.equal(app.button("Queue it"), undefined);
+  } finally { await app.close(); }
+});
+
 for (const replacement of [{ address: "carol", amount: 3 }, { address: "alice", amount: 2 }]) {
   for (const delayedSave of [false, true]) {
     test(`real App: ${delayedSave ? "retrying a failed" : "saving an older"} queued intent preserves a newer independent Send draft with ${replacement.address === "alice" ? "identical" : "different"} payment terms`, async () => {
@@ -2196,6 +2226,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     assert.equal(app.faucetState().ask.attempt, original.attempt);
     await app.click("Retry");
     assert.equal(app.faucetPages.length, 1, "Retry opens the separate faucet page");
+    assert.match(app.host.textContent, /Faucet opened in a new tab/, "Retry says the page is open, as Get coins does");
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
     await act(async () => { await app.faucetPage().onAsk(); await tick(); });
     assert.deepEqual(app.faucetSubmissions, [original.request]);
@@ -2207,6 +2238,22 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     await app.expand("Asked Faucet");
     assert.ok(app.button("Retry"));
     assert.ok(app.button("Remove this ask"));
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Retry says nothing when the faucet tab did not open", async () => {
+  const original = { ...request("faucet-wallet-a", "", 5), faucet: true, provider: null,
+    state: "queued", attempt: "before-faucet-restart", before: [], created: new Date().toISOString() };
+  const app = await harness({ faucet: { blocked: true, submit: async () => "new" }, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requests", JSON.stringify([original]));
+  } });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Asked Faucet");
+    await app.click("Retry");
+    assert.equal(app.faucetPages.length, 1);
+    assert.doesNotMatch(app.host.textContent, /Faucet opened in a new tab/);
   } finally { await app.close(); }
 });
 
