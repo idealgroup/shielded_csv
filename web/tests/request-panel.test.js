@@ -37,7 +37,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },
     metadata,
-    pendingGifts: () => [], hasStoredWallet: () => false, isGiftSecret: () => false,
+    pendingGifts: () => [], hasStoredWallet: () => false, hasTakenWallet: () => false, isGiftSecret: () => false,
     createWallet: async () => {}, courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
   };
   const context = {

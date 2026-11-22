@@ -1842,6 +1842,71 @@ test("a wallet still marked unused hands out no address, whichever tab made it",
   assert.equal(check.owner, ownerA);
 });
 
+const UNUSED_HINT = "glass_wallet_unused";
+
+test("a reload or a second tab does not take a wallet still marked unused, and Create takes it at once", async () => {
+  const sharedDb = new Map();
+  const maker = harness({ sharedDb, stored: false });
+  maker.persistIssuedRequests();
+  await maker.adapter.createWallet({ ahead: true, mint: false });
+  // Made ahead, marked unused, and a page opening the browser's storage
+  // does not take it: not this tab reloaded, nor a tab opened meanwhile.
+  assert.equal(maker.values.get(UNUSED_HINT), "1");
+  assert.equal(maker.adapter.hasStoredWallet(), true);
+  assert.equal(maker.adapter.hasTakenWallet(), false);
+  const reloaded = harness({ sharedDb, sharedValues: maker.values, tabSession: maker.session });
+  const second = harness({ sharedDb, sharedValues: maker.values });
+  for (const tab of [reloaded, second]) {
+    assert.equal(tab.adapter.hasTakenWallet(), false);
+    assert.equal(await tab.adapter.stillUnused(), true);
+    // The login's wallet made ahead opens the wallet stored and takes nothing:
+    // the mark stands, and nothing is handed out for it.
+    await tab.adapter.createWallet({ ahead: true, mint: false });
+    assert.equal(sharedDb.get("unused"), true);
+    const check = await tab.adapter.checkStored();
+    assert.equal(check.owner, undefined);
+    assert.equal(check.take(), null);
+    assert.equal(await tab.adapter.takeIssuedRequest(), null);
+  }
+  // Create in the reloaded tab takes the wallet already made: the same one.
+  const keyfile = maker.values.get(KEYFILE);
+  assert.equal(await reloaded.adapter.takeWallet(), true);
+  assert.equal(maker.values.get(KEYFILE), keyfile);
+  assert.equal(sharedDb.has("unused"), false);
+  assert.equal(maker.values.has(UNUSED_HINT), false);
+  // Taken, it opens on every reload and in every tab.
+  for (const tab of [maker, reloaded, second, harness({ sharedDb, sharedValues: maker.values })]) {
+    assert.equal(tab.adapter.hasTakenWallet(), true);
+  }
+});
+
+test("a restore after a reload replaces the wallet still marked unused", async () => {
+  const sharedDb = new Map();
+  const maker = harness({ sharedDb, stored: false });
+  await maker.adapter.createWallet({ ahead: true, mint: false });
+  const reloaded = harness({ sharedDb, sharedValues: maker.values, restoredOwner: ownerB });
+  assert.equal(reloaded.adapter.hasTakenWallet(), false);
+  await reloaded.adapter.restoreKeyfile(FILE);
+  assert.equal(sharedDb.get("latest").hex, "fixture-restored-keyfile");
+  assert.equal(sharedDb.has("unused"), false);
+  assert.equal(maker.values.has(UNUSED_HINT), false);
+  assert.equal((await reloaded.adapter.checkStored()).owner, ownerB);
+});
+
+test("a copy of the mark whose mark is gone is removed, and a mark that cannot be read counts as standing", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, stored: false });
+  await app.adapter.createWallet({ ahead: true, mint: false });
+  sharedDb.readPlan = [true, true, true, false, false, false];
+  assert.equal(await app.adapter.stillUnused(), true);
+  assert.equal(app.values.get(UNUSED_HINT), "1");
+  // The take cleared the mark and was cut short before the copy went.
+  sharedDb.delete("unused");
+  assert.equal(await app.adapter.stillUnused(), false);
+  assert.equal(app.values.has(UNUSED_HINT), false);
+  assert.equal(app.adapter.hasTakenWallet(), true);
+});
+
 const FILE = { arrayBuffer: async () => new ArrayBuffer(1) };
 
 test("a restore clears a mark of an unused wallet left with no wallet stored", async () => {

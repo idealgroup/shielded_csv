@@ -242,6 +242,43 @@ function setLoaded(hex) {
 // lock; where it cannot be read, no wallet is replaced, taken or restored.
 const UNUSED = "unused";
 
+// The mark's copy in `localStorage`, which a page reads before anything
+// asynchronous: a stored wallet that still carries it is not opened by a
+// page (`hasTakenWallet`), and the prerendered login stays on screen for it
+// (index.html). Put once the mark is, and removed once the mark is cleared;
+// the mark in IndexedDB stays the one that decides (`stillUnused`).
+const UNUSED_HINT_KEY = "glass_wallet_unused";
+
+function setUnusedHint(on) {
+  try {
+    if (on) localStorage.setItem(UNUSED_HINT_KEY, "1");
+    else localStorage.removeItem(UNUSED_HINT_KEY);
+  } catch {}
+}
+
+// Whether this browser holds a wallet the user has taken, known without the
+// wasm: not one still marked unused, which a reload shows the login for.
+function hasTakenWallet() {
+  try {
+    return hasStoredWallet() && localStorage.getItem(UNUSED_HINT_KEY) === null;
+  } catch {
+    return false;
+  }
+}
+
+// The hint read at boot checked against the mark: a hint left standing where
+// the mark is gone (a clear that was cut short) is removed, and the page
+// then opens the wallet. A mark that cannot be read is taken as standing.
+async function stillUnused() {
+  try {
+    const unused = Boolean(await readShared(UNUSED));
+    if (!unused) setUnusedHint(false);
+    return unused;
+  } catch {
+    return true;
+  }
+}
+
 // Read as the shared keyfile is: tried a few times, and then the call fails
 // (`WalletUnreconciled`). A mark that cannot be read is not taken for no
 // mark: a restore would be refused over the unused wallet, the reload it
@@ -353,7 +390,10 @@ function commitRestore(hex, seq, owner, replaced = null) {
           // let a later restore replace it.
           store.delete(UNUSED);
         };
-        tx.oncomplete = () => resolve(next);
+        tx.oncomplete = () => {
+          setUnusedHint(false);
+          resolve(next);
+        };
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error("The transaction was aborted"));
       }),
@@ -869,7 +909,10 @@ function takeShared(hex, seq) {
         const store = tx.objectStore("keyfile");
         if (hex !== null) store.put({ hex, seq }, "latest");
         store.delete(UNUSED);
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+          setUnusedHint(false);
+          resolve();
+        };
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error("The transaction was aborted"));
       }),
@@ -952,9 +995,12 @@ async function createFresh(ahead, mint) {
     // Marked unused first. One made ahead is made only where the mark is
     // kept: elsewhere a restore could never replace it, and a reload would
     // take it as the user's, so there Create makes the wallet instead.
-    await sharedRecord(UNUSED, true).catch((e) => {
-      if (ahead) throw e;
-    });
+    await sharedRecord(UNUSED, true).then(
+      () => setUnusedHint(true),
+      (e) => {
+        if (ahead) throw e;
+      },
+    );
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
@@ -1219,7 +1265,7 @@ async function discardPreviousNetworkWallet() {
       const seq = Math.max(Number(localStorage.getItem(SEQ_KEY)) || 0, latest?.seq ?? 0);
       await writeRemoval(owner, seq);
       if (latest) await sharedRecord("latest", null);
-      await sharedRecord(UNUSED, null).catch(() => {});
+      await sharedRecord(UNUSED, null).then(() => setUnusedHint(false), () => {});
       GlassWallet.clear_keyfile();
       // After the keyfile, and one past the record: whatever is saved here
       // next is past the removal from its first byte, counted or not.
@@ -1828,6 +1874,8 @@ export {
   getBalance,
   getHistory,
   hasStoredWallet,
+  hasTakenWallet,
+  stillUnused,
   storedIsUnreadable,
   storedIsOtherNetwork,
   importProof,

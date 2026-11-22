@@ -518,8 +518,11 @@ const earlyCreate = earlyTap === "Create new wallet" && !GATED;
 // is swept into that wallet, which is never replaced. With none, the gift
 // landing asks first (GiftLanding). Where Create waits for the server, a
 // gift's new wallet is not minted coins: the gift is what it gets.
-const freshGift = giftLink && !wallet.hasStoredWallet();
-const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
+// A stored wallet still marked unused (made in the background on a login
+// screen the user then left) is not taken by opening the page: it is the same
+// as no wallet, and Create takes it (`wallet.hasTakenWallet`).
+const freshGift = giftLink && !wallet.hasTakenWallet();
+const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || wallet.hasTakenWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
 const cache = freshGift || earlyCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
@@ -528,7 +531,10 @@ let opened = null;
 let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
-else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
+else if (wallet.hasTakenWallet()) opened = wallet.unlockStored();
+// The page went by a mark's copy in localStorage; where the mark is gone, it
+// loads again to open the wallet.
+else if (wallet.hasStoredWallet()) wallet.stillUnused().then((unused) => unused || location.reload());
 
 // `opened`, for a call that can wait and try again: when the stored wallet
 // did not unlock only because the copy shared between tabs could not be read
