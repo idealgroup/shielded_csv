@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
-import { createWalletMetadata } from "../client/src/wallet-metadata.js";
+import { createWalletMetadata, formerNetworkScopes } from "../client/src/wallet-metadata.js";
 
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/client-wallet.js", import.meta.url), "utf8"), { loader: "js", format: "cjs" }).code;
@@ -12,7 +12,7 @@ const KEYFILE = "glass_wallet_keyfile";
 const ownerA = "a".repeat(64);
 const ownerB = "b".repeat(64);
 const ownerC = "c".repeat(64);
-const scope = ["local", "publisher", "validator", "l1"];
+const scope = ["local", "fixture-network-id"];
 const fixtureWalletStates = new WeakMap();
 
 function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB } = {}) {
@@ -163,6 +163,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (previousNetwork) throw new Error("this wallet was made on network a");
       return instance(storedOwner());
     },
+    network_id: () => scope[1],
     stored_on_other_network: () => previousNetwork && values.has(KEYFILE),
     previous_network_keyfile: (network, stored) => (previousNetwork ? new TextEncoder().encode(stored) : undefined),
     create: async () => {
@@ -280,7 +281,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
-      if (name === "./wallet-metadata.js") return { createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
+      if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
         return { serialized: fn => locked(fn), requireWallet: () => getWallet(), cycle: async () => {} };
       } };

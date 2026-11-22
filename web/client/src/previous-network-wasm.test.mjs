@@ -42,6 +42,20 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
       uniqueness_window: 200, max_anchor_age: 100, marker: "5c05",
     };
     const after = { ...before, marker: "5c06" };
+    // The network identity the app keeps browser metadata under: one value
+    // for every spelling of a network, another for another network.
+    const validator = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    const id = GlassWallet.network_id(before);
+    assert.match(id, /^[0-9a-f]{64}$/);
+    assert.notEqual(GlassWallet.network_id(after), id);
+    assert.equal(GlassWallet.network_id({ ...before, validator }), id, "a rotated L1 validator keeps the network");
+    assert.equal(GlassWallet.network_id({ ...before, sequencing: "l1" }), id);
+    assert.notEqual(GlassWallet.network_id({ ...before, publisher_key: validator }), id);
+    // Under validator sequencing the validator is part of the identity.
+    const sequenced = { ...before, validator, sequencing: "validator" };
+    assert.notEqual(GlassWallet.network_id(sequenced), id);
+    assert.notEqual(GlassWallet.network_id({ ...sequenced, validator: before.publisher_key }), GlassWallet.network_id(sequenced));
+    assert.throws(() => GlassWallet.network_id({ ...before, publisher_key: undefined }));
 
     assert.equal(GlassWallet.stored_on_other_network(after), false, "no wallet stored");
     assert.equal(GlassWallet.previous_network_keyfile(after, "not hex"), undefined);
