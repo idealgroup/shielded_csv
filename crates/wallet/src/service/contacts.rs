@@ -4,7 +4,7 @@
 //! opens each entry under the keys of the contact its mailbox is kept for.
 
 use super::*;
-use crate::contacts::{AppliedRotation, Card, Contact, PendingRotation, SentRequest};
+use crate::contacts::{AppliedRotation, Card, Contact, PendingRotation, RequestState, SentRequest};
 use crate::message::seal_message;
 
 /// An introduction posted to this wallet's public card: a card for the
@@ -326,6 +326,7 @@ impl WalletService {
             },
         )
         .await?;
+        let created_at = self.now().unwrap_or(0);
         self.wallet
             .contacts_mut()
             .get_mut(id)
@@ -334,6 +335,9 @@ impl WalletService {
             .push(SentRequest {
                 index,
                 request: Card(request.clone()),
+                created_at,
+                state: RequestState::Open,
+                changed_at: created_at,
             });
         self.persist().await?;
         Ok(request)
@@ -355,17 +359,61 @@ impl WalletService {
             return Err(Error::NoSuchRequest);
         }
         self.send_to_contact(id, &CourierMessage::Cancel { request_hash })
-            .await
+            .await?;
+        let at = self.now().unwrap_or(0);
+        self.wallet
+            .contacts_mut()
+            .settle_sent(id, &request_hash, RequestState::Cancelled, at);
+        self.persist().await
     }
 
     /// Stop offering the request with hash `request_hash` and ignore it if
-    /// it is posted again: it is deleted from the courier. A request paid or
-    /// seen cancelled is dealt with the same way.
+    /// it is posted again: it is deleted from the courier, and the contact
+    /// that sent it is sent a decline of it. The dismissal stands if the
+    /// decline cannot be sent now: it is kept and sent by a later pull
+    /// ([`Self::send_declines`]). A request paid or seen cancelled is
+    /// dealt with the same way, but declined to no one.
     pub async fn dismiss_request(&mut self, request_hash: Digest) -> Result<(), Error> {
-        self.wallet.contacts_mut().tombstone(None, request_hash);
+        let at = self.now().unwrap_or(0);
+        let contacts = self.wallet.contacts_mut();
+        let open = contacts
+            .received()
+            .iter()
+            .find(|r| r.hash == request_hash && r.state == RequestState::Open)
+            .map(|r| r.from);
+        contacts.tombstone(None, request_hash);
+        contacts.settle_received(&request_hash, None, RequestState::Dismissed, at);
+        if let Some(from) = open {
+            contacts.queue_decline(from, request_hash);
+        }
         self.persist().await?;
         self.forget_requests().await;
+        let _ = self.send_declines().await;
         Ok(())
+    }
+
+    /// Send every contact the declines it is owed, each cleared by its send;
+    /// the first failure is returned after the rest were tried.
+    pub async fn send_declines(&mut self) -> Result<(), Error> {
+        let mut failed = None;
+        for id in self.wallet.contacts().declines_due() {
+            for request_hash in self.wallet.contacts().declines(id).to_vec() {
+                let sent = self
+                    .send_to_contact(id, &CourierMessage::Decline { request_hash })
+                    .await;
+                match sent {
+                    Ok(()) => {
+                        self.wallet.contacts_mut().declined(id, &request_hash);
+                        self.persist().await?;
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        break;
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// Record that `request` was paid: a signed one only, since a bare
@@ -374,7 +422,10 @@ impl WalletService {
         if request.signature.is_some()
             && let Ok(hash) = request.request_hash()
         {
-            self.wallet.contacts_mut().tombstone(None, hash);
+            let at = self.now().unwrap_or(0);
+            let contacts = self.wallet.contacts_mut();
+            contacts.tombstone(None, hash);
+            contacts.settle_received(&hash, None, RequestState::Paid, at);
         }
     }
 

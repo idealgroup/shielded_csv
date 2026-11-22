@@ -39,7 +39,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
-use crate::contacts::{ContactId, Role};
+use crate::contacts::{ContactId, RequestState, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
 use crate::message::{CourierMessage, DetachedHandoff, open_message, verifies_attribution};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
@@ -52,6 +52,7 @@ use crate::vrpc::VrpcClient;
 use crate::wallet::PublicationKey;
 mod contacts;
 mod proofs;
+pub use crate::contacts::{ReceivedRequest, SentRequest};
 use crate::withdrawal_tokens::{self, Gate};
 use crate::{
     CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
@@ -1753,6 +1754,55 @@ impl WalletService {
     /// for the session (see [`Requested`]).
     pub fn requests(&self) -> &[Requested] {
         &self.requests
+    }
+
+    /// The requests this wallet sent its contacts, oldest first, with the
+    /// contact each went to and how it stands.
+    pub fn sent_requests(&self) -> Vec<(ContactId, &SentRequest)> {
+        let mut sent: Vec<_> = self
+            .wallet
+            .contacts()
+            .list()
+            .iter()
+            .flat_map(|c| c.requests.iter().map(|r| (c.id, r)))
+            .collect();
+        sent.sort_by_key(|(_, r)| r.created_at);
+        sent
+    }
+
+    /// The requests contacts sent this wallet that it listed, oldest first,
+    /// the newest 100 kept, with how each stands: open, paid, dismissed or
+    /// cancelled by the contact. Unlike [`Self::requests`], they stay after
+    /// the courier no longer holds them.
+    pub fn received_requests(&self) -> &[ReceivedRequest] {
+        self.wallet.contacts().received()
+    }
+
+    /// Mark the requests sent whose address was credited a coin, pending or
+    /// completed, paid.
+    async fn settle_paid_requests(&mut self) -> Result<(), Error> {
+        let credited: Vec<Address> = self
+            .wallet
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received)
+            .map(|t| t.counterparty)
+            .chain(
+                self.wallet
+                    .incoming()
+                    .iter()
+                    .map(|i| i.pending.coin.recipient),
+            )
+            .collect();
+        let at = self.now().unwrap_or(0);
+        if self
+            .wallet
+            .contacts_mut()
+            .settle_paid(|address| credited.contains(&address), at)
+        {
+            self.persist().await?;
+        }
+        Ok(())
     }
 
     /// Whether this wallet has sent a payment to `address`: a request on an
@@ -4547,6 +4597,14 @@ impl WalletService {
                     .iter()
                     .any(|r| r.request == request && r.from == from)
                 {
+                    self.wallet.contacts_mut().record_received(
+                        hash,
+                        from,
+                        request.amount,
+                        request.memo.clone(),
+                        entry.posted_at,
+                    );
+                    self.persist().await?;
                     self.requests.push(Requested {
                         request,
                         posted_at: entry.posted_at,
@@ -4563,11 +4621,25 @@ impl WalletService {
             }
             (Some(from), CourierMessage::Cancel { request_hash }) => {
                 self.finish_rotation(from, index, None, courier).await?;
-                self.wallet
-                    .contacts_mut()
-                    .tombstone(Some(from), request_hash);
+                let at = self.now().unwrap_or(0);
+                let contacts = self.wallet.contacts_mut();
+                contacts.tombstone(Some(from), request_hash);
+                contacts.settle_received(&request_hash, Some(from), RequestState::Cancelled, at);
                 self.persist().await?;
                 self.forget_requests().await;
+                Ok(Taken::Done(None))
+            }
+            (Some(from), CourierMessage::Decline { request_hash }) => {
+                self.finish_rotation(from, index, None, courier).await?;
+                let at = self.now().unwrap_or(0);
+                if self.wallet.contacts_mut().settle_sent(
+                    from,
+                    &request_hash,
+                    RequestState::Declined,
+                    at,
+                ) {
+                    self.persist().await?;
+                }
                 Ok(Taken::Done(None))
             }
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {
@@ -4865,6 +4937,12 @@ impl WalletService {
     /// hands expired coins over again. Nothing happens without the
     /// proof services, or while this wallet's own finalisation is pending.
     pub async fn complete_incoming(&mut self) -> Result<Receipts, Error> {
+        let result = self.complete_pending().await;
+        self.settle_paid_requests().await?;
+        result
+    }
+
+    async fn complete_pending(&mut self) -> Result<Receipts, Error> {
         let mut receipts = Receipts::default();
         let Some(proofs) = self.proofs()? else {
             receipts.pending = self.wallet.incoming().len();
@@ -5110,6 +5188,7 @@ impl WalletService {
             Origin::Courier => {
                 // Best effort: the update stays due until it is sent.
                 let _ = self.send_contact_updates().await;
+                let _ = self.send_declines().await;
                 let receipts = self.pull().await;
                 self.retry_rotations().await;
                 receipts
@@ -5191,6 +5270,7 @@ impl WalletService {
         }
         let mut received = self.receive_handoff(handoff, recipient, None).await?;
         received.from = sender;
+        self.settle_paid_requests().await?;
         Ok(Receipts {
             received: vec![received],
             ..Receipts::default()

@@ -605,7 +605,7 @@ coins it commits to, and the publisher's receipt — posted as soon as the
 publisher has accepted the sigil, or the whole **coin proof**, posted once the
 payer has ratcheted on the sigil. A wallet also posts other
 [courier messages](docs/spec.md#courier-messages) (introductions, payment
-requests, cancellations and contact updates, carrying cards and requests as
+requests, cancellations, declines and contact updates, carrying cards and requests as
 bech32m text) to a contact's mailbox. The wallet opens an entry anonymously or,
 on a mailbox kept for a contact, under that contact's card keys, and acts on the
 message it holds; it keeps a pending coin only if
@@ -619,7 +619,7 @@ credit transitions without stopping the pull or marking those entries seen;
 requests and retainable pending candidates can still be processed. A receipt
 that fails the pinned key is rejected with a receipt-specific diagnostic.
 Once its account can transition, it credits a pending coin whose sigil has
-landed, or a whole proof. Requests, cancellations and contact updates count only
+landed, or a whole proof. Requests, cancellations, declines and contact updates count only
 when sealed by a contact under its current card (see docs/wallet.md); posting
 needs the address's opening but no signature, so a mailbox can still be filled
 with entries nobody asked for.

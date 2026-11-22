@@ -7,6 +7,7 @@
 
 use glass_core::hash::Digest;
 use glass_core::resource::id::{Address, AddressOpening, PublicKey};
+use glass_core::resource::value::Value;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use crate::request::PaymentRequest;
@@ -25,6 +26,65 @@ const TOMBSTONES_KEPT: usize = 1000;
 /// How many request hashes a contact has cancelled are kept, the newest, so
 /// that one contact's cancellations cannot push out any other tombstone.
 const CANCELLED_KEPT: usize = 64;
+
+/// How many requests listed to this wallet are kept in its history, the
+/// newest.
+const RECEIVED_KEPT: usize = 100;
+
+/// How many declines are queued for one contact, the newest.
+const DECLINES_KEPT: usize = 64;
+
+/// How a request ended. Requests start `Open`. A request this wallet sent
+/// ends `Paid`, `Declined` by the payee or `Cancelled` by this wallet; one
+/// listed to this wallet ends `Paid` by it, `Dismissed` by it or `Cancelled`
+/// by the contact that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequestState {
+    Open,
+    Paid,
+    Declined,
+    Cancelled,
+    Dismissed,
+}
+
+impl RequestState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Paid => "paid",
+            Self::Declined => "declined",
+            Self::Cancelled => "cancelled",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    /// Move to `new` at `at`, recorded in `changed_at`: a payment settles
+    /// the request whatever it was, any other outcome only an open one.
+    /// Whether it moved.
+    fn settle(&mut self, changed_at: &mut u64, new: Self, at: u64) -> bool {
+        if *self == new || (new != Self::Paid && *self != Self::Open) {
+            return false;
+        }
+        *self = new;
+        *changed_at = at;
+        true
+    }
+}
+
+/// A request listed to this wallet by a contact, kept in its history after
+/// the courier no longer holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedRequest {
+    pub hash: Digest,
+    pub from: ContactId,
+    pub amount: Option<Value>,
+    pub memo: Option<String>,
+    /// When the courier took it, in Unix seconds.
+    pub received_at: u64,
+    pub state: RequestState,
+    /// When `state` last changed, in Unix seconds.
+    pub changed_at: u64,
+}
 
 /// A card: a signed request, persisted as its bech32m text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +112,11 @@ pub struct SentRequest {
     /// The blind index of the address the request asks to be paid at.
     pub index: u32,
     pub request: Card,
+    /// When it was sent, in Unix seconds.
+    pub created_at: u64,
+    pub state: RequestState,
+    /// When `state` last changed, in Unix seconds.
+    pub changed_at: u64,
 }
 
 /// An outgoing rotation, retained until the new mailbox receives its acknowledgement.
@@ -127,6 +192,9 @@ pub struct Contact {
     /// never changes, so it tells this peer from another that a diverged
     /// copy of the wallet gave the same id and card index.
     pub(crate) origin: Address,
+    /// Hashes of requests of the contact dismissed here whose decline is
+    /// not yet sent, oldest first.
+    declines: Vec<Digest>,
 }
 
 impl Contact {
@@ -179,6 +247,9 @@ pub struct Contacts {
     /// The courier this wallet's cards name for contacts with no courier of
     /// their own; with none, the wallet's courier at the time.
     courier: Option<String>,
+    /// The requests listed to this wallet, oldest first, the newest
+    /// [`RECEIVED_KEPT`] kept.
+    received: Vec<ReceivedRequest>,
 }
 
 impl Contacts {
@@ -311,6 +382,7 @@ impl Contacts {
             cancelled: Vec::new(),
             pending_rotation: None,
             applied_rotation: None,
+            declines: Vec::new(),
         });
         id
     }
@@ -376,6 +448,126 @@ impl Contacts {
             if list.len() > kept {
                 list.remove(0);
             }
+        }
+    }
+
+    /// The requests listed to this wallet, oldest first, with how each ended.
+    pub fn received(&self) -> &[ReceivedRequest] {
+        &self.received
+    }
+
+    /// Keep a request listed to this wallet from contact `from`, once.
+    pub(crate) fn record_received(
+        &mut self,
+        hash: Digest,
+        from: ContactId,
+        amount: Option<Value>,
+        memo: Option<String>,
+        at: u64,
+    ) {
+        if self
+            .received
+            .iter()
+            .any(|r| r.hash == hash && r.from == from)
+        {
+            return;
+        }
+        self.received.push(ReceivedRequest {
+            hash,
+            from,
+            amount,
+            memo,
+            received_at: at,
+            state: RequestState::Open,
+            changed_at: at,
+        });
+        if self.received.len() > RECEIVED_KEPT {
+            self.received.remove(0);
+        }
+    }
+
+    /// Move the listed request with `hash` to `state`; whether it moved.
+    /// `from` limits it to that contact's requests.
+    pub(crate) fn settle_received(
+        &mut self,
+        hash: &Digest,
+        from: Option<ContactId>,
+        state: RequestState,
+        at: u64,
+    ) -> bool {
+        let mut moved = false;
+        for r in &mut self.received {
+            if r.hash == *hash && from.is_none_or(|id| id == r.from) {
+                moved |= r.state.settle(&mut r.changed_at, state, at);
+            }
+        }
+        moved
+    }
+
+    /// Move the request sent to contact `id` with `hash` to `state`; whether
+    /// it moved.
+    pub(crate) fn settle_sent(
+        &mut self,
+        id: ContactId,
+        hash: &Digest,
+        state: RequestState,
+        at: u64,
+    ) -> bool {
+        let Some(contact) = self.get_mut(id) else {
+            return false;
+        };
+        let mut moved = false;
+        for sent in &mut contact.requests {
+            if sent.request.0.request_hash().ok().as_ref() == Some(hash) {
+                moved |= sent.state.settle(&mut sent.changed_at, state, at);
+            }
+        }
+        moved
+    }
+
+    /// Mark paid every request sent that is not yet, to whose address
+    /// `paid` says a coin was credited; whether any moved.
+    pub(crate) fn settle_paid(&mut self, paid: impl Fn(Address) -> bool, at: u64) -> bool {
+        let mut moved = false;
+        for sent in self.contacts.iter_mut().flat_map(|c| &mut c.requests) {
+            if sent.state != RequestState::Paid && paid(sent.request.0.address()) {
+                moved |= sent
+                    .state
+                    .settle(&mut sent.changed_at, RequestState::Paid, at);
+            }
+        }
+        moved
+    }
+
+    /// Owe contact `id` a decline of the request with `hash`.
+    pub(crate) fn queue_decline(&mut self, id: ContactId, hash: Digest) {
+        if let Some(contact) = self.get_mut(id)
+            && !contact.declines.contains(&hash)
+        {
+            contact.declines.push(hash);
+            if contact.declines.len() > DECLINES_KEPT {
+                contact.declines.remove(0);
+            }
+        }
+    }
+
+    /// The contacts owed a decline.
+    pub fn declines_due(&self) -> Vec<ContactId> {
+        self.contacts
+            .iter()
+            .filter(|c| !c.declines.is_empty() && !c.pending)
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// The declines owed contact `id`, oldest first.
+    pub fn declines(&self, id: ContactId) -> &[Digest] {
+        self.get(id).map_or(&[], |c| &c.declines)
+    }
+
+    pub(crate) fn declined(&mut self, id: ContactId, hash: &Digest) {
+        if let Some(contact) = self.get_mut(id) {
+            contact.declines.retain(|h| h != hash);
         }
     }
 

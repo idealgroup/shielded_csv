@@ -905,7 +905,10 @@ earlier cards (the newest 16), the blind indices of this wallet's own cards for 
 (the last is the one it knows), the requests sent it, the times of the last
 update applied and of the last update sent, an optional courier for this wallet's
 cards for it, the courier named by the card last sent it (`told`), whether it
-is owed an update (`due`), the hashes of the requests it cancelled, and `pending` while it has not accepted. A card is a signed
+is owed an update (`due`), the hashes of the requests it cancelled, the hashes of the requests of it that
+this wallet dismissed whose decline is not yet sent (the newest 64), and `pending` while it has not accepted. Each request sent to it also keeps
+its time and its outcome, and the keyfile keeps the requests listed to this wallet
+(see Request outcomes). A card is a signed
 any-amount request, persisted as its bech32m text, and names no amount or memo: a
 card that does is refused, in an introduction, an update or `add_contact`.
 
@@ -972,7 +975,7 @@ attribution leaves the handoff anonymous, and it still has to pass the coin
 checks.
 
 Introductions arrive in base mode on the public card. Requests, cancellations,
-updates and rotation acknowledgements arrive in authenticated mode under the
+declines, updates and rotation acknowledgements arrive in authenticated mode under the
 contact's current key. The previous key may authenticate an exact replay of the
 last applied rotation, solely to get another acknowledgement. Other unopenable
 messages on contact mailboxes are kept for another pull, since a newer key may
@@ -994,6 +997,32 @@ courier, but a payment does so only once it can no longer be unmade, so an unmad
 payment leaves the request listed and at the courier. A tombstoned request that arrives again, in this or a later
 session, is deleted unlisted. A request with the same terms and a new nonce has
 another hash and is listed again.
+
+**Request outcomes.** Tombstones decide what is ignored; outcomes decide what
+the history shows, and are kept in the keyfile and the backup. Each request sent
+to a contact (`sent_requests`, with the contact) has a time and a state: `Open`,
+`Paid` once a coin to its address is credited, pending or completed (checked at the
+end of each pull and credit, and it overrides any other state, since the coin
+arrived), `Declined` when the contact sends a decline, and `Cancelled` when this
+wallet cancels it (`cancel_contact_request`). Each request listed to this wallet
+(`received_requests`: hash, contact, amount, memo, time received, state, time of
+the last change; the newest 100 are kept, so the history no longer depends on the
+courier still holding the entry) is `Open`, `Paid` by this wallet, `Dismissed` by
+it, or `Cancelled` by the contact. Only an open request moves to `Declined`,
+`Cancelled` or `Dismissed`, so a replayed message changes nothing. The
+wallet's own QR requests (`new_request`) are not tracked by the wallet: the
+web app keeps its own list. `requests` still lists only the open requests
+posted to the mailboxes.
+
+**Declines.** `dismiss_request(hash)` on a request that is open also queues a
+decline for the contact that sent it and sends it at once, authenticated like a
+cancellation, to the contact's current card. If it cannot be sent, the dismissal
+stands and the decline stays queued, saved with the contact, and `send_declines`
+(run at the start of every courier pull, like due updates) retries it. The requester
+accepts a decline only when authenticated under the contact's current card and
+only for a request it sent that contact: a decline of an unknown hash, or of a
+request sent to another contact, is ignored. A decline of a request that is paid
+or cancelled changes nothing.
 
 **Contact updates.** An update carries the sender's card for the recipient, with
 its courier, and a time in seconds: the clock, or one second past the last update
@@ -1017,7 +1046,7 @@ names it, and so does a request sent to a contact. `new_contact_card(contact)`
 issues a fresh address for it on the user's request. Both parties need a courier.
 Before posting, the wallet durably saves the new mailbox and the exact update
 encrypted under the previous card key. A pull retries that envelope until the
-new mailbox receives a matching acknowledgement or a request or cancellation
+new mailbox receives a matching acknowledgement or a request, cancellation or decline
 authenticated by the peer. Calling `new_contact_card` again while one is pending
 retries the same rotation and issues no further card: a pending rotation is not
 abandoned or replaced. Until it is acknowledged, the wallet seals its requests,
@@ -1084,6 +1113,7 @@ The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
 `accept_introduction(address, name)`, `dismiss_introduction(address)`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
 `requests` (each with `hash`, `from`, `from_name`), `dismiss_request(hash)`,
+`sent_requests` and `received_requests` (the outcomes above),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
 `tell_sender`.
 
@@ -2131,14 +2161,15 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 33 holds version-19 ledger roots and signed
-requests that bind the deployment. Format 31 recorded the configured
-uniqueness window in account proof and handoff statements, with version-17
-ledger roots. Opening or restoring a wallet through `WalletService` checks the
-proof window against the local network configuration. The wallet refuses
-earlier keyfiles and backups. Format 30 stored the complete account-state
-commitment and latest ledger root in the account validity proof. Format 29
-introduced the compact publication proof and version-16 ledger roots.
+Wallet keyfile and backup format 34 adds the outcomes of requests sent and
+listed and the declines owed to contacts. Format 33 holds version-19 ledger
+roots and signed requests that bind the deployment. Format 31 recorded the
+configured uniqueness window in account proof and handoff statements, with
+version-17 ledger roots. Opening or restoring a wallet through `WalletService`
+checks the proof window against the local network configuration. The wallet
+refuses earlier keyfiles and backups. Format 30 stored the complete
+account-state commitment and latest ledger root in the account validity proof.
+Format 29 introduced the compact publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
@@ -2156,7 +2187,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 33.
+record and require format 34.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

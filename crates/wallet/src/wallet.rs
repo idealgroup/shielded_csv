@@ -243,6 +243,8 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 34 adds the outcomes of requests sent and listed, and the declines
+// owed to contacts.
 // Format 33 requires deployment-bound payment requests and version-19 ledger roots.
 // Format 32 holds state under consensus version 18's hashes: every
 // commitment, identifier and root a format 31 keyfile holds changed.
@@ -270,7 +272,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 33;
+const KEYFILE_FORMAT: u32 = 34;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).

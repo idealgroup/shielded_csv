@@ -37,6 +37,9 @@ pub enum CourierMessage {
     },
     /// An acknowledgement of a durably applied contact-card rotation.
     CardRotationAck { address: Address, time: u64 },
+    /// The request hash of a request the recipient sent the sender, which
+    /// the sender dismissed.
+    Decline { request_hash: Digest },
 }
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
@@ -65,6 +68,9 @@ enum Wire {
     CardRotationAck {
         address: Address,
         time: u64,
+    },
+    Decline {
+        request_hash: Digest,
     },
 }
 
@@ -99,6 +105,9 @@ impl CourierMessage {
                 address: *address,
                 time: *time,
             },
+            Self::Decline { request_hash } => Wire::Decline {
+                request_hash: *request_hash,
+            },
         }))
     }
 
@@ -125,6 +134,7 @@ impl CourierMessage {
                 attribution,
             },
             Wire::CardRotationAck { address, time } => Self::CardRotationAck { address, time },
+            Wire::Decline { request_hash } => Self::Decline { request_hash },
         })
     }
 }
@@ -449,6 +459,9 @@ mod tests {
             CourierMessage::AttributedHandoff {
                 handoff: handoff(),
                 attribution: vec![1, 2, 3],
+            },
+            CourierMessage::Decline {
+                request_hash: [8; 32],
             },
         ];
         for message in messages {
