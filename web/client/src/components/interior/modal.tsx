@@ -416,14 +416,14 @@ export function Modal({
               <div className="min-w-0 flex-1">
                 <h2
                   id={titleId}
-                  className="text-[15px] font-medium tracking-[-0.01em] text-black dark:text-white"
+                  className="text-[16px] font-semibold leading-7 tracking-[-0.01em] text-black dark:text-white"
                 >
                   {title}
                 </h2>
                 {description ? (
                   <p
                     id={descriptionId}
-                    className="mt-1 text-[12.5px] leading-relaxed text-black dark:text-white"
+                    className="mt-1 text-[12px] leading-relaxed text-black dark:text-white"
                   >
                     {description}
                   </p>
@@ -435,7 +435,7 @@ export function Modal({
                   type="button"
                   onClick={onClose}
                   aria-label={closeLabel}
-                  className="-mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-black outline-none transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:bg-transparent focus-visible:text-black focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:text-white dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
+                  className="-mr-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-black outline-none transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:bg-transparent focus-visible:text-black focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:text-white dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
                 >
                   {CLOSE_ICON}
                 </button>
@@ -443,7 +443,7 @@ export function Modal({
             </div>
 
             {children ? (
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 text-[13px] leading-relaxed">
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 text-[14px] leading-relaxed">
                 {children}
               </div>
             ) : null}

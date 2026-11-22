@@ -276,6 +276,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ActivityLayout: ({ top, history }) => React.createElement("section", null, top, history),
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
+        EmptyState: ({ children }) => React.createElement("p", null, children),
         WalletCorners: () => null, BackupWordsButton: () => null, ExplorerLink: () => null, WithdrawButton: () => null,
       };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
