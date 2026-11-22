@@ -488,7 +488,9 @@ every entry is an HPKE envelope the wallet opens under that address's key
 acted on, a request or introduction listed, a cancellation or contact update
 applied, and any other kind or an envelope that does not open is refused. A pull
 credits, keeps or refuses an entry, then deletes it from the courier once the
-wallet is saved. Deferred entries stay, and so do requests and introductions,
+wallet is saved. A retry saves a pending coin before deleting its courier entry,
+even if a failed save had already added the coin in memory. Deferred entries
+stay, and so do requests and introductions,
 which the session keeps only in memory until the user acts on them. An entry that fails for a reason of its own (a coin
 that overflows the balance, an invalid sender coin proof, or junk) is counted
 rejected and deleted, so one bad entry never blocks the entries after it.

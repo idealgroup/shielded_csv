@@ -4304,11 +4304,12 @@ impl WalletService {
             "proof services are required to authenticate a pending coin's endpoint",
         ))?;
         proofs.validator.attest(&pending.prepared.end).await?;
+        let before = self.wallet.clone();
         match self.wallet.receive_pending(pending.clone(), posted_at) {
-            Ok(new) => {
-                if new {
-                    self.persist().await?;
-                }
+            Ok(_) => {
+                // An earlier save may have failed after changing in-memory
+                // state. Confirm durability even when the coin was already kept.
+                self.persist_or_restore(before).await?;
                 Ok(None)
             }
             Err(WalletError::IncomingFull) => {

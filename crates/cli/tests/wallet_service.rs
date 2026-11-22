@@ -2065,6 +2065,80 @@ async fn a_reposted_request_is_ignored_after_pay_dismiss_and_cancel() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn a_pending_handoff_is_saved_before_the_courier_deletes_it_after_retry() {
+    use glass_wallet::storage::StorageError;
+    use glass_wallet::transport::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailNextSave {
+        stored: Arc<MemoryStorage>,
+        fail: AtomicBool,
+    }
+
+    impl Storage for FailNextSave {
+        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+            self.stored.load()
+        }
+
+        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("controlled save failure").into());
+                }
+                self.stored.save(bytes).await
+            })
+        }
+
+        fn describe(&self) -> String {
+            self.stored.describe()
+        }
+    }
+
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    alice
+        .pay(
+            vec![recipient(&request, Some(1), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let stored = Arc::new(MemoryStorage::new());
+    stored.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let mut bob = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(FailNextSave {
+            stored: stored.clone(),
+            fail: AtomicBool::new(true),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bob.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(courier.list(&request.address(), 0).unwrap().len(), 1);
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    assert!(courier.list(&request.address(), 0).unwrap().is_empty());
+
+    let mut bob = open_saved_wallet(network, &stored.load().await.unwrap().unwrap()).await;
+    assert_eq!(bob.wallet().incoming().len(), 1);
+    nodes.flush_and_scan().await;
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A contact update applies once, in time order: a replayed or older one
 /// does nothing, and the time moves on even when the clock does not.
 #[tokio::test]
