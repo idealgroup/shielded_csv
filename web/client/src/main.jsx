@@ -468,8 +468,30 @@ function inAppBrowser() {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-const linkedGiftSecret = giftFromLink(location.href);
+// The landing's gift secret outlives a reload in this tab (and only this tab):
+// the link is taken out of the address bar as it is read, so a reload would
+// otherwise lose the gift. Kept only while the landing is open: it is cleared
+// once the gift is claimed or the landing dismissed.
+const GIFT_LANDING_KEY = "glass_gift_landing";
+const keepLandingGift = (secret) => {
+  try {
+    if (secret) sessionStorage.setItem(GIFT_LANDING_KEY, secret);
+    else sessionStorage.removeItem(GIFT_LANDING_KEY);
+  } catch {}
+};
+const keptLandingGift = () => {
+  try {
+    const secret = sessionStorage.getItem(GIFT_LANDING_KEY);
+    return wallet.isGiftSecret(secret) ? secret.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+};
+const linkedGiftSecret = giftFromLink(location.href) ?? (wallet.hasStoredWallet() ? null : keptLandingGift());
 const giftLink = linkedGiftSecret ? { secret: linkedGiftSecret } : null;
+// A wallet takes a gift on its own account from here (pending gifts), so the
+// landing keeps it only for a browser with no wallet.
+keepLandingGift(giftLink && !wallet.hasStoredWallet() ? giftLink.secret : null);
 let pendingProtocolPayment = protocolPayload();
 // Kept here until a wallet is open to take them.
 clearProtocolPayload();
@@ -3815,13 +3837,16 @@ function GiftLanding({ secret, onCreate }) {
     }
   };
   const status = gift?.status;
+  useEffect(() => {
+    if (status === "claimed") keepLandingGift(null);
+  }, [status]);
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">
-        {status === "claimed" ? "This gift was already redeemed" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
+        {status === "claimed" ? "This gift was already received" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
       </h1>
       {status === "claimed" && (
-        <PressDepth onClick={() => location.assign(`${location.origin}${location.pathname}`)} className="h-11! w-full text-[15px]!">
+        <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
           Open the app
         </PressDepth>
       )}
@@ -4823,7 +4848,6 @@ export function App() {
       // Activity. Any other arrival leaves the tab and shows a notice.
       const fresh = trackReceivedTransfers(history, seen);
       if (fresh.length) {
-        setGiftNotice(null);
         const { tab: at, requestView, nameOf: nameNow } = live.current;
         const shown = shownRequestNow.current ?? requestNow.current;
         const address = at === "request" && shown ? (await wallet.parseRequest(shown).catch(() => null))?.address : null;
@@ -5717,6 +5741,7 @@ export function App() {
             <GiftLanding
               secret={giftLink.secret}
               onCreate={() => {
+                keepLandingGift(null);
                 createGiftWallet().then((fresh) => fresh && askFaucet({ first: true }), () => {});
                 setScreen("wallet");
               }}
