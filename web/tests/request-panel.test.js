@@ -32,7 +32,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
-  const book = { contacts: [alice], introductions: [], requested: [], addresses: {} };
+  const book = { contacts: [alice], introductions: [], requested: [], sent: [], received: [], addresses: {} };
   const wallet = {
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },

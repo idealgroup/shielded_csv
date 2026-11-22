@@ -42,6 +42,7 @@ import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
+import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
@@ -63,6 +64,9 @@ const SHOWN_REQUEST_KEY = "glass_shown_request";
 // contacts themselves are the wallet's.
 const PAYEES_KEY = "glass_payees";
 const PAYEES_KEPT = 200;
+// Settled requests between contacts removed from Activity (their hashes):
+// local, the wallet keeps their outcome.
+const HIDDEN_REQUESTS_KEY = "glass_hidden_requests";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 // Each giver gift and its status have independent storage entries, so no
@@ -157,6 +161,23 @@ function usePayees() {
   }, []);
   useStoredBy(PAYEES_KEY, setPayees, {});
   return [payees, remember];
+}
+
+// The request hashes hidden from Activity (`HIDDEN_REQUESTS_KEY`), and `hide`
+// to add one.
+function useHiddenRequests() {
+  const [hidden, setHidden] = useState(() => readJson(HIDDEN_REQUESTS_KEY, []));
+  const hide = useCallback((hash) => {
+    if (!metadata.identity) return;
+    setHidden((list) => (list.includes(hash) ? list : [...list, hash]));
+    metadata.bind().transact((view) => {
+      const saved = JSON.parse(view.getItem(HIDDEN_REQUESTS_KEY) ?? "[]");
+      if (saved.includes(hash)) return;
+      view.setItem(HIDDEN_REQUESTS_KEY, JSON.stringify([...saved, hash].slice(-PAYEES_KEPT)));
+    }).catch(() => {});
+  }, []);
+  useStoredBy(HIDDEN_REQUESTS_KEY, setHidden, []);
+  return [hidden, hide];
 }
 
 // Keep state kept in `localStorage` under `key` up to date with what the
@@ -327,6 +348,7 @@ function historyDescription(tx) {
     const to = tx.withdrawal.address ?? tx.withdrawal.invoice;
     return [to && `to ${shortAddress(to)}`, withdrawalMemo(tx.withdrawal)].filter(Boolean).join(" · ");
   }
+  if (tx.paidRequest) return tx.paidRequest.memo;
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.ownRequest?.memo ? `${tx.ownRequest.memo} · ${tx.memo}` : tx.memo;
   return tx.ownRequest?.memo ?? "";
 }
@@ -337,6 +359,7 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = nameOf?.(tx);
+  if (tx.paidRequest) return `${tx.paidRequest.name} paid your request`;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (tx.ownRequest) return "Request paid";
@@ -1106,7 +1129,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
 
 // A contact: its name, the courier this wallet's cards for it name, and the
 // requests sent it, each to take back.
-function ContactDetail({ contact, contacts, courier, nameField, actions, onBack }) {
+function ContactDetail({ contact, contacts, sent, courier, nameField, actions, onBack }) {
   const [name, setName] = useState(contact.name);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1163,20 +1186,27 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
           {choices.map((c) => <Choice key={c} value={c} title={hostOf(c)} />)}
         </div>
       </div>
-      {contact.requests.length > 0 && (
+      {sent.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
-          {contact.requests.map((r) => (
-            <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
-              <span className="min-w-0 truncate">
-                {r.amount ? formatBtc(r.amount) : "Any amount"}
-                {r.memo ? ` · ${r.memo}` : ""}
-              </span>
-              <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[12px]!">
-                Cancel
-              </PressDepth>
-            </div>
-          ))}
+          {[...sent].reverse().map((r) => {
+            const amount = r.amount ? formatBtc(r.amount) : "Any amount";
+            const ended = r.state === "declined" || r.state === "cancelled";
+            return (
+              <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
+                <span className={`min-w-0 truncate ${ended ? "opacity-50" : ""}`}>
+                  <span className={ended ? "line-through" : ""}>{amount}</span>
+                  {r.memo ? ` · ${r.memo}` : ""}
+                  {r.state !== "open" && ` · ${r.state === "paid" ? "Paid" : r.state === "declined" ? "Declined" : "Cancelled"}`}
+                </span>
+                {r.state === "open" && (
+                  <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${amount}`} className="h-8! shrink-0 px-2! text-[12px]!">
+                    Cancel
+                  </PressDepth>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
       {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
@@ -1266,7 +1296,7 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
       {shown?.contact ? (
-        <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
+        <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} sent={book.sent.filter((r) => r.contact === shown.contact.id)} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
       ) : shown?.introduction ? (
         <AddContact
           introduction={shown.introduction}
@@ -3958,7 +3988,7 @@ function NameForm({ current, onSave, onDone }) {
 // first, then an action bar. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
 // below the history's edge.
-function HistoryRow({ ref, title, meta, right, label, open, onToggle, notes, actions, form }) {
+function HistoryRow({ ref, title, meta, right, label, muted, open, onToggle, notes, actions, form }) {
   const li = useRef(null);
   const setRef = (el) => {
     li.current = el;
@@ -3968,11 +3998,11 @@ function HistoryRow({ ref, title, meta, right, label, open, onToggle, notes, act
   const expandable = Boolean(actions);
   const content = (
     <>
-      <div className="min-w-0 flex-1">
+      <div className={`min-w-0 flex-1 transition-opacity ${muted ? "opacity-50" : ""}`}>
         <div className="truncate text-[14px] font-medium">{title}</div>
         <div className="truncate text-[12px]">{meta || " "}</div>
       </div>
-      <div className="shrink-0 text-right tabular-nums">{right}</div>
+      <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-50" : ""}`}>{right}</div>
     </>
   );
   const reveal = () => {
@@ -4118,27 +4148,35 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
   };
 }
 
-// A request a contact sent this wallet, among the history: the contact's
-// name (or the address it pays, should the contact be gone), and what it
-// asks, with its message. Pay opens Send with it; Paid once this wallet has
-// paid its address; Dismiss drops it.
-function requestedRow(entry, { onPay, onDismiss }) {
-  const who = entry.fromName ?? shortAddress(entry.address);
+// A request between this wallet and a contact, among the history, with how it
+// ended: a request sent reads "You asked <Name>" (Cancel while open) and a
+// request received "<Name> requests" (Pay, or Decline, which tells them, while
+// open). One that ended unpaid is greyed, says so, and is expanded for Remove
+// from history, which hides it here only. A sent request that was paid has no
+// row of its own: the payment's row says so.
+function contactRequestRow(row, { onPay, onDecline, onCancel, onHide }) {
+  const amount = row.amount ? formatBtc(row.amount) : "Any amount";
+  const actions = row.muted ? (
+    <BarAction icon={DELETE_ICON} label="Remove from history" onClick={onHide} />
+  ) : row.state !== "open" ? null : row.kind === "sent" ? (
+    <BarAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
+  ) : (
+    <>
+      <BarAction icon={CLOSE_ICON} label="Decline" name="Decline this request" onClick={onDecline} />
+      {row.request && <BarAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
+    </>
+  );
   return {
-    title: `${who} requests`,
-    meta: [timeAgo(entry.created), entry.memo].filter(Boolean).join(" · "),
+    title: requestTitle(row),
+    meta: [timeAgo(row.created), requestMeta(row)].filter(Boolean).join(" · "),
+    muted: row.muted,
     right: (
       <>
-        {amountOf(entry.amount ? formatBtc(entry.amount) : "Any amount")}
-        {subOf(<Swap id={entry.paid ? "Paid" : "Open"}>{entry.paid ? "Paid" : "Open"}</Swap>)}
+        {amountOf(amount, row.muted ? "line-through" : "")}
+        {subOf(<Swap id={row.label}>{row.label}</Swap>)}
       </>
     ),
-    actions: (
-      <>
-        <BarAction icon={CLOSE_ICON} label="Dismiss" name="Dismiss this request" onClick={onDismiss} />
-        {!entry.paid && <BarAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
-      </>
-    ),
+    actions,
   };
 }
 
@@ -4151,7 +4189,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, requested, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // The unclaimed gift whose Remove was tapped once: its row is the only
@@ -4189,16 +4227,17 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
   // One payment, one row: a request of this wallet's own that was paid is
   // the payment's row, and the transfer that funds a gift is the gift's.
   const asked = new Map(requests.filter((entry) => !entry.faucet && requestState(entry) === "Paid").map((entry) => [entry.address, entry]));
-  const rows = paying
+  const transfers = paying
     .filter((t) => !(t.direction === "OUTGOING" && gifts.some((g) => g.address === t.counterparty)))
-    .map((t) => (t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t));
-  const merged = new Set(rows.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
+    .map((t) => (paidRequests[t.id] ? { ...t, paidRequest: paidRequests[t.id] } : t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t));
+  const rows = [...transfers];
+  const merged = new Set(transfers.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
   for (const row of [
     ...requests.filter((entry) => !merged.has(entry.request)).map((entry) => ({
       id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
       created: entry.created, asked: entry,
     })),
-    ...requested.map((entry) => ({ id: `from-${entry.hash}`, created: entry.created, requested: entry })),
+    ...contactRows.map((entry) => ({ id: entry.id, created: entry.created, contactRequest: entry })),
     ...given,
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
@@ -4221,7 +4260,10 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
               return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
             }
             if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { onShow: () => onShowRequest(tx.asked), onRemove: () => onRemoveRequest(tx.asked) })} />;
-            if (tx.requested) return <HistoryRow key={tx.id} {...common} {...requestedRow(tx.requested, { onPay: () => onPay(tx.requested.request), onDismiss: () => onDismissRequested(tx.requested) })} />;
+            if (tx.contactRequest) {
+              const entry = tx.contactRequest;
+              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { onPay: () => onPay(entry.request), onDecline: () => onDismissRequested(entry), onCancel: () => onCancelRequested(entry), onHide: () => onHideRequested(entry) })} />;
+            }
             const incoming = tx.direction === "INCOMING";
             const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
             const again = !incoming && contact && !contact.pending;
@@ -4467,7 +4509,7 @@ export function App() {
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
-  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], addresses: {}, mailboxes: {} });
+  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, mailboxes: {} });
   const payeeOf = (address) => book.addresses[address] ?? payees[address];
   // The contact a new request reaches, by its mailbox: one of the contact's
   // cards or requests, or a request this browser paid them at. Never by its
@@ -4494,6 +4536,7 @@ export function App() {
   };
   const contactOfTransfer = (tx) => book.contacts.find((c) => c.id === payeeOfTransfer(tx));
   const shownRequested = book.requested;
+  const [hiddenRequests, hideRequest] = useHiddenRequests();
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
@@ -4683,13 +4726,13 @@ export function App() {
       const owner = metadata.identity;
       const generation = walletGeneration.current;
       const { available } = await wallet.getBalance();
-      const { transfers: history, requested: asking, contacts: listed, introductions, publicationFailure: publication } = await wallet.getHistory(20);
+      const { transfers: history, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication } = await wallet.getHistory(20);
       const known = await contactAddresses(listed, wallet.parseRequest);
       const mailboxes = await contactMailboxes(listed, asking, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, requested: [...asking].reverse(), addresses: known, mailboxes };
+      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxes };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
       setBalance(available);
       setBalanceRead(true);
@@ -4727,6 +4770,10 @@ export function App() {
   const shownTransfers = useMemo(
     () => (needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers),
     [transfers, needingToken],
+  );
+  const contactRequests = useMemo(
+    () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, hidden: hiddenRequests }),
+    [book.sent, book.received, shownRequested, shownTransfers, hiddenRequests],
   );
   // After a post is claimed for a waiting withdrawal: claim it now.
   const claimAfterUnlock = () => {
@@ -5694,15 +5741,16 @@ export function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? (
+                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length ? (
                                 <History
                                   transfers={shownTransfers}
                                   onUnlockWithdrawals={() => openSend("", 0, null, true, true)}
                                   queued={shownQueued}
                                   gifts={gifts}
                                   requests={requests}
-                                  requested={shownRequested}
+                                  contactRows={contactRequests.rows}
+                                  paidRequests={contactRequests.paid}
                                   price={price}
                                   nameOf={nameOfTransfer}
                                   labelOf={labelOfTransfer}
@@ -5719,9 +5767,14 @@ export function App() {
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={removeRequest}
                                   onDismissRequested={(entry) => {
-                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash) }));
+                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash ? { ...r, state: "dismissed" } : r)) }));
                                     contactActions.dismissRequest(entry.hash).catch(() => refreshRef.current?.());
                                   }}
+                                  onCancelRequested={(entry) => {
+                                    setBook((previous) => ({ ...previous, sent: previous.sent.map((r) => (r.hash === entry.hash ? { ...r, state: "cancelled" } : r)) }));
+                                    contactActions.cancelRequest(entry.contact, entry.hash).catch(() => refreshRef.current?.());
+                                  }}
+                                  onHideRequested={(entry) => hideRequest(entry.hash)}
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}

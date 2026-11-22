@@ -68,3 +68,10 @@ test("the shared mapper preserves confirmation progress and payment requests", (
   assert.equal(result.requested[0].created, new Date(2000).toISOString());
   assert.equal(result.requested[0].paid, false);
 });
+
+test("the wallet's request outcomes pass through to the app", () => {
+  const sentRequests = [{ hash: "a", state: "declined" }];
+  const receivedRequests = [{ hash: "b", state: "open" }];
+  const result = activityHistory({ history: [], receipt: false, incoming: [], requests: [], sentRequests, receivedRequests });
+  assert.deepEqual([result.sentRequests, result.receivedRequests], [sentRequests, receivedRequests]);
+});
