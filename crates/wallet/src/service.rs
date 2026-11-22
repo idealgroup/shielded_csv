@@ -37,7 +37,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
-use crate::courier::{self, CourierClient, Mail};
+use crate::courier::{self, CourierClient, Mail, origin_of};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -52,12 +52,13 @@ use crate::{
     WithdrawalOutcome,
 };
 use glass_core::account::BalanceError;
+use glass_core::backup::backup_digest;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::claim::withdrawal::{
     L1Network, PolicyError, WithdrawalOpening, parse_amountless_invoice, validate_lightning_amount,
     verify_acknowledgement,
 };
-use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
+use glass_core::hash::{Digest, ZERO_DIGEST};
 use glass_core::ledger::{
     StateRoot,
     mmr::{MmrAccumulator, MmrConsistencyProof},
@@ -65,7 +66,7 @@ use glass_core::ledger::{
 use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::resource::{
-    id::{Address, PublicKey},
+    id::{Address, AddressOpening, PublicKey},
     value::Value,
 };
 use glass_core::validator::AttestedResponse;
@@ -551,6 +552,8 @@ pub enum Error {
         index: u32,
         issued: u32,
     },
+    /// A request to sign again is for an address that is not this wallet's.
+    NotOurAddress,
     /// The operation needs services the [`Network`] does not configure.
     MissingConfig(&'static str),
     /// The validator's answer is not the pinned key's signature over the
@@ -687,6 +690,7 @@ impl std::fmt::Display for Error {
                 f,
                 "index {index} has not been issued (issued: 0..{issued}); use `address --new`"
             ),
+            Error::NotOurAddress => write!(f, "the request is not for an address of this wallet"),
             Error::MissingConfig(what) => write!(f, "{what}"),
             Error::UntrustedRoot => AttestError::Untrusted.fmt(f),
             Error::Unattested => AttestError::Unknown.fmt(f),
@@ -900,14 +904,11 @@ pub struct Incoming {
 /// mailboxes, asking it to pay: a request for this wallet's network, found
 /// by a courier pull and kept for the session, listed once however often it
 /// was posted. Anyone who has an address of this wallet can post one, and
-/// the courier holds it in plaintext; it names a sender only by its
-/// [`PaymentRequest::signer`], which is a contact's only if it is the key on
-/// that contact's card.
+/// the courier holds it in plaintext. Its signature shows that the owner of
+/// the address it pays made it, and names no sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
     pub request: PaymentRequest,
-    /// The request's [`PaymentRequest::signer`], checked once when pulled.
-    pub signer: Option<PublicKey>,
     /// When the courier took the request, in Unix seconds.
     pub posted_at: u64,
 }
@@ -974,11 +975,8 @@ impl Gift {
     }
 
     /// The request that pays the gift account, naming `courier` for its proof.
-    pub fn request(&self, chain: Chain, courier: Option<String>) -> PaymentRequest {
-        PaymentRequest {
-            courier,
-            ..PaymentRequest::new(chain, self.address)
-        }
+    pub fn request(&self, chain: Chain, courier: Option<String>) -> Result<PaymentRequest, Error> {
+        Ok(Self::wallet(&self.secret)?.signed_request(chain, 0, courier, None, None)?)
     }
 }
 
@@ -1138,7 +1136,7 @@ impl WalletService {
         let wallet = Wallet::from_backup(mnemonic, &backup)?;
         let mut service = Self::new(wallet, network, transport, storage);
         service.storage.save(&service.wallet.to_keyfile()).await?;
-        service.backed_up = Some(hash_bytes(&backup));
+        service.backed_up = Some(backup_digest(&backup));
         service.backup_due = false;
         Ok(service)
     }
@@ -1276,6 +1274,17 @@ impl WalletService {
         Ok(self.wallet.address_at(index))
     }
 
+    /// The opening of the first receiving address.
+    pub fn opening(&self) -> AddressOpening {
+        self.wallet.opening_at(0)
+    }
+
+    /// The opening of the address at an already-issued blind index.
+    pub fn opening_at(&self, index: u32) -> Result<AddressOpening, Error> {
+        self.address_at(index)?;
+        Ok(self.wallet.opening_at(index))
+    }
+
     /// Issue a fresh diversified address. The issued counter is what makes
     /// it recoverable from the seed, so it is persisted before being handed
     /// out.
@@ -1285,19 +1294,51 @@ impl WalletService {
         Ok(address)
     }
 
-    /// A payment request on a fresh address, naming this wallet's courier.
+    /// A payment request on a fresh address, naming this wallet's courier,
+    /// signed by that address's key.
     pub async fn new_request(
         &mut self,
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
-        let address = self.new_address().await?;
-        Ok(PaymentRequest {
-            courier: self.network.courier.clone(),
+        self.new_address().await?;
+        self.request_at(self.wallet.addresses_issued() - 1, amount, memo)
+    }
+
+    /// A payment request on the already-issued address at `index`, naming
+    /// this wallet's courier, signed by that address's key. With no amount it
+    /// is a contact card: a request for any amount a contact saves to reach
+    /// this address.
+    pub fn request_at(
+        &self,
+        index: u32,
+        amount: Option<Value>,
+        memo: Option<String>,
+    ) -> Result<PaymentRequest, Error> {
+        self.address_at(index)?;
+        Ok(self.wallet.signed_request(
+            self.network.chain,
+            index,
+            self.network.courier.clone(),
             amount,
             memo,
-            ..PaymentRequest::new(self.network.chain, address)
-        })
+        )?)
+    }
+
+    /// `request`, one of this wallet's own, with the terms it now carries
+    /// signed again under a fresh nonce by its address's key.
+    pub fn resign(&self, request: &PaymentRequest) -> Result<PaymentRequest, Error> {
+        let index = self
+            .wallet
+            .index_of(request.address())
+            .ok_or(Error::NotOurAddress)?;
+        Ok(self.wallet.signed_request(
+            request.chain,
+            index,
+            request.courier.clone(),
+            request.amount,
+            request.memo.clone(),
+        )?)
     }
 
     /// Name another courier as this wallet's, or none: new payment requests
@@ -1309,18 +1350,8 @@ impl WalletService {
         self.network.courier = courier;
     }
 
-    /// `card`, a request for any amount this wallet hands out as its contact
-    /// card, carrying the public key of [`Wallet::contact_key`], which signs
-    /// the requests [`Self::send_request`] sends.
-    pub fn contact_card(&self, card: PaymentRequest) -> PaymentRequest {
-        PaymentRequest {
-            key: Some(self.wallet.contact_key().derive_pubkey()),
-            ..card
-        }
-    }
-
     /// Read what a payer was given to pay: a request for this wallet's
-    /// network, or a bare address.
+    /// network, its signature checked.
     pub fn parse_request(&self, s: &str) -> Result<PaymentRequest, Error> {
         Ok(PaymentRequest::parse(s, self.network.chain)?)
     }
@@ -1361,7 +1392,7 @@ impl WalletService {
         F: Future<Output = ()>,
     {
         let recipient = Recipient {
-            to: gift.request(self.network.chain, Some(courier)),
+            to: gift.request(self.network.chain, Some(courier))?,
             amount: Some(amount),
             destination: None,
         };
@@ -1602,7 +1633,8 @@ impl WalletService {
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
-        let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
+        let code =
+            self.create_coin(to.address(), amount, to.courier.clone(), to.courier.clone())?;
         self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
@@ -1787,7 +1819,7 @@ impl WalletService {
                 _ => None,
             };
             if let Err(e) = self.create_coin(
-                recipient.to.address,
+                recipient.to.address(),
                 *amount,
                 courier,
                 recipient.to.courier.clone(),
@@ -2706,19 +2738,17 @@ impl WalletService {
     }
 
     /// Ask whoever `to` belongs to — a contact's payment request — to pay
-    /// `request`, signed by [`Wallet::contact_key`] so that a contact who
-    /// saved this wallet's [card](Self::contact_card) knows it is from it:
-    /// post it to the courier `to` names, in the mailbox of `to`'s address,
-    /// which that wallet pulls with the rest of its own.
+    /// `request`, one of this wallet's own: post it to the courier `to`
+    /// names, in the mailbox of `to`'s address, which that wallet pulls with
+    /// the rest of its own.
     pub async fn send_request(
         &self,
         to: &PaymentRequest,
         request: &PaymentRequest,
     ) -> Result<(), Error> {
         let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
-        let request = request.signed(&self.wallet.contact_key())?;
         CourierClient::with_transport(courier, self.transport.clone())
-            .ask(&to.address, &request.encode()?)
+            .ask(&to.address(), &request.encode()?)
             .await?;
         Ok(())
     }
@@ -2750,6 +2780,8 @@ impl WalletService {
         if !self.backup_due {
             return Ok(());
         }
+        let origin =
+            origin_of(&url).ok_or(Error::MissingConfig("backup courier is not an http(s) URL"))?;
         let client = CourierClient::with_transport(&url, self.transport.clone());
         let key = self.wallet.backup_key();
         let backup = self.wallet.seal_backup(&mut rand::make_rng());
@@ -2761,20 +2793,20 @@ impl WalletService {
                     None => ZERO_DIGEST,
                     Some(held) => match self.wallet.open_backup(&held) {
                         Ok(theirs) if theirs == self.wallet || theirs.precedes(&self.wallet) => {
-                            hash_bytes(&held)
+                            backup_digest(&held)
                         }
-                        Err(WalletError::OlderBackup) => hash_bytes(&held),
+                        Err(WalletError::OlderBackup) => backup_digest(&held),
                         _ => return Err(Error::BackupConflict),
                     },
                 },
             };
-            let signature = self.wallet.sign_backup(&previous, &backup);
+            let signature = self.wallet.sign_backup(&origin, &previous, &backup);
             match client
                 .put_backup(&key, &previous, &signature, &backup)
                 .await
             {
                 Ok(()) => {
-                    self.backed_up = Some(hash_bytes(&backup));
+                    self.backed_up = Some(backup_digest(&backup));
                     self.backup_due = false;
                     return Ok(());
                 }
@@ -3350,7 +3382,6 @@ impl WalletService {
                             && !self.requests.iter().any(|r| r.request == *request)
                         {
                             self.requests.push(Requested {
-                                signer: request.signer(),
                                 request: *request,
                                 posted_at: entry.posted_at,
                             });

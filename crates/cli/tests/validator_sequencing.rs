@@ -290,7 +290,7 @@ async fn pay(
     amount: u64,
     node: &ValidatorNode,
 ) -> u64 {
-    let to = PaymentRequest::new(Chain::Local, payee.new_address().await.unwrap());
+    let to = payee.new_request(None, None).await.unwrap();
     let sequencer = node.publisher.clone();
     let paid = payer
         .pay(
@@ -359,7 +359,7 @@ async fn validator_sequencing_end_to_end() {
     bob.mint(Value(10)).await.unwrap();
     // Assemble Alice's handoff without recording a successful delivery, so
     // the failed courier attempt below genuinely starts from Confirmed.
-    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    let to = bob.new_request(None, None).await.unwrap();
     let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
     let alice_paid = alice.history().last().unwrap().id;
     alice.publish().await.unwrap();
@@ -766,7 +766,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
 
     // Initial ratchet/receive lookups also use a positive archive location
     // when the primary index has no entry.
-    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    let to = bob.new_request(None, None).await.unwrap();
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
     node.publisher.lock().await.sequence();
@@ -1007,7 +1007,7 @@ async fn l2_confirmation_survives_failed_consistency_and_reopen() {
     let keyfile = dir.join("alice.bin");
     let mut alice = create_wallet(&node.network, &keyfile).await;
     alice.mint(Value(10)).await.unwrap();
-    let to = PaymentRequest::new(Chain::Local, alice.new_address().await.unwrap());
+    let to = alice.new_request(None, None).await.unwrap();
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
     let pending = *alice.wallet().pending_sigil().unwrap();

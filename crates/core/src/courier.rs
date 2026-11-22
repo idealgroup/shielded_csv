@@ -122,10 +122,7 @@ pub fn authorization(subject: &[u8], t: u64, signature: &Signature) -> String {
 
 /// Parse an `Authorization` header value into `(subject, t, σ)`, where the
 /// subject is `subject_len` bytes.
-pub fn parse_authorization(
-    header: &str,
-    subject_len: usize,
-) -> Option<(Vec<u8>, u64, Signature)> {
+pub fn parse_authorization(header: &str, subject_len: usize) -> Option<(Vec<u8>, u64, Signature)> {
     let bytes = hex::decode(header.strip_prefix("Mailbox ")?).ok()?;
     if bytes.len() != subject_len + 8 + 64 {
         return None;
@@ -288,10 +285,22 @@ mod tests {
         for (recipient, _) in &parities {
             for (sender, _) in &parities {
                 let base = seal(&recipient.derive_pubkey(), None, &info, b"hi", &mut rng);
-                assert_eq!(open(recipient, None, &info, &base).as_deref(), Some(&b"hi"[..]));
-                assert_eq!(open(recipient, Some(&sender.derive_pubkey()), &info, &base), None);
+                assert_eq!(
+                    open(recipient, None, &info, &base).as_deref(),
+                    Some(&b"hi"[..])
+                );
+                assert_eq!(
+                    open(recipient, Some(&sender.derive_pubkey()), &info, &base),
+                    None
+                );
 
-                let auth = seal(&recipient.derive_pubkey(), Some(sender), &info, b"hi", &mut rng);
+                let auth = seal(
+                    &recipient.derive_pubkey(),
+                    Some(sender),
+                    &info,
+                    b"hi",
+                    &mut rng,
+                );
                 assert_eq!(
                     open(recipient, Some(&sender.derive_pubkey()), &info, &auth).as_deref(),
                     Some(&b"hi"[..])
@@ -337,7 +346,10 @@ mod tests {
         assert!(!verify(&key(1).derive_pubkey(), &message, &signature));
 
         let header = authorization(&[7u8; 64], 100, &signature);
-        assert_eq!(parse_authorization(&header, 64), Some(([7u8; 64].to_vec(), 100, signature)));
+        assert_eq!(
+            parse_authorization(&header, 64),
+            Some(([7u8; 64].to_vec(), 100, signature))
+        );
         assert_eq!(parse_authorization(&header, 32), None);
         assert!(fresh(100 + MAILBOX_WINDOW_SECS, 100) && !fresh(101 + MAILBOX_WINDOW_SECS, 100));
     }

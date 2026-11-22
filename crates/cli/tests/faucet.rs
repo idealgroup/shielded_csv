@@ -1058,7 +1058,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
         serde_json::json!({ "payment_coins": [hex::encode(recipient.history()[0].coin)] })
     );
     assert!(nodes.courier.sweep(u64::MAX).unwrap() > 0);
-    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
     for _ in 0..2 {
         assert_eq!(
             welcome_status(&listener, &to).await,
@@ -1068,7 +1068,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     // A paid address remains inspectable with no balance left, but reading it
     // must not restart delivery after the courier's stored proof has expired.
     faucet.settle().await;
-    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
     let mut other = wallet(&nodes.network).await;
     assert_eq!(
         welcome_status(&listener, &request(&mut other).await).await,
@@ -1418,6 +1418,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     let mut changed =
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
     changed.memo = Some("retry with a different memo".into());
+    let changed = recipient.resign(&changed).unwrap();
     // The undelivered state is rebuilt from persisted sent history.
     assert_eq!(
         faucet.queue_welcome_status(&changed.encode().unwrap()),
@@ -1562,7 +1563,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     let to = request(&mut recipient).await;
     let address = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain)
         .unwrap()
-        .address;
+        .address();
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     faucet.queue_welcome(&to).unwrap();
     faucet.pay_welcomes().await;

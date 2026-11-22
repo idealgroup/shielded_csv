@@ -124,14 +124,15 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
+| address key | `H(0x15 ‖ seed ‖ i_le)` | per-address secret key `q_i`; signs that address's requests |
+| address binding | `H(0x14 ‖ identity ‖ blind_i)` | binds an address to the account |
+| address | `H(0x04 ‖ Q_i ‖ binding_i)` | a diversified address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
 | backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
-| backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
-| contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
-| request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
+| backup message | `H_bak(len ‖ origin ‖ H(previous) ‖ H(backup))` | what a backup upload's signature is over: the BIP340 tagged SHA-256 hash (tag `scsv/backup`) of the courier's origin and the SHA-256 digests of the backup it replaces and the new one ([Backup and restore](#backup-and-restore)) |
+| request hash | `H_req(len ‖ hrp ‖ records)` | what a request's signature is over ([payment requests](protocol.md#payment-requests)) |
 | faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
@@ -443,13 +444,14 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the ID, not to a key** — the spec's "commitment to an
+**Addresses commit to the ID and to a per-address key** — the spec's "commitment to an
 account ID, blinded for recipient privacy". Varying `i` gives **diversified
 addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
-link it to payments made to another. Blinds derive from the seed, so the keyfile
+link it to payments made to another. Blinds and keys derive from the seed, so the keyfile
 persists only an issued counter (`addresses_issued`) and a seed-plus-counter
 recovery with the same ID accumulator restores every address.
-`AccountState.identity` pins the one identity;
+An address is `H_addr(Q_i, H_bid(identity, blind_i))`; the receive relation takes `Q_i` and
+the blind as witnesses and only hashes them. `AccountState.identity` pins the one identity;
 `Wallet::new_address` issues; `wallet address --new` on the CLI.
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
 naming its own courier; the payer's sent `Transfer` keeps that courier, and
@@ -473,8 +475,8 @@ wallet's own services, storage or configuration ends the pull without consuming
 the entry. This includes invalid history consistency proofs from a vRPC or
 archive: neither a failed sender-anchor check nor a failed receiver-history
 advance makes a valid payment invalid. Corrected proofs can credit it on the
-next pull in the same session. A payment to a bare address, or a request without a
-courier, goes to a file (`Destination::File`) or the platform's download
+next pull in the same session. A payment to a request without a
+courier goes to a file (`Destination::File`) or the platform's download
 (`Destination::FileDownload`; in the web app the payer shares it from the
 payment's history row). A payer may also choose a file over the request's
 courier: the payment's `courier` (where it delivers on its own) is then
@@ -633,13 +635,14 @@ this way, and by a channel you trust.
 
 ## Requests from contacts
 
-A contact is a name and a payment request of theirs for any amount, which
-names an address and its courier: enough both to pay them and to ask them to
-pay. `WalletService::send_request` posts a request to the courier a
-contact's request names, in the mailbox of its address, as its bech32m text,
-signed by the wallet's contact key, whose public key
-`WalletService::contact_card` puts on the request it hands out as its
-contact card ([signed requests](protocol.md#payment-requests)). The payer's pull
+A contact is a name and a payment request of theirs for any amount (their
+contact card: `WalletService::request_at` on an issued address, with no
+amount), which names an address and its courier: enough both to pay them and
+to ask them to pay. `WalletService::send_request` posts a request of the
+wallet's own to the courier a contact's request names, in the mailbox of its
+address, as its bech32m text; every request is signed by the key of the
+address it pays ([signed requests](protocol.md#payment-requests)), checked
+when read. The payer's pull
 lists every issued address, the contact card's included, and keeps each
 request for this wallet's network it finds there
 (`WalletService::requests`, the newest 50 kept for the session, listed
@@ -650,15 +653,13 @@ A request is named only by the address it pays: the web app shows a
 contact's name only when that address is the one saved for the contact, so
 paying a request named after a contact pays that contact's saved address, and
 a request can never borrow a contact's name for another address. A name is the
-user's own note on an address and decides nothing else; the signature
-(`PaymentRequest::signer`) is not used to name a request. A request a
-contact sends on a fresh address is therefore listed by that address, like
-any other. Nothing else is checked: anyone who has one of the wallet's
-addresses can post a request, and the courier holds every request in
-plaintext, so it sees who asks whom for what (the one contact key links every
-request a wallet sends) and can withhold or alter a request.
-A signed request can be posted again by anyone who has it, which only asks
-again for a payment to its signer. Spam and unencrypted requests are accepted
+user's own note on an address and decides nothing else; a request's
+signature names no sender. A request a contact sends on a fresh address is
+therefore listed by that address, like any other. Anyone who has one of the
+wallet's addresses can post a request, and the courier holds every request in
+plaintext, so it sees who asks whom for what and can withhold a request; it
+cannot alter one, as the signature covers every field. A signed request can be
+posted again by anyone who has it. Spam and unencrypted requests are accepted
 for now; a request is only ever paid by the user. Listing a request changes
 no account state, so new requests are listed while a finalisation awaits its
 ratchet, while the same pull defers its credits.
@@ -1646,7 +1647,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+Wallet keyfile and backup format 24 follow the address-key preimage (old
+addresses no longer open); format 23 adds typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an

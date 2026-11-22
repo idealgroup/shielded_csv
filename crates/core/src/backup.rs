@@ -39,7 +39,12 @@ pub fn backup_message(origin: &str, previous: &[u8; 32], backup: &[u8]) -> [u8; 
 
 /// Sign `backup` as the replacement, at the courier at `origin`, of the backup
 /// whose digest is `previous`.
-pub fn sign_backup(key: &PrivateKey, origin: &str, previous: &[u8; 32], backup: &[u8]) -> Signature {
+pub fn sign_backup(
+    key: &PrivateKey,
+    origin: &str,
+    previous: &[u8; 32],
+    backup: &[u8],
+) -> Signature {
     sign(key, &backup_message(origin, previous, backup))
 }
 
@@ -69,8 +74,16 @@ mod tests {
         let zero = [0u8; 32];
         let signature = sign_backup(&key, ORIGIN, &zero, b"backup");
         assert!(verify_backup(&public, ORIGIN, &zero, b"backup", &signature));
-        assert!(!verify_backup(&public, "https://d.example", &zero, b"backup", &signature));
-        assert!(!verify_backup(&public, ORIGIN, &[1; 32], b"backup", &signature));
+        assert!(!verify_backup(
+            &public,
+            "https://d.example",
+            &zero,
+            b"backup",
+            &signature
+        ));
+        assert!(!verify_backup(
+            &public, ORIGIN, &[1; 32], b"backup", &signature
+        ));
         assert!(!verify_backup(&public, ORIGIN, &zero, b"other", &signature));
         let other = IDSeed([8; 32]).backup_key().derive_pubkey();
         assert!(!verify_backup(&other, ORIGIN, &zero, b"backup", &signature));

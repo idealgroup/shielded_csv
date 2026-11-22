@@ -3,13 +3,14 @@
 //! shared backup content they sign.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example load_data -- <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
+//! cargo run --release -p glass-cli --example load_data -- <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed] [origin]
 //! ```
 //!
 //! Writes `sigils.json` (`[[nullifier, transaction]]`), `cas.json` (`[[key,
 //! step, previous, signature, length]]`, each key's chain of uploads in order),
 //! `fill.json` (`[[key, signature, length]]`, a first upload each) and
-//! `content.bin`, all hex. A backup is the first `length` bytes of
+//! `content.bin`, all hex. Each upload is signed for the courier at `origin`
+//! (default `http://localhost:18080`, `load/profile.sh`'s node). A backup is the first `length` bytes of
 //! `content.bin`; its upload body is `previous ‖ signature ‖ backup`. The sigils are anchored at the genesis root, so a node accepts
 //! them until `A` blocks have passed.
 
@@ -17,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use glass_core::backup::sign_backup;
+use glass_core::backup::{backup_digest, sign_backup};
 use glass_core::hash::{ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::StateRoot;
 use glass_core::resource::id::IDSeed;
@@ -34,6 +35,9 @@ fn main() {
     let mut number = |default: u64| args.next().map_or(default, |s| s.parse().unwrap());
     let (sigils, cas_keys, cas_steps) = (number(100_000), number(64), number(1000));
     let (fill_keys, seed) = (number(1_200), number(1));
+    let origin = args
+        .next()
+        .unwrap_or_else(|| "http://localhost:18080".into());
     fs::create_dir_all(&out).unwrap();
 
     // Hash-expanded from the seed, so equal seeds give equal files.
@@ -73,7 +77,7 @@ fn main() {
         for s in 0..cas_steps as usize {
             // Each step is a different length, so a different hash.
             let backup = &content[..8192 + s];
-            let signature = sign_backup(&key, &previous, backup);
+            let signature = sign_backup(&key, &origin, &previous, backup);
             cas.push(format!(
                 "[\"{}\",{s},\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),
@@ -81,7 +85,7 @@ fn main() {
                 hex::encode(signature.0.as_ref()),
                 backup.len()
             ));
-            previous = hash_bytes(backup);
+            previous = backup_digest(backup);
         }
     }
     fs::write(out.join("cas.json"), format!("[{}]", cas.join(","))).unwrap();
@@ -89,7 +93,7 @@ fn main() {
         .map(|n| {
             let key = key_of(1 << 32 | n);
             let backup = &content[..FILL_SIZES[n as usize % FILL_SIZES.len()]];
-            let signature = sign_backup(&key, &ZERO_DIGEST, backup);
+            let signature = sign_backup(&key, &origin, &ZERO_DIGEST, backup);
             format!(
                 "[\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),

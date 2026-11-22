@@ -17,6 +17,21 @@ use serde::Deserialize;
 /// the wallet buffer an endless body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// The RFC 6454 ASCII origin of the courier at `url`, which signatures bind:
+/// lowercase scheme and host, the port only when it is not the scheme's
+/// default, and no path. `None` unless `url` is an http(s) URL with a host.
+pub fn origin_of(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let (scheme, host) = (url.scheme(), url.host_str()?);
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
 /// A courier's mailboxes, addressed by recipient address digest.
 #[derive(Debug, Clone)]
 pub struct CourierClient {
@@ -340,12 +355,17 @@ mod tests {
     }
 
     fn request() -> PaymentRequest {
+        let key = glass_core::resource::id::IDSeed([4; 32]).address_key(0);
+        let opening = glass_core::resource::id::AddressOpening {
+            key: key.derive_pubkey(),
+            binding: [5; 32],
+        };
         PaymentRequest {
             amount: Some(Value(7)),
             memo: Some("lunch".into()),
-            ..PaymentRequest::new(Chain::Local, Address([5; 32]))
+            ..PaymentRequest::new(Chain::Local, opening, [6; 16])
         }
-        .signed(&glass_core::resource::id::IDSeed([4; 32]).contact_key())
+        .signed(&key)
         .unwrap()
     }
 

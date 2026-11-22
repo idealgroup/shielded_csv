@@ -82,10 +82,12 @@ impl Payments {
     }
 
     fn request(&self, payee: &WalletService) -> PaymentRequest {
-        PaymentRequest {
-            courier: self.node.network.courier.clone(),
-            ..PaymentRequest::new(Chain::Local, payee.address())
-        }
+        payee
+            .resign(&PaymentRequest {
+                courier: self.node.network.courier.clone(),
+                ..PaymentRequest::new(Chain::Local, payee.opening(), [0; 16])
+            })
+            .unwrap()
     }
 
     /// Issuer fault: sign a valid receipt but withhold its candidate. The
@@ -549,7 +551,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .await
         .unwrap();
     let mut busy = fixture.open(&saved, ReqwestTransport::shared()).await;
-    let other = busy.new_request(None, None).await.unwrap().address;
+    let other = busy.new_request(None, None).await.unwrap().address();
     fixture
         .courier
         .post(

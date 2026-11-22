@@ -51,7 +51,7 @@ use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
-use glass_wallet::request::{Chain, PaymentRequest};
+use glass_wallet::request::Chain;
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Handoff, Incoming, LedgerStateAdvance, Origin,
     RatchetOutcome, Recipient,
@@ -569,15 +569,7 @@ async fn address(
     let amount = amount.map(Value);
     let request = match (new, index) {
         (true, _) => wallet.new_request(amount, memo).await?,
-        (false, index) => PaymentRequest {
-            courier: wallet.network().courier.clone(),
-            amount,
-            memo,
-            ..PaymentRequest::new(
-                wallet.network().chain,
-                wallet.address_at(index.unwrap_or(0))?,
-            )
-        },
+        (false, index) => wallet.request_at(index.unwrap_or(0), amount, memo)?,
     };
     println!("{}", request.encode()?);
     Ok(())
@@ -741,7 +733,7 @@ async fn create_coin(
     let amount = request.amount_to_pay(amount.map(Value))?;
     let sent = wallet.create_outgoing_coin(&request, amount).await?;
     println!("coin created");
-    println!("  to:        {}", hex::encode(request.address.to_bytes()));
+    println!("  to:        {}", hex::encode(request.address().to_bytes()));
     println!("  amount:    {}", amount.0);
     match &request.courier {
         Some(courier) => println!("  courier:   {courier} (`deliver` sends the proof there)"),
@@ -1218,6 +1210,7 @@ fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glass_wallet::request::PaymentRequest;
 
     #[test]
     fn regtest_uses_test_requests_and_checks_regtest_addresses() {
@@ -1233,8 +1226,15 @@ mod tests {
         };
         let network = args.network.network(&file).unwrap();
         assert_eq!(network.chain, Chain::Test);
+        let seed = glass_core::resource::id::IDSeed([0x11; 32]);
+        let opening = glass_core::resource::id::AddressOpening {
+            key: seed.address_key(0).derive_pubkey(),
+            binding: [0x22; 32],
+        };
         assert!(
-            PaymentRequest::new(network.chain, glass_core::resource::id::Address([0x11; 32]))
+            PaymentRequest::new(network.chain, opening, [0; 16])
+                .signed(&seed.address_key(0))
+                .unwrap()
                 .encode()
                 .unwrap()
                 .starts_with("tscsv1")

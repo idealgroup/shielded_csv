@@ -188,6 +188,16 @@ fn load(path: &Path) -> Wallet {
     Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// A signed request for `wallet`'s first address naming no courier: what a
+/// payer is given in place of a bare address.
+fn request_to(wallet: &Wallet) -> String {
+    wallet
+        .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
 /// The coin code a `create-coin` printed: the one all-hex line of its output.
 fn code_from(send_output: &str) -> String {
     send_output
@@ -271,7 +281,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(err.contains("already holds"), "{err}");
     // A bare address names no courier: the proof is the sender's to hand
     // over.
-    let carol_hex = hex::encode(carol.address().to_bytes());
+    let carol_hex = request_to(&carol);
     let (ok, out, err) = glass(
         &dir,
         &alice_key,

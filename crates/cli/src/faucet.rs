@@ -1473,7 +1473,7 @@ impl Faucet {
         let made = wallet.history().len();
         if let Err(e) = self
             .redeemer
-            .paying(nonce, kind, made as u64, &request.address.0)
+            .paying(nonce, kind, made as u64, &request.address().0)
             .await
         {
             eprintln!("faucet: could not record a claim being paid; not paid: {e:#}");
@@ -1542,7 +1542,7 @@ impl Faucet {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
-        Ok(self.welcomes.lock().unwrap().targets(request.address.0))
+        Ok(self.welcomes.lock().unwrap().targets(request.address().0))
     }
 
     /// Snapshot recovery targets under the admission lock, without waiting
@@ -1554,27 +1554,27 @@ impl Faucet {
         // Under the queue's lock, which a batch paid holds while it takes
         // its welcomes off the queue into `paid`.
         let mut welcomes = self.welcomes.lock().unwrap();
-        if welcomes.paid.contains(&request.address.0) {
-            welcomes.request_recovery(request.address.0)?;
+        if welcomes.paid.contains(&request.address().0) {
+            welcomes.request_recovery(request.address().0)?;
             // Publish while holding the queue lock so concurrent admissions
             // cannot overwrite a newer generation with an older one.
             self.recovery_generation
                 .store(welcomes.recovery_sequence, Ordering::Relaxed);
             // A payment whose first delivery is under way is still pending:
             // recovery only replays proofs already Delivered.
-            let status = if welcomes.undelivered.contains(&request.address.0) {
+            let status = if welcomes.undelivered.contains(&request.address().0) {
                 WelcomeStatus::Pending
             } else {
                 WelcomeStatus::Redelivering
             };
-            let receipt = welcomes.receipt(request.address.0, 0, status);
+            let receipt = welcomes.receipt(request.address().0, 0, status);
             drop(welcomes);
             self.delivery_due.notify_one();
             return Ok(receipt);
         }
-        if welcomes.queued.contains(&request.address.0) {
+        if welcomes.queued.contains(&request.address().0) {
             return Ok(welcomes.receipt(
-                request.address.0,
+                request.address().0,
                 welcomes.queue.len(),
                 WelcomeStatus::Pending,
             ));
@@ -1592,7 +1592,7 @@ impl Faucet {
         if self.balance.load(Ordering::Relaxed) < reserved {
             return Err(Unwelcome::Empty);
         }
-        welcomes.queued.insert(request.address.0);
+        welcomes.queued.insert(request.address().0);
         welcomes.queue.push_back(request);
         let queued = welcomes.queue.len();
         let receipt = WelcomeReceipt {
@@ -1627,7 +1627,7 @@ impl Faucet {
                 ..
             } = &mut *guard;
             // A claim may have paid a payee since it was queued.
-            queue.retain(|to| !paid.contains(&to.address.0));
+            queue.retain(|to| !paid.contains(&to.address().0));
             queued.retain(|address| !paid.contains(address));
             if affordable == 0 && !queue.is_empty() {
                 eprintln!(
@@ -1668,7 +1668,7 @@ impl Faucet {
             let mut welcomes = self.welcomes.lock().unwrap();
             for _ in 0..count {
                 let to = welcomes.queue.pop_front().unwrap();
-                welcomes.queued.remove(&to.address.0);
+                welcomes.queued.remove(&to.address().0);
             }
             welcomes.record_paid(&wallet, made);
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
@@ -2617,7 +2617,7 @@ mod tests {
             .await
             .unwrap();
         faucet.welcomes.lock().unwrap().recovery_progress.insert(
-            request.address.0,
+            request.address().0,
             RecoveryProgress::new(DeliveryBatch::new([0])),
         );
         faucet.deliver_pending().await;
@@ -2627,7 +2627,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .redeliver
-                .contains_key(&request.address.0)
+                .contains_key(&request.address().0)
         );
         for n in 0..16 {
             faucet
@@ -2638,7 +2638,8 @@ mod tests {
                 .unwrap();
             faucet.deliver_pending().await;
             assert_eq!(
-                faucet.welcomes.lock().unwrap().recovery_progress[&request.address.0].upload_rounds,
+                faucet.welcomes.lock().unwrap().recovery_progress[&request.address().0]
+                    .upload_rounds,
                 0,
                 "unrelated wake-ups must not spend this recovery's attempts"
             );
@@ -2647,7 +2648,7 @@ mod tests {
         {
             let mut welcomes = faucet.welcomes.lock().unwrap();
             assert_eq!(
-                welcomes.recovery_progress[&request.address.0].preparation_failures,
+                welcomes.recovery_progress[&request.address().0].preparation_failures,
                 1
             );
             assert!(
@@ -2662,7 +2663,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .redeliver
-                .contains_key(&request.address.0)
+                .contains_key(&request.address().0)
         );
         for _ in 2..12 {
             tokio::time::advance(POLL).await;
@@ -2673,8 +2674,12 @@ mod tests {
             welcomes.redeliver.is_empty(),
             "twelve preparation failures release admission capacity"
         );
-        assert!(!welcomes.recovery_progress.contains_key(&request.address.0));
-        assert!(!welcomes.recovery_started.contains_key(&request.address.0));
+        assert!(
+            !welcomes
+                .recovery_progress
+                .contains_key(&request.address().0)
+        );
+        assert!(!welcomes.recovery_started.contains_key(&request.address().0));
         drop(welcomes);
         assert_eq!(
             faucet.queue_welcome_status(&request.encode().unwrap()),

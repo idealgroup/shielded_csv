@@ -16,8 +16,9 @@
 //! - the **identity** ([`IDSeed::identity`]), the account id
 //!   `H(accumulator ‖ genesis pubkey ‖ salt)`, which the committed
 //!   [`AccountState::identity`] pins and every address opens to;
-//! - the account's **diversified addresses**, `H(identity ‖ blind_i)` with
-//!   per-index blinds derived from the seed — see [`Wallet::new_address`]. Many
+//! - the account's **diversified addresses**, `H(Q_i ‖ H(identity ‖ blind_i))`
+//!   with a per-index key `Q_i` and blind derived from the seed — see
+//!   [`Wallet::new_address`]. Many
 //!   are valid at once and are mutually unlinkable, so a payer holding one
 //!   cannot link it to payments made to another;
 //! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), BIP32 children of
@@ -117,6 +118,8 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use rand::{RngExt, rngs::StdRng};
+
+use crate::request::{Chain, PaymentRequest, RequestError};
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
@@ -135,7 +138,7 @@ use glass_core::relations::state_transition::{
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
-use glass_core::resource::id::{Address, IDSeed, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, AddressOpening, IDSeed, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
@@ -228,6 +231,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 24 follows the address-key preimage: old addresses no longer open.
 // Format 23 adds typed Lightning withdrawal openings and pending payout state.
 // Format 22 drops the DA height and confirmations from a paid withdrawal's
 // outcome: the bridge no longer tells them. Format 21 adds the withdrawal
@@ -236,7 +240,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 23;
+const KEYFILE_FORMAT: u32 = 24;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -627,8 +631,7 @@ impl Wallet {
         }
         // Every pending incoming coin verifies and is addressed here.
         if wallet.incoming.iter().any(|incoming| {
-            !incoming.pending.verify()
-                || wallet.blind_for(incoming.pending.coin.recipient).is_none()
+            !incoming.pending.verify() || wallet.index_of(incoming.pending.coin.recipient).is_none()
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -689,13 +692,55 @@ impl Wallet {
         self.address_at(0)
     }
 
+    /// The opening of the first receiving address.
+    pub fn opening(&self) -> AddressOpening {
+        self.opening_at(0)
+    }
+
     /// The account's diversified address at blind index `index`. Addresses are
     /// mutually unlinkable and all simultaneously valid; see [`Address`].
     pub fn address_at(&self, index: u32) -> Address {
-        Address::derive(
-            &self.state.identity,
-            &IDSeed(self.seed).address_blind(index),
-        )
+        self.opening_at(index).address()
+    }
+
+    /// The public opening `(Q, b)` of the address at `index`: what the
+    /// wallet shares in place of the bare address.
+    pub fn opening_at(&self, index: u32) -> AddressOpening {
+        let seed = IDSeed(self.seed);
+        AddressOpening {
+            key: seed.address_key(index).derive_pubkey(),
+            binding: Address::binding(&self.state.identity, &seed.address_blind(index)),
+        }
+    }
+
+    /// The secret key of the address at `index`: it signs the requests and
+    /// mailbox access of that address alone.
+    pub fn address_key(&self, index: u32) -> PrivateKey {
+        IDSeed(self.seed).address_key(index)
+    }
+
+    /// A request for the issued address at `index`, signed by that address's
+    /// key and carrying a fresh random nonce. Fails for an address this
+    /// wallet has not issued: it signs requests for its own addresses only.
+    pub fn signed_request(
+        &self,
+        chain: Chain,
+        index: u32,
+        courier: Option<String>,
+        amount: Option<Value>,
+        memo: Option<String>,
+    ) -> Result<PaymentRequest, RequestError> {
+        if index >= self.addresses_issued {
+            return Err(RequestError::Malformed("address is not issued"));
+        }
+        let nonce: [u8; 16] = rand::make_rng::<StdRng>().random();
+        PaymentRequest {
+            courier,
+            amount,
+            memo,
+            ..PaymentRequest::new(chain, self.opening_at(index), nonce)
+        }
+        .signed(&self.address_key(index))
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -707,24 +752,27 @@ impl Wallet {
     }
 
     /// How many addresses this wallet has issued — the only address state the
-    /// keyfile needs, since the blinds re-derive from the seed.
+    /// keyfile needs, since the keys and blinds re-derive from the seed.
     pub fn addresses_issued(&self) -> u32 {
         self.addresses_issued
     }
 
-    /// The blind opening `address` as one of this account's own, if it is one:
-    /// a scan over the issued indices (fine at demo scale; a real wallet would
-    /// index it). `None` means the address is not this account's.
-    fn blind_for(&self, address: Address) -> Option<Digest> {
-        (0..self.addresses_issued)
-            .map(|index| IDSeed(self.seed).address_blind(index))
-            .find(|blind| Address::derive(&self.state.identity, blind) == address)
+    /// The index of the issued address `address` is, if it is one of this
+    /// account's own: a scan over the issued indices (fine at demo scale; a
+    /// real wallet would index it). `None` means the address is not this
+    /// account's.
+    pub fn index_of(&self, address: Address) -> Option<u32> {
+        (0..self.addresses_issued).find(|&index| self.address_at(index) == address)
     }
 
-    /// The key that signs the payment requests this wallet sends its
-    /// contacts ([`IDSeed::contact_key`]).
-    pub fn contact_key(&self) -> PrivateKey {
-        IDSeed(self.seed).contact_key()
+    /// The key and blind opening `address` as one of this account's own, the
+    /// witnesses [`AccountState::receive`] takes.
+    fn witness_for(&self, address: Address) -> Option<(PublicKey, Digest)> {
+        let index = self.index_of(address)?;
+        Some((
+            self.opening_at(index).key,
+            IDSeed(self.seed).address_blind(index),
+        ))
     }
 
     /// The current balance.
@@ -861,13 +909,13 @@ impl Wallet {
         if !coin.is_finalised() {
             return Err(WalletError::Unfinalised);
         }
-        let blind = self
-            .blind_for(coin.recipient)
+        let (key, blind) = self
+            .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
         self.state
-            .receive(coin, &blind, &absence)
+            .receive(coin, &key, &blind, &absence)
             .map_err(WalletError::Balance)?;
         self.received_coins.push(*coin);
         self.record(Transfer {
@@ -1158,8 +1206,8 @@ impl Wallet {
             .placed_ledger_state(proof.time(), consistency)
             .ok_or(WalletError::UnchainableRoot)?;
         let coin = proof.credited();
-        let blind = self
-            .blind_for(coin.recipient)
+        let (key, blind) = self
+            .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
@@ -1176,6 +1224,7 @@ impl Wallet {
                 account,
                 claimed,
                 proof.clone(),
+                key,
                 blind,
                 absence,
                 consistency.clone(),
@@ -1207,7 +1256,7 @@ impl Wallet {
         if !pending.verify() {
             return Err(WalletError::CoinProofRejected);
         }
-        if self.blind_for(pending.coin.recipient).is_none() {
+        if self.index_of(pending.coin.recipient).is_none() {
             return Err(WalletError::Balance(BalanceError::WrongRecipient));
         }
         if self.has_received(&pending.coin.identifier) {
@@ -2064,8 +2113,8 @@ impl Wallet {
 
     /// Sign `backup` as the replacement of the backup hashing to `previous`
     /// ([`glass_core::backup`]).
-    pub fn sign_backup(&self, previous: &Digest, backup: &[u8]) -> Signature {
-        glass_core::backup::sign_backup(&IDSeed(self.seed).backup_key(), previous, backup)
+    pub fn sign_backup(&self, origin: &str, previous: &Digest, backup: &[u8]) -> Signature {
+        glass_core::backup::sign_backup(&IDSeed(self.seed).backup_key(), origin, previous, backup)
     }
 
     /// Restore the wallet `mnemonic` backed up in `backup`: the account the
@@ -3102,6 +3151,7 @@ mod tests {
         let genesis_state = w.state.clone();
 
         // --- an incoming coin ------------------------------------------
+        let address_key = IDSeed(w.seed).address_key(0).derive_pubkey();
         let address_blind = IDSeed(w.seed).address_blind(0);
         // The sender's only sent coin, finalised; its validity proof is
         // anchored at root 1, the root the wallet will adopt as the coin's
@@ -3199,6 +3249,7 @@ mod tests {
             account,
             received_state,
             coin_proof,
+            address_key,
             address_blind,
             absence,
             genesis_to_root1,
@@ -3561,7 +3612,11 @@ mod tests {
         assert_eq!(a.state.identity, a.identity());
         assert_eq!(
             a.address(),
-            Address::derive(&a.identity(), &IDSeed(seed).address_blind(0))
+            Address::open(
+                &IDSeed(seed).address_key(0).derive_pubkey(),
+                &a.identity(),
+                &IDSeed(seed).address_blind(0)
+            )
         );
 
         // Genesis-key stability: the accumulator is fixed at generate, so later
@@ -3617,6 +3672,7 @@ mod tests {
         assert_eq!(
             mallory.state.receive(
                 &coin,
+                &IDSeed(bob.seed).address_key(1).derive_pubkey(),
                 &IDSeed(bob.seed).address_blind(1),
                 &received_coin_absence(&[], &coin.identifier).unwrap()
             ),
