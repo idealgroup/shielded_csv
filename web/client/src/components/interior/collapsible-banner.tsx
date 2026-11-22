@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useId, useRef, useState } from "react";
-import { motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 
 const EASE = [0.23, 1, 0.32, 1] as const;
 const DISCLOSE = { type: "spring", stiffness: 190, damping: 30, mass: 1 } as const;
@@ -254,12 +254,17 @@ export function CollapsibleBanner({
             ) : null}
           </div>
 
+          {/* A body that comes or goes while the banner is up (a gift's
+              progress, say) opens or closes its height instead of jumping. */}
+          <AnimatePresence initial={false}>
           {hasBody ? (
             <motion.div
+              key="body"
               id={bodyId}
               inert={!open}
-              initial={false}
+              initial={{ height: 0, opacity: 0 }}
               animate={{ height: open ? "auto" : 0, opacity: open ? 1 : 0 }}
+              exit={{ height: 0, opacity: 0 }}
               transition={disclose}
               style={{ overflow: "hidden" }}
             >
@@ -281,6 +286,7 @@ export function CollapsibleBanner({
               </motion.div>
             </motion.div>
           ) : null}
+          </AnimatePresence>
         </div>
       </motion.div>
       <span role="status" aria-live="polite" className="sr-only">
