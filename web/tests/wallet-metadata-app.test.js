@@ -37,7 +37,7 @@ const paymentFailure = (message, outcome = "not-made") => Object.assign(new Erro
 const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[aria-label="Queued payment"]')]
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false } = {}) {
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
@@ -110,7 +110,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
-    hasStoredWallet: () => storedWallet, unlockStored: unlockStored ?? (() => opening),
+    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => true, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
     createWallet: async () => { await opening; return true; },
     takeWallet: async () => { storedWallet = true; return true; },
@@ -238,7 +238,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         welcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
         retryWelcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
       };
-      if (name === "./login.jsx" && newWallet) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
+      if (name === "./login.jsx" && (newWallet || unusedStored)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
         useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
@@ -2890,6 +2890,19 @@ test("real App: Create shows no receiving address unless the wallet is taken as 
       }
     } finally { await app.close(); }
   }
+});
+
+test("real App: a stored wallet still marked unused shows the login, and Create takes it", async () => {
+  const app = await harness({ unusedStored: true });
+  try {
+    assert.ok(app.button("Create new wallet"), "the login shows, not the wallet");
+    let taken = 0;
+    app.wallet.takeWallet = async () => { taken += 1; return true; };
+    await app.click("Create new wallet");
+    await app.activate("unused-wallet");
+    assert.equal(taken, 1);
+    assert.ok(!app.button("Create new wallet"));
+  } finally { await app.close(); }
 });
 
 test("real App: Request checks once where the unlock ended with no wallet open", async () => {

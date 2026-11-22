@@ -56,7 +56,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
   const checks = [];
   const wallet = {
     subscribeEvents: () => () => {},
-    metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
+    metadata: { owns: () => false }, hasStoredWallet: () => true, hasTakenWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
     withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
