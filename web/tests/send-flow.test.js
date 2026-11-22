@@ -87,7 +87,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
-      if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"] }, children) };
+      if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       if (name.includes("modal")) return { Modal: ({ open, children, onClose }) => open ? React.createElement("section", null, children, React.createElement("button", { onClick: onClose }, "Close modal")) : null };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
@@ -709,7 +709,7 @@ for (const delayed of [false, true]) {
           assert.equal(app.draft.current, null);
         } else {
           const expected = selected === 2 ? "third…third" : "original…original";
-          assert.ok(app.button(`Change the payment to ${expected}`).querySelector("span").classList.contains("font-bold"), "the selected survivor stays selected, or the next survivor replaces a removed selection");
+          assert.ok(app.button(`Change the payment to ${expected}`).getAttribute("aria-current") === "true", "the selected survivor stays selected, or the next survivor replaces a removed selection");
           await app.click("Slide to send 2 payments");
           assert.deepEqual(Array.from(app.sent[1].batch, ({ address, amount }) => ({ address, amount })), [{ address: "original", amount: 3 }, { address: "third", amount: 4 }]);
         }
@@ -953,8 +953,7 @@ test("Send: amountless Lightning withdrawal uses the chosen amount and existing 
     await app.settle(() => document.body.dispatchEvent(digit));
     assert.equal(digit.defaultPrevented, true, "Lightning keeps physical keyboard amount entry");
     await app.click("5");
-    await app.click("Add another payment");
-    assert.match(app.host.textContent, /A withdrawal is made on its own/);
+    assert.ok(!app.button("Add another payment"), "a withdrawal is made on its own, with no + key");
     await app.click("Slide to withdraw");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].withdraw.to, "lntbs1amountless");
