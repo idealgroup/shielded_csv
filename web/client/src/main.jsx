@@ -534,7 +534,16 @@ let opened = null;
 let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
-else if (wallet.hasTakenWallet()) opened = wallet.unlockStored();
+else if (wallet.hasTakenWallet())
+  // A wallet an earlier build made has no copy of the mark yet: the mark is
+  // read before the wallet is taken, and where it stands the page loads
+  // again, which shows the login. An ordinary taken wallet has its copy and
+  // opens at once.
+  opened = wallet.settleUnusedHint().then((unused) => {
+    if (!unused) return wallet.unlockStored();
+    location.reload();
+    return new Promise(() => {});
+  });
 // The page went by a mark's copy in localStorage; where the mark is gone, it
 // loads again to open the wallet.
 else if (wallet.hasStoredWallet()) wallet.stillUnused().then((unused) => unused || location.reload());

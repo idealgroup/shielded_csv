@@ -110,7 +110,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
-    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => true, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
+    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => true, settleUnusedHint: async () => false, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
     createWallet: async () => { await opening; return true; },
     takeWallet: async () => { storedWallet = true; return true; },

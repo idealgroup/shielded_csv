@@ -248,40 +248,60 @@ function setLoaded(hex) {
 const UNUSED = "unused";
 
 // The mark's copy in `localStorage`, which a page reads before anything
-// asynchronous: a stored wallet that still carries it is not opened by a
-// page (`hasTakenWallet`), and the prerendered login stays on screen for it
-// (index.html). Put once the mark is, and removed once the mark is cleared;
-// the mark in IndexedDB stays the one that decides (`stillUnused`).
+// asynchronous: a stored wallet whose copy is "1" is not opened by a page
+// (`hasTakenWallet`), and the prerendered login stays on screen for it
+// (index.html). "1" is put once the mark is; "0" once the mark is cleared or
+// found gone. Absent is a wallet an earlier build made, whose mark has not
+// been looked at yet (`settleUnusedHint`). The mark in IndexedDB stays the
+// one that decides (`stillUnused`).
 const UNUSED_HINT_KEY = "glass_wallet_unused";
 
 function setUnusedHint(on) {
   try {
-    if (on) localStorage.setItem(UNUSED_HINT_KEY, "1");
-    else localStorage.removeItem(UNUSED_HINT_KEY);
+    localStorage.setItem(UNUSED_HINT_KEY, on ? "1" : "0");
   } catch {}
 }
 
 // Whether this browser holds a wallet the user has taken, known without the
 // wasm: not one still marked unused, which a reload shows the login for.
+// A wallet whose copy is absent counts as taken until the mark is read.
 function hasTakenWallet() {
   try {
-    return hasStoredWallet() && localStorage.getItem(UNUSED_HINT_KEY) === null;
+    return hasStoredWallet() && localStorage.getItem(UNUSED_HINT_KEY) !== "1";
   } catch {
     return false;
   }
 }
 
 // The hint read at boot checked against the mark: a hint left standing where
-// the mark is gone (a clear that was cut short) is removed, and the page
+// the mark is gone (a clear that was cut short) is set to taken, and the page
 // then opens the wallet. A mark that cannot be read is taken as standing.
 async function stillUnused() {
   try {
     const unused = Boolean(await readShared(UNUSED));
-    if (!unused) setUnusedHint(false);
+    setUnusedHint(unused);
     return unused;
   } catch {
     return true;
   }
+}
+
+// For a stored wallet with no copy of the mark (made by an earlier build):
+// the mark is read once before the wallet is taken, and the copy written
+// either way, so no later page reads it again. Resolves with whether the
+// mark stands; the page then loads again to show the login, or opens the
+// wallet. Resolves false where the copy is already there.
+async function settleUnusedHint() {
+  try {
+    if (localStorage.getItem(UNUSED_HINT_KEY) !== null) return false;
+  } catch {
+    return false;
+  }
+  const unused = await stillUnused();
+  // Unreadable counts as standing, and the copy says so: the page loads
+  // once, not again.
+  if (unused) setUnusedHint(true);
+  return unused;
 }
 
 // Read as the shared keyfile is: tried a few times, and then the call fails
@@ -1908,6 +1928,7 @@ export {
   getHistory,
   hasStoredWallet,
   hasTakenWallet,
+  settleUnusedHint,
   stillUnused,
   storedIsUnreadable,
   storedIsOtherNetwork,

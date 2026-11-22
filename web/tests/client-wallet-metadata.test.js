@@ -1875,7 +1875,7 @@ test("a reload or a second tab does not take a wallet still marked unused, and C
   assert.equal(await reloaded.adapter.takeWallet(), true);
   assert.equal(maker.values.get(KEYFILE), keyfile);
   assert.equal(sharedDb.has("unused"), false);
-  assert.equal(maker.values.has(UNUSED_HINT), false);
+  assert.equal(maker.values.get(UNUSED_HINT), "0");
   // Taken, it opens on every reload and in every tab.
   for (const tab of [maker, reloaded, second, harness({ sharedDb, sharedValues: maker.values })]) {
     assert.equal(tab.adapter.hasTakenWallet(), true);
@@ -1891,7 +1891,7 @@ test("a restore after a reload replaces the wallet still marked unused", async (
   await reloaded.adapter.restoreKeyfile(FILE);
   assert.equal(sharedDb.get("latest").hex, "fixture-restored-keyfile");
   assert.equal(sharedDb.has("unused"), false);
-  assert.equal(maker.values.has(UNUSED_HINT), false);
+  assert.equal(maker.values.get(UNUSED_HINT), "0");
   assert.equal((await reloaded.adapter.checkStored()).owner, ownerB);
 });
 
@@ -1905,8 +1905,37 @@ test("a copy of the mark whose mark is gone is removed, and a mark that cannot b
   // The take cleared the mark and was cut short before the copy went.
   sharedDb.delete("unused");
   assert.equal(await app.adapter.stillUnused(), false);
-  assert.equal(app.values.has(UNUSED_HINT), false);
+  assert.equal(app.values.get(UNUSED_HINT), "0");
   assert.equal(app.adapter.hasTakenWallet(), true);
+});
+
+test("a stored wallet with no copy of the mark is looked at once: a mark standing writes the copy, a taken wallet opens", async () => {
+  // A wallet an earlier build made ahead: the mark in IndexedDB, no copy.
+  const sharedDb = new Map([["unused", true]]);
+  const old = harness({ sharedDb });
+  assert.equal(old.values.has(UNUSED_HINT), false);
+  assert.equal(old.adapter.hasTakenWallet(), true);
+  assert.equal(await old.adapter.settleUnusedHint(), true);
+  assert.equal(old.values.get(UNUSED_HINT), "1");
+  assert.equal(old.adapter.hasTakenWallet(), false);
+  // Nothing was taken: the mark stands, and the copy is there for the next page.
+  assert.equal(sharedDb.get("unused"), true);
+  assert.equal(await old.adapter.settleUnusedHint(), false);
+  // A wallet taken by an earlier build has no mark and no copy: it opens, and the copy says so.
+  const taken = harness({ sharedDb: new Map() });
+  assert.equal(await taken.adapter.settleUnusedHint(), false);
+  assert.equal(taken.values.get(UNUSED_HINT), "0");
+  assert.equal(taken.adapter.hasTakenWallet(), true);
+});
+
+test("a mark that cannot be read, with no copy, counts as standing: the wallet is not taken and the copy is written", async () => {
+  const sharedDb = new Map([["unused", true]]);
+  const old = harness({ sharedDb });
+  sharedDb.failReads = 100;
+  assert.equal(await old.adapter.settleUnusedHint(), true);
+  assert.ok(sharedDb.failReads < 100, "the read was tried and failed");
+  assert.equal(old.values.get(UNUSED_HINT), "1");
+  assert.equal(old.adapter.hasTakenWallet(), false);
 });
 
 const FILE = { arrayBuffer: async () => new ArrayBuffer(1) };
