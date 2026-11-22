@@ -324,8 +324,8 @@ function historyDescription(tx) {
   // the bridge to act on: the row says that, not that a payout is asked for.
   if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
   if (tx.withdrawal) return withdrawalMemo(tx.withdrawal);
-  if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
-  return "";
+  if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.ownRequest?.memo ? `${tx.ownRequest.memo} · ${tx.memo}` : tx.memo;
+  return tx.ownRequest?.memo ?? "";
 }
 
 // `nameOf(tx)`: the name of whom a transfer paid or came to, if known.
@@ -336,6 +336,7 @@ function historyLabel(tx, nameOf) {
   const recipient = nameOf?.(tx);
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
+  if (tx.ownRequest) return "Request paid";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
 }
@@ -4049,8 +4050,8 @@ const subOf = (text, tone = "") => <div className={`text-[12px] ${tone}`}>{text}
 function requestRow(entry, { onShow, onRemove }) {
   const state = requestState(entry);
   return {
-    title: "Request",
-    meta: [entry.memo, timeAgo(entry.created)].filter(Boolean).join(" · "),
+    title: state === "Paid" ? "Request paid" : "You requested",
+    meta: [timeAgo(entry.created), entry.memo].filter(Boolean).join(" · "),
     right: (
       <>
         {amountOf(entry.amount ? formatBtc(entry.amount) : "Any amount")}
@@ -4122,7 +4123,7 @@ function requestedRow(entry, { onPay, onDismiss }) {
   const who = entry.fromName ?? shortAddress(entry.address);
   return {
     title: `${who} requests`,
-    meta: [entry.memo, timeAgo(entry.created)].filter(Boolean).join(" · "),
+    meta: [timeAgo(entry.created), entry.memo].filter(Boolean).join(" · "),
     right: (
       <>
         {amountOf(entry.amount ? formatBtc(entry.amount) : "Any amount")}
@@ -4147,7 +4148,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers, queued, gifts, requests, requested, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, requested, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   const waiting = [...queued].reverse().map((q) => ({
@@ -4178,9 +4179,15 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
       giftHere: here,
     };
   });
-  const rows = [...transfers];
+  // One payment, one row: a request of this wallet's own that was paid is
+  // the payment's row, and the transfer that funds a gift is the gift's.
+  const asked = new Map(requests.filter((entry) => !entry.faucet && requestState(entry) === "Paid").map((entry) => [entry.address, entry]));
+  const rows = paying
+    .filter((t) => !(t.direction === "OUTGOING" && gifts.some((g) => g.address === t.counterparty)))
+    .map((t) => (t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t));
+  const merged = new Set(rows.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
   for (const row of [
-    ...requests.map((entry) => ({
+    ...requests.filter((entry) => !merged.has(entry.request)).map((entry) => ({
       id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
       created: entry.created, asked: entry,
     })),
@@ -4189,7 +4196,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
   }
-  const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
+  const landing = paying.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   const toggle = (id) => () => {
     setNaming(null);
     setOpenId((now) => (now === id ? null : id));
@@ -4263,7 +4270,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                 {...common}
                 label={tx.queued ? "Queued payment" : undefined}
                 title={<Swap id={label}>{label}</Swap>}
-                meta={[desc, tx.created && timeAgo(tx.created)].filter(Boolean).join(" · ")}
+                meta={[tx.created && timeAgo(tx.created), desc].filter(Boolean).join(" · ")}
                 right={right}
                 notes={tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p> : null}
                 actions={actions}
