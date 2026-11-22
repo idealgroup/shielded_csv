@@ -199,7 +199,7 @@ write_config() {
 da = "memory"
 uniqueness_window = 200
 max_anchor_age = 100
-marker = "5c05"
+marker = "5c07"
 
 [publisher]
 enable = true

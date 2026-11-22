@@ -5177,7 +5177,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
                 max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
                 max_queue: 10_000,
             },
-            publisher_key,
+            None,
             ledger.clone(),
         )
         .sequencing_with(validator.clone()),
@@ -8836,10 +8836,12 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
 }
 
 /// Every node pins a publisher, and under validator sequencing a validator,
-/// and the network identity covers both. A wallet configured for a network
-/// without one of them would be made on a network no node runs, saved, and
-/// then refused as another network's once the key is supplied. It is refused
-/// first, with nothing made or stored.
+/// which is also the publisher, and the network identity covers both. A
+/// wallet configured for a network without one of them would be made on a
+/// network no node runs, saved, and then refused as another network's once
+/// the key is supplied. It is refused first, with nothing made or stored, as
+/// is one under validator sequencing naming a publisher other than its
+/// validator.
 #[tokio::test]
 async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     use glass_core::parameters::Sequencing;
@@ -8867,8 +8869,11 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     for incomplete in [
         network(Sequencing::L1, None, None),
         network(Sequencing::L1, None, Some(validator)),
-        network(Sequencing::Validator, None, Some(validator)),
         network(Sequencing::Validator, Some(publisher), None),
+        network(Sequencing::Validator, None, None),
+        // Under validator sequencing the validator is the publisher: a
+        // separate publisher key is a configuration error.
+        network(Sequencing::Validator, Some(publisher), Some(validator)),
     ] {
         let storage = Arc::new(MemoryStorage::new());
         let made = WalletService::create(
@@ -8924,7 +8929,20 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     // With its keys each network makes a wallet, and the validator a wallet
     // names is part of the identity only under validator sequencing.
     let l1 = network(Sequencing::L1, Some(publisher), None);
-    let l2 = network(Sequencing::Validator, Some(publisher), Some(validator));
+    let l2 = network(Sequencing::Validator, None, Some(validator));
+    // One publisher key per network, resolved from the configuration: the
+    // publisher's under L1 sequencing, the validator's under validator
+    // sequencing, where naming it as the publisher too changes nothing.
+    assert_eq!(l1.pinned_publisher(), Some(publisher));
+    assert_eq!(
+        network(Sequencing::L1, Some(publisher), Some(validator)).pinned_publisher(),
+        Some(publisher)
+    );
+    assert_eq!(l2.pinned_publisher(), Some(validator));
+    let named = network(Sequencing::Validator, Some(validator), Some(validator));
+    assert!(named.require_identity().is_ok());
+    assert_eq!(named.pinned_publisher(), Some(validator));
+    assert_eq!(named.id(), l2.id());
     WalletService::create(
         l1.clone(),
         ReqwestTransport::shared(),
@@ -8964,7 +8982,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
         l1.id()
     );
     assert_ne!(
-        network(Sequencing::Validator, Some(publisher), Some(other)).id(),
+        network(Sequencing::Validator, None, Some(other)).id(),
         l2.id()
     );
 }

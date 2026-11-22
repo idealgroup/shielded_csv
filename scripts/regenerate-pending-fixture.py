@@ -35,13 +35,14 @@ fn main() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(165);
     // The network of web/client/src/pending-import-wasm.test.mjs, which
     // imports this keyfile: validator sequencing, A = 100, B = 200, an
-    // empty DA marker and the test's publisher and validator keys.
+    // empty DA marker and the test's validator key, which is also the
+    // publisher under validator sequencing.
     let key = |hex: &str| {
         let bytes: [u8; 32] = hex::decode(hex).unwrap().try_into().unwrap();
         glass_core::resource::id::PublicKey::from_bytes(bytes).unwrap()
     };
-    let publisher = key("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5");
-    let validator = key("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0;
+    let publisher = key("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+    let validator = publisher.0;
     let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
     let network = NetworkId::derive(&consensus, "", Some(&publisher), Some(&validator));
     let mut wallet =

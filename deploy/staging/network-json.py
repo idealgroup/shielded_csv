@@ -7,7 +7,8 @@ https://<host> and the faucet URLs `url` and `app` of <config>'s [faucet],
 with <faucet-host> in place of FAUCET_HOST. The bridge key and every
 network setting also come from <config> (deploy/staging/glass_coins.toml),
 so the app pins the node it deploys with: the DA marker, consensus
-windows, sequencing mode and validator and publisher keys, as
+windows, sequencing mode and validator key (and under L1 sequencing the
+publisher key; under validator sequencing the validator is the publisher), as
 node_config.app_settings reads them for the main and L2 deploys too. They
 are the network identity the wallet checks every signed root under: built
 with another value of any of them, it takes none of the node's roots. The

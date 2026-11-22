@@ -73,8 +73,8 @@ const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
 const MAX_DATA_LEN: usize = 360_000;
 
 // A full bundle fits even when every sigil opens its own anchor group: a
-// 96-byte header, then 161 bytes per sigil (`encode_bundle`).
-const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
+// 128-byte header, then 129 bytes per sigil (`encode_bundle`).
+const _: () = assert!(128 + 129 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
 const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
 
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
@@ -1555,11 +1555,10 @@ mod tests {
     fn validator_batch_roundtrips_through_commit_reveal() {
         use glass_core::ledger::{Archival, Ledger, LedgerConfig, batch::Batch};
         use glass_core::parameters::{Consensus, Sequencing};
-        use glass_core::testing::{sigil, test_publisher, test_validator};
+        use glass_core::testing::{sigil, test_validator};
 
         let config = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            publisher: Some(test_publisher().public()),
             validator: Some(test_validator().public()),
             ..LedgerConfig::new(8)
         };
@@ -1568,7 +1567,7 @@ mod tests {
             .into_iter()
             .map(|sigils| {
                 validator
-                    .sequence_block(&test_publisher(), &sigils, &test_validator())
+                    .sequence_block(&sigils, &test_validator())
                     .unwrap()
             })
             .collect::<Vec<_>>();

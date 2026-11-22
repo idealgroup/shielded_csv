@@ -21,19 +21,21 @@ max_anchor_age = 100
 # receipts. Under validator the validator orders sigils into blocks itself
 # every [validator] block_time_ms, signs each root at once, signs receipts,
 # and posts the blocks to the DA layer afterwards, one transaction at a time;
-# a node that publishes must then run the validator, and one that does not
-# must name it by [validator] pubkey.
+# the validator is then the publisher too ([publisher] secret is not read, and
+# [publisher] pubkey, if set, must be [validator]'s), a node that publishes
+# must run the validator, and one that does not must name it by
+# [validator] pubkey.
 #sequencing = "validator"
 
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
 # version marker: a breaking DA-format change picks a new prefix, so old and new
-# scanners never see each other's publications. "5c05" = sigil-bundle v5
+# scanners never see each other's publications. "5c07" = BIP 458 half-aggregated bundle
 # (each anchor written once per group of sigils sharing it); v4 carried an
 # anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
 # bundles were bare sigil lists. A node records it with its ledger and refuses a
 # data directory written under another (exit 65). Wallets scan nothing, but
 # must use the same marker to derive the network identity.
-marker = "5c05"
+marker = "5c07"
 
 # Optional historical replay origin, inclusive; 0 scans from DA genesis.
 # Unset starts a fresh ledger at the live tip and skips older publications.
@@ -70,8 +72,10 @@ marker = "5c05"
 [publisher]
 # Run this service: true | false
 enable = true
-# The publisher's protocol identity (hex, 32 bytes): the key its DA bundles are
-# signed with, which is what accepted sigils are attributed to. Distinct from
+# Under L1 sequencing, the publisher's protocol identity (hex, 32 bytes): the
+# key its DA bundles are signed with, which is what accepted sigils are
+# attributed to. Not read under validator sequencing, where the validator is
+# the publisher. Distinct from
 # the DA funding `secret` and from `[validator] secret`. Unset uses the public
 # demo key, which anyone with the repository can sign with: the node then pins a
 # publisher that is not permissioned, and warns at startup. Instead of the file,
@@ -80,9 +84,11 @@ enable = true
 # (Uncommented, this is the demo key itself; `pubkey` below is its public key.)
 #secret = "2222222222222222222222222222222222222222222222222222222222222222"
 # The publisher's public key (hex, x-only): the one publisher whose bundles the
-# ledger accepts. Required on a node that does not publish; derived from
-# `secret` on one that does, which refuses a mismatch. Wallets check the
-# publisher's receipts against it. This is the demo key's.
+# ledger accepts. Under L1 sequencing it is required on a node that does not
+# publish, and derived from `secret` on one that does, which refuses a
+# mismatch. Under validator sequencing the publisher is the validator: leave it
+# unset, or set it to [validator]'s public key; any other key refuses to start.
+# Wallets check the publisher's receipts against it. This is the demo key's.
 pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 # REST API bind address
 addr = "127.0.0.1:8080"

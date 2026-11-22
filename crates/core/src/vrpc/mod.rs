@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
+use crate::claim::sigil::{AccountStateCommitment, inclusion_leaf};
+use crate::hash::Digest;
 use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::mmr::MmrConsistencyProof;
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
@@ -330,7 +331,8 @@ fn inclusion_response<I: SigilStore>(
     Some(InclusionResponse {
         nullifier,
         commitment: record.commitment,
-        signature: record.signature,
+        anchor: record.anchor,
+        nonce: record.nonce,
         publisher: record.publisher,
         block_proof,
         root: ledger.root_after(block.ordinal)?,
@@ -548,8 +550,9 @@ pub struct InclusionResponse {
     pub nullifier: Nullifier,
     /// The account-state commitment the accepted sigil produced.
     pub commitment: AccountStateCommitment,
-    /// The signature that authorised it.
-    pub signature: Signature,
+    /// The signed anchor and public nonce committed by the block.
+    pub anchor: Digest,
+    pub nonce: Digest,
     /// The publisher whose signed bundle carried it onto the DA layer.
     pub publisher: PublicKey,
     /// Path from the sigil's leaf to `block.sigil_root`.
@@ -566,6 +569,15 @@ pub struct InclusionResponse {
 }
 
 impl InclusionResponse {
+    /// Match the signed wallet submission to the compact statement proved on DA.
+    pub fn matches_sigil(&self, sigil: &crate::claim::sigil::Sigil) -> bool {
+        self.nullifier == sigil.nullifier()
+            && self.commitment == sigil.msg
+            && self.anchor == sigil.anchor
+            && self.nonce == sigil.published().nonce
+            && sigil.verify(&sigil.sig)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         crate::wire::encode(self)
     }
@@ -582,7 +594,7 @@ impl InclusionResponse {
     ///
     /// The block-tree path is checked against the leaf recomputed from all
     /// three components, so a server cannot pair a genuine path with a
-    /// different account-state commitment or signature; the block's history
+    /// different commitment, anchor or public nonce; the block's history
     /// leaf is checked as the newest leaf at its claimed ordinal, so it
     /// cannot relocate the block in history or serve the proof under a
     /// later root either.
@@ -599,7 +611,8 @@ impl InclusionResponse {
         let leaf = inclusion_leaf(
             &self.nullifier,
             &self.commitment,
-            &self.signature,
+            &self.anchor,
+            &self.nonce,
             &self.publisher,
         );
         block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
@@ -612,7 +625,8 @@ impl InclusionResponse {
         SigilRecord {
             nullifier: self.nullifier,
             commitment: self.commitment,
-            signature: self.signature,
+            anchor: self.anchor,
+            nonce: self.nonce,
             publisher: self.publisher,
         }
     }

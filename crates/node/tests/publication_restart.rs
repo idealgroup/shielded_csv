@@ -1,6 +1,6 @@
 use glass_core::ledger::{Ledger, LedgerConfig, Pruned, share};
 use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::testing::{sigil, test_publisher, test_validator};
+use glass_core::testing::{sigil, test_validator};
 use glass_node::da::{NullifierDa, memory::MemoryDa};
 use glass_node::publisher::{Posting, Publisher, PublisherConfig};
 use std::path::Path;
@@ -10,7 +10,6 @@ fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
         Ledger::<Pruned>::open(
             LedgerConfig {
                 consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-                publisher: Some(test_publisher().public()),
                 validator: Some(test_validator().public()),
                 scan_start_height: Some(0),
                 ..LedgerConfig::new(8)
@@ -27,7 +26,7 @@ fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
             uniqueness_window: 8,
             max_anchor_age: 8,
         },
-        test_publisher(),
+        None,
         ledger,
     )
     .sequencing_with(test_validator());

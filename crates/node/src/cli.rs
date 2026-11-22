@@ -120,7 +120,9 @@ struct Settings {
     da: String,
     /// The consensus every service runs, persisted with the ledger.
     consensus: Consensus,
-    /// The one publisher whose bundles the ledger accepts.
+    /// The publisher the ledger attributes sigils to and receipts verify
+    /// under: the one publisher whose bundles count under L1 sequencing, the
+    /// validator under validator sequencing.
     publisher_key: PublicKey,
     /// Under validator sequencing, the validator whose signed roots carried
     /// blocks must reproduce.
@@ -185,8 +187,10 @@ struct PublisherSettings {
     max_queue: usize,
     interval: u64,
     data_dir: Option<std::path::PathBuf>,
-    /// The identity this publisher signs its DA bundles with.
-    key: PublisherKey,
+    /// Under L1 sequencing, the identity this publisher signs its DA
+    /// bundles and receipts with; `None` under validator sequencing, where
+    /// the validator is the publisher.
+    key: Option<PublisherKey>,
     /// Under validator sequencing, the co-located validator's key, which
     /// signs receipts and blocks, and the minimum time between blocks.
     sequencing: Option<(ValidatorKey, Duration)>,
@@ -248,6 +252,84 @@ fn validate_payout_funding_key(da_key: SecretKey, payout_key: SecretKey) -> anyh
     Ok(())
 }
 
+/// The publisher's protocol identity: what ingest attributes accepted
+/// sigils to and what receipts verify under. Under L1 sequencing it is a
+/// key of its own, which signs bundles, separate from both the DA funding
+/// key (`secret`) and the root-signing `[validator] secret`. Under
+/// validator sequencing the validator is the publisher: its key is the
+/// identity, and `[publisher] secret` is not read.
+///
+/// Returns the identity and, under L1 sequencing, the key that signs as it.
+fn resolve_publisher(
+    file: &Config,
+    validator_pubkey: Option<secp256k1::XOnlyPublicKey>,
+) -> anyhow::Result<(PublicKey, Option<PublisherKey>)> {
+    match validator_pubkey {
+        None => {
+            let publisher_secret = match file
+                .publisher
+                .secret
+                .clone()
+                .or_else(|| secret_from_env(PUBLISHER_SECRET_ENV, file.publisher.enable))
+            {
+                Some(hex) => {
+                    SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
+                }
+                None => {
+                    if file.publisher.enable.unwrap_or(false) {
+                        eprintln!(
+                            "warning: [publisher] secret is not set, so the publisher signs with \
+                             the public demo key; anyone with the repository can sign bundles \
+                             this node accepts, so the pinned publisher is not permissioned. Set \
+                             [publisher] secret to a private key."
+                        );
+                    }
+                    SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid")
+                }
+            };
+            // Every node role pins the publisher: a node that does not
+            // publish names it by `[publisher] pubkey`; one that does derives
+            // it from its secret.
+            let signer = PublisherKey::new(publisher_secret);
+            let publisher_key = match file.publisher.pubkey.as_deref() {
+                Some(hex) => {
+                    let pinned = parse_publisher_pubkey(hex)?;
+                    if file.publisher.enable.unwrap_or(false) && pinned != signer.public() {
+                        anyhow::bail!("[publisher] pubkey does not match [publisher] secret");
+                    }
+                    pinned
+                }
+                None if file.publisher.enable.unwrap_or(false) => signer.public(),
+                None => anyhow::bail!(
+                    "[publisher] pubkey is required on a node that does not publish: it names \
+                     the one publisher whose bundles the ledger accepts"
+                ),
+            };
+            Ok((publisher_key, Some(signer)))
+        }
+        Some(validator) => {
+            let validator = PublicKey(validator);
+            if let Some(hex) = file.publisher.pubkey.as_deref()
+                && parse_publisher_pubkey(hex)? != validator
+            {
+                anyhow::bail!(
+                    "[publisher] pubkey is not the validator's public key: under validator \
+                     sequencing the validator is the publisher, so [publisher] pubkey must equal \
+                     [validator] pubkey ({}) or be left unset",
+                    hex::encode(validator.to_bytes())
+                );
+            }
+            Ok((validator, None))
+        }
+    }
+}
+
+fn parse_publisher_pubkey(hex: &str) -> anyhow::Result<PublicKey> {
+    secp256k1::XOnlyPublicKey::from_str(hex)
+        .map(PublicKey)
+        .context("parsing [publisher] pubkey as an x-only key")
+}
+
 fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Result<()> {
     if let Some(pinned) = pinned {
         let pinned = secp256k1::XOnlyPublicKey::from_str(pinned)
@@ -272,6 +354,13 @@ fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
             "[validator] block_time_ms = {ms} is not used under L1 sequencing: the validator \
              sequences no blocks, and bundles go out every [publisher] interval seconds"
         ));
+    }
+    if file.publisher.secret.is_some() && sequencing == Sequencing::Validator {
+        ignored.push(
+            "[publisher] secret is not used under validator sequencing: the validator is the \
+             publisher, and its key signs receipts and blocks"
+                .to_string(),
+        );
     }
     if let Some(retention) = file.vrpc.retention
         && file.vrpc.enable.unwrap_or(false)
@@ -301,7 +390,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
 
     let validator_secret = opts
         .validator_secret
-        .or(file.validator.secret)
+        .or_else(|| file.validator.secret.clone())
         .or_else(|| secret_from_env(VALIDATOR_SECRET_ENV, file.validator.enable));
     if validator_secret.is_some() && !file.validator.enable.unwrap_or(false) {
         anyhow::bail!(
@@ -339,49 +428,30 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         );
     }
 
-    // The publisher's protocol identity: what it signs bundles with, and what
-    // ingest attributes accepted sigils to. Separate from both the DA funding
-    // key (`secret`) and the root-signing `[validator] secret`.
-    let publisher_secret = match file
-        .publisher
-        .secret
-        .clone()
-        .or_else(|| secret_from_env(PUBLISHER_SECRET_ENV, file.publisher.enable))
-    {
-        Some(hex) => {
-            SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
-        }
-        None => {
-            if file.publisher.enable.unwrap_or(false) {
-                eprintln!(
-                    "warning: [publisher] secret is not set, so the publisher signs with the \
-                     public demo key; anyone with the repository can sign bundles this node \
-                     accepts, so the pinned publisher is not permissioned. Set [publisher] \
-                     secret to a private key."
+    let validator_enabled = file.validator.enable.unwrap_or(false);
+    let validator_pubkey = match sequencing {
+        Sequencing::L1 => None,
+        Sequencing::Validator => {
+            if file.publisher.enable.unwrap_or(false) && !validator_enabled {
+                anyhow::bail!(
+                    "under validator sequencing the validator orders the sigils the publisher \
+                     admits and signs their receipts, so a node that publishes must also run the \
+                     validator — set `enable = true` in the [validator] section"
                 );
             }
-            SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid")
+            Some(if validator_enabled {
+                ValidatorKey::new(validator_secret).public()
+            } else {
+                let hex = file.validator.pubkey.as_deref().context(
+                    "[validator] pubkey is required under validator sequencing on a node that \
+                     does not run the validator: carried blocks count only if it signed them",
+                )?;
+                secp256k1::XOnlyPublicKey::from_str(hex)
+                    .context("parsing [validator] pubkey as an x-only key")?
+            })
         }
     };
-    // Every node role pins the publisher: a node that does not publish names
-    // it by `[publisher] pubkey`; one that does derives it from its secret.
-    let publisher_key = PublisherKey::new(publisher_secret).public();
-    let publisher_key = match file.publisher.pubkey.as_deref() {
-        Some(hex) => {
-            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
-                .map(PublicKey)
-                .context("parsing [publisher] pubkey as an x-only key")?;
-            if file.publisher.enable.unwrap_or(false) && pinned != publisher_key {
-                anyhow::bail!("[publisher] pubkey does not match [publisher] secret");
-            }
-            pinned
-        }
-        None if file.publisher.enable.unwrap_or(false) => publisher_key,
-        None => anyhow::bail!(
-            "[publisher] pubkey is required on a node that does not publish: it names the one \
-             publisher whose bundles the ledger accepts"
-        ),
-    };
+    let (publisher_key, publisher_signer) = resolve_publisher(&file, validator_pubkey)?;
     let bundle = file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS);
     if bundle == 0 || bundle > MAX_BUNDLE_SIGILS {
         anyhow::bail!(
@@ -456,29 +526,6 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // refuses one this rule does.
     let marker = opts.marker.or(file.marker.clone()).unwrap_or_default();
     glass_core::parameters::check_da_marker(&marker)?;
-    let validator_enabled = file.validator.enable.unwrap_or(false);
-    let validator_pubkey = match sequencing {
-        Sequencing::L1 => None,
-        Sequencing::Validator => {
-            if file.publisher.enable.unwrap_or(false) && !validator_enabled {
-                anyhow::bail!(
-                    "under validator sequencing the validator orders the sigils the publisher \
-                     admits and signs their receipts, so a node that publishes must also run the \
-                     validator — set `enable = true` in the [validator] section"
-                );
-            }
-            Some(if validator_enabled {
-                ValidatorKey::new(validator_secret).public()
-            } else {
-                let hex = file.validator.pubkey.as_deref().context(
-                    "[validator] pubkey is required under validator sequencing on a node that \
-                     does not run the validator: carried blocks count only if it signed them",
-                )?;
-                secp256k1::XOnlyPublicKey::from_str(hex)
-                    .context("parsing [validator] pubkey as an x-only key")?
-            })
-        }
-    };
     let block_time_ms = file.validator.block_time_ms.unwrap_or(2000);
     anyhow::ensure!(
         block_time_ms > 0,
@@ -679,7 +726,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 max_queue,
                 interval,
                 data_dir: file.publisher.data_dir,
-                key: PublisherKey::new(publisher_secret),
+                key: publisher_signer,
                 sequencing: (sequencing == Sequencing::Validator)
                     .then(|| (ValidatorKey::new(validator_secret), block_time)),
             }),
@@ -2039,14 +2086,9 @@ where
         spawn_courier(set, cfg, &s.da)?;
     }
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
-        // Whoever orders sigils signs their receipts: the publisher under L1
-        // sequencing, the validator under validator sequencing.
-        let receipt_key = match s.consensus.sequencing {
-            Sequencing::L1 => s.publisher_key,
-            Sequencing::Validator => {
-                PublicKey(s.validator_pubkey.expect("set under validator sequencing"))
-            }
-        };
+        // The publisher signs receipts: under validator sequencing that is
+        // the validator.
+        let receipt_key = s.publisher_key;
         let config = BridgeConfig {
             key: cfg.key.clone(),
             receipt_key,
@@ -2633,6 +2675,73 @@ payout_secret = "{}"
         )
         .await;
         assert!(unknown.contains("sequencing must be"), "{unknown}");
+        // Under validator sequencing the validator is the publisher: a
+        // `[publisher] pubkey` naming another key refuses to start.
+        let other_publisher = run_with(
+            "sequencing = \"validator\"\n[publisher]\nenable = true\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n[validator]\nenable = true\nsecret = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
+            "l2-other-publisher",
+        )
+        .await;
+        assert!(
+            other_publisher.contains("[publisher] pubkey is not the validator's public key"),
+            "{other_publisher}"
+        );
+    }
+
+    /// The publisher identity each mode resolves. Under L1 sequencing it is
+    /// the `[publisher]` key, which signs. Under validator sequencing it is
+    /// the validator's key: `[publisher] secret` is not read, and
+    /// `[publisher] pubkey` may be left unset or name the validator, and is
+    /// refused naming any other key.
+    #[test]
+    fn the_publisher_identity_is_the_validator_under_validator_sequencing() {
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[0x11; 32]).unwrap()).public();
+        let other = PublisherKey::new(SecretKey::from_slice(&[0x22; 32]).unwrap()).public();
+        let config = |section: &str| -> Config { toml::from_str(section).unwrap() };
+        let hex = |key: &PublicKey| hex::encode(key.to_bytes());
+
+        for section in [
+            "[publisher]\nenable = true\n".to_string(),
+            format!(
+                "[publisher]\nenable = true\npubkey = \"{}\"\n",
+                hex(&PublicKey(validator))
+            ),
+            // Not a key at all: a secret that is never read is never parsed.
+            "[publisher]\nenable = true\nsecret = \"not a key\"\n".to_string(),
+            "[vrpc]\nenable = true\n".to_string(),
+        ] {
+            let (identity, signer) = resolve_publisher(&config(&section), Some(validator))
+                .unwrap_or_else(|e| panic!("{section}: {e}"));
+            assert_eq!(identity, PublicKey(validator), "{section}");
+            assert!(signer.is_none(), "{section}");
+        }
+        let refused = resolve_publisher(
+            &config(&format!("[publisher]\npubkey = \"{}\"\n", hex(&other))),
+            Some(validator),
+        )
+        .err()
+        .expect("another publisher key is refused")
+        .to_string();
+        assert!(
+            refused.contains("must equal [validator] pubkey"),
+            "{refused}"
+        );
+
+        // Under L1 sequencing the publisher has a key of its own.
+        let (identity, signer) =
+            resolve_publisher(&config("[publisher]\nenable = true\n"), None).unwrap();
+        assert_eq!(identity, other, "the demo key when no secret is set");
+        assert_eq!(signer.unwrap().public(), other);
+        let (identity, _) = resolve_publisher(
+            &config(&format!(
+                "[publisher]\npubkey = \"{}\"\n",
+                hex(&PublicKey(validator))
+            )),
+            None,
+        )
+        .unwrap();
+        assert_eq!(identity, PublicKey(validator));
+        assert!(resolve_publisher(&config("[vrpc]\nenable = true\n"), None).is_err());
     }
 
     #[tokio::test]
@@ -2697,7 +2806,7 @@ payout_secret = "{}"
                 max_anchor_age: 100,
                 max_queue: MAX_QUEUE_SIGILS,
             },
-            test_publisher(),
+            None,
             ledger.clone(),
         )
         .sequencing_with(validator.clone());
@@ -2742,19 +2851,14 @@ payout_secret = "{}"
         let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
         let mut source = Ledger::<glass_core::ledger::Archival>::new(LedgerConfig {
             consensus,
-            publisher: Some(test_publisher().public()),
             validator: Some(validator.public()),
             ..LedgerConfig::new(200)
         });
-        let first = source
-            .sequence_block(&test_publisher(), &[sigil(1)], &validator)
-            .unwrap();
-        let second = source
-            .sequence_block(&test_publisher(), &[sigil(2)], &validator)
-            .unwrap();
+        let first = source.sequence_block(&[sigil(1)], &validator).unwrap();
+        let second = source.sequence_block(&[sigil(2)], &validator).unwrap();
         // A validly bundled body the validator signed under the second
         // block's root, which it does not produce.
-        let bad = glass_core::testing::rebundled(&second, vec![sigil(99)]);
+        let bad = glass_core::testing::rebodied(&second, vec![sigil(99)]);
         da.mine(vec![Batch::encode_blocks(&[bad])]);
         da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
         da.mine(vec![Batch::encode_blocks(&[first])]);
@@ -2795,6 +2899,14 @@ payout_secret = "{}"
         let reported = ignored(both, Sequencing::Validator);
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert!(reported[0].contains("[vrpc] retention"));
+
+        // The validator is the publisher there, so a publisher secret signs
+        // nothing.
+        let secret = "[publisher]\nenable = true\nsecret = \"00\"\n";
+        let reported = ignored(secret, Sequencing::Validator);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("[publisher] secret is not used"));
+        assert!(ignored(secret, Sequencing::L1).is_empty());
 
         // Without the archive the vRPC's retention sizes the ledger; unset
         // values and a disabled vRPC have nothing to report.

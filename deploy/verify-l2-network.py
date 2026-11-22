@@ -1,5 +1,17 @@
 """Reject identity changes before installation, without requiring TOML packages.
 
+The identity is the scan origin, the marker, the consensus windows, the
+sequencing mode and the pinned keys. Under validator sequencing the
+validator is the publisher, so the publisher compared is the effective one:
+the `[publisher] pubkey` a config names, or the validator key when it names
+none. Naming none and naming the validator key are therefore the same
+identity. A new config there that names any other publisher key is refused,
+as the node refuses to start with one. An installed config that names a
+separate publisher key belongs to a network whose publisher was not its
+validator; a config without that key is another network, with another
+genesis, so the change is refused and that network must be provisioned
+explicitly. Under L1 sequencing the publisher key must not change.
+
 Only the deployed identity fields are read. Unsupported encodings of those
 fields fail closed; the node remains responsible for full TOML validation.
 Multiline values are refused so their contents cannot alter section tracking.
@@ -9,7 +21,9 @@ import json
 import pathlib
 import re
 
-FIELDS = {(None, 'scan_start_height'), (None, 'marker'), ('publisher', 'pubkey'), ('validator', 'pubkey')}
+PUBLISHER = ('publisher', 'pubkey')
+VALIDATOR = ('validator', 'pubkey')
+FIELDS = {(None, 'scan_start_height'), (None, 'marker'), PUBLISHER, VALIDATOR}
 # The consensus windows and the sequencing mode are part of the network
 # identity. The comparison applies the node's defaults, so stating a
 # default explicitly (or dropping it) is no change, and a complete config
@@ -136,6 +150,18 @@ def identity(path):
         result[key] = value.lower() if key[1] == 'pubkey' else value
     return result
 
+def validator_sequenced(config):
+    return config.get(SEQUENCING, DEFAULTS[SEQUENCING]) == 'validator'
+
+
+def check_publisher(config, which):
+    # Under validator sequencing the validator is the publisher.
+    if validator_sequenced(config) and PUBLISHER in config and config[PUBLISHER] != config.get(VALIDATOR):
+        raise SystemExit(f'refusing automatic network identity change: the {which} config names a '
+                         '[publisher] pubkey other than its [validator] pubkey under validator '
+                         'sequencing, where the validator is the publisher')
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--require-origin', action='store_true',
                     help='require an existing original config with an explicit scan origin')
@@ -149,7 +175,12 @@ if (args.require_origin or args.require_complete) and not old_path.exists():
     raise SystemExit('original config is missing; cannot verify its explicit network scan origin')
 if old_path.exists():
     old, new = identity(old_path), identity(new_path)
-    if args.require_complete and set(old) - set(DEFAULTS) != FIELDS:
+    # A first install has nothing to compare; the node itself refuses a
+    # separate publisher key under validator sequencing at startup.
+    check_publisher(new, 'new')
+    explicit = set(old) - set(DEFAULTS)
+    complete = explicit == FIELDS or (validator_sequenced(old) and explicit == FIELDS - {PUBLISHER})
+    if args.require_complete and not complete:
         raise SystemExit('original config is missing a complete explicit network identity')
     if args.require_origin and (None, 'scan_start_height') not in old:
         raise SystemExit('original config is missing an explicit network scan origin')
@@ -160,6 +191,10 @@ if old_path.exists():
     for key, default in DEFAULTS.items():
         old.setdefault(key, default)
         new.setdefault(key, default)
+    for config in (old, new):
+        if validator_sequenced(config) and VALIDATOR in config:
+            # The effective publisher: naming none is naming the validator.
+            config.setdefault(PUBLISHER, config[VALIDATOR])
     for key in sorted(FIELDS | set(DEFAULTS), key=str):
         if old.get(key) != new.get(key):
             raise SystemExit(f'refusing automatic network identity change: {key}; provision a new network explicitly')

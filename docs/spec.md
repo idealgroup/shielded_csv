@@ -135,13 +135,13 @@ An L2 block’s **ordinal** is its zero-based position in the ledger’s history
 
 Its **L1 confirmation height** is the height of the L1 block carrying it, where its sigils receive their first L1 confirmation (see [Confirmations](#confirmations)). The ledger leaf stores this L1 height under L1 sequencing and the ordinal under validator sequencing (see [Ledger accumulator](#ledger-accumulator)).
 
-The validator posts consecutive L2 blocks in a **batch**: one DA payload carrying each block as a publisher-signed sigil bundle together with the ledger root after it. The validator signs each block as a whole, with a Schnorr signature over
+The validator posts consecutive L2 blocks in a **batch**: one DA payload carrying each block's sigils together with the ledger root after it. Under validator sequencing the validator is also the publisher, so a block carries no publisher key or signature of its own. The validator signs each block as a whole, with a Schnorr signature over
 
 $$
 \mathsf{H}_{\mathsf{blk}}(\mathsf{net},\ h,\ m,\ \ell),
 $$
 
-where $\mathsf{net}$ is the [network identity](#parameters), $h$ the block’s height, $m$ the message the publisher signed for the block’s bundle and $\ell$ the ledger root after the block. $\mathsf{H}_{\mathsf{blk}}$ has a domain separator of its own, distinct from those of a signed bundle, a signed root and a receipt. A block signature verifies only under the network identity the validator signed. A different protocol version or DA identifier changes that identity even when both deployments use the same keys. Apart from the identity, which a full node derives from its own parameters, everything signed is in the batch. A full node therefore checks a block’s signature without the blocks that come before it, and the height a batch states for a block is the validator’s, not the poster’s. This mode does not bind an L2 block to the L1 state it was built against. Deposits and forced inclusion need that binding and remain future work.
+where $\mathsf{net}$ is the [network identity](#parameters), $h$ the block’s height, $m$ a domain-separated digest of the block’s sigils in their canonical encoding and $\ell$ the ledger root after the block. $\mathsf{H}_{\mathsf{blk}}$ has a domain separator of its own, distinct from those of a signed bundle, a signed root and a receipt. This signature is the only one over a block. It needs no publisher field: under validator sequencing the network identity names the validator as both publisher and sequencer. A block signature verifies only under the network identity the validator signed. A different protocol version or DA identifier changes that identity even when both deployments use the same keys. Apart from the identity, which a full node derives from its own parameters, everything signed is in the batch. A full node therefore checks a block’s signature without the blocks that come before it, and the height a batch states for a block is the validator’s, not the poster’s. This mode does not bind an L2 block to the L1 state it was built against. Deposits and forced inclusion need that binding and remain future work.
 
 **Trust.** Until a batch reaches L1, the validator is the only source of its L2 blocks. Full nodes can verify the validator’s signatures but cannot independently check the roots. The protocol trusts the validator to make signed blocks available and to sign only one block at each height. It can:
 
@@ -416,7 +416,7 @@ $$
 \mathsf{H}_{\mathsf{rcpt}}(K,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
 $$
 
-with a protocol-specific domain separator. $K$ also signs bundles, or ledger roots and under validator sequencing L2 blocks, so the separator must differ from each of theirs. A receipt can never be read as a signed bundle, a signed root or a signed block, nor any of those as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message does not name the [network identity](#parameters) directly. It binds the sigil’s anchor, a ledger root, and every ledger root belongs to one network (see [Ledger accumulator](#ledger-accumulator)), so a receipt is a promise on that network only. Whoever relies on a receipt must therefore know its anchor to be a root of their own network: a sender’s live sigil carries an anchor the sender authenticated, and a recipient authenticates it (see the wallet’s [confirmation checks](#confirmations-1)).
+with a protocol-specific domain separator. $K$ also signs bundles under L1 sequencing, or ledger roots and L2 blocks under validator sequencing, so the separator must differ from each of theirs. A receipt can never be read as a signed bundle, a signed root or a signed block, nor any of those as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message does not name the [network identity](#parameters) directly. It binds the sigil’s anchor, a ledger root, and every ledger root belongs to one network (see [Ledger accumulator](#ledger-accumulator)), so a receipt is a promise on that network only. Whoever relies on a receipt must therefore know its anchor to be a root of their own network: a sender’s live sigil carries an anchor the sender authenticated, and a recipient authenticates it (see the wallet’s [confirmation checks](#confirmations-1)).
 
 #### Sigil bundle
 
@@ -561,7 +561,7 @@ Consensus accepts published sigils only from the deployment’s publisher (see [
 * A receipt promises that consensus will accept the sigil. The publisher can keep that promise only if no published sigil can reach the ledger without passing through it.
 * A different sigil published under a receipted sigil’s nullifier while the receipt is live, in the blocks $(a,a+A]$ after its anchor height $a$, shows that the publisher broke its promise (see [Security considerations](#security-considerations)). A later one shows nothing by itself: the receipted sigil may have been accepted first, or the promise broken already by its absence. If senders could publish directly, the sender could have posted that sigil itself.
 
-Under validator sequencing, consensus reads only L2 blocks the validator signed. The validator’s signature covers the network identity, the block’s height, its sigils and the ledger root after it, so a block counts only on the network the validator signed it for, at the height and with the contents the validator gave it. A block carries its sigils as a bundle signed by the publisher key, as under L1 sequencing, and consensus ignores a block whose bundle that key did not sign.
+Under validator sequencing, consensus reads only L2 blocks the validator signed. The validator’s signature covers the network identity, the block’s height, its sigils and the ledger root after it, so a block counts only on the network the validator signed it for, at the height and with the contents the validator gave it. Under this mode the validator is the publisher: a block carries its sigils in the canonical encoding of a bundle’s sigils, with no publisher key or signature, and consensus attributes them to the validator key.
 
 In both modes the rule concerns published sigils. A deposit sigil enters its block without a publisher, since consensus builds it from L1.
 
@@ -580,10 +580,10 @@ A ledger-history proof establishes that one root is a prefix of another. Prefix 
   \mathsf{net}=\mathsf{H}_{\mathsf{net}}(\mathsf{version},\ A,\ B,\ \mathsf{mode},\ \mathsf{daId},\ P_{\mathsf{pub}},\ P_{\mathsf{seq}}),
   $$
 
-  a domain-separated hash of the protocol version, $A$ and $B$, the sequencing mode, the DA identifier, the publisher key $P_{\mathsf{pub}}$ and the sequencer’s key $P_{\mathsf{seq}}$. The sequencer’s key is the validator key under validator sequencing, where the validator orders the blocks, and absent under L1 sequencing, where the L1 does; the encoding tells an absent key from every key. Under L1 sequencing the identity does not name the validator, and whose root signatures a client accepts is settled by the validator key it is configured with. The genesis leaf commits the identity (see [Ledger accumulator](#ledger-accumulator)), and the validator signs it with every root and every L2 block. Full nodes and light clients are configured with the same values and derive the identity themselves.
+  a domain-separated hash of the protocol version, $A$ and $B$, the sequencing mode, the DA identifier, the publisher key $P_{\mathsf{pub}}$ and the sequencer’s key $P_{\mathsf{seq}}$. The sequencer’s key is the validator key under validator sequencing, where the validator orders the blocks, and absent under L1 sequencing, where the L1 does; the encoding tells an absent key from every key. Under validator sequencing the publisher key is the validator key too. Under L1 sequencing the identity does not name the validator, and whose root signatures a client accepts is settled by the validator key it is configured with: rotating that key is an update of every client’s trusted configuration and leaves the identity and the genesis leaf unchanged, whereas under validator sequencing a new validator key is a new network. The genesis leaf commits the identity (see [Ledger accumulator](#ledger-accumulator)), and the validator signs it with every root and every L2 block. Full nodes and light clients are configured with the same values and derive the identity themselves.
 
   Independent ledger deployments must differ in at least one committed parameter. The L1 chain, DA scan origin and bridge script are outside the identity preimage. Deployments that differ only in those settings use distinct DA identifiers.
-* **Publisher key**: The key of the deployment’s one [publisher](#publisher), fixed per deployment as a consensus parameter. It signs every bundle, and consensus accepts published sigils only in bundles it signed (see [Consensus rules](#consensus-rules)): the bundles on the DA layer under L1 sequencing, and the bundle inside each L2 block under validator sequencing. Under L1 sequencing it also signs receipts; under validator sequencing the validator does.
+* **Publisher key**: The key of the deployment’s one [publisher](#publisher), fixed per deployment as a consensus parameter, and the key ledger leaves attribute sigils to. Under L1 sequencing it signs every bundle and every receipt, and consensus accepts published sigils only in bundles it signed (see [Consensus rules](#consensus-rules)). Under validator sequencing the validator is the publisher: the publisher key is the validator key, which signs each L2 block and every receipt.
 * **$T_{\mathsf{L1}}$**: The L1 block time, about 600 seconds on Bitcoin. It is a property of the L1, not a protocol choice.
 * **$T_{\mathsf{L2}}$**: The L2 block time. Under L1 sequencing it is not a parameter, and $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$. Under validator sequencing it is a deployment parameter that may be shorter than $T_{\mathsf{L1}}$. $A$ and $B$ are counted in L2 blocks, so their shortest duration in time is $A\cdot T_{\mathsf{L2}}$ and $B\cdot T_{\mathsf{L2}}$. Shortening $T_{\mathsf{L2}}$ shortens both windows unless $A$ and $B$ grow with it.
 * $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits (see [Deposit coin](#deposit-coin)).
@@ -1137,13 +1137,29 @@ The following parties hold keys the protocol depends on (see [Security considera
 
 The validator enforces the consensus rules and signs ledger MMR roots. Each signature covers the network identity with the root and verifies only under that identity. Light clients relying on these signatures trust it to enforce the rules, construct the accumulator correctly, and not equivocate. Under validator sequencing they also trust it to post every block it signs to the DA layer. These are safety assumptions in addition to the liveness assumption of non-censorship.
 
-Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block, its root and the network identity included. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. Ledger leaves still attribute each sigil to the key of the publisher it runs with.
+Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block, its root and the network identity included. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. It is also the publisher, so ledger leaves attribute each sigil to the validator key.
 
 <a id="publisher"></a>
 
 **Publisher**
 
-The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing it posts nothing: it runs with a validator, submits each sigil to it and returns the validator’s receipt. The two keep distinct keys. Ledger leaves attribute sigils to the publisher key, and the validator key signs ledger roots and receipts.
+In consensus version 16 the independently submitted account signatures are
+aggregated using BIP 458. Under L1 sequencing the publisher aggregates each
+bundle: the DA bundle carries each public nonce and one response scalar over
+its complete ordered list, and consensus rejects the whole bundle if the
+aggregate fails. Under validator sequencing each block carries its sigils'
+public nonces with no response and no signature but the validator's own over
+the block, and the validator aggregates per batch: one response scalar over every sigil of every
+block in the batch, in order. Consensus rejects the whole batch if that
+aggregate fails, so a block's account signatures can be checked only with its
+whole batch. Blocks can be regrouped into other batches by anyone who has their full signatures, which the validator's node serves and a one-sigil batch shows by itself; each block's validator signature binds its contents and ordinal whichever batch carries it. Each inclusion leaf
+binds the key, state commitment, anchor, public nonce and publisher. A wallet
+checks those fields and its original BIP340 signature when matching its sigil
+to a publication. The [bundle format](protocol.md#what-a-client-posts) and
+[batch format](protocol.md#batches) specify the signing transcripts and
+canonical encodings.
+
+The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing the validator is the publisher: the publisher service posts nothing, runs with the validator, submits each sigil to it and returns the validator’s receipt. There is no separate publisher key; ledger leaves attribute sigils to the validator key, which signs ledger roots, L2 blocks and receipts.
 
 Under L1 sequencing, the publisher counts every outstanding bundle when admitting a sigil. It may send several bundles in one flush provided every outstanding receipt’s anchor stays admissible in any landing order.
 
@@ -1307,8 +1323,9 @@ A [courier](#courier) cannot read courier messages, but sees every mailbox’s a
 * Atomic swaps, payment channels, and timelocks.
 * Penalising broken preconfirmations, e.g. via Bitcoin staking.
 * Penalising validator equivocation and withholding of signed L2 blocks.
+* Further reducing the wire size of sigil anchors.
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
-* Reducing sigils’ on-chain footprint through half aggregation and compact anchors.
+
 * Multisig via FROST.
 * Forward secrecy for recipients of courier messages, which needs interactive key ratchets.
 * Padding courier messages so that their sizes do not reveal their kinds.

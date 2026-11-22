@@ -42,7 +42,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // root and signature.
 // Version 15 commits each address to its own key, a free witness of the
 // receive relation: `H_addr(Q, H_bid(identity, blind))`.
-pub const CONSENSUS_VERSION: u32 = 15;
+// Version 16 authenticates compact sigil bundles by a BIP 458 aggregate and
+// commits anchors and public nonces in inclusion leaves.
+pub const CONSENSUS_VERSION: u32 = 16;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
@@ -170,20 +172,26 @@ impl std::fmt::Display for Consensus {
 /// with `sequencing` one byte, `0` for L1 and `1` for validator, the DA
 /// marker as its configured UTF-8 string, and `publisher` the pinned
 /// publisher: `0x01` and its 32-byte key, or the
-/// single byte `0x00` for a ledger that pins none. `sequencer` is encoded
-/// the same way: under validator sequencing the pinned validator, which
-/// orders the blocks, and under L1 sequencing always `0x00`.
-/// **Protocol format.**
+/// single byte `0x00` for a ledger that pins none. Under L1 sequencing the
+/// publisher is the configured publisher key; under validator sequencing
+/// the publisher *is* the validator, so the slot holds the pinned
+/// validator's key. `sequencer` is encoded the same way: under validator
+/// sequencing the pinned validator, which orders the blocks, and under L1
+/// sequencing always `0x00`. **Protocol format.**
 ///
 /// The publisher is in it because the pinned key decides which bundles
-/// count: two deployments alike in everything else but pinning different
-/// publishers accept different bundles and so build different histories,
-/// which must not share a genesis root or a validator's signatures. The
-/// sequencer is in it for the same reason under validator sequencing, where
-/// a ledger takes only the blocks its pinned validator signed: two ledgers
-/// pinning different validators follow different histories. Under L1
-/// sequencing the validator orders nothing; whose root signatures a wallet
-/// takes is settled by the key it pins.
+/// count and which key the ledger leaves attribute sigils to: two
+/// deployments alike in everything else but pinning different publishers
+/// accept different bundles and so build different histories, which must
+/// not share a genesis root or a validator's signatures. The sequencer is
+/// in it for the same reason under validator sequencing, where a ledger
+/// takes only the blocks its pinned validator signed: two ledgers pinning
+/// different validators follow different histories, so changing the
+/// validator key there makes a new network. Under L1 sequencing the
+/// validator orders nothing; whose root signatures a wallet takes is
+/// settled by the key it pins, so rotating that key is a trust update for
+/// every wallet and leaves the network identity and its genesis root as
+/// they were.
 ///
 /// Two things bind it. The ledger's genesis leaf commits it
 /// ([`genesis_leaf`](crate::ledger::genesis_leaf)), so every root of the
@@ -237,20 +245,22 @@ impl std::fmt::Display for InvalidDaMarker {
 impl std::error::Error for InvalidDaMarker {}
 
 impl NetworkId {
-    /// The identity of the network running `consensus` on the DA `marker`
-    /// and accepting bundles from `publisher` (any key if `None`). Under
-    /// validator sequencing it also requires blocks to be signed by the
-    /// pinned `validator` alone. Under L1 sequencing `validator` is not part
-    /// of the identity and is ignored.
+    /// The identity of the network running `consensus` on the DA `marker`.
+    /// Under L1 sequencing it accepts bundles from `publisher` (any key if
+    /// `None`), and `validator` is not part of the identity and is ignored.
+    /// Under validator sequencing it requires blocks to be signed by the
+    /// pinned `validator` alone, which is also the publisher: both slots
+    /// hold its key, and `publisher` is ignored (a caller holding one has
+    /// checked it equals the validator).
     pub fn derive(
         consensus: &Consensus,
         marker: &str,
         publisher: Option<&PublicKey>,
         validator: Option<&XOnlyPublicKey>,
     ) -> Self {
-        let sequencer = match consensus.sequencing {
-            Sequencing::L1 => None,
-            Sequencing::Validator => validator,
+        let (publisher, sequencer) = match consensus.sequencing {
+            Sequencing::L1 => (publisher.copied(), None),
+            Sequencing::Validator => (validator.map(|key| PublicKey(*key)), validator),
         };
         let mut preimage = Vec::with_capacity(1 + 13 + 4 + marker.len() + 66);
         preimage.push(tag::NETWORK);
@@ -446,16 +456,22 @@ mod tests {
             NetworkId::derive(&consensus, "5c05", Some(&publisher), Some(&validator)),
             id
         );
-        // Under validator sequencing the pinned validator is the sequencer,
-        // and part of the identity.
+        // Under validator sequencing the pinned validator is the sequencer
+        // and the publisher both: its key fills both slots, whatever
+        // publisher is named.
         let sequenced = consensus.with_sequencing(Sequencing::Validator);
         let l2 = |validator| NetworkId::derive(&sequenced, "5c05", Some(&publisher), validator);
-        let mut l2_preimage = preimage.clone();
+        let mut l2_preimage = preimage[..preimage.len() - 34].to_vec();
         l2_preimage[13] = 1;
-        let end = l2_preimage.len() - 1;
-        l2_preimage[end] = 1;
+        l2_preimage.push(1);
+        l2_preimage.extend_from_slice(&validator.serialize());
+        l2_preimage.push(1);
         l2_preimage.extend_from_slice(&validator.serialize());
         assert_eq!(l2(Some(&validator)).0, hash_bytes(&l2_preimage));
+        assert_eq!(
+            NetworkId::derive(&sequenced, "5c05", None, Some(&validator)),
+            l2(Some(&validator))
+        );
         assert_ne!(l2(Some(&validator)), l2(Some(&other_validator)));
         assert_ne!(l2(Some(&validator)), l2(None));
         assert_ne!(l2(None), id);

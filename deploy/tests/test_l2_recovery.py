@@ -151,7 +151,7 @@ class Recovery(unittest.TestCase):
         source=(ROOT/'deploy/glass_coins_l2.toml').read_text()
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp); old=base/'old'; new=base/'new'; old.write_text(source)
-            for text in [source.replace('scan_start_height = 0','scan_start_height = 1'), source.replace('L2_VALIDATOR_PUBKEY','another validator'),source.replace('L2_PUBLISHER_PUBKEY','another publisher')]:
+            for text in [source.replace('scan_start_height = 0','scan_start_height = 1'), source.replace('L2_VALIDATOR_PUBKEY','another validator'),source.replace('# No pubkey: under validator sequencing the validator is the publisher.','pubkey = "another publisher"')]:
                 new.write_text(text)
                 result=subprocess.run(['python3',str(ROOT/'deploy/verify-l2-network.py'),str(old),str(new)],capture_output=True,text=True)
                 self.assertNotEqual(result.returncode,0)

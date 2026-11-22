@@ -199,23 +199,22 @@ pub fn test_publisher() -> PublisherKey {
     publisher_key(0xbb)
 }
 
-/// `block` with its sigils replaced by `sigils`, signed as a bundle by
-/// [`test_publisher`] and signed again by [`test_validator`]: a different
-/// body at the same ordinal under the same root, as a validator signing a
-/// second block at an ordinal would make. Its signatures verify; its body
-/// does not produce its root.
-pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
-    let bundle = test_publisher().sign(sigils);
+/// `block` with its sigils replaced by `sigils`, signed again by
+/// [`test_validator`]: a different body at the same ordinal under the same
+/// root, as a validator signing a second block at an ordinal would make.
+/// Its signature verifies; its body does not produce its root.
+pub fn rebodied(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
+    let mut sigils = sigils;
+    sigils.sort_by_key(crate::claim::sigil::publication_order);
+    let published: Vec<_> = sigils.iter().map(Sigil::published).collect();
     let signature = test_validator().sign_block(
         &crate::parameters::NetworkId::unbound(),
         block.ordinal,
-        &bundle,
+        &published,
         &block.root,
     );
     L2Block {
-        publisher: bundle.publisher,
-        sigils: bundle.sigils,
-        bundle_sig: bundle.sig,
+        sigils,
         signature,
         ..block.clone()
     }

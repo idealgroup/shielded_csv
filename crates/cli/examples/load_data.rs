@@ -230,7 +230,7 @@ mod tests {
         let config = out.join("node.toml");
         let template = include_str!("../../../load/node.toml");
         let generate_one = |marker: &str| {
-            fs::write(&config, template.replace("5c05", marker)).unwrap();
+            fs::write(&config, template.replace("5c07", marker)).unwrap();
             generate(Args {
                 out: out.clone(),
                 sigils: 1,
@@ -253,7 +253,7 @@ mod tests {
             assert!(tx.sigil.verify(&tx.sigil.sig));
             tx.sigil.anchor
         };
-        assert_ne!(generate_one("5c05"), generate_one("5c06"));
+        assert_ne!(generate_one("5c07"), generate_one("5c06"));
         fs::remove_dir_all(out).unwrap();
     }
 }

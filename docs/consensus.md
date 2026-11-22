@@ -44,7 +44,7 @@ Three structures hang off that one root:
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
-   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
+   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` — one flat tagged `hash_bytes`
    (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree,
    with no duplicated trailing node, and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
@@ -123,7 +123,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 22; a directory written in an
+rewrites the log. This layout is sidecar format 23; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -230,9 +230,18 @@ config:
   root. The publisher logs the whole block (`Sequenced` in
   `bundles.jsonl`) and the ledger checkpoints it while the ledger is held, so
   no co-located service shows a root a crash could take back; on restart a
-  logged block the ledger lacks is applied again. The receipt is the
-  validator's (`ValidatorKey::receipt`), so a node that publishes must run the
-  validator.
+  logged block the ledger lacks is applied again. The logged block keeps each
+  sigil's full signature, which no batch aggregate establishes, so the node
+  checks every signature when it reads a block from the log and refuses a log
+  that holds an invalid one, and the ledger applies a logged block only
+  through `Ledger::apply_block`, which checks every signature again. Under
+  this mode the validator is the publisher: there is no separate publisher
+  key, the ledger leaves (the `(sigil, publisher)` leaf, the stored sigil
+  records and the inclusion proofs, all in their unchanged formats) hold the
+  validator's x-only key, and the receipt is the validator's
+  (`ValidatorKey::receipt`), so a node that publishes must run the validator.
+  `[publisher] secret` is not read there, and a `[publisher] pubkey` other
+  than the validator's refuses the node's startup.
 
   Blocks reach the DA layer afterwards in **batches**
   (`crates/core/src/ledger/batch.rs`). The flush loop checks every
@@ -243,17 +252,33 @@ config:
   The L2 demo uses
   `da_publish = "witness"`: each batch is carried by a commit transaction and
   a reveal transaction, whose witness contains the batch bytes. Under this mode
-  `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
-  replays blocks in ordinal order (`Ledger::apply_block`), skipping one it
-  already has. A batch carries each block as its publisher's signed bundle,
-  the root after the block, and the validator's signature over the block (see
-  [batches](protocol.md#batches)). That signature is over the consensus
-  version, the block's ordinal, its bundle and its root. The node knows the
-  version and the rest travels with the block, so
+  `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
+  batch holds one BIP 458 aggregate response over every sigil of every block
+  it carries, and ingest verifies it first: if it fails, the whole batch is
+  rejected, every sigil in it counted as rejected and no block applied or
+  deferred. Otherwise it replays the batch's blocks in ordinal order,
+  skipping one it already has. A batch carries each block as its body (its
+  sigils' anchor groups, without a response, which the batch holds), the root
+  after the block, and the validator's signature over the block (see
+  [batches](protocol.md#batches)). Under this mode the publisher is the
+  validator: there is no separate publisher key or signature, the validator's
+  signature is the only one over a block, and the ledger leaves attribute
+  every sigil to the validator's key. That signature is over the network
+  identity (which includes the consensus version and, under this mode, the
+  validator key), the block's ordinal, its body and its root. The node knows
+  the identity and the rest travels with the block, so
   the node checks it as it reads the block, against the pinned validator
   (`LedgerConfig::validator`, `[validator] pubkey`). It also refuses a block
-  whose bundle the pinned publisher did not sign or that holds a sigil the
-  rules reject. It then computes the resulting root before appending
+  whose body is out of its unique order or that holds a sigil the rules
+  reject. A block's account signatures are covered by its batch's
+  aggregate alone, so they can be checked only with the whole batch, and a
+  batch counts only if the pinned validator signed every block in it.
+  Blocks can be regrouped into another batch by anyone who has their full
+  signatures, which the validator's node serves at `/block/{ordinal}` and a
+  batch of one sigil shows by itself; the validator's signature binds each
+  block's contents and ordinal whichever batch carries it. Once a batch
+  passes these checks its blocks are taken one at a time: a later block that
+  fails does not undo an earlier one. For each block it then computes the resulting root before appending
   anything, and rejects the block unless that is the root the validator
   signed. A rejected body leaves the ledger unchanged and does not stop the
   scan. The signature authenticates one body at one ordinal: copied onto
@@ -261,8 +286,10 @@ config:
 
   Blocks that arrive before their predecessors record their earliest DA source,
   without retaining candidate bodies in an acceptance cache. Their root cannot
-  be computed yet, but the validator's signature can be checked, and a block
-  is deferred only if it verifies. The ordinal a batch states is therefore
+  be computed yet, but the validator's signature and its batch's aggregate
+  can be checked, and a block is deferred only if both verify. Only the DA
+  source is recorded, so when the replay reaches it the batch is decoded and
+  its aggregate verified again. The ordinal a batch states is therefore
   the validator's word, not the poster's. The DA layer is open: were the
   ordinal not signed, anyone could copy a block off the chain into a batch of
   their own under an ordinal the ledger never reaches. That copy would pass
@@ -317,7 +344,9 @@ network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
 `sequencing` is one byte, `0` for L1 and `1` for validator. `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
-for a ledger that pins none, which only tests run. The pinned key decides
+for a ledger that pins none, which only tests run. Under validator sequencing
+the publisher is the validator, so the slot holds the validator's key, the
+preimage keeping its shape and `NetworkId::derive` its one derivation. The pinned key decides
 which bundles count, so two deployments alike in everything else but pinning
 different publishers build different histories; without the key in the
 identity they would share a genesis root, and a root the validator signed for
@@ -325,7 +354,11 @@ one would pass for a root of the other. `sequencer` is encoded the same way:
 under validator sequencing it is the pinned validator, which orders the
 blocks, since two ledgers pinning different validators take different signed
 blocks; under L1 sequencing it is always `0x00`, the validator ordering
-nothing there. Every node and every wallet of the
+nothing there. So the two modes treat a new validator key differently. Under
+L1 sequencing it leaves the identity, and the genesis root, as they were:
+rotating the validator key is a trust update every wallet takes by pinning
+the new key (until then a wallet refuses the new key's roots, and afterwards
+the old key's). Under validator sequencing it is a new network. Every node and every wallet of the
 network sets the same things and derives the same identity; nothing is
 fetched and nothing is trusted on first contact.
 
@@ -366,11 +399,13 @@ when the DA marker is empty.
 **Compatibility.** The identity changes the genesis leaf, so every ledger
 root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. Data
-directories and keyfiles written before are refused (the sidecar is format
-22, the keyfile format 24) and are not migrated: the ledger is re-synced and
+directories and keyfiles written before the current version are refused (the
+sidecar is format 23, the keyfile format 29) and are not migrated: the ledger is re-synced and
 wallets are created anew. In both sequencing modes a wallet needs the
-network's `marker`, windows, sequencing mode and publisher key. Under
-validator sequencing it also needs the validator key to derive the identity.
+network's `marker`, windows and sequencing mode, and its publisher key: under
+L1 sequencing the configured publisher key, and under validator sequencing
+the validator key, which is the publisher there (`Network::pinned_publisher`;
+a separate `publisher_key` is then optional and must equal `validator`).
 A wallet is not made, opened or restored without them, nor under a marker
 that is not whole bytes of hex, at most the 32 of a txid: made under `5c0`,
 it would be another network's once the marker is corrected. A node refuses
@@ -381,7 +416,8 @@ The CLI reads its settings from the shared config file, and the
 browser wallet from `network.json`, which each deploy workflow fills from the
 node config it deploys (`deploy/network-identity.py`,
 `deploy/staging/network-json.py`): the marker, both window sizes,
-the sequencing mode and the publisher and validator keys, with the node's
+the sequencing mode, the validator key and, under L1 sequencing, the
+publisher key, with the node's
 defaults for a window the config leaves unset. Both read the config through
 `deploy/node_config.py`, which takes only plain `key = "value"` lines under
 bare `[section]` headers and stops the build on anything else in the file,
@@ -391,7 +427,8 @@ even number of hex digits, at most 64, and a pinned key that is not an x-only
 secp256k1 key (64 hex digits are not one unless they are the x coordinate of
 a point on the curve). A wallet whose
 identity differs from the node's rejects its root signatures. A wallet configured for a network without
-its publisher key, or under validator sequencing without its validator key,
+its publisher key (under validator sequencing, its validator key), or under
+validator sequencing with a `publisher_key` other than its validator key,
 would derive the identity of a network no node runs, so it is refused
 (`Network::require_identity`) before an account is made, opened, restored or
 imported. The network configuration lets a wallet start offline at the
@@ -427,7 +464,12 @@ validator-sequenced block in a batch as a signed bundle with its root, the
 validator signing the block as a whole. Version 14 gives every hashed byte
 string a tag of its own, binds the sigil count into a block's sigil root, and
 commits the [network identity](#network-identity) in the genesis leaf and in
-the validator's root and block signatures; both modes now report version 14.
+the validator's root and block signatures. Version 15 commits each address
+to its own key. Version 16 half-aggregates account
+signatures, per bundle under L1 sequencing and per batch under validator
+sequencing (whose blocks carry only their sigils' anchor groups, the
+validator being their publisher and their only signer), and binds anchors
+and public nonces in inclusion leaves; both modes now report version 16.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -562,8 +604,9 @@ between divergent histories remains unresolved.
 
 A bundle that re-lands is not ingested again, but the publication index
 (`/publication`, `/publications`) follows its sigils to their new locations.
-Each indexed sigil must have a valid signature, appear in a publisher-signed
-bundle and exactly match a record accepted by the node's ledger. A different
+Each indexed sigil must appear in a publisher-signed bundle with a verified
+BIP 458 aggregate (under validator sequencing, in a block the pinned
+validator signed, in a batch whose aggregate verifies) and exactly match a record accepted by the node's ledger. A different
 sigil under an accepted nullifier is not that publication.
 
 Individual sigil locations and complete-block availability are separate
@@ -865,19 +908,23 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 22 and consensus version 14 refuse
-older data. Version 14 changed every hash, root and signature (see
+truncates uncheckpointed tails. Sidecar format 23 and consensus version 16 refuse
+older data. Version 16 introduced compact BIP 458 publication bundles and
+anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
-the sidecar, which is why the sidecar format moved with it. Version 13 changed the batch format to carry each block as a signed
-bundle with its root, under a validator signature over the whole block, and
-publisher logs written before it cannot be replayed. Such a log is recognised by its first line
+the sidecar, which is why the sidecar format moved with it. Version 16 also carries each block in a batch as its anchor groups alone,
+with no publisher key or signature: under validator sequencing the
+validator is the publisher, and its signature over the block, now over a
+digest of the groups, is the only one. Version 13 changed the batch format
+to carry each block with its root, under a validator signature over the
+whole block, and publisher logs written before it cannot be replayed. Such a log is recognised by its first line
 before anything is replayed, as above, and the node exits 66. A log of the
 node's own version that still holds a block or batch it cannot read, or a
 block its ledger refuses, stops the node with an error (status 1) rather than
 have signed history skipped, and changes nothing. That log should replay, so
 it is damaged and is restored from a backup; a refusal by the ledger has one
-more cause, which the error names first: a pinned publisher or validator key
-other than the one the log was signed with, corrected in the configuration.
+more cause, which the error names first: a pinned validator key other than
+the one the log was signed with, corrected in the configuration.
 The validator-sequenced deploys
 keep `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
 rebuild; on status 66, and only then, they move both to the dated backup
@@ -894,7 +941,7 @@ receipt of the old network still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
 network, which the new ledger refuses as stale. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
-publisher key, has the same property for receipts. Publisher index format 6 indexes outstanding bundles in publication
+publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
@@ -906,6 +953,8 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 16 half-aggregates sigil signatures; wallet keyfile and
+backup format 29 holds its compact publication proofs under version 16's roots.
 Consensus version 15 commits each address to its own key,
 `H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
 relation that is only hashed; wallet keyfile format 25 and later follow it.

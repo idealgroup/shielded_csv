@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use glass_core::claim::sigil::PublisherKey;
 use glass_core::validator::ValidatorKey;
 use secp256k1::SecretKey;
 
@@ -49,17 +48,12 @@ impl Startup {
         let node_dir = root.join("node");
         fs::create_dir_all(config_dir.join("l2-config-pending")).unwrap();
         fs::create_dir_all(&node_dir).unwrap();
-        let publisher_secret = SecretKey::from_slice(&[9; 32]).unwrap();
         let validator_secret = SecretKey::from_slice(&[5; 32]).unwrap();
         let mut config = include_str!("../../../deploy/glass_coins_l2.toml")
             .replace("da = \"mutinynet\"", "da = \"memory\"")
             .replace(
                 "scan_start_height = 0",
                 &format!("scan_start_height = {origin}"),
-            )
-            .replace(
-                "L2_PUBLISHER_PUBKEY",
-                &hex::encode(PublisherKey::new(publisher_secret).public().to_bytes()),
             )
             .replace(
                 "L2_VALIDATOR_PUBKEY",
@@ -95,10 +89,6 @@ impl Startup {
         let child = Command::new(env!("CARGO_BIN_EXE_glass"))
             .args(["node", "--config"])
             .arg(&path)
-            .env(
-                "GLASS_PUBLISHER_SECRET",
-                hex::encode(publisher_secret.secret_bytes()),
-            )
             .env(
                 "GLASS_VALIDATOR_SECRET",
                 hex::encode(validator_secret.secret_bytes()),

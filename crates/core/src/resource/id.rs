@@ -117,8 +117,8 @@ pub(crate) mod tag {
     /// invoice and a fresh salt (`claim::withdrawal`).
     pub const LIGHTNING_WITHDRAWAL: u8 = 0x12;
     /// The message a validator's signature over a block it sequenced is
-    /// over: the network's identity, the block's ordinal, its bundle and
-    /// its root (`crate::validator`).
+    /// over: the network's identity, the block's ordinal, its body digest
+    /// and its root (`crate::validator`).
     pub const BLOCK_MESSAGE: u8 = 0x13;
     /// [`Address::binding`] — the half of an address that binds it to the
     /// account id: `H_bid(identity, blind)`.
@@ -188,6 +188,11 @@ pub(crate) mod tag {
     /// The message a validator's root signature is over: the network's
     /// identity and the root (`crate::validator`).
     pub const ROOT_MESSAGE: u8 = 0x2d;
+    /// [`block_body_digest`] — a validator-sequenced block's body, its
+    /// sigils' anchor groups, as the validator's block signature binds it.
+    ///
+    /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
+    pub const BLOCK_BODY: u8 = 0x2e;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -585,7 +590,7 @@ mod tests {
     #[test]
     fn the_ledger_side_preimages_open_with_their_tags() {
         use crate::claim::coin::{Coin, coin_identifier};
-        use crate::claim::sigil::{bundle_signing_message, inclusion_leaf};
+        use crate::claim::sigil::{block_body_digest, bundle_signing_message};
         use crate::ledger::accumulator::Accumulator;
         use crate::ledger::mmr::MmrAccumulator;
         use crate::ledger::{StateRoot, history_leaf, smt::key_of};
@@ -661,28 +666,71 @@ mod tests {
             tagged(tag::OUTGOING_LEAF, &[&coin.to_bytes()[..72]])
         );
 
-        let sigil = sigil(1);
+        let sigil = sigil(1).published();
         let publisher = test_publisher().public();
         assert_eq!(
-            inclusion_leaf(&sigil.nullifier(), &sigil.msg, &sigil.sig, &publisher),
+            sigil.inclusion_leaf(&publisher),
             tagged(
                 tag::INCLUSION_LEAF,
                 &[
                     &sigil.nullifier().0,
                     &sigil.msg.0,
-                    &sigil.sig.0.serialize(),
+                    &sigil.anchor,
+                    &sigil.nonce,
                     &publisher.to_bytes(),
                 ]
             )
         );
+        // The bundle's unsigned body: the aggregate response, then one
+        // anchor group holding the one sigil.
+        let response = [7; 32];
         assert_eq!(
-            bundle_signing_message(&publisher, &[sigil]).as_ref(),
+            bundle_signing_message(&publisher, &[sigil], &response).as_ref(),
             &tagged(
                 tag::BUNDLE_MESSAGE,
                 &[
                     &publisher.to_bytes(),
-                    &1u32.to_le_bytes(),
-                    &sigil.canonical_bytes(),
+                    &response,
+                    &sigil.anchor,
+                    &[1],
+                    &sigil.nullifier().0,
+                    &sigil.msg.0,
+                    &sigil.nonce,
+                ]
+            )
+        );
+        // A validator-sequenced block's body: the same anchor groups, with
+        // no publisher and no response.
+        assert_eq!(
+            block_body_digest(&[sigil]),
+            tagged(
+                tag::BLOCK_BODY,
+                &[
+                    &sigil.anchor,
+                    &[1],
+                    &sigil.nullifier().0,
+                    &sigil.msg.0,
+                    &sigil.nonce,
+                ]
+            )
+        );
+        // Two sigils under two anchors: a group each, in publication order.
+        let other = crate::testing::sigil_anchored(2, StateRoot([0xff; 32])).published();
+        assert_eq!(
+            block_body_digest(&[sigil, other]),
+            tagged(
+                tag::BLOCK_BODY,
+                &[
+                    &sigil.anchor,
+                    &[1],
+                    &sigil.nullifier().0,
+                    &sigil.msg.0,
+                    &sigil.nonce,
+                    &[0xff; 32],
+                    &[1],
+                    &other.nullifier().0,
+                    &other.msg.0,
+                    &other.nonce,
                 ]
             )
         );

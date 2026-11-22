@@ -222,18 +222,26 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (300, 90))
         self.assertNotIn('sequencing', network)
         self.assertEqual(network['publisher_key'], local['publisher_key'])
-        # Unset windows are the node's defaults; validator sequencing is written.
+        # Unset windows are the node's defaults; validator sequencing is
+        # written. There the validator is the publisher, so the config names
+        # no publisher key of its own, and the app pins none.
         network, _, _ = self.build_main('false', lambda config: re.sub(
-            r'(?m)^(uniqueness_window|max_anchor_age) = .*\n', '', config).replace(
-            'marker = "5c05"', 'marker = "5c05"\nsequencing = "validator"'))
+            r'(?m)^(uniqueness_window|max_anchor_age|pubkey = "466d[0-9a-f]*") *.*\n', '', config).replace(
+            'marker = "5c07"', 'marker = "5c07"\nsequencing = "validator"'))
         self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (10000, 100))
         self.assertEqual(network['sequencing'], 'validator')
+        self.assertNotIn('publisher_key', network)
+        # One that names a separate publisher key stops the build, as the
+        # node refuses to start with it.
+        stderr = self.build_main('false', lambda config: config.replace(
+            'marker = "5c07"', 'marker = "5c07"\nsequencing = "validator"'), fails=True)
+        self.assertIn('[publisher] pubkey', stderr)
         # So is a validator key or a window the build cannot read: it fails.
         for broken in [lambda c: c.replace('4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', '4f35'),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 1_00', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 201', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', '"max_anchor_age" = 90', c),
-                       lambda c: re.sub(r'(?m)^marker = "5c05"$', r'"\\u006darker" = "5c05"', c)]:
+                       lambda c: re.sub(r'(?m)^marker = "5c07"$', r'"\\u006darker" = "5c07"', c)]:
             with self.subTest(broken=broken):
                 self.build_main('false', broken, fails=True)
 

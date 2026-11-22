@@ -83,7 +83,7 @@
 \draw[edge] (m01) -- (s1c);
 
 \node[lbl, align=center] at (10.4, -4.0)
-  {$g_i = H(\text{nullifier} \Vert \mathrm{cm}(\sigma) \Vert \text{sig} \Vert \text{publisher})$};
+  {$g_i = H(\mathtt{25} \Vert \text{nullifier} \Vert \mathrm{cm}(\sigma) \Vert \text{anchor} \Vert R \Vert \text{publisher})$};
 \node[lbl, align=center] at (10.4, -4.5) {per-block tree of (sigil, publisher) tuples (complete binary, \texttt{merkle-cbt})};
 
 % ---------------- Two-level inclusion proof path for g_1 ----------------

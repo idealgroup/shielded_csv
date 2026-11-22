@@ -131,7 +131,7 @@ impl PublisherClient {
     /// its receipt: a signature promising the sigil will be ingested, by the
     /// publisher under L1 sequencing and the validator under validator
     /// sequencing. The caller verifies it against
-    /// [`Network::receipt_key`](crate::service::Network::receipt_key).
+    /// [`Network::pinned_publisher`](crate::service::Network::pinned_publisher).
     pub async fn submit(&self, tx: &Transaction) -> Result<Signature, ClientError> {
         let res = self
             .http

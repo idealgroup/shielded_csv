@@ -29,14 +29,12 @@ use serde::{Deserialize, Serialize};
 
 use super::store::FileStore;
 use crate::claim::sigil::Nullifier;
-use crate::claim::sigil::{AccountStateCommitment, Sigil, Signature, inclusion_leaf};
+use crate::claim::sigil::{AccountStateCommitment, PublishedSigil, Sigil, inclusion_leaf};
 use crate::hash::Digest;
 use crate::resource::id::PublicKey;
 
-/// Bytes per sigil record: nullifier ‖ account-state commitment ‖ Schnorr
-/// signature ‖ publisher x-only key — exactly the
-/// inclusion-leaf preimage.
-const RECORD_LEN: usize = 32 + 32 + 64 + 32;
+/// nullifier ‖ commitment ‖ anchor ‖ public nonce ‖ publisher.
+const RECORD_LEN: usize = 5 * 32;
 
 /// Bytes per block-meta record: height ‖ post-block SMT root ‖ cumulative
 /// record count after the block.
@@ -49,15 +47,12 @@ const BLOCKS_FILE: &str = "sigil_blocks";
 /// One accepted sigil, as recorded behind a block's sigil tree: everything the
 /// tree leaf's preimage binds ([`inclusion_leaf`]).
 ///
-/// This is the sigil minus its `pubkey`/`anchor` typing, plus the identity that
-/// published it: the nullifier *is* the x-only pubkey's 32 bytes, and the anchor
-/// is authenticated by the sigil's signature but not part of the leaf (see
-/// [`inclusion_leaf`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {
     pub nullifier: Nullifier,
     pub commitment: AccountStateCommitment,
-    pub signature: Signature,
+    pub anchor: Digest,
+    pub nonce: Digest,
     /// The publisher whose signed bundle carried this sigil onto the DA layer
     /// — verified at ingest, so this attribution is cryptographic.
     pub publisher: PublicKey,
@@ -65,10 +60,15 @@ pub struct SigilRecord {
 
 impl SigilRecord {
     pub fn of(sigil: &Sigil, publisher: PublicKey) -> Self {
+        Self::published(&sigil.published(), publisher)
+    }
+
+    pub fn published(sigil: &PublishedSigil, publisher: PublicKey) -> Self {
         Self {
             nullifier: sigil.nullifier(),
             commitment: sigil.msg,
-            signature: sigil.sig,
+            anchor: sigil.anchor,
+            nonce: sigil.nonce,
             publisher,
         }
     }
@@ -78,7 +78,8 @@ impl SigilRecord {
         inclusion_leaf(
             &self.nullifier,
             &self.commitment,
-            &self.signature,
+            &self.anchor,
+            &self.nonce,
             &self.publisher,
         )
     }
@@ -88,7 +89,8 @@ impl SigilRecord {
         let mut bytes = [0u8; RECORD_LEN];
         bytes[..32].copy_from_slice(&self.nullifier.0);
         bytes[32..64].copy_from_slice(&self.commitment.0);
-        bytes[64..128].copy_from_slice(&self.signature.0.serialize());
+        bytes[64..96].copy_from_slice(&self.anchor);
+        bytes[96..128].copy_from_slice(&self.nonce);
         bytes[128..].copy_from_slice(&self.publisher.to_bytes());
         bytes
     }
@@ -96,11 +98,6 @@ impl SigilRecord {
     /// Parse a record; `None` if the publisher bytes are not a valid x-only
     /// key (a corrupt or foreign file).
     ///
-    /// A BIP340 *signature*, by contrast, is 64 opaque bytes with no
-    /// well-formedness check at parse time, so a corrupt signature yields a
-    /// *wrong* record rather than a parse error — which is caught where it
-    /// matters, because its [`Self::inclusion_leaf`] then fails to match the
-    /// block's sigil root and the proof simply does not verify.
     fn from_bytes(bytes: &[u8; RECORD_LEN]) -> Option<Self> {
         let mut nullifier = [0u8; 32];
         nullifier.copy_from_slice(&bytes[..32]);
@@ -111,10 +108,8 @@ impl SigilRecord {
         Some(Self {
             nullifier: Nullifier(nullifier),
             commitment: AccountStateCommitment(commitment),
-            signature: Signature(
-                secp256k1::schnorr::Signature::from_slice(&bytes[64..128])
-                    .expect("64 bytes is a BIP340 signature"),
-            ),
+            anchor: bytes[64..96].try_into().expect("32-byte anchor"),
+            nonce: bytes[96..128].try_into().expect("32-byte nonce"),
             publisher: PublicKey::from_bytes(publisher).ok()?,
         })
     }

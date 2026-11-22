@@ -5,8 +5,9 @@
 #
 #   deploy/setup-l2-demo.sh [--host HOST] [--scan-start-height HEIGHT] [--no-deploy]
 #
-# It makes the network's keys locally (validator, publisher and the DA
-# funding key, kept under ~/.glass-l2-demo, mode 600, never printed), makes
+# It makes the network's keys locally (the validator, which under validator
+# sequencing is also the publisher, and the DA funding key, kept under
+# ~/.glass-l2-demo, mode 600, never printed), makes
 # a dedicated ssh key for the deploy and installs it in root's
 # authorized_keys on the host over your own ssh access, opens 8443 in ufw
 # there if ufw is on, creates the `l2-demo` GitHub Environment with every
@@ -67,12 +68,11 @@ if [ -n "$saved_origin" ] && [ "$saved_origin" != "$scan_start_height" ]; then
   can_correct_first_config || die "refusing to change the existing network scan origin"
 fi
 saved_validator=$(gh variable get L2_VALIDATOR_PUBKEY --env "$env_name" 2>/dev/null || true)
-saved_publisher=$(gh variable get L2_PUBLISHER_PUBKEY --env "$env_name" 2>/dev/null || true)
-if [ -n "$saved_validator$saved_publisher" ]; then
-  for name in validator publisher da; do
+if [ -n "$saved_validator" ]; then
+  for name in validator da; do
     [ -s "$dir/$name.secret" ] && [ -s "$dir/$name.pub" ] || die "existing network: restore its original local key files; refusing to generate replacement keys"
   done
-  if [ "$(cat "$dir/validator.pub")" != "$saved_validator" ] || [ "$(cat "$dir/publisher.pub")" != "$saved_publisher" ]; then
+  if [ "$(cat "$dir/validator.pub")" != "$saved_validator" ]; then
     can_correct_first_config || die "local keys do not match the existing network"
   fi
 else
@@ -108,7 +108,6 @@ make_key() { # name -> writes $dir/name.secret and $dir/name.pub
 }
 say "Network keys in $dir"
 make_key validator
-make_key publisher
 make_key da
 
 # ------------------------------------------------------ deploy ssh key ----
@@ -167,12 +166,10 @@ gh variable set L2_SCAN_START_HEIGHT --env "$env_name" --body "$scan_start_heigh
 gh variable set DEPLOY_HOST --env "$env_name" --body "$host"
 gh variable set DEPLOY_HOST_KEY --env "$env_name" --body "$host_key"
 gh variable set L2_VALIDATOR_PUBKEY --env "$env_name" --body "$(cat "$dir/validator.pub")"
-gh variable set L2_PUBLISHER_PUBKEY --env "$env_name" --body "$(cat "$dir/publisher.pub")"
 gh secret set DEPLOY_SSH_KEY --env "$env_name" < "$dir/deploy_key"
 gh secret set GLASS_L2_VALIDATOR_SECRET --env "$env_name" < "$dir/validator.secret"
-gh secret set GLASS_L2_PUBLISHER_SECRET --env "$env_name" < "$dir/publisher.secret"
 gh secret set GLASS_L2_DA_SECRET --env "$env_name" < "$dir/da.secret"
-echo "  5 variables and 4 secrets set"
+echo "  4 variables and 3 secrets set"
 
 [ "$deploy" -eq 1 ] || { say "Done (--no-deploy). Run the workflow: gh workflow run deploy-l2.yml --ref $branch"; exit 0; }
 

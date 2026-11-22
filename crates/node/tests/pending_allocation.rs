@@ -2,7 +2,7 @@
 //! actual production source after a real sequencer log survives a ledger reset.
 use glass_core::ledger::{Ledger, LedgerConfig, Pruned, share};
 use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::testing::{sigil, sigil_anchored, test_publisher, test_validator};
+use glass_core::testing::{sigil, sigil_anchored, test_validator};
 use glass_node::da::memory::MemoryDa;
 use glass_node::explorer::pending_from;
 use glass_node::publisher::{Publisher, PublisherConfig};
@@ -29,7 +29,8 @@ unsafe impl GlobalAlloc for Count {
 #[global_allocator]
 static ALLOC: Count = Count;
 
-const HISTORY_BATCHES: u128 = 8;
+// Compact bodies must still exceed the allocation budget in total.
+const HISTORY_BATCHES: u128 = 12;
 const SIGILS_PER_BATCH: u128 = 32;
 const QUEUED: u128 = 150;
 const MAX_PENDING_ALLOCATION: usize = 32 * 1024;
@@ -46,17 +47,12 @@ fn config(max_bundle_size: usize) -> PublisherConfig {
 fn sequencer(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
     let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-        publisher: Some(test_publisher().public()),
         validator: Some(test_validator().public()),
         ..LedgerConfig::new(8)
     }));
-    let mut publisher = Publisher::with_ledger(
-        da.clone(),
-        config(SIGILS_PER_BATCH as usize),
-        test_publisher(),
-        ledger,
-    )
-    .sequencing_with(test_validator());
+    let mut publisher =
+        Publisher::with_ledger(da.clone(), config(SIGILS_PER_BATCH as usize), None, ledger)
+            .sequencing_with(test_validator());
     publisher.persist(dir).unwrap();
     publisher
 }
@@ -155,7 +151,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     let mut l1 = Publisher::with_ledger(
         l1_da.clone(),
         config(2),
-        test_publisher(),
+        glass_core::testing::test_publisher(),
         share(Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8),
             ..LedgerConfig::new(8)

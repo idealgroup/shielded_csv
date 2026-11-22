@@ -227,10 +227,13 @@ def app_settings(config):
     - `sequencing`: "validator" under validator sequencing; under L1
       sequencing (also the node's default) the key is absent, as in the
       checked-in local network.json.
-    - `publisher_key`, `validator`: the `[publisher]` and `[validator]`
-      pubkeys (`_public_key`), each required and a key the node parses: the wallet pins the
-      validator's to verify signed roots in either mode. The identity
-      includes the validator key only under validator sequencing.
+    - `validator`: the `[validator]` pubkey (`_public_key`), required and a
+      key the node parses: the wallet pins it to verify signed roots in
+      either mode. The identity includes it only under validator sequencing.
+    - `publisher_key`: under L1 sequencing the `[publisher]` pubkey, required
+      in the same way. Under validator sequencing the validator is the
+      publisher, so the key is absent; a `[publisher] pubkey` other than the
+      validator's stops the build, as the node refuses to start with one.
 
     With the consensus version these are the network identity the wallet
     derives, creates accounts under and checks every signed root under: an
@@ -251,8 +254,16 @@ def app_settings(config):
     if sequencing not in (None, "l1", "validator"):
         raise SystemExit('sequencing in the node config must be "l1" or "validator"')
     values["sequencing"] = "validator" if sequencing == "validator" else None
-    values["publisher_key"] = _public_key(config, "publisher")
     values["validator"] = _public_key(config, "validator")
+    if sequencing == "validator":
+        named = setting(config, "publisher", "pubkey")
+        if named is not None and named.lower() != values["validator"]:
+            raise SystemExit("[publisher] pubkey in the node config is not the [validator] pubkey: "
+                             "under validator sequencing the validator is the publisher, so leave "
+                             "it unset or set it to the validator's key")
+        values["publisher_key"] = None
+    else:
+        values["publisher_key"] = _public_key(config, "publisher")
     return values
 
 

@@ -104,6 +104,9 @@ pub struct NetworkArgs {
     validator_url: Option<String>,
     /// The publisher's x-only pubkey (hex, 32 bytes): `publish` checks the
     /// publisher's receipt against it. Defaults to `[publisher] pubkey`.
+    /// Required under L1 sequencing; under validator sequencing the
+    /// validator is the publisher, so leave it unset or give `--validator`'s
+    /// key.
     #[arg(long)]
     publisher_key: Option<String>,
     /// The uniqueness window `B`, overriding `uniqueness_window` in the config
@@ -115,8 +118,8 @@ pub struct NetworkArgs {
     #[arg(long)]
     max_anchor_age: Option<u32>,
     /// The sequencing mode (`l1` or `validator`), overriding `sequencing` in
-    /// the config file. Under `validator`, `publish` checks receipts against
-    /// `--validator`.
+    /// the config file. Under `validator` the validator is the publisher, and
+    /// `publish` checks receipts against `--validator`.
     #[arg(long)]
     sequencing: Option<String>,
     /// The network's DA txid marker (hex), overriding `marker` in the

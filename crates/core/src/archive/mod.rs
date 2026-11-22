@@ -339,14 +339,14 @@ mod tests {
         );
 
         // A server cannot pair the genuine nullifier + Merkle path with a
-        // different account-state commitment or signature: the leaf it
+        // different commitment, anchor or public nonce: the leaf it
         // recomputes no longer matches the one under the root.
         let mut tampered = response.clone();
         tampered.commitment = sigil(2).msg;
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         let mut tampered = response.clone();
-        tampered.signature = sigil(2).sig;
+        tampered.nonce = sigil(2).published().nonce;
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         // The tampering survives a wire round-trip as a *failure*, not as a

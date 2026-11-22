@@ -132,22 +132,25 @@ test('L1 lookup retains its block number', () => {
 test('no server payload kind or self-reported verification authenticates a copied wallet key', () => {
   const nullifier = '11'.repeat(32);
   const forged = {nullifier,commitment:'22'.repeat(32),anchor:'33'.repeat(32),signature:'44'.repeat(64)};
-  const block = {ordinal:1,count:1,publisher:'55'.repeat(32),root:'66'.repeat(32),signature:'77'.repeat(64),sigils:[forged]};
+  const compact = {nullifier,commitment:forged.commitment,anchor:forged.anchor,nonce:'44'.repeat(32)};
+  const response = '99'.repeat(32);
+  const block = {ordinal:1,count:1,root:'66'.repeat(32),signature:'77'.repeat(64),sigils:[forged]};
   // /block is untrusted HTTP JSON just like /bundle. A forged verification
   // field must not promote any of these bytes into wallet-authenticated state.
   for (const verification of [undefined, 'not_checked', 'verified']) {
     for (const payload of [
       {kind:'block', ...block, verification},
-      {kind:'batch',verification,count:1,blocks:[{ordinal:1,publisher:block.publisher,bundle_signature:'88'.repeat(64),groups:[{anchor:forged.anchor,count:1,sigils:[forged]}],root:block.root,signature:block.signature}]},
-      {kind:'bundle',verification,groups:[{count:1,sigils:[forged]}]},
+      {kind:'batch',verification,count:1,response,blocks:[{ordinal:1,groups:[{anchor:compact.anchor,count:1,sigils:[compact]}],root:block.root,signature:block.signature}]},
+      {kind:'bundle',verification,response,groups:[{count:1,sigils:[compact]}]},
     ]) {
       const tokens = bundleParts(payload, new Set([nullifier]));
       assert.equal(tokens.find(t => t.key.startsWith('c-')).title, 'Claimed state commitment');
-      assert.equal(tokens.find(t => t.key.startsWith('s-')).title, 'Claimed sigil signature');
+      assert.equal(tokens.find(t => t.key.startsWith('s-')).title, payload.kind === 'block' ? 'Claimed sigil signature' : 'Claimed signature nonce (R)');
       assert.match(tokens.find(t => t.key.startsWith('n-')).meaning, /does not authenticate/);
       const parts = sigilParts(nullifier,payload);
       assert.equal(parts.find(p => p.key === 'commitment').title, 'Claimed state commitment');
-      assert.equal(parts.find(p => p.key === 's').title, 'Claimed signature (s)');
+      assert.equal(parts.find(p => p.key === 's')?.title, payload.kind === 'block' ? 'Claimed signature (s)' : undefined);
+      if (payload.kind !== 'block') assert.deepEqual(tokens.filter(t => t.key.endsWith('response')).map(t => t.hex), [response]);
       assert.match(publicationNotice(payload), /has not verified/);
       for (const part of [...tokens, ...parts]) {
         assert.ok(!part.title.startsWith('Your'));
@@ -155,9 +158,15 @@ test('no server payload kind or self-reported verification authenticates a copie
       }
     }
   }
-  // A batch begins with its first ordinal; each block with its bundle's length.
-  const batch = bundleParts({kind:'batch',count:1,blocks:[{ordinal:2,publisher:'55'.repeat(32),bundle_signature:'88'.repeat(64),groups:[{anchor:'33'.repeat(32),count:1,sigils:[forged]}],root:'66'.repeat(32),signature:'77'.repeat(64)}]}, new Set());
-  assert.deepEqual(batch.slice(0, 2).map(p => p.text), ['0200000000000000', '01010000']);
+  // A batch begins with its first ordinal and its one aggregate response;
+  // each block with its body's length: one group of one sigil, with no
+  // publisher, signature or response (33 + 96 = 0x81 bytes), then the body.
+  const batch = bundleParts({kind:'batch',count:2,response,blocks:[2, 3].map(ordinal => ({ordinal,groups:[{anchor:'33'.repeat(32),count:1,sigils:[forged]}],root:'66'.repeat(32),signature:'77'.repeat(64)}))}, new Set());
+  assert.deepEqual(batch.slice(0, 4).map(p => p.text ?? p.hex), ['0200000000000000', response, '81000000', '33'.repeat(32)]);
+  assert.equal(batch.filter(p => p.title === 'Publisher key' || p.title === 'Bundle signature').length, 0);
+  assert.deepEqual(batch.filter(p => p.title === "Validator's signature").map(p => p.key), ['sig-2', 'sig-3']);
+  assert.deepEqual(batch.filter(p => p.title === 'Aggregate response').map(p => p.key), ['response']);
+  assert.equal(batch.filter(p => p.key.startsWith('len-')).length, 2);
   assert.equal(publicationNotice(null), null);
   assert.equal(publicationNotice(undefined), null);
 });

@@ -136,11 +136,13 @@ pub struct Network {
     /// The network payment requests are written for and checked against.
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to; under
-    /// validator sequencing also the key receipts are checked against
-    /// ([`Self::receipt_key`]).
+    /// validator sequencing also the network's publisher
+    /// ([`Self::pinned_publisher`]).
     pub validator: Option<XOnlyPublicKey>,
-    /// The permissioned publisher, whose receipts are checked under L1
-    /// sequencing ([`Self::receipt_key`]), where it is required to publish.
+    /// The permissioned publisher under L1 sequencing, whose receipts are
+    /// checked ([`Self::pinned_publisher`]); required there. Under validator
+    /// sequencing the validator is the publisher, so this may be left
+    /// unset, and if set must equal `validator`.
     pub publisher_key: Option<XOnlyPublicKey>,
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
@@ -178,22 +180,39 @@ impl Network {
             NetworkId::derive(
                 &self.consensus,
                 &self.marker,
-                self.publisher_key.map(PublicKey).as_ref(),
+                self.pinned_publisher().map(PublicKey).as_ref(),
                 self.validator.as_ref(),
             )
         }
     }
 
+    /// The network's one publisher key, resolved from the trusted
+    /// configuration: [`Self::publisher_key`] under L1 sequencing, and
+    /// [`Self::validator`] under validator sequencing, where the validator is
+    /// the publisher. It is what the network identity covers, what receipts
+    /// are checked against, and what the ledger leaves attribute sigils to.
+    /// Nothing else in the wallet tells the modes apart for keys.
+    /// [`Self::require_identity`] refuses a configuration where the two
+    /// disagree.
+    pub fn pinned_publisher(&self) -> Option<XOnlyPublicKey> {
+        match self.consensus.sequencing {
+            Sequencing::L1 => self.publisher_key,
+            Sequencing::Validator => self.validator,
+        }
+    }
+
     /// Require the keys the network's identity covers. Every node pins a
-    /// publisher, and under validator sequencing a validator, and its
-    /// identity commits to both ([`NetworkId::derive`]). A wallet configured
-    /// without one would derive the identity of a network no node runs:
-    /// it could make and save an account there, and then be refused as
-    /// another network's once the key is supplied. So a configured network
-    /// is refused without them, before anything is made, opened or stored.
-    /// So is one whose DA marker no node could run under
-    /// (not whole bytes of hex, or longer than a txid), for the same reason.
-    /// The unbound identity of tests needs none of this.
+    /// publisher, and under validator sequencing a validator, which is also
+    /// the publisher, and its identity commits to both
+    /// ([`NetworkId::derive`]). A wallet configured without one would derive
+    /// the identity of a network no node runs: it could make and save an
+    /// account there, and then be refused as another network's once the key
+    /// is supplied. So a configured network is refused without them, before
+    /// anything is made, opened or stored. So is one under validator
+    /// sequencing whose `publisher_key` names another key than its
+    /// validator, and one whose DA marker no node could run under (not whole
+    /// bytes of hex, or longer than a txid), for the same reason. The unbound
+    /// identity of tests needs none of this.
     pub fn require_identity(&self) -> Result<(), Error> {
         if self.unbound_for_testing {
             return Ok(());
@@ -209,17 +228,32 @@ impl Network {
                  most 64, or empty for none",
             ));
         }
-        if self.publisher_key.is_none() {
-            return Err(Error::MissingConfig(
-                "publisher_key is required: the network's identity covers the publisher its \
-                 nodes pin ([publisher] pubkey)",
-            ));
-        }
-        if self.consensus.sequencing == Sequencing::Validator && self.validator.is_none() {
-            return Err(Error::MissingConfig(
-                "validator is required under validator sequencing: the network's identity \
-                 covers the validator that orders its blocks ([validator] pubkey)",
-            ));
+        match self.consensus.sequencing {
+            Sequencing::L1 if self.publisher_key.is_none() => {
+                return Err(Error::MissingConfig(
+                    "publisher_key is required under L1 sequencing: the network's identity \
+                     covers the publisher its nodes pin ([publisher] pubkey)",
+                ));
+            }
+            Sequencing::L1 => {}
+            Sequencing::Validator if self.validator.is_none() => {
+                return Err(Error::MissingConfig(
+                    "validator is required under validator sequencing: the network's identity \
+                     covers the validator that orders its blocks and publishes them \
+                     ([validator] pubkey)",
+                ));
+            }
+            Sequencing::Validator => {
+                if self
+                    .publisher_key
+                    .is_some_and(|key| Some(key) != self.validator)
+                {
+                    return Err(Error::MissingConfig(
+                        "publisher_key must equal validator under validator sequencing, where \
+                         the validator is the publisher; leave publisher_key unset",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -253,17 +287,6 @@ impl Network {
     /// has: what an account made offline binds.
     pub fn genesis(&self) -> StateRoot {
         StateRoot::genesis_of(&self.id())
-    }
-
-    /// The key receipts are signed under: whoever orders sigils signs them,
-    /// the publisher under L1 sequencing and the validator under validator
-    /// sequencing. `publish` checks its own receipt against it, and a payee
-    /// a pending coin's.
-    pub fn receipt_key(&self) -> Option<XOnlyPublicKey> {
-        match self.consensus.sequencing {
-            Sequencing::L1 => self.publisher_key,
-            Sequencing::Validator => self.validator,
-        }
     }
 }
 
@@ -855,8 +878,9 @@ impl std::fmt::Display for Error {
             }
             .fmt(f),
             Error::PendingReceiptRejected => f.write_str(
-                "the pending coin's receipt does not verify under the pinned receipt key; check \
-                 publisher_key for L1 sequencing or validator for validator sequencing",
+                "the pending coin's receipt does not verify under the network's publisher key; \
+                 check publisher_key under L1 sequencing, or validator under validator \
+                 sequencing, where the validator is the publisher",
             ),
             Error::InvalidProof(what) => f.write_str(what),
             Error::Pruned(what) => f.write_str(what),
@@ -1093,7 +1117,7 @@ pub struct WalletService {
 
 /// A payment handed to this wallet before its sigil landed: a
 /// [`PendingCoin`] whose prepared sigil and coin opening verified and whose
-/// receipt verified under [`Network::receipt_key`], kept with the wallet
+/// receipt verified under [`Network::pinned_publisher`], kept with the wallet
 /// ([`Wallet::incoming`]) until the sigil lands and
 /// [`WalletService::complete_incoming`] credits the coin, or the sigil can no
 /// longer land. Preconfirmed, like the payer's side of it: the admitting
@@ -3155,19 +3179,12 @@ impl WalletService {
     async fn checked_publisher(&mut self) -> Result<(PublisherClient, XOnlyPublicKey), Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
-        // Whoever orders the sigil signs its receipt: the publisher under L1
-        // sequencing, the validator under validator sequencing.
-        let receipt_key = self.network.receipt_key().ok_or(Error::MissingConfig(
-            match self.network.consensus.sequencing {
-                Sequencing::L1 => {
-                    "publisher_key is required to publish: the publisher's receipt is \
-                     checked against it"
-                }
-                Sequencing::Validator => {
-                    "validator is required to publish: under validator sequencing the \
-                     validator's receipt is checked against it"
-                }
-            },
+        // The publisher signs the sigil's receipt: under validator
+        // sequencing that is the validator.
+        let receipt_key = self.network.pinned_publisher().ok_or(Error::MissingConfig(
+            "the network's publisher key is required to publish, since the receipt is \
+             checked against it: publisher_key under L1 sequencing, validator under \
+             validator sequencing, where the validator is the publisher",
         ))?;
         // Asked before anything is signed: a sigil signed for a publisher
         // that will not be sent it would hold every later transition until
@@ -3309,9 +3326,7 @@ impl WalletService {
                             publication.attestation.as_ref(),
                         )
                         .await?;
-                    if publication.response.commitment != tx.sigil.msg
-                        || publication.response.signature != tx.sigil.sig
-                    {
+                    if !publication.response.matches_sigil(&tx.sigil) {
                         return Err(Error::SpentByAnotherCopy);
                     }
                     break (tx, true);
@@ -3718,9 +3733,7 @@ impl WalletService {
         // An inclusion under this key may belong to another wallet copy's
         // state. Authenticate that it is our pending sigil before recording
         // confirmation, even when the later ratchet cannot yet finish.
-        if publication.response.commitment != sigil.msg
-            || publication.response.signature != sigil.sig
-        {
+        if !publication.response.matches_sigil(sigil) {
             return Err(WalletError::NotOurPublication.into());
         }
         // The sigil is under a root the pinned validator attested: its
@@ -4340,7 +4353,7 @@ impl WalletService {
 
     /// Keep a pending coin handed to this wallet, once checked, cheapest
     /// check first: the receipt verifies under the key this network's
-    /// admitting party signs with ([`Network::receipt_key`]) over the
+    /// admitting party signs with ([`Network::pinned_publisher`]) over the
     /// prepared sigil, the coin pays an address this wallet issued (the one
     /// of `mailbox`, if it came through a mailbox) and is new, and it opens
     /// under the sent coins its prepared sigil exposes. The prepared sigil's
@@ -4356,9 +4369,9 @@ impl WalletService {
         posted_at: Option<u64>,
         mailbox: Option<Address>,
     ) -> Result<Option<Received>, Error> {
-        let key = self.network.receipt_key().ok_or(Error::MissingConfig(
-            "the key that signs receipts is required to take a pending coin: publisher_key \
-             under L1 sequencing, validator under validator sequencing",
+        let key = self.network.pinned_publisher().ok_or(Error::MissingConfig(
+            "the network's publisher key, which signs receipts, is required to take a pending \
+             coin: publisher_key under L1 sequencing, validator under validator sequencing",
         ))?;
         if !verify_receipt(&PublicKey(key), &pending.prepared.sigil, &pending.receipt) {
             return Err(Error::PendingReceiptRejected);
@@ -4464,9 +4477,7 @@ impl WalletService {
         published_at: StateRoot,
         uniqueness_window: u32,
     ) -> Result<CoinProof, Error> {
-        if publication.commitment != pending.prepared.sigil.msg
-            || publication.signature != pending.prepared.sigil.sig
-        {
+        if !publication.matches_sigil(&pending.prepared.sigil) {
             return Err(WalletError::CoinProofRejected.into());
         }
         let chain = if pending.prepared.end == published_at {
@@ -4583,9 +4594,7 @@ impl WalletService {
                 Err(e) => return Err(e.into()),
             };
             let published_at = attested.root();
-            if publication.response.commitment != sigil.msg
-                || publication.response.signature != sigil.sig
-            {
+            if !publication.response.matches_sigil(&sigil) {
                 receipts.rejected += self.wallet.drop_incoming(&sigil).len();
                 self.persist().await?;
                 continue;

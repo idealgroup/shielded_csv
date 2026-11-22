@@ -82,7 +82,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   remains a trusted bridge payout after the configured L1 confirmation depth,
   with the same unbacked demo issuance and stub-proof limitations.
 - Publisher bundles authenticate attribution, and ingest accepts only the
-  configured publisher's bundles. The Bitcoin
+  configured publisher's bundles (under validator sequencing, only blocks the
+  pinned validator signed, the validator being the publisher). The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
   witness (`da_publish`), and reads both; only the witness carrier is relayed
   by Bitcoin Core. The witness carrier is covered by offline tests; its chain
@@ -155,8 +156,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
     clock is its own block count, and nothing ties a block to an L1 height;
   - the minimum block time `T_L2` is the validator's own setting; no other
     node can check it;
-  - the publisher and validator must run in one node (the validator signs
-    receipts and blocks in-process); a separate publisher cannot submit to a
+  - the publisher and validator must run in one node: the validator is the
+    publisher, with no key of its own beside the validator's, and signs
+    receipts and blocks in-process; a separate publisher cannot submit to a
     remote validator;
   - until its batch lands, a block's only source is the validator: the
     explorer's `sequenced` and `posted` states, and every wallet's L2
@@ -219,7 +221,7 @@ a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
 history MMR genesis leaf, and archive publication serving. These are not open divergences.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
-records (nullifier, commitment, signature, publisher) plus block
+records (nullifier, commitment, anchor, public nonce, publisher) plus block
 metadata so it can reconstruct publication proofs from a nullifier alone. A
 64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
 missing preimage. Revisit only if disk pressure or settled proof query patterns

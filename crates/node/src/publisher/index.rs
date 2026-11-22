@@ -27,7 +27,7 @@ const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE m
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 6;
+const INDEX_FORMAT: u32 = 7;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -160,6 +160,16 @@ impl Index {
                 let bytes =
                     hex::decode(block).map_err(|_| io::Error::other("bad logged block hex"))?;
                 let block = L2Block::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
+                // Followers check a block only by the aggregate of the
+                // batch posting it, which other responses with the same
+                // weighted sum satisfy as well. The record serves each
+                // signature, so each is checked here.
+                if !block.sigils.iter().all(|sigil| sigil.verify(&sigil.sig)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid sigil signature in a sequenced block of the publisher log",
+                    ));
+                }
                 let held: Option<Vec<u8>> = io(tx
                     .query_row(
                         "SELECT body FROM blocks WHERE ordinal=?",
@@ -186,7 +196,14 @@ impl Index {
                 if self.1 == Sequencing::Validator {
                     let batch =
                         Batch::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
-                    for block in batch.blocks {
+                    let conflicting = || {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "batch missing or conflicting sequenced record",
+                        )
+                    };
+                    let mut logged = Vec::with_capacity(batch.blocks.len());
+                    for block in &batch.blocks {
                         let held: Option<Vec<u8>> = io(tx
                             .query_row(
                                 "SELECT body FROM blocks WHERE ordinal=?",
@@ -194,13 +211,21 @@ impl Index {
                                 |r| r.get(0),
                             )
                             .optional())?;
-                        let held = held.as_deref().and_then(L2Block::decode);
-                        if held.as_ref().map(CarriedBlock::from) != Some(block.clone()) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "batch missing or conflicting sequenced record",
-                            ));
+                        let held = held
+                            .as_deref()
+                            .and_then(L2Block::decode)
+                            .ok_or_else(conflicting)?;
+                        if &CarriedBlock::from(&held) != block {
+                            return Err(conflicting());
                         }
+                        logged.push(held);
+                    }
+                    // The batch's one aggregate is over the logged blocks'
+                    // signatures, each checked when its block was logged.
+                    if Batch::from_blocks(&logged).response != batch.response {
+                        return Err(conflicting());
+                    }
+                    for block in &batch.blocks {
                         io(tx.execute(
                             "UPDATE blocks SET batch=? WHERE ordinal=?",
                             params![bid, block.ordinal],
@@ -698,7 +723,7 @@ mod tests {
     /// found, and neither touches the signed log or the queue.
     #[test]
     fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
-        for version in [0, 1, 2, 4, 99] {
+        for version in [0, 1, 2, 4, 5, 6, 99] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
             let queue = dir.join(QUEUE_FILE);
