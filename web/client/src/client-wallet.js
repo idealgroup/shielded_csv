@@ -54,7 +54,7 @@ const metadata = createWalletMetadata({
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
-const appData = createAppData({ metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage) });
+const appData = createAppData({ metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage), addressOf: (secret) => GlassWallet.gift_address(network, secret) });
 // The wallet whose app data this tab has put back (`syncAppData`).
 let appDataMerged = null;
 const DEMO_STARTING_BALANCE = startingBalance(network);
@@ -840,7 +840,12 @@ async function syncAppDataLocked() {
     appDataMerged = view.token;
     if (changed) metadata.refresh();
   }
-  const encoded = appData.encode();
+  const history = w.history();
+  const owned = {
+    funded: new Set(history.filter((t) => t.direction === "OUTGOING").map((t) => t.counterparty)),
+    couriers: new Set([w.contacts_courier(), ...w.contacts().flatMap((c) => [c.courier, c.card_courier]), ...history.map((t) => t.courier)].filter(Boolean)),
+  };
+  const encoded = appData.encode(owned);
   if (encoded !== w.app_data()) await w.set_app_data(encoded);
 }
 

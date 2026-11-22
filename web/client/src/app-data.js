@@ -72,23 +72,32 @@ export function mergeKey(name, local, incoming) {
 
 // The app data over the browser's stores: `metadata` is the wallet-scoped
 // store (`createWalletMetadata`), `storage` the plain one for the couriers,
-// `gifts` the given-gift store.
-export function createAppData({ metadata, storage, gifts }) {
+// `gifts` the given-gift store, and `addressOf(secret)` the address a gift
+// secret names here. The gift store and the couriers list are the browser's,
+// not a wallet's, so the blob takes only what this wallet owns (`encode`).
+export function createAppData({ metadata, storage, gifts, addressOf }) {
   const parse = (raw, fallback) => {
     try { return JSON.parse(raw) ?? fallback; } catch { return fallback; }
   };
   const emptyOf = (name) => (name === PAYEES ? {} : []);
-  const localKeys = () => {
+  // `owned.funded`: the addresses this wallet's history paid; `owned.couriers`:
+  // the couriers this wallet uses (its collection courier, its contacts', the
+  // ones its payments named).
+  const localKeys = (owned) => {
     const keys = {};
     for (const name of APP_DATA_METADATA_KEYS) keys[name] = parse(metadata.getItem(name), emptyOf(name));
     keys[REQUESTS] = Array.isArray(keys[REQUESTS]) ? keys[REQUESTS].filter((row) => !row?.faucet) : [];
-    keys[COURIERS] = parse(storage.getItem(COURIERS), []);
-    keys[GIFTS] = gifts.list().map(({ id, ...gift }) => gift);
+    const used = parse(storage.getItem(COURIERS), []);
+    keys[COURIERS] = Array.isArray(used) ? used.filter((url) => owned.couriers.has(url)) : [];
+    // A gift is this wallet's only if its history paid the gift's address.
+    keys[GIFTS] = gifts.list()
+      .filter((gift) => owned.funded.has(gift.address ?? addressOf(gift.secret)))
+      .map(({ id, ...gift }) => gift);
     return keys;
   };
   return {
-    // The blob for what is stored now.
-    encode: () => encodeAppData(localKeys()),
+    // The blob for what is stored here that `owned` says is this wallet's.
+    encode: (owned) => encodeAppData(localKeys(owned)),
     // Put `raw`'s values back where the browser lacks them, as one
     // synchronous change under the wallet lock (`metadata.bind().transact`).
     // Whether anything changed.
