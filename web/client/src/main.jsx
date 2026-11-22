@@ -549,11 +549,11 @@ function useOffered(value, check = null) {
 
 // Copy as a PressDepth, like every other button; it says when it copied.
 // `copier`: a useCopyToClipboard shared with another way to copy the same.
-function CopyPress({ value, label = "Copy", disabled, copier }) {
+function CopyPress({ value, label = "Copy", disabled, copier, wrapperClassName, className = "" }) {
   const own = useCopyToClipboard();
   const { copy, status } = copier ?? own;
   return (
-    <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label} className="min-w-[96px]">
+    <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label} wrapperClassName={wrapperClassName} className={`min-w-[96px] ${className}`}>
       <Swap id={status} className="gap-2">
         <Icon path={status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[14px]" />
         {status === "copied" ? "Copied" : status === "error" ? "Failed" : label}
@@ -689,8 +689,11 @@ const QR_FRAME = 22;
 // is no shorter than the smallest QR and its frame: the page scrolls from
 // there. From the last size fitted, so coming back finds that QR already
 // drawn.
-function useQrSize(room) {
+// With `tight` the box is no taller than the largest QR the page's width
+// allows, so a page that centres its content leaves no gap around the QR.
+function useQrSize(room, { tight = false } = {}) {
   const [size, setSize] = useState(() => fittedQr);
+  const [cap, setCap] = useState(null);
   const [slot, setSlot] = useState(null);
   useLayoutEffect(() => {
     if (!slot) return;
@@ -700,6 +703,7 @@ function useQrSize(room) {
       // In steps of 8: an animated resize redraws it a few times, not each frame.
       fittedQr = Math.max(QR_MIN, Math.floor(Math.min(width - QR_FRAME, height - QR_FRAME, 340) / 8) * 8);
       setSize(fittedQr);
+      if (tight) setCap(Math.min(width, 340 + QR_FRAME));
     };
     fit();
     const observer = new ResizeObserver(fit);
@@ -710,7 +714,7 @@ function useQrSize(room) {
   const slotProps = {
     ref: setSlot,
     className: "flex min-h-0 flex-1 items-center",
-    style: { minHeight: QR_MIN + QR_FRAME },
+    style: { minHeight: QR_MIN + QR_FRAME, maxHeight: cap ?? undefined },
   };
   return [size, slotProps];
 }
@@ -1302,6 +1306,9 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
 }
 
 // What to do next, as a numbered list for the top section above the tab bar.
+// A refusal in sentence case, unless it opens with an address or handle.
+const sentence = (text) => (/^[a-z]+(\s|$)/.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : text);
+
 function Steps({ items }) {
   return (
     <ol className="flex flex-col gap-2">
@@ -1381,6 +1388,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const [bridge, setBridge] = useState(null);
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
+  const [giftAmount, setGiftAmount] = useState(0);
   const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
   // The payee read, with its contact when it is one; `tell` opts in to
   // telling that contact the payment was this wallet's.
@@ -1555,7 +1563,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
       // replace the slide control, so a slide begun before they arrived
       // cannot confirm details its holder has not seen.
       setConfirmation((value) => value + 1);
-      setStatus("From a demo pool, while it lasts");
+      setStatus("");
       setBridge(null);
       setReading(false);
       move("pad");
@@ -1963,6 +1971,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
       return false;
     }
     setGift(onGift(sats));
+    setGiftAmount(sats);
     go("link");
     return true;
   };
@@ -2145,26 +2154,30 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     return [via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
   };
 
+  // A withdrawal is made on its own: nothing to add beside it.
+  const withdrawing = !!(start.withdraw || recipient?.withdraw);
+
   // The payments listed, in Activity's frame.
   const paymentList = (
     <div inert={submitting || undefined} className="no-scrollbar h-full overflow-y-auto rounded-[12px] border border-black dark:border-white">
       <AnimatePresence initial={false} mode="popLayout">
         {listed.map((p) => (
-          <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
+          <motion.div key={p.id} {...FADE} className={`flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white ${many && p.i === at ? "bg-black/[0.06] dark:bg-white/10" : ""}`}>
             <PressDepth
               depth={0}
               aria-label={`Change the payment to ${label(p)}`}
+              aria-current={many && p.i === at ? "true" : undefined}
               onClick={() => pick(p.i)}
               wrapperClassName="min-w-0 flex-1"
               className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
             >
-              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-medium"}`}>{label(p)}</span>
+              <span className="w-full truncate text-[14px] font-medium">{label(p)}</span>
               <span className="w-full truncate text-[12px] tabular-nums">{details(p)}</span>
             </PressDepth>
             <div className="text-right tabular-nums">
               {p.pasted && !p.amount ? <div className="text-[12px]">Enter amount</div> : (
                 <>
-                  <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
+                  <div className="text-[14px] font-medium text-red-600 dark:text-[#f44336]">-{formatBtc(p.amount)}</div>
                   <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
                 </>
               )}
@@ -2175,7 +2188,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           </motion.div>
         ))}
       </AnimatePresence>
-      {mode === "pad" && <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>}
+      {mode === "pad" && !withdrawing && <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>}
     </div>
   );
 
@@ -2194,15 +2207,30 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         </Slide>
       ) : (
         <Slide key="balance" dir={side} className="absolute inset-0">
-          <Balance balance={balance} usd={formatUsd(balance, price)} />
+          {start.withdraw ? (
+            // Opened from Activity's footer: its own heading, and Back to Activity.
+            <>
+              <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
+                <h1 className="text-[24px] font-semibold leading-none">Withdraw</h1>
+                <div className="h-5 text-[14px] tabular-nums">{balance !== null ? `${formatBtc(balance)} available` : ""}</div>
+              </section>
+              <div className="absolute left-0 top-0 z-10">
+                <TextAction icon={CHEVRON_LEFT_ICON} onClick={() => { cancelRead(); onDone(); }}>Back</TextAction>
+              </div>
+            </>
+          ) : (
+            <Balance balance={balance} usd={formatUsd(balance, price)} />
+          )}
         </Slide>
       )
-    ) : mode === "gift" ? (
+    ) : mode === "gift" || mode === "link" ? (
       <Slide key="gift-balance" dir={side} className="absolute inset-0">
         <Balance balance={balance} usd={formatUsd(balance, price)} />
-        <div className="absolute left-0 top-0 z-10">
-          <TextAction icon={CHEVRON_LEFT_ICON} onClick={() => go("to")}>Back</TextAction>
-        </div>
+        {mode === "gift" && (
+          <div className="absolute left-0 top-0 z-10">
+            <TextAction icon={CHEVRON_LEFT_ICON} onClick={() => go("to")}>Back</TextAction>
+          </div>
+        )}
       </Slide>
     ) : (
       // Above the body: on a short screen the steps and Back reach past
@@ -2213,9 +2241,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
             items={
               mode === "scan"
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
-                : mode === "unlock"
-                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]
-                  : ["Send the link or show the QR", "Their wallet opens and takes the coins"]
+                : ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]
             }
           />
           {mode === "unlock" && <PressDepth onClick={() => {
@@ -2282,7 +2308,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
             <AnimatePresence initial={false}>
               {(recipientError || sendError) && (
                 <motion.div key={recipientError || sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
-                  <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                  <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                   {reuseChoice}
                   <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
                     <Icon path={CLOSE_ICON} className="size-[12px]" />
@@ -2319,7 +2345,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         )}
         {mode === "link" && (
           <Slide key="link" dir={side} className="flex flex-1 flex-col">
-            <GiftQr gift={gift} onBack={() => go("to")} />
+            <GiftQr gift={gift} amount={giftAmount} onBack={() => go("to")} />
           </Slide>
         )}
         {mode === "unlock" && bridge?.gate && (
@@ -2341,7 +2367,14 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
-            {sendError && <p role="alert" className="pb-2 text-[12px] text-red-600 dark:text-red-400">{sendError}</p>}
+            {sendError && (
+              <div className="mb-2 flex items-center gap-2 rounded-[12px] border border-red-600 py-2 pl-3.5 pr-2 dark:border-red-400">
+                <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(sendError)}</p>
+                <PressDepth depth={0} aria-label="Dismiss" onClick={() => setSendError("")} className="h-8! w-8! shrink-0 border-0! px-0!">
+                  <Icon path={CLOSE_ICON} className="size-[12px]" />
+                </PressDepth>
+              </div>
+            )}
             <div inert={submitting || undefined}>
               {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
                 <div className="flex pb-2">
@@ -2358,6 +2391,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                   “{recipient.lightning.description}”
                 </p>
               )}
+              {mode === "pad" && recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
               {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[12px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
               <AmountLine
                 amount={amount}
@@ -2367,18 +2401,20 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                   // other currency.
                   many ? (
                     <span className="truncate">
-                      <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
+                      <Swap id={status || "many"}>{status ? <Notice>{status}</Notice> : `${formatBtc(sats + others)} total`}</Swap>
                     </span>
                   ) : (
                     <span className="truncate">
                       {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
                       {" · "}
-                      <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
+                      <Swap id={status || "available"}>
+                        {status ? <Notice>{status}</Notice> : balance !== null ? <span className={amount.hit ? "font-semibold text-red-600 dark:text-red-400" : ""}>{formatBtc(balance)} available</span> : ""}
+                      </Swap>
                     </span>
                   )
                 }
               />
-              <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} />
+              <Keypad onPress={amount.press} onAdd={mode === "pad" && !withdrawing ? addAnother : undefined} />
               <div className="mt-2">
                 <SlideToConfirm
                   key={confirmation}
@@ -2499,7 +2535,7 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
       else onUnlocked();
     } catch (e) {
       const said = uiError(e, "The post could not be checked");
-      setError(said.charAt(0).toUpperCase() + said.slice(1));
+      setError(sentence(said));
     } finally {
       setBusy(false);
     }
@@ -2554,6 +2590,17 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   const [sats, setSats] = useState(initial || 0);
   const [scope, animate] = useAnimate();
   const shake = () => animate(scope.current, { x: [0, -10, 10, -6, 6, 0] }, { duration: 0.36 });
+  // Set for a moment when a key was refused for the limit: the figure shakes
+  // and what is available is emphasised.
+  const [hit, setHit] = useState(false);
+  const hitTimer = useRef(null);
+  useEffect(() => () => clearTimeout(hitTimer.current), []);
+  const overLimit = () => {
+    setHit(true);
+    clearTimeout(hitTimer.current);
+    hitTimer.current = setTimeout(() => setHit(false), 1600);
+    return shake();
+  };
   const satsFrom = (value, usd) => (usd ? (price ? Math.round(((parseInt(value) || 0) / 100 / price) * 1e8) : 0) : parseInt(value) || 0);
   const press = (key) => {
     if (fixed) return shake();
@@ -2567,7 +2614,7 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     if (amountStr.length >= (inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS)) return;
     const value = amountStr + key;
     const next = satsFrom(value, inUsd);
-    if (limit(next)) return shake();
+    if (limit(next)) return overLimit();
     setAmountStr(value);
     setSats(next);
   };
@@ -2582,7 +2629,13 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     setInUsd(false);
     setSats(value);
   };
-  return { amountStr, inUsd, sats, scope, shake, press, setCurrency, set };
+  return { amountStr, inUsd, sats, scope, shake, hit, press, setCurrency, set };
+}
+
+// A pad's refusal in the line under the figure: red, so it is not read as
+// the figure's other currency.
+function Notice({ children }) {
+  return <span role="alert" className="font-medium text-red-600 dark:text-red-400">{children}</span>;
 }
 
 // ₿ or $ for the amount being typed (`useAmount`).
@@ -3591,9 +3644,9 @@ function hostOf(url) {
 // The giver's side of a gift: the link carries the secret of the account the
 // gift was paid to, as a QR and to copy or share. Whoever holds it can take
 // the coins, and the giver can still spend them until it is taken.
-function GiftQr({ gift, onBack }) {
+function GiftQr({ gift, amount, onBack }) {
   const room = useRef(null);
-  const [size, slot] = useQrSize(room);
+  const [size, slot] = useQrSize(room, { tight: true });
   const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
@@ -3612,7 +3665,9 @@ function GiftQr({ gift, onBack }) {
   }, [gift]);
 
   return (
-    <div ref={room} className="flex flex-1 flex-col items-center gap-3">
+    <div ref={room} className="flex flex-1 flex-col items-center justify-center gap-3">
+      <h2 className="text-[16px] font-semibold tabular-nums">Gift of {formatBtc(amount)}</h2>
+      <Steps items={["Send the link or show the QR", "Their wallet opens and takes the coins"]} />
       <div {...slot}>
         <QrCanvas text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" size={size} />
       </div>
@@ -3748,12 +3803,12 @@ function GiftLanding({ secret, onCreate }) {
       )}
       {status === "ready" && (
         <AnimatePresence initial={false} mode="popLayout">
-          <motion.div key={have ? "have" : "choose"} {...FADE} className={`flex flex-col gap-3 ${have ? "items-center" : ""}`}>
+          <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
             {have ? (
               <>
                 <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
-                <CopyPress value={giftUrl(secret)} label="Copy link" />
-                <PressDepth onClick={() => setHave(false)}>Back</PressDepth>
+                <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
+                <PressDepth onClick={() => setHave(false)} className="h-11! w-full text-[15px]!">Back</PressDepth>
               </>
             ) : (
               <>

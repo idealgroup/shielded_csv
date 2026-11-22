@@ -248,7 +248,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
-        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"] }, children),
+        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children),
         usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, trailing, readOnly, hint }) => React.createElement("label", null,
@@ -1732,7 +1732,7 @@ for (const selected of [null, "payee", "first", "second"]) {
         for (const payee of ["first", "second"]) {
           const row = app.button(`Change the payment to ${payee}…${payee}`);
           assert.ok(row, "unrelated scheduled payments remain on the open pad");
-          assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected);
+          assert.equal(row.getAttribute("aria-current") === "true", payee === expected);
         }
         await app.click("Slide to send 2 payments");
         assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
@@ -1878,7 +1878,7 @@ for (const selected of ["payee", "first", "second"]) {
       for (const payee of ["first", "second"]) {
         const row = app.button(`Change the payment to ${payee}…${payee}`);
         assert.ok(row, "every independent payee remains scheduled");
-        assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected,
+        assert.equal(row.getAttribute("aria-current") === "true", payee === expected,
           "the selected surviving payment remains on the pad, or the next one replaces a removed selection");
       }
       await app.click("Slide to send 2 payments");
