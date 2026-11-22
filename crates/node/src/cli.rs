@@ -194,6 +194,7 @@ struct ValidatorSettings {
 
 struct CourierSettings {
     addr: String,
+    origin: String,
     data_dir: PathBuf,
     limits: CourierLimits,
 }
@@ -383,8 +384,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             anyhow::bail!("[courier] data_dir is required");
         };
         let defaults = CourierLimits::default();
+        let addr = file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into());
+        let origin = file
+            .courier
+            .origin
+            .unwrap_or_else(|| format!("http://{addr}"));
+        anyhow::ensure!(
+            origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"))
+                .is_some_and(|host| !host.is_empty() && !host.contains('/'))
+                && origin.is_ascii()
+                && origin == origin.to_ascii_lowercase(),
+            "[courier] origin must be a lowercase `scheme://host[:port]` with no path"
+        );
         Some(CourierSettings {
-            addr: file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into()),
+            addr,
+            origin,
             data_dir,
             limits: CourierLimits {
                 mailbox_cap: file.courier.mailbox_cap.unwrap_or(defaults.mailbox_cap),
@@ -2000,7 +2016,7 @@ where
         set.spawn(async move { validator_server::serve(key, ledger, &addr).await });
     }
     if let Some(cfg) = &s.courier {
-        spawn_courier(set, cfg)?;
+        spawn_courier(set, cfg, &s.da)?;
     }
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
         // Whoever orders sigils signs their receipts: the publisher under L1
@@ -2132,12 +2148,14 @@ where
 fn spawn_courier(
     set: &mut JoinSet<std::io::Result<()>>,
     cfg: &CourierSettings,
+    da: &str,
 ) -> std::io::Result<()> {
     let store = Arc::new(CourierStore::open(cfg.data_dir.clone(), cfg.limits)?);
     courier::spawn_sweeper(store.clone());
     let addr = cfg.addr.clone();
     println!("courier listening on http://{addr}");
-    set.spawn(async move { courier::serve(store, &addr).await });
+    let (origin, hrp) = (cfg.origin.clone(), courier::hrp_for_da(da));
+    set.spawn(async move { courier::serve(store, &addr, origin, hrp).await });
     Ok(())
 }
 
@@ -2146,6 +2164,7 @@ async fn run_courier_only(settings: Settings) -> anyhow::Result<()> {
     spawn_courier(
         &mut set,
         settings.courier.as_ref().expect("courier is enabled"),
+        &settings.da,
     )?;
     join_servers(set).await
 }

@@ -67,6 +67,8 @@ block_time_ms = 2000
 [courier]
 enable = true
 addr = "127.0.0.2:9310"
+# What wallets sign requests for: the 8443 site, as the deploy names it.
+origin = "https://DEPLOY_HOST:8443"
 data_dir = "/var/lib/glasscoins/node-l2/courier"
 
 [explorer]
