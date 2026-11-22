@@ -70,15 +70,6 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         open={restoring}
         onClose={() => setRestoring(false)}
         title="Enter your 12 words"
-        footer={
-          <>
-            <PressDepth onClick={restoreFile}>From file</PressDepth>
-            <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
-            <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
-              Restore
-            </PressDepth>
-          </>
-        }
       >
         {/* Above the words, where a small phone shows it without scrolling. */}
         {error && <p className="mb-2 text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
@@ -89,6 +80,13 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
             setError("");
           }}
         />
+        <div className="flex justify-end gap-2 pt-2">
+          <PressDepth onClick={restoreFile}>From file</PressDepth>
+          <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
+          <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
+            Restore
+          </PressDepth>
+        </div>
       </Modal>
     </main>
   );

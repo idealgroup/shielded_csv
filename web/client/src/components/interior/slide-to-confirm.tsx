@@ -16,6 +16,16 @@ import {
   useTransform,
 } from "motion/react";
 
+// The knob's ring is for the keyboard: a focus that follows Tab. A focus the
+// app gives it (the pad opening) is not shown one, whatever the browser's
+// heuristic says after a key press elsewhere.
+let tabbedAt = -Infinity;
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") tabbedAt = event.timeStamp;
+  }, true);
+}
+
 const CELL = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 } as const;
 const CROSSFADE = {
   type: "spring",
@@ -224,13 +234,18 @@ export function SlideToConfirm({
   });
 
   const reduced = useReducedMotion();
+  const [ringed, setRinged] = useState(false);
   const hintId = useId();
   const fade = reduced ? INSTANT : CROSSFADE;
 
   return (
     <div
       ref={trackRef}
-      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-black dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] dark:has-[:focus-visible]:ring-white ${
+      onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
+      onBlurCapture={() => setRinged(false)}
+      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
+        ringed ? "ring-2 ring-black dark:ring-white" : ""
+      } ${
         disabled ? "opacity-50" : ""
       } ${className}`}
     >
