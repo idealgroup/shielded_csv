@@ -32,15 +32,17 @@ import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
-import { createWalletMetadata } from "./wallet-metadata.js";
+import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
 import { removalGuard } from "./previous-network.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
-// Browser-only UI metadata belongs to the public wallet identity and pinned
-// network. Keyfiles and signed payment state remain in their existing stores.
+// Browser-only UI metadata belongs to the public wallet identity and the
+// protocol network identity (`activateMetadata`), so it survives a rotated
+// L1 validator key and never crosses to another network. Keyfiles and signed
+// payment state remain in their existing stores.
 const metadata = createWalletMetadata({
   storage: localStorage,
-  scope: [network.chain, network.publisher_key, network.validator, network.sequencing],
+  formerScopes: formerNetworkScopes(network),
   transact: (change) => serialized(change),
 });
 // The courier this wallet's requests name: the network's by default, one
@@ -618,7 +620,7 @@ function locked(fn) {
     // Metadata activation may have failed while this keyfile still opened.
     // Retry under the wallet lock, including after another tab changed only
     // the metadata generation or storage recovered without a keyfile change.
-    if (wallet) metadata.activate(wallet.identity());
+    if (wallet) activateMetadata(wallet);
     turn = { before, seq };
     try {
       return await fn();
@@ -688,6 +690,14 @@ addEventListener("storage", (event) => {
   if (event.key === KEYFILE_KEY || event.key === null) emitWalletEvent({ type: "wallet_changed" });
 });
 
+// Bind the metadata to `instance` on this network. The wasm derives the
+// network identity, so this runs only once it has loaded, which an open
+// wallet shows. The chain is no part of that identity, but payment requests
+// are written for one chain, so it is part of the scope.
+function activateMetadata(instance) {
+  metadata.activate(instance.identity(), [network.chain, GlassWallet.network_id(network)]);
+}
+
 async function ensureReady() {
   if (!ready) {
     ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
@@ -714,7 +724,7 @@ async function storedMnemonic() {
 }
 
 function load(instance) {
-  metadata.activate(instance.identity());
+  activateMetadata(instance);
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // The wasm defers each event to a microtask, which can run while the call
@@ -727,7 +737,7 @@ function load(instance) {
 // an older tab must reconcile a replacement before retiring UI metadata.
 async function cleanupMetadata() {
   return serialized(() => {
-    metadata.activate(requireWallet().identity());
+    activateMetadata(requireWallet());
     return metadata.cleanup();
   });
 }

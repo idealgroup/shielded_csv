@@ -10,19 +10,51 @@ export const WALLET_METADATA_KEYS = Object.freeze([
 export const RETIRED_METADATA_KEYS = Object.freeze([
   "glass_requested", "glass_dismissed", "glass_contact_card", "glass_contacts",
 ]);
+const ALL_METADATA_KEYS = [...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS];
 const owned = new Set(WALLET_METADATA_KEYS);
 const PREFIX = "glass_wallet_metadata:v1:";
+
+// Every setting of `network` an earlier build could have kept this network's
+// metadata under: those builds scoped it by the raw network.json fields,
+// which can spell one network several ways. Under L1 sequencing `sequencing`
+// may be left out or say "l1". Under validator sequencing `publisher_key`
+// is also looked for left out and naming the validator, the spellings of a
+// network whose validator is its publisher; a network that never used them
+// holds nothing there.
+// The spelling `network` itself uses comes first: where two spellings hold
+// a value for one key, `createWalletMetadata` keeps the first's. Only the
+// keys served now can be named, so entries saved under an L1 validator key
+// that has since been rotated away are not found.
+export function formerNetworkScopes(network) {
+  const sequenced = network.sequencing === "validator";
+  const publishers = sequenced ? [undefined, network.validator] : [network.publisher_key];
+  const modes = sequenced ? ["validator"] : [undefined, "l1"];
+  const spelled = [network.chain, network.publisher_key, network.validator, network.sequencing];
+  const all = [spelled, ...publishers.flatMap(publisher => modes.map(mode => [network.chain, publisher, network.validator, mode]))];
+  const seen = new Set();
+  return all.filter(scope => { const text = JSON.stringify(scope); return !seen.has(text) && seen.add(text); });
+}
 
 // Activation, cleanup and mutations run under the SDK's wallet lock. The registry keeps
 // the last owner even when recording its replacement fails, so a reload can
 // resume cleanup. Its generation also invalidates bindings in other tabs.
-export function createWalletMetadata({ storage, scope, transact = null }) {
-  const registryKey = PREFIX + "registry:" + JSON.stringify(scope);
-  const physicalKey = (owner, key) => PREFIX + JSON.stringify([scope, owner, key]);
+//
+// `scope` names the network the metadata belongs to. The app passes none
+// here and gives the protocol network identity with the first `activate`,
+// once the wasm that derives it has loaded: a rotated L1 validator key then
+// keeps the scope, and networks that differ in anything their identity
+// covers (the DA marker, say) never share one. Until a scope is known there
+// is no owner either, so nothing is read or written.
+export function createWalletMetadata({ storage, scope = null, formerScopes = [], transact = null }) {
+  const registryKeyOf = of => PREFIX + "registry:" + JSON.stringify(of);
+  const physicalKeyOf = (of, owner, key) => PREFIX + JSON.stringify([of, owner, key]);
+  const registryKey = () => registryKeyOf(scope);
+  const physicalKey = (owner, key) => physicalKeyOf(scope, owner, key);
   let identity = null;
   let generation = null;
   let revision = 0;
-  const legacy = new Set([...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS]);
+  let moved = false;
+  const legacy = new Set(ALL_METADATA_KEYS);
   const listeners = new Set();
   const notify = () => {
     for (const listener of listeners) {
@@ -30,46 +62,151 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
       try { listener(identity); } catch {}
     }
   };
-  const readRegistry = () => {
-    const raw = storage.getItem(registryKey);
-    if (raw === null) return null;
-    const saved = JSON.parse(raw);
+  const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+  const parseRegistry = saved => {
     if (!saved || typeof saved.owner !== "string" || !saved.owner ||
         !Number.isSafeInteger(saved.generation) || saved.generation < 1 ||
-        !Array.isArray(saved.retired) || saved.retired.some(owner => typeof owner !== "string" || !owner)) {
+        !Array.isArray(saved.retired) || saved.retired.some(owner => typeof owner !== "string" || !owner) ||
+        (saved.moving !== undefined && !Array.isArray(saved.moving))) {
       throw new Error("Saved wallet metadata registry could not be read");
     }
     return saved;
   };
-  const saveRegistry = registry => storage.setItem(registryKey, JSON.stringify(registry));
+  const readRegistry = () => {
+    const raw = storage.getItem(registryKey());
+    return raw === null ? null : parseRegistry(JSON.parse(raw));
+  };
+  // What a former scope's registry key holds: nothing, the registry an
+  // earlier build kept, or the marker (`MOVED`) this build put in its place.
+  const MOVED = JSON.stringify({ moved: true });
+  const readFormer = former => {
+    const raw = storage.getItem(registryKeyOf(former));
+    if (raw === null) return null;
+    // Content that is no registry belongs to no wallet this build can name:
+    // it is neither taken nor closed, and holds up nothing here.
+    try {
+      const saved = JSON.parse(raw);
+      return saved?.moved === true ? { moved: true } : parseRegistry(saved);
+    } catch { return { unreadable: true }; }
+  };
+  // Replace a former registry by the marker. Deletions it still owed come
+  // first, since the marker drops its record of them; `also` names an owner
+  // being deleted with it.
+  const closeFormer = (former, saved, also = []) => {
+    for (const gone of new Set([...saved.retired, ...also])) {
+      for (const key of ALL_METADATA_KEYS) storage.removeItem(physicalKeyOf(former, gone, key));
+    }
+    for (const key of RETIRED_METADATA_KEYS) storage.removeItem(physicalKeyOf(former, saved.owner, key));
+    storage.setItem(registryKeyOf(former), MOVED);
+  };
+  const saveRegistry = registry => storage.setItem(registryKey(), JSON.stringify(registry));
   const adopt = registry => {
     if (generation !== registry.generation) { generation = registry.generation; revision++; }
   };
-  const reconcile = () => {
-    let registry = readRegistry();
-    if (!registry) {
-      registry = { owner: identity, generation: 1, retired: [] };
-      saveRegistry(registry);
-    } else if (registry.owner !== identity) {
-      registry = {
-        owner: identity, generation: registry.generation + 1,
-        retired: [...new Set([...registry.retired, registry.owner])],
-      };
-      // Do not adopt this generation or delete old data unless the transition
-      // is durable. The previous registry is sufficient to retry after reload.
-      saveRegistry(registry);
+  // Move one stored value, never dropping it. A store too full to hold it
+  // twice has the source removed first and put back if the write still
+  // fails; only a tab killed between those two calls could lose the value.
+  const move = (from, to) => {
+    const value = storage.getItem(from);
+    if (value === null) return;
+    if (storage.getItem(to) === null) {
+      try { storage.setItem(to, value); }
+      catch (error) {
+        storage.removeItem(from);
+        try { storage.setItem(to, value); }
+        catch { storage.setItem(from, value); throw error; }
+        return;
+      }
     }
-    adopt(registry);
+    storage.removeItem(from);
+  };
+  // Take over the entries an earlier build kept for the active wallet under
+  // the raw spellings of this network's settings (`formerScopes`). Every
+  // activation looks, so a former registry is taken whenever its own wallet
+  // opens here, whether or not another wallet opened first.
+  //
+  // - Only registries the active wallet owns are taken. Those scopes left
+  //   out what tells networks apart (the DA marker), so a registry of
+  //   another owner may be another network's wallet: it stays as it is until
+  //   its own wallet opens. A wallet still awaiting deletion here waits
+  //   until that is done, so that the deletion cannot remove what moved.
+  // - The registry here is saved first, listing the taken scopes as
+  //   `moving`: the record of an unfinished move. It is made before a former
+  //   scope is touched and kept under this scope, so later settings naming
+  //   other former scopes (a rotated L1 validator key) cannot lose track of
+  //   it. Nothing is read or written here while it stands, and any
+  //   activation finishes it (`finishMove`), for whichever wallet it names.
+  // - Deletions a listed scope still owed come next: entries of its retired
+  //   owners are removed there, so an owner awaiting deletion never moves.
+  // - The scope's registry is then replaced by a marker, which stays for
+  //   good. A tab still running an earlier build cannot read it as a
+  //   registry, so its metadata reads and writes fail until it reloads: it
+  //   can neither save entries where this build no longer looks nor change
+  //   what is moving. A scope that tab gave to another wallet in the
+  //   meantime is left out of the move.
+  // - The entries move one key at a time, so the store never holds more than
+  //   one value twice, and the registry is saved again without `moving`.
+  //   A value already here is kept: with several spellings each holding
+  //   entries of the wallet, a key keeps the value of the first, in
+  //   `formerScopes` order, that holds one.
+  // - When another wallet is the one opening, `reconcile` retires the moved
+  //   wallet as it would any previous owner once its move is finished, so
+  //   its half-moved entries are deleted and cannot return with it.
+  // - A former scope holding no registry gets the marker too. Otherwise a
+  //   tab of an earlier build could start a registry there and save entries
+  //   unseen here. A failed write is tried again on each activation; should
+  //   such a tab start a registry first, it is taken like any other.
+  const others = () => formerScopes.filter(former => !same(former, scope));
+  const finishMove = ({ owner, generation, retired, moving }) => {
+    const sources = [];
+    for (const former of moving) {
+      const saved = readFormer(former);
+      if (!saved || (!saved.moved && saved.owner !== owner)) continue;
+      if (!saved.moved) closeFormer(former, saved);
+      sources.push(former);
+    }
+    for (const key of WALLET_METADATA_KEYS) {
+      for (const former of sources) move(physicalKeyOf(former, owner, key), physicalKey(owner, key));
+    }
+    const registry = { owner, generation, retired };
+    saveRegistry(registry);
+    // The values under this scope changed without a new owner or generation.
+    // Listeners are told so that they reread them; bindings stay valid, or
+    // the action whose activation made the move would be refused.
+    moved = true;
     return registry;
+  };
+  const adoptFormer = registry => {
+    const moving = [];
+    for (const former of others()) {
+      // A former registry that cannot be read is no reason to fail here.
+      try {
+        const saved = readFormer(former);
+        if (!saved) storage.setItem(registryKeyOf(former), MOVED);
+        else if (!saved.moved && saved.owner === identity) moving.push(former);
+      } catch {}
+    }
+    if (!moving.length || registry.retired.includes(identity)) return registry;
+    saveRegistry({ ...registry, moving });
+    return finishMove({ ...registry, moving });
   };
   const clearRetired = registry => {
     const failures = [];
     const pending = [];
     for (const owner of registry.retired) {
       let failed = false;
-      for (const key of [...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS]) {
+      for (const key of ALL_METADATA_KEYS) {
         try { storage.removeItem(physicalKey(owner, key)); }
         catch (error) { failed = true; failures.push(error); }
+      }
+      // A former registry this owner still holds (see `adoptFormer`) goes
+      // with it, or the owner's return would bring those entries back.
+      for (const former of others()) {
+        try {
+          const saved = readFormer(former);
+          if (!saved || saved.moved || saved.owner !== owner) continue;
+          closeFormer(former, saved, [owner]);
+        } catch (error) { failed = true; failures.push(error); }
       }
       if (failed) pending.push(owner);
     }
@@ -84,6 +221,35 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     }
     return { failures, unblocked };
   };
+  // Owed deletions run before a move is finished or recorded: they need no
+  // room and may free what the move needs.
+  const reconcile = () => {
+    const failures = [];
+    let unblocked = false;
+    const clear = registry => {
+      const cleared = clearRetired(registry);
+      failures.push(...cleared.failures);
+      unblocked ||= cleared.unblocked;
+      return readRegistry();
+    };
+    let registry = readRegistry();
+    if (registry?.moving) registry = finishMove(clear(registry));
+    if (!registry) {
+      registry = { owner: identity, generation: 1, retired: [] };
+      saveRegistry(registry);
+    } else if (registry.owner !== identity) {
+      registry = {
+        owner: identity, generation: registry.generation + 1,
+        retired: [...new Set([...registry.retired, registry.owner])],
+      };
+      // Do not adopt this generation or delete old data unless the transition
+      // is durable. The previous registry is sufficient to retry after reload.
+      saveRegistry(registry);
+    }
+    registry = adoptFormer(clear(registry));
+    adopt(registry);
+    return { failures, unblocked };
+  };
   const cleanup = () => {
     const failures = [];
     for (const key of legacy) {
@@ -91,7 +257,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
       catch (error) { failures.push(error); }
     }
     if (identity !== null) {
-      try { failures.push(...clearRetired(reconcile()).failures); }
+      try { failures.push(...reconcile().failures); }
       catch (error) { failures.push(error); }
       for (const key of RETIRED_METADATA_KEYS) {
         try { storage.removeItem(physicalKey(identity, key)); }
@@ -100,6 +266,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     }
     // A successful read can recover UI hydration even when it required no
     // write. Revision changes only for an actual owner/generation transition.
+    moved = false;
     notify();
     return { failures, retry: cleanup };
   };
@@ -111,7 +278,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
       if (owner !== identity || boundRevision !== revision) throw new Error("Wallet changed; retry with the current wallet");
       if (owner === null) return;
       const registry = readRegistry();
-      if (!registry || boundGeneration === null || registry.owner !== owner || registry.generation !== boundGeneration) {
+      if (!registry || registry.moving || boundGeneration === null || registry.owner !== owner || registry.generation !== boundGeneration) {
         throw new Error("Wallet metadata changed or is awaiting activation; retry with the current wallet");
       }
       if (registry.retired.includes(owner)) throw new Error("Previous wallet metadata is awaiting cleanup");
@@ -152,17 +319,21 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     getItem: key => bind().getItem(key),
     setItem: (key, value) => bind().setItem(key, value),
     removeItem: key => bind().removeItem(key),
-    activate(owner) {
+    // `network`, when given, is the scope from here on (see above).
+    activate(owner, network = scope) {
       if (typeof owner !== "string" || !owner) throw new Error("Wallet identity is required");
+      if (network === null || network === undefined) throw new Error("Wallet network is required");
       const before = revision;
-      if (owner !== identity) { identity = owner; generation = null; revision++; }
+      if (owner !== identity || !same(network, scope)) {
+        identity = owner; scope = network; generation = null; revision++;
+      }
       let unblocked = false;
-      try { ({ unblocked } = clearRetired(reconcile())); } catch {}
-      if (revision !== before || unblocked) notify();
+      try { ({ unblocked } = reconcile()); } catch {}
+      if (revision !== before || unblocked || moved) { moved = false; notify(); }
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     handlesStorageEvent(event, key) {
-      return owned.has(key) && identity !== null && (event.key === null || event.key === registryKey || event.key === physicalKey(identity, key));
+      return owned.has(key) && identity !== null && (event.key === null || event.key === registryKey() || event.key === physicalKey(identity, key));
     },
     cleanup,
   };

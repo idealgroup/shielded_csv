@@ -949,6 +949,18 @@ impl GlassWallet {
         Ok(wallet.mnemonic().map(|m| m.to_string()))
     }
 
+    /// The identity of `network` ([`Network::id`]) as hex: what its nodes
+    /// and wallets derive from the consensus, the DA marker and the pinned
+    /// keys. Two settings that spell one network give the same value (a
+    /// rotated validator key under L1 sequencing, which the identity does
+    /// not cover), and two networks never do. The app keeps its per-network browser data under it. An
+    /// unparseable or incomplete `network` is an error.
+    pub fn network_id(network: JsValue) -> Result<String, JsValue> {
+        let network = parse_network(network)?;
+        network.require_identity().map_err(error)?;
+        Ok(network.id().to_string())
+    }
+
     /// Whether the stored wallet was made on another network than `network`,
     /// such as the one this deployment ran before a reset: it parses, but
     /// `open` refuses it ([`Network::check`]), and its coins cannot be spent
