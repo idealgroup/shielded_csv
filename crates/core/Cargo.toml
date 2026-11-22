@@ -21,6 +21,10 @@ keccak.workspace = true
 serde.workspace = true
 bincode.workspace = true
 merkle-cbt.workspace = true
+bitcoin-hpke.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# bitcoin-hpke's secp256k1 backend pulls in getrandom 0.2 (through rand 0.8),
+# which needs its own browser backend.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }

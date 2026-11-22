@@ -277,13 +277,17 @@ impl AccountState {
         Ok(coin)
     }
 
-    /// Receive a coin addressed to this account at `blind`, crediting the
-    /// balance. Rejects a coin for another account or one already received.
+    /// Receive a coin addressed to this account under `key` and `blind`,
+    /// crediting the balance. Rejects a coin for another account or one
+    /// already received.
     ///
     /// The check is the spec's transition-4 condition — *"verify recipient:
     /// Address belongs to current account"* — as an **identity-equality
-    /// opening**: `coin.recipient` must equal `H(identity ‖ blind)` for *this*
-    /// account's pinned identity, with only the blind supplied by the caller.
+    /// opening**: `coin.recipient` must equal `H_addr(Q, H_bid(identity,
+    /// blind))` for *this* account's pinned identity, with only the key `Q`
+    /// and the blind supplied by the caller. `Q` is free: it is hashed, never
+    /// checked against the account, since the binding already ties the
+    /// address to it.
     ///
     /// That shape is deliberate. Knowing another account's identity digest and
     /// blinds does not let this account credit a coin addressed to them: the
@@ -303,10 +307,11 @@ impl AccountState {
     pub fn receive(
         &mut self,
         coin: &Coin,
+        key: &PublicKey,
         blind: &Digest,
         absence: &CompiledNonInclusionProof,
     ) -> Result<(), BalanceError> {
-        if coin.recipient != Address::derive(&self.identity, blind) {
+        if coin.recipient != Address::open(key, &self.identity, blind) {
             return Err(BalanceError::WrongRecipient);
         }
         let received = SmtAccumulator::root_after_insert(
@@ -450,7 +455,8 @@ mod tests {
     fn receiving_inserts_by_the_absence_proof() {
         let mut s = state();
         let blind = IDSeed([1u8; 32]).address_blind(0);
-        let mine = Address::derive(&s.identity, &blind);
+        let key = IDSeed([1u8; 32]).address_key(0).derive_pubkey();
+        let mine = Address::open(&key, &s.identity, &blind);
         let first = Coin {
             recipient: mine,
             ..coin(4, StateRoot::genesis())
@@ -461,7 +467,7 @@ mod tests {
         };
 
         let absent = received_coin_absence(&[], &first.identifier).expect("nothing received");
-        s.receive(&first, &blind, &absent).unwrap();
+        s.receive(&first, &key, &blind, &absent).unwrap();
         assert_eq!(s.balance, Value(4));
         assert_eq!(
             s.received_root().digest(),
@@ -472,7 +478,7 @@ mod tests {
         // Received: no absence proof exists, and the old one is stale.
         assert_eq!(received_coin_absence(&[first], &first.identifier), None);
         assert_eq!(
-            s.receive(&first, &blind, &absent),
+            s.receive(&first, &key, &blind, &absent),
             Err(BalanceError::NotProvenUnreceived)
         );
         // The same identifier under other terms is the same coin.
@@ -482,13 +488,13 @@ mod tests {
             ..first
         };
         assert_eq!(
-            s.receive(&retimed, &blind, &absent),
+            s.receive(&retimed, &key, &blind, &absent),
             Err(BalanceError::NotProvenUnreceived)
         );
 
         // Another coin, with a proof from the coins now held.
         let absent = received_coin_absence(&[first], &second.identifier).expect("not received");
-        s.receive(&second, &blind, &absent).unwrap();
+        s.receive(&second, &key, &blind, &absent).unwrap();
         assert_eq!(
             s.received_root().digest(),
             received_coins_smt(&[first, second]).get_root()
@@ -497,7 +503,7 @@ mod tests {
         // Addressed elsewhere: refused before the accumulator is touched.
         let root = s.received_root();
         assert_eq!(
-            s.receive(&coin(6, StateRoot::genesis()), &blind, &absent),
+            s.receive(&coin(6, StateRoot::genesis()), &key, &blind, &absent),
             Err(BalanceError::WrongRecipient)
         );
         assert_eq!(s.received_root(), root);

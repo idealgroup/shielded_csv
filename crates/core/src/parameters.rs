@@ -30,7 +30,7 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // Lightning invoice commitment domain. Existing onchain hashes are unchanged.
 // Version 13 carries each validator-sequenced block in a batch as a signed
 // bundle with its root, under a validator signature over the whole block.
-pub const CONSENSUS_VERSION: u32 = 13;
+pub const CONSENSUS_VERSION: u32 = 14;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
