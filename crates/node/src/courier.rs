@@ -1617,11 +1617,26 @@ mod tests {
             assert_eq!(entries.len(), count);
         }
         let entries = open_list(&alice.key, &alice.opening.address(), &lists[2]).unwrap();
-        // Posted in the same second, so ordered by id.
-        let mut ids = [hash_bytes(b"a1"), hash_bytes(b"a2")];
+        let mut ordered = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["posted_at"].as_u64().unwrap(),
+                    entry["id"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(ordered.is_sorted());
+        let mut ids = [
+            hex::encode(hash_bytes(b"a1")),
+            hex::encode(hash_bytes(b"a2")),
+        ];
         ids.sort();
-        assert_eq!(entries[0]["id"], hex::encode(ids[0]));
-        assert_eq!(entries[1]["id"], hex::encode(ids[1]));
+        ordered.sort_by_key(|&(_, id)| id);
+        assert_eq!(
+            ordered.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            ids
+        );
         assert!(open_list(&bob.key, &bob.opening.address(), &lists[2]).is_none());
 
         // One bad entry fails the batch: another method, a stale time, or
