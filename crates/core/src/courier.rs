@@ -163,11 +163,26 @@ impl PublicUrl {
             .ok_or_else(invalid)?;
         let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
         let default_port = if scheme == "http" { ":80" } else { ":443" };
+        // The path is signed as written, so it must be one an HTTP client
+        // sends unchanged: unreserved characters, no empty or dot segments.
+        let plain_path = path
+            .trim_end_matches('/')
+            .split('/')
+            .skip(1)
+            .all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            });
         if authority.is_empty()
             || authority.ends_with(default_port)
             || url != url.to_ascii_lowercase()
             || !url.is_ascii()
             || url.contains(['?', '#', '@', ' '])
+            || !plain_path
         {
             return Err(invalid());
         }
@@ -337,6 +352,10 @@ mod tests {
             "https://u@c.example",
             "https://c.example/x?q=1",
             "https://c.example/x#f",
+            "https://c.example//x",
+            "https://c.example/a/../b",
+            "https://c.example/a%20b",
+            "https://c.example/{x}",
         ] {
             assert!(PublicUrl::parse(bad).is_err(), "{bad}");
         }

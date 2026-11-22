@@ -59,7 +59,7 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
     async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver_pending() { calls.pendingDeliveries++; },
-    incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_courier: () => {},
+    incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_courier: () => {}, contacts_courier: () => undefined,
   };
   return w;
 }

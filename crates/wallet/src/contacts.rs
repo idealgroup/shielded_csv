@@ -22,6 +22,10 @@ const EARLIER_CARDS_KEPT: usize = 16;
 /// How many request hashes are kept as tombstones, the newest.
 const TOMBSTONES_KEPT: usize = 1000;
 
+/// How many request hashes a contact has cancelled are kept, the newest, so
+/// that one contact's cancellations cannot push out any other tombstone.
+const CANCELLED_KEPT: usize = 64;
+
 /// A card: a signed request, persisted as its bech32m text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card(pub PaymentRequest);
@@ -74,6 +78,12 @@ pub struct Contact {
     pub applied_at: u64,
     /// When the last update sent to the contact was sent, in seconds.
     pub sent_at: u64,
+    /// Whether the contact is owed an update: after a restore from backup,
+    /// which may predate the last one, after the courier its cards name
+    /// changed, and when it accepts an introduction. Cleared by the send.
+    pub due: bool,
+    /// Hashes of the requests the contact cancelled, oldest first.
+    cancelled: Vec<Digest>,
 }
 
 impl Contact {
@@ -112,16 +122,13 @@ pub struct Contacts {
     public: Option<u32>,
     contacts: Vec<Contact>,
     next_id: ContactId,
-    /// Request hashes to ignore, oldest first: with no contact, requests
-    /// this wallet paid or dismissed, whoever sends them; with one, requests
-    /// that contact cancelled, from that contact only.
-    tombstones: Vec<(Option<ContactId>, Digest)>,
+    /// Hashes of requests this wallet paid or dismissed, oldest first, to
+    /// ignore whoever sends them. Requests a contact cancelled are kept with
+    /// that contact.
+    tombstones: Vec<Digest>,
     /// The courier this wallet's cards name for contacts with no courier of
     /// their own; with none, the wallet's courier at the time.
     courier: Option<String>,
-    /// Set by a restore from backup: the contacts are each sent a fresh
-    /// update, since the backup may predate the last one.
-    updates_due: bool,
 }
 
 impl Contacts {
@@ -190,6 +197,8 @@ impl Contacts {
             requests: Vec::new(),
             applied_at: 0,
             sent_at,
+            due: false,
+            cancelled: Vec::new(),
         });
         id
     }
@@ -207,6 +216,9 @@ impl Contacts {
             return false;
         }
         contact.applied_at = time;
+        // It accepted: it learns the courier this wallet's cards name now,
+        // which may have changed while it was pending.
+        contact.due |= contact.pending;
         contact.pending = false;
         if card.address() != contact.card.0.address() {
             let old = std::mem::replace(&mut contact.card, Card(card));
@@ -231,18 +243,26 @@ impl Contacts {
     /// Whether a request with hash `request_hash` from contact `from` is to
     /// be ignored: paid or dismissed, or cancelled by that contact.
     pub fn is_tombstoned(&self, request_hash: &Digest, from: ContactId) -> bool {
-        self.tombstones
-            .iter()
-            .any(|(by, hash)| hash == request_hash && by.is_none_or(|by| by == from))
+        self.tombstones.contains(request_hash)
+            || self
+                .get(from)
+                .is_some_and(|c| c.cancelled.contains(request_hash))
     }
 
     /// Ignore requests with hash `request_hash`: from contact `by` only if
     /// given (it cancelled them), else from anyone (paid or dismissed).
     pub(crate) fn tombstone(&mut self, by: Option<ContactId>, request_hash: Digest) {
-        if !self.tombstones.contains(&(by, request_hash)) {
-            self.tombstones.push((by, request_hash));
-            if self.tombstones.len() > TOMBSTONES_KEPT {
-                self.tombstones.remove(0);
+        let (list, kept) = match by {
+            None => (&mut self.tombstones, TOMBSTONES_KEPT),
+            Some(id) => match self.contacts.iter_mut().find(|c| c.id == id) {
+                Some(contact) => (&mut contact.cancelled, CANCELLED_KEPT),
+                None => return,
+            },
+        };
+        if !list.contains(&request_hash) {
+            list.push(request_hash);
+            if list.len() > kept {
+                list.remove(0);
             }
         }
     }
@@ -260,12 +280,25 @@ impl Contacts {
         }
     }
 
-    pub fn updates_due(&self) -> bool {
-        self.updates_due
+    /// The contacts that have accepted and are owed an update.
+    pub fn due(&self) -> Vec<ContactId> {
+        self.contacts
+            .iter()
+            .filter(|c| c.due && !c.pending)
+            .map(|c| c.id)
+            .collect()
     }
 
-    pub(crate) fn set_updates_due(&mut self, due: bool) {
-        self.updates_due = due;
+    pub(crate) fn set_due(&mut self, id: ContactId, due: bool) {
+        if let Some(contact) = self.get_mut(id) {
+            contact.due = due;
+        }
+    }
+
+    pub(crate) fn set_all_due(&mut self) {
+        for contact in &mut self.contacts {
+            contact.due = true;
+        }
     }
 }
 
@@ -323,6 +356,41 @@ mod tests {
         assert_eq!(contacts.update_time(id, 500), 500);
     }
 
+    /// Accepting an introduction makes the contact due an update, and the
+    /// update is cleared only for the contact it was sent to.
+    #[test]
+    fn accepting_an_introduction_makes_the_contact_due() {
+        let mut contacts = Contacts::default();
+        let pending = contacts.add("bob".into(), card(1), 3, true, 0);
+        let other = contacts.add("eve".into(), card(5), 4, false, 0);
+        assert!(contacts.due().is_empty());
+        assert!(contacts.apply_update(pending, card(2), 10));
+        assert_eq!(contacts.due(), vec![pending]);
+        contacts.set_all_due();
+        assert_eq!(contacts.due(), vec![pending, other]);
+        contacts.set_due(pending, false);
+        assert_eq!(contacts.due(), vec![other]);
+    }
+
+    /// One contact's cancellations cannot push out another's, or the paid
+    /// and dismissed hashes.
+    #[test]
+    fn cancellations_do_not_evict_other_tombstones() {
+        let mut contacts = Contacts::default();
+        let id = contacts.add("bob".into(), card(1), 3, false, 0);
+        contacts.tombstone(None, [9; 32]);
+        for n in 0..=CANCELLED_KEPT as u32 * 2 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            contacts.tombstone(Some(id), hash);
+        }
+        assert!(contacts.is_tombstoned(&[9; 32], id));
+        assert!(!contacts.is_tombstoned(&[0; 32], id));
+        let mut newest = [0; 32];
+        newest[..4].copy_from_slice(&(CANCELLED_KEPT as u32 * 2).to_be_bytes());
+        assert!(contacts.is_tombstoned(&newest, id));
+    }
+
     #[test]
     fn tombstones_keep_the_newest() {
         let mut contacts = Contacts::default();
@@ -347,10 +415,12 @@ mod tests {
     #[test]
     fn a_cancellation_binds_only_its_sender() {
         let mut contacts = Contacts::default();
-        contacts.tombstone(Some(1), [1; 32]);
-        assert!(contacts.is_tombstoned(&[1; 32], 1));
-        assert!(!contacts.is_tombstoned(&[1; 32], 2));
+        contacts.add("a".into(), card(1), 3, false, 0);
+        contacts.add("b".into(), card(2), 4, false, 0);
+        contacts.tombstone(Some(0), [1; 32]);
+        assert!(contacts.is_tombstoned(&[1; 32], 0));
+        assert!(!contacts.is_tombstoned(&[1; 32], 1));
         contacts.tombstone(None, [2; 32]);
-        assert!(contacts.is_tombstoned(&[2; 32], 1) && contacts.is_tombstoned(&[2; 32], 2));
+        assert!(contacts.is_tombstoned(&[2; 32], 0) && contacts.is_tombstoned(&[2; 32], 1));
     }
 }

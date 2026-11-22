@@ -126,9 +126,12 @@ pub async fn proving<T: Send + 'static>(proof: impl FnOnce() -> T + Send + 'stat
 }
 
 /// Browser wallets call the services directly from another origin, so every
-/// router allows cross-origin `GET`/`POST` with any headers.
+/// router allows cross-origin requests with any method and headers, and
+/// exposes every response header (a courier's `Date`, say). The headers a
+/// preflight asks for are allowed by name, since the `*` wildcard does not
+/// cover `Authorization`, which signed courier requests carry.
 pub fn cors() -> CorsLayer {
-    CorsLayer::permissive()
+    CorsLayer::permissive().allow_headers(tower_http::cors::AllowHeaders::mirror_request())
 }
 
 /// The longest a request may take end to end before it is answered with

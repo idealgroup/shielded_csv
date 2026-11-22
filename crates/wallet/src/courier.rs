@@ -22,9 +22,12 @@ use serde::Deserialize;
 /// the wallet buffer an endless body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// How many mailboxes one batch listing names: the most a courier lists in
-/// one request.
-const LISTS_PER_REQUEST: usize = 256;
+/// How many mailboxes one batch listing names: few enough that the listings
+/// of that many full mailboxes (a default courier holds 64 entries each,
+/// about 14 KB sealed and hex-encoded) stay well under
+/// [`MAX_RESPONSE_BYTES`], so that filling some mailboxes cannot stop a
+/// wallet from listing all of them. A courier lists at most 256 per request.
+const LISTS_PER_REQUEST: usize = 32;
 
 /// Unix seconds now, from the platform.
 #[cfg(not(target_arch = "wasm32"))]
@@ -274,7 +277,7 @@ impl CourierClient {
     }
 
     /// The entries in each of `mailboxes`, oldest first, in order: one
-    /// request per 256 mailboxes, each listing sealed by the courier to its
+    /// request per [`LISTS_PER_REQUEST`] mailboxes, each listing sealed by the courier to its
     /// address's key.
     pub async fn list(&self, mailboxes: &[Mailbox]) -> Result<Vec<Vec<Entry>>, ClientError> {
         let mut lists = Vec::with_capacity(mailboxes.len());
@@ -566,6 +569,29 @@ mod tests {
         client.delete(&owner, &delivered.id).await.unwrap();
         assert_eq!(client.fetch(&owner, &delivered.id).await.unwrap(), None);
         assert_eq!(client.list(&[owner]).await.unwrap()[0].len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A batch of full mailboxes still fits the response cap: filling a
+    /// wallet's mailboxes does not stop it listing them.
+    #[tokio::test]
+    async fn a_batch_of_full_mailboxes_is_listed() {
+        let (store, dir) = courier();
+        let mailboxes: Vec<_> = (0..LISTS_PER_REQUEST as u8).map(mailbox).collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for mailbox in &mailboxes {
+            for n in 0..CourierLimits::default().mailbox_cap as u32 {
+                store
+                    .post(&mailbox.address(), &n.to_be_bytes(), now)
+                    .unwrap();
+            }
+        }
+        let url = glass_node::testing::spawn_courier(store).await;
+        let lists = client(&url).list(&mailboxes).await.unwrap();
+        assert!(lists.iter().all(|list| list.len() == 64));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

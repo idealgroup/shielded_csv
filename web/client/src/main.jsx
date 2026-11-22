@@ -3013,10 +3013,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
               <CourierList
                 courier={courier}
                 onPick={async (url) => {
-                  const rewritten = wallet.setCourier(url);
+                  await wallet.setCourier(url);
                   setCourierState(wallet.courier());
+                  await onCourier();
                   showOnly(null);
-                  await rewritten.then(onCourier, () => {});
                 }}
               />
             </Slide>
@@ -3044,10 +3044,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         <AddCourier
           onAdd={async (url) => {
             await wallet.checkCourier(url);
-            const rewritten = wallet.setCourier(url);
+            await wallet.setCourier(url);
             setCourierState(wallet.courier());
+            await onCourier();
             showOnly(null);
-            rewritten.then(onCourier, () => {});
             setCourierModal(false);
           }}
         />

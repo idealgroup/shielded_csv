@@ -742,6 +742,8 @@ pub enum Error {
     AlreadyContact(ContactId),
     /// The card is an address of this wallet's own.
     OwnCard,
+    /// A card names an amount or a memo, which a request does.
+    NotACard,
     /// No introduction from this card is waiting.
     NoSuchIntroduction,
     /// This wallet has sent the contact no request with this hash.
@@ -925,6 +927,7 @@ impl std::fmt::Display for Error {
             ),
             Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
             Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
+            Error::NotACard => write!(f, "a card names no amount or memo; this is a request"),
             Error::NoSuchIntroduction => write!(f, "no introduction from this card is waiting"),
             Error::NoSuchRequest => write!(f, "no request with this hash was sent to the contact"),
             Error::WrongNetwork => write!(f, "the card is for another network"),
@@ -1092,9 +1095,10 @@ pub struct Incoming {
 /// A payment request someone posted to one of this wallet's courier
 /// mailboxes, asking it to pay: a request for this wallet's network, found
 /// by a courier pull and kept for the session, listed once however often it
-/// was posted. Anyone who has an address of this wallet can post one, and
-/// the courier holds it in plaintext. Its signature shows that the owner of
-/// the address it pays made it, and names no sender.
+/// was posted. Posting to a mailbox needs the opening of its address, and a
+/// request is sealed and authenticated under a card key of the contact that
+/// sent it, so it is named by that sender ([`Self::from`]); the courier
+/// cannot read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
     pub request: PaymentRequest,
@@ -1566,7 +1570,7 @@ impl WalletService {
 
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
-    /// wallet's own, or the one a contact's card or request names. The
+    /// wallet's own, or the one the cards and requests kept for contacts name. The
     /// cards kept for contacts come first, so that a contact update is
     /// applied before the messages sealed under the card it brings.
     fn mailboxes(&self, default: &str) -> Vec<(String, Vec<(u32, Mailbox)>)> {
@@ -1575,9 +1579,15 @@ impl WalletService {
         indices.sort_by_key(|&index| !contacts.is_card(index));
         let mut groups: Vec<(String, Vec<(u32, Mailbox)>)> = Vec::new();
         for index in indices {
+            // Where the cards tell contacts to post: their own courier, else
+            // the one for every contact, else the wallet's.
             let courier = match contacts.role(index) {
-                Role::Contact(id) => contacts.get(id).and_then(|c| c.courier.as_deref()),
-                _ => None,
+                Role::Contact(id) => contacts
+                    .get(id)
+                    .and_then(|c| c.courier.as_deref())
+                    .or(contacts.courier().map(String::as_str)),
+                Role::Public => contacts.courier().map(String::as_str),
+                Role::Other => None,
             }
             .unwrap_or(default);
             let mailbox = self.mailbox(index);
@@ -2369,7 +2379,8 @@ impl WalletService {
             return Err(self.payment_error(&ids, e));
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
-        self.forget_requests().await;
+        // The requests paid stay listed, and on the courier, until the
+        // payment can no longer be unmade.
         let published = loop {
             match self.publish().await {
                 Ok(published) => break published,
@@ -2421,10 +2432,12 @@ impl WalletService {
                         }
                         self.wallet = made;
                     }
+                    self.forget_requests().await;
                     return Err(self.payment_error(&ids, cause));
                 }
             }
         };
+        self.forget_requests().await;
 
         // The receipt is held: every payee can be handed its coin pending,
         // and complete the proof itself once the sigil lands. A sigil found
@@ -3892,8 +3905,11 @@ impl WalletService {
     /// mailbox, the public card included, in anonymous mode only. Anonymous
     /// mode takes coin handoffs, and introductions on the public card;
     /// authenticated mode takes handoffs, requests, cancellations and
-    /// contact updates, so a message of any other kind, or an entry that
-    /// does not open, is refused. A coin proof is credited at once, a
+    /// contact updates, the last three only under the contact's current
+    /// card key, since an earlier one may have leaked. A message of any
+    /// other kind is refused. An entry that does not open is refused too,
+    /// except on a mailbox kept for a contact, where it is skipped for the
+    /// session and left on the courier to expire. A coin proof is credited at once, a
     /// pending coin once its sigil has landed ([`Self::complete_incoming`],
     /// run at the end) and kept meanwhile ([`Self::incoming`]). Requests
     /// and introductions are listed ([`Self::requests`],
@@ -3929,6 +3945,15 @@ impl WalletService {
                         Some((sender, message)) => {
                             self.take_message(*index, sender, message, &url, mailbox, &entry)
                                 .await
+                        }
+                        // On a mailbox kept for a contact, an entry that does
+                        // not open may be a message under a card key not yet
+                        // known, or one a leaked key sealed: it is left to
+                        // expire, not deleted, and not tried again this
+                        // session.
+                        None if self.wallet.contacts().role(*index) != Role::Other => {
+                            self.seen.insert(entry.id);
+                            continue;
                         }
                         None => Err(Error::Courier(courier::ClientError::Malformed)),
                     };
@@ -4002,7 +4027,7 @@ impl WalletService {
         let contacts = self.wallet.contacts();
         if let Role::Contact(id) = contacts.role(index) {
             let contact = contacts.get(id)?;
-            for card in contact.cards() {
+            for (n, card) in contact.cards().enumerate() {
                 if let Some(message) = open_message(
                     hrp,
                     &mailbox.opening,
@@ -4010,7 +4035,12 @@ impl WalletService {
                     Some(&card.opening.key),
                     envelope,
                 ) {
-                    return Some((Some(id), message));
+                    // An earlier card's key may have leaked, so it
+                    // authenticates nothing but a coin handoff, which
+                    // carries its own proof.
+                    if n == 0 || matches!(message, CourierMessage::Handoff { .. }) {
+                        return Some((Some(id), message));
+                    }
                 }
             }
         }
@@ -4048,7 +4078,11 @@ impl WalletService {
                     return Ok(Taken::Done(None));
                 }
                 self.seen.insert(entry.id);
-                if !self.requests.iter().any(|r| r.request == request) {
+                if !self
+                    .requests
+                    .iter()
+                    .any(|r| r.request == request && r.from == from)
+                {
                     self.requests.push(Requested {
                         request,
                         posted_at: entry.posted_at,
@@ -4074,6 +4108,8 @@ impl WalletService {
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {
                 if card.chain == self.network.chain
                     && card.courier.is_some()
+                    && card.amount.is_none()
+                    && card.memo.is_none()
                     && self.wallet.index_of(card.address()).is_none()
                     && self
                         .wallet
@@ -4238,7 +4274,10 @@ impl WalletService {
     fn check_prepared(&mut self, pending: &PendingCoin) -> Result<(), Error> {
         let prepared = &pending.prepared;
         if let Some((root, count)) = self.proofs_seen.verified(&prepared.sigil) {
-            if prepared.sent_root != root
+            // A full verify checks that the sigil's anchor is the exclusion
+            // endpoint, which the cache, keyed by the sigil alone, does not.
+            if prepared.sigil.anchor != prepared.end.digest()
+                || prepared.sent_root != root
                 || prepared.sent_count != count
                 || !pending.opens_under(&root, count)
             {
@@ -5079,11 +5118,15 @@ mod tests {
         let genuine = pending(&service, sigil, end, 1);
         assert!(service.check_prepared(&genuine).is_ok());
 
-        // Another handoff on the sigil whose own proof would fail is accepted
-        // on the cached `R` and `N`: no proof is verified for it.
-        let mut cheap = pending(&service, sigil, StateRoot([9; 32]), 1);
-        assert!(!cheap.prepared.verify());
+        // Another handoff on the sigil is accepted on the cached `R` and `N`:
+        // no proof is verified for it. One whose exclusion endpoint is not
+        // the sigil's anchor would fail a full verify, so it is refused
+        // although the sigil is cached.
+        let mut cheap = pending(&service, sigil, end, 1);
         assert!(service.check_prepared(&cheap).is_ok());
+        cheap = pending(&service, sigil, StateRoot([9; 32]), 1);
+        assert!(!cheap.prepared.verify());
+        assert!(service.check_prepared(&cheap).is_err());
         // One naming another `R`, here of another coin, is refused.
         cheap = pending(&service, sigil, end, 2);
         assert!(service.check_prepared(&cheap).is_err());

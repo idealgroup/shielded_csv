@@ -176,7 +176,9 @@ export function createWalletDriver({
         emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
       }
     }
-    const couriers = couriersUsed();
+    // The courier the contacts' cards name too: a restored browser has not
+    // chosen it, and its mailboxes are collected there.
+    const couriers = [...new Set([...couriersUsed(), await step(() => w.contacts_courier())].filter(Boolean))];
     if (couriers.length) {
       // Payments pending for this wallet and requests sent to it, the newest
       // request too, since the wallet keeps only so many.

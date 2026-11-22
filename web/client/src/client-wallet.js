@@ -1617,24 +1617,33 @@ function nameCourier(request) {
 }
 
 // Name `url` as the courier new requests and every contact's cards name, or
-// none (`null`), and remember it at once. The wallet takes it up in its
-// queue, behind whatever the background cycle is doing, tells each contact,
-// and rewrites the requests issued ahead to name it, on the same addresses;
-// the returned promise waits for all that.
+// none (`null`). The wallet takes it up in its queue, behind whatever the
+// background cycle is doing, tells each contact, and rewrites the requests
+// issued ahead to name it, on the same addresses; the returned promise waits
+// for all that, and the choice is remembered only once the wallet has it. A
+// wallet cannot name no courier to its contacts, so none leaves their cards
+// as they are.
 function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
-  network.courier = chosen;
-  localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
-  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
   return ensureReady().then(() => serialized(async () => {
     const w = requireWallet();
+    const previous = network.courier;
+    network.courier = chosen;
     try {
-      // Rewritten for whoever kept them: handing one out still waits on its
-      // owner being the wallet here.
-      const kept = keptRequests();
-      if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
-    } catch {}
-    await w.set_contacts_courier(undefined, chosen ?? undefined);
+      try {
+        // Rewritten for whoever kept them: handing one out still waits on its
+        // owner being the wallet here.
+        const kept = keptRequests();
+        if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
+      } catch {}
+      if (chosen) await w.set_contacts_courier(undefined, chosen);
+      else w.set_courier(undefined);
+    } catch (e) {
+      network.courier = previous;
+      throw e;
+    }
+    localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
+    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
   }));
 }
 

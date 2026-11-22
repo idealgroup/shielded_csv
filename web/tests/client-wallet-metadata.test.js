@@ -112,6 +112,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     with_courier: (value, courier) => { courierCalls.push({ value, courier }); return value; },
     with_terms: (value) => value,
     set_contacts_courier: async (id, courier) => { contactCouriers.push({ id, courier }); },
+    set_courier: () => {},
+    contacts_courier: () => undefined,
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
@@ -676,8 +678,10 @@ test("choosing a courier tells every contact, rewrites the requests issued ahead
   assert.equal(app.courierCalls.at(-1).courier, "https://chosen-courier.test", "the requests issued ahead name it too");
   await app.adapter.contactBook.setCourier(7, "https://contact-courier.test/");
   assert.equal(JSON.stringify(app.contactCouriers.at(-1)), '{"id":7,"courier":"https://contact-courier.test"}', "one contact alone");
+  const calls = app.contactCouriers.length;
   await app.adapter.setCourier(null);
-  assert.equal(app.contactCouriers.at(-1).courier, undefined, "no courier names none");
+  assert.equal(app.contactCouriers.length, calls, "a wallet cannot name no courier to its contacts, so they are not told");
+  assert.equal(app.courierCalls.at(-1).courier, undefined, "the wallet's own courier is cleared");
 });
 
 test("a previous network's wallet is removed only at the revision the user saved or was warned about", async () => {

@@ -172,6 +172,17 @@ fn parse_http_date(date: &str) -> Option<u64> {
     let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
     let mut clock = time.split(':').map(|n| n.parse::<i64>().ok());
     let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // A courier the wallet did not choose sends this: out-of-range fields
+    // are refused rather than overflowing the arithmetic below.
+    if !(1970..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..=60).contains(&s)
+        || clock.next().is_some()
+    {
+        return None;
+    }
     // Days since 1970-01-01 of a proleptic Gregorian date.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -280,6 +291,11 @@ mod tests {
             "yesterday",
             "Sun, 06 Nov 1994 08:49:37 UTC",
             "Sun, 06 Foo 1994 08:49:37 GMT",
+            // Hostile fields are refused, never overflowed.
+            "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",
+            "Sun, 06 Nov 1994 99999999999999:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37:00 GMT",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
         ] {
             assert_eq!(parse_http_date(bad), None, "{bad}");
         }

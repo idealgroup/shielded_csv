@@ -183,8 +183,9 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Create `dir` and its missing parents for this user alone: a mailbox's name
-/// is the read capability for it, and coin proofs are stored in plaintext.
+/// Create `dir` and its missing parents for this user alone: entries are
+/// sealed, but which mailboxes exist, their sizes and times are still the
+/// courier's to keep to itself.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut dirs = fs::DirBuilder::new();
     dirs.recursive(true);
@@ -304,6 +305,10 @@ impl CourierStore {
     }
 
     /// Store `body` in `address`'s mailbox, durably, unless it is already there.
+    ///
+    /// The caps are checked before whether the body is held already, so a
+    /// full mailbox or store refuses a copy too: the reply never tells a
+    /// poster whether an earlier copy is still there, or was read and deleted.
     pub fn post(&self, address: &Address, body: &[u8], now: u64) -> Result<Posted, PostError> {
         let mut store = self.store.lock().unwrap();
         if body.is_empty() {
@@ -312,10 +317,6 @@ impl CourierStore {
         let dir = store.dir.join(hex::encode(address.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         let id = hash_bytes(body);
-        if entries.iter().any(|e| e.id == id) {
-            File::open(&dir)?.sync_all()?;
-            return Ok(Posted { id, new: false });
-        }
         if entries.len() >= self.limits.mailbox_cap {
             return Err(PostError::MailboxFull);
         }
@@ -326,6 +327,10 @@ impl CourierStore {
         };
         if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
+        }
+        if entries.iter().any(|e| e.id == id) {
+            File::open(&dir)?.sync_all()?;
+            return Ok(Posted { id, new: false });
         }
         create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
@@ -1009,6 +1014,12 @@ mod tests {
         store.post(&address, b"second", 2).unwrap();
         assert!(matches!(
             store.post(&address, b"third", 3),
+            Err(PostError::MailboxFull)
+        ));
+        // A full mailbox refuses a copy of what it holds as it refuses a new
+        // body: the reply does not say whether the copy is still there.
+        assert!(matches!(
+            store.post(&address, b"not a proof", 3),
             Err(PostError::MailboxFull)
         ));
         assert!(matches!(
@@ -1745,6 +1756,47 @@ mod tests {
                 .status("GET", &target, owner.auth("GET", &target), vec![])
                 .await,
             400
+        );
+    }
+
+    /// A browser wallet on another origin may send `Authorization`: the
+    /// preflight's requested headers are allowed by name, not by `*`, which
+    /// does not cover it, and `Date` is exposed for the clock correction.
+    #[tokio::test]
+    async fn a_preflight_allows_the_authorization_header() {
+        let server = serve(limits()).await;
+        let response = reqwest::Client::new()
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{}/{}", server.url, owner(1).address()),
+            )
+            .header("Origin", "https://wallet.example")
+            .header("Access-Control-Request-Method", "DELETE")
+            .header("Access-Control-Request-Headers", "authorization")
+            .send()
+            .await
+            .unwrap();
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_ascii_lowercase())
+        };
+        assert!(
+            header("access-control-allow-headers").is_some_and(|h| h.contains("authorization"))
+        );
+        let response = reqwest::Client::new()
+            .get(format!("{}/health", server.url))
+            .header("Origin", "https://wallet.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-expose-headers")
+                .map(|v| v.to_str().unwrap()),
+            Some("*")
         );
     }
 

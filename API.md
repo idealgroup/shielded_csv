@@ -576,8 +576,10 @@ credit transitions without stopping the pull or marking those entries seen;
 requests and retainable pending candidates can still be processed. A receipt
 that fails the pinned key is rejected with a receipt-specific diagnostic.
 Once its account can transition, it credits a pending coin whose sigil has
-landed, or a whole proof. Requests are plaintext and anyone holding the address can post
-one, so a mailbox can be filled with requests nobody asked for.
+landed, or a whole proof. Requests, cancellations and contact updates count only
+when sealed by a contact under its current card (see docs/wallet.md); posting
+needs the address's opening but no signature, so a mailbox can still be filled
+with entries nobody asked for.
 
 The courier may lose or withhold handoffs; receivers verify every one themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system

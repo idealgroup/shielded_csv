@@ -1591,6 +1591,14 @@ impl GlassWallet {
             .map_err(service_error)
     }
 
+    /// The courier this wallet's cards name for every contact, where the
+    /// mailboxes kept for contacts are collected; `undefined` if none was
+    /// set. A restored wallet collects there as well as at the courier it
+    /// is given.
+    pub fn contacts_courier(&self) -> Result<Option<String>, JsValue> {
+        Ok(self.service()?.contacts_courier().map(str::to_string))
+    }
+
     /// Give contact `id` a fresh card, for instance after a key leak.
     pub async fn new_contact_card(&self, id: u32) -> Result<(), JsValue> {
         let turn = self.turn.clone();

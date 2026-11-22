@@ -9,7 +9,9 @@
 //! 2 address   64 bytes, required: the opening Q ‖ b of the payee's address,
 //!             Q x-only; the payer pays H_addr(Q, b)
 //! 3 courier   UTF-8 URL, https (http for a loopback host only), no userinfo,
-//!             query or fragment: where the payer delivers the coin handoff
+//!             query or fragment, in a courier's public-URL form (lowercase,
+//!             no default port, a plain path): where the payer delivers
+//!             the coin handoff
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
 //! 8 nonce     16 bytes, required, random: tells equal requests apart
@@ -45,7 +47,7 @@ use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 
 use glass_core::claim::sigil::Signature;
-use glass_core::courier::{TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
 use glass_core::resource::id::{Address, AddressOpening, PrivateKey};
 use glass_core::resource::value::Value;
 
@@ -222,10 +224,16 @@ fn utf8(value: &[u8], what: &'static str) -> Result<String, RequestError> {
 
 /// Whether `url` is a courier URL: https, or http for a loopback host, with
 /// no credentials, query or fragment. A courier needs none of them, and a
-/// payer should not send them on.
+/// payer should not send them on. It must also be in the one form a courier's
+/// public URL takes ([`PublicUrl`]: lowercase, no default port, a plain path),
+/// since mailbox signatures cover its origin and path as written: a request
+/// naming another spelling could be paid but never delivered.
 pub(crate) fn is_courier_url(url: &str) -> bool {
     use std::net::IpAddr;
 
+    if PublicUrl::parse(url).is_err() {
+        return false;
+    }
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -854,6 +862,11 @@ mod tests {
             "https://host/courier?x=1",
             "https://host/courier?",
             "https:// host",
+            // Spellings a courier's public URL never takes: signed mailbox
+            // access covers the origin and path as written.
+            "https://Courier.example/c",
+            "https://courier.example:443",
+            "https://courier.example//c",
         ] {
             assert!(!is_courier_url(courier), "{courier}");
         }

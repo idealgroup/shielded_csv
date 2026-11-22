@@ -2211,7 +2211,7 @@ impl Wallet {
         // Up to two cards revealed since the backup are collected too, and
         // each contact is sent an update, which the backup may predate.
         wallet.addresses_issued += RESTORE_LOOKAHEAD;
-        wallet.contacts.set_updates_due(true);
+        wallet.contacts.set_all_due();
         Ok(wallet)
     }
 
@@ -2858,7 +2858,7 @@ mod tests {
         // every contact an update.
         let mut restored = w.clone();
         restored.addresses_issued += RESTORE_LOOKAHEAD;
-        restored.contacts.set_updates_due(true);
+        restored.contacts.set_all_due();
         assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), restored);
         assert_eq!(w.open_backup(&backup).unwrap(), w);
         // Other words cannot open it, nor can a changed backup be opened.

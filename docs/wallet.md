@@ -723,8 +723,10 @@ and the request tombstones. A contact has a name, its current **card** and its
 earlier cards (the newest 16), the blind indices of this wallet's own cards for it
 (the last is the one it knows), the requests sent it, the times of the last
 update applied and of the last update sent, an optional courier for this wallet's
-cards for it, and `pending` while it has not accepted. A card is a signed
-any-amount request, persisted as its bech32m text.
+cards for it, whether it is owed an update (`due`), the hashes of the requests it
+cancelled, and `pending` while it has not accepted. A card is a signed
+any-amount request, persisted as its bech32m text, and names no amount or memo: a
+card that does is refused, in an introduction, an update or `add_contact`.
 
 **Public card.** `public_card` signs an any-amount request on an issued address
 the wallet marks as its public card, issuing one on first use;
@@ -747,16 +749,28 @@ introduction or update must be for this network, name a courier, and be neither
 an address of the wallet's own nor another contact's.
 
 **Opening entries.** A pull groups the issued addresses by the courier they are
-collected at (the wallet's, or the one a contact's card names), cards kept for
-contacts first, so that an update is applied before messages sealed under the card
-it brings. An entry on the mailbox of a card kept for a contact, or of a request
+collected at, cards kept for contacts first, so that an update is applied before
+messages sealed under the card it brings. The mailboxes where contacts are told to
+post (the public card, the cards kept for contacts, and the addresses of requests
+sent to them) are collected where the cards name: the contact's own courier if one
+was set for it, else the courier set for every contact
+(`contacts_courier`, which the web app adds to the couriers it collects at, so a
+restored browser finds it), else the wallet's; any other address is collected at
+the wallet's. An entry on the mailbox of a card kept for a contact, or of a request
 sent to one, is tried in authenticated mode under that contact's cards, current
 first and then the earlier ones, and then anonymously. Any other mailbox,
 the public card included, is tried anonymously only, and one contact's keys are
 never tried on another's mailbox, so no contact can tell whether another address is
 the wallet's. Authenticated mode takes handoffs, requests, cancellations and
-updates; anonymous mode takes handoffs, and introductions on the public card. Any
-other message is refused like junk.
+updates, but a contact's earlier card keys open handoffs only: an earlier key may
+have leaked, so a request, cancellation or update is accepted only when
+authenticated under the contact's current card (the acceptance of an introduction
+is an update under the public card, which is the pending contact's current card).
+Anonymous mode takes handoffs, and introductions on the public card. Any other
+message is refused like junk. An entry that does not open on a mailbox kept for a
+contact, or on the public card, is not deleted: it is skipped for the session and
+left at the courier to expire, since it may be sealed under a card key not yet
+learned or by a leaked one; on other addresses it is refused and deleted.
 
 **Sending.** `send_contact_request`, `cancel_contact_request` and updates are
 always authenticated, under this wallet's current card for the contact, to the
@@ -772,12 +786,14 @@ fresh address naming the courier this wallet's cards for that contact name, and
 keeps it with the contact: its address counts as one of the wallet's cards for
 the contact, so the contact's authenticated handoff to it opens. The recipient
 lists it with the contact whose key authenticated it (`requests`,
-`Requested::from`). Paying a request, `dismiss_request(hash)` and a cancellation
-from the contact each add its request hash to the tombstones (the newest 1000; a
-cancellation covers that contact's requests only, so no contact can cancel
-another's,
-saved with the payment, so an unmade payment unmakes its tombstone) and delete its
-entry from the courier. A tombstoned request that arrives again, in this or a later
+`Requested::from`); one request posted by two contacts is listed for each. Paying
+a request and `dismiss_request(hash)` add its request hash to the tombstones (the
+newest 1000, saved with the payment, so an unmade payment unmakes its tombstone);
+a cancellation adds it to that contact's own cancelled hashes (the newest 64 per
+contact), which cover that contact's requests only, so no contact can cancel
+another's or push out any other tombstone. Either deletes the entry from the
+courier, but a payment does so only once it can no longer be unmade, so an unmade
+payment leaves the request listed and at the courier. A tombstoned request that arrives again, in this or a later
 session, is deleted unlisted. A request with the same terms and a new nonce has
 another hash and is listed again.
 
@@ -790,14 +806,20 @@ the current one only changes its courier; another becomes current and the old on
 is kept as an earlier card. `set_contacts_courier(contact, courier)` changes the
 courier this wallet's cards for one contact, or for all (also the wallet's own),
 name, and tells each in an update that keeps the card; cards given earlier at a
-courier the wallet left are no longer collected there. The courier set for all
+courier the wallet left are no longer collected there. Setting none for all
+contacts is refused (`Error::NoCourier`), and no update is sent whose card names
+no courier. The courier set for all
 contacts is kept with them, so a card sent while the wallet collects at another
 courier (`set_courier`, as the web app does for each courier it uses) still
-names it. `new_contact_card(contact)`
+names it, and so does a request sent to a contact. `new_contact_card(contact)`
 issues a fresh address for it, sent in an update authenticated under the card it
-replaces, and only on the user's request. A pull first sends the updates that
-are due (`send_contact_updates`): after a restore, and after a courier change that
-could not be sent; a failure leaves them due and does not stop the pull.
+replaces, and only on the user's request. Whether a contact is owed an update is
+kept per contact. A restore marks every contact due, a courier set for one
+contact marks that one and one set for all marks all, and a contact whose
+acceptance ends `pending` is marked, so it learns a courier that changed
+meanwhile. A pull first sends the updates that are due
+(`send_contact_updates`, to the due contacts only): a send clears its contact's
+flag, and a failure leaves only that contact due and does not stop the pull.
 
 **Restore.** The keyfile and backup hold the issued count and which addresses are
 the public card and each contact's cards. A restore counts two more addresses as
