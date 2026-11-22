@@ -192,7 +192,7 @@ import os,pathlib,sys
 with pathlib.Path(os.environ['SETUP_LOG']).open('a') as f: f.write(' '.join(sys.argv[1:])+'\\n')
 if sys.argv[1:3]==['repo','view']: print('owner/repo')
 elif sys.argv[1:3]==['variable','get']:
-    print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'11'*32,'L2_PUBLISHER_PUBKEY':'22'*32}.get(sys.argv[3],''))
+    print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'12'*32,'L2_PUBLISHER_PUBKEY':'22'*32}.get(sys.argv[3],''))
 ''')
                 # None of these may execute before identity is established.
                 for name in ['openssl','ssh','ssh-keygen','ssh-keyscan','curl']:
@@ -213,7 +213,7 @@ elif sys.argv[1:3]==['variable','get']:
         public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
         commands=base/'bin'; commands.mkdir(); log=base/'commands.jsonl'
         keys=base/'keys'; keys.mkdir()
-        for name,pub in [('validator','11'*32),('publisher','22'*32),('da','33'*32)]:
+        for name,pub in [('validator','12'*32),('publisher','22'*32),('da','33'*32)]:
             (keys/(name+'.secret')).write_text('fixture-only-secret')
             (keys/(name+'.pub')).write_text(pub)
         (keys/'deploy_key').write_text('fixture-only-deploy-key')
@@ -232,7 +232,7 @@ with pathlib.Path(os.environ['SETUP_LOG']).open('a') as f: f.write(json.dumps([n
 if name=='gh':
     if args[:2]==['repo','view']: print('owner/repo')
     elif args[:2]==['variable','get']:
-        print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'11'*32,'L2_PUBLISHER_PUBKEY':'22'*32,'DEPLOY_HOST_KEY':os.environ['MAIN_PIN']}.get(args[2],''))
+        print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'12'*32,'L2_PUBLISHER_PUBKEY':'22'*32,'DEPLOY_HOST_KEY':os.environ['MAIN_PIN']}.get(args[2],''))
     elif args[:2]==['secret','set']: sys.stdin.read()
     elif args[:2]==['workflow','run']: print('https://github.com/owner/repo/actions/runs/123')
 elif name=='ssh':

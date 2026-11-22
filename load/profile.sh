@@ -28,14 +28,14 @@ export DATA
 mkdir -p "$RUN_DIR"
 RUN_DIR=$(cd "$RUN_DIR" && pwd)
 
-if [ ! -f "$DATA/sigils.json" ]; then
-  echo "generating request data in $DATA"
-  (cd "$root" && cargo run -q --release --locked -p glass-cli --example load_data -- "$DATA")
-fi
-
 sed -e "s/^bundle = .*/bundle = ${LOAD_BUNDLE:-1000}/" -e "s/^interval = .*/interval = ${LOAD_INTERVAL:-1}/" \
   -e "s/^store_cap_mb = .*/store_cap_mb = ${LOAD_STORE_MB:-1024}/" -e "s/^backup_cap_mb = .*/backup_cap_mb = ${LOAD_BACKUP_MB:-256}/" \
   "$here/node.toml" >"$RUN_DIR/node.toml"
+
+mkdir -p "$DATA"
+DATA=$(cd "$DATA" && pwd)
+(cd "$root" && cargo run -q --release --locked -p glass-cli --example load_data -- \
+  --reuse --config "$RUN_DIR/node.toml" "$DATA")
 
 profiler=${PROFILER:-heaptrack}
 command -v heaptrack >/dev/null || profiler=none

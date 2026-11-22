@@ -67,9 +67,28 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # The node config this deploy installs, rendered once: the keys and
+      # the verified scan start height in place of the placeholders in
+      # deploy/glass_coins_l2.toml. The web app below is built from this
+      # file and the copy step stages this same file, so the app and the
+      # node cannot be given different settings. It holds no secrets; it
+      # stays private in the runner and is removed at the end of the job.
+      - name: Render the node config
+        env:
+          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
+          L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
+          L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
+        run: |
+          d="$RUNNER_TEMP/l2-config"
+          rm -rf "$d" && mkdir -m 700 "$d"
+          bash deploy/render-l2-node-config.sh deploy/glass_coins_l2.toml "$d/glass_coins_l2.toml"
+
       # The app for this network alone: its network.json names the network's
-      # services under the 8443 origin, its sequencing mode and its own
-      # validator and publisher keys. No faucet.
+      # services under the 8443 origin. No faucet. Its network settings are
+      # the node's: network-identity.py copies the DA marker,
+      # consensus windows, sequencing mode and validator and publisher keys
+      # from the rendered config the node is installed with, so the app
+      # cannot be built for another network than the node it is deployed with.
       - name: Build the web app for the validator-sequenced network
         working-directory: web
         run: |
@@ -80,9 +99,8 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}:8443/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}:8443/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}:8443/explorer-api#' \
-                 -e 's#"validator": "[0-9a-f]*"#"validator": "${{ vars.L2_VALIDATOR_PUBKEY }}"#' \
-                 -e 's#"publisher_key": "[0-9a-f]*"#"publisher_key": "${{ vars.L2_PUBLISHER_PUBKEY }}"#' \
-                 -e 's#"chain": "local"#"chain": "test", "sequencing": "validator", "metrics": "https://${{ vars.DEPLOY_HOST }}:8443/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}:8443/create"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}:8443/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}:8443/create"#' client/network.json
+          python3 ../deploy/network-identity.py "$RUNNER_TEMP/l2-config/glass_coins_l2.toml" client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
@@ -119,32 +137,27 @@ jobs:
       # Stage all install inputs in a private remote directory. Secrets are
       # environment-file entries, never substitutions into executable shell
       # source or node arguments. Remove the local copy on success or failure.
+      # The node config is the file the web app was built from.
       - name: Copy the binary, config, units, app and keys
         env:
           GLASS_DA_SECRET: ${{ secrets.GLASS_L2_DA_SECRET }}
           GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_L2_PUBLISHER_SECRET }}
           GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_L2_VALIDATOR_SECRET }}
-          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
-          L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
-          L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
         run: |
-          [[ "$L2_SCAN_START_HEIGHT" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$L2_SCAN_START_HEIGHT" -le 4294967295 ] || { echo "invalid L2_SCAN_START_HEIGHT"; exit 1; }
+          config="$RUNNER_TEMP/l2-config/glass_coins_l2.toml"
+          [ -f "$config" ] || { echo "the rendered node config is missing"; exit 1; }
           umask 077
           local_stage=$(mktemp -d "$RUNNER_TEMP/l2-inputs.XXXXXXXX")
           trap 'rm -rf "$local_stage"' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "L2_STAGE=$stage" >> "$GITHUB_ENV"
-          sed -e "s#L2_VALIDATOR_PUBKEY#$L2_VALIDATOR_PUBKEY#" \
-              -e "s#L2_PUBLISHER_PUBKEY#$L2_PUBLISHER_PUBKEY#" \
-              -e "s#scan_start_height = 0#scan_start_height = $L2_SCAN_START_HEIGHT#" \
-              deploy/glass_coins_l2.toml > "$local_stage/glass_coins_l2.toml"
           (
             printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
             printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
             printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
           ) > "$local_stage/node-l2.env"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass "$local_stage/glass_coins_l2.toml" \
+            target/release/glass "$config" \
             deploy/glasscoins-node-l2.service "$local_stage/node-l2.env" \
             app-l2.tar.gz deploy/glasscoins-app-l2.service deploy/l2.caddy deploy/rebuild-l2-ledger.sh deploy/wait-l2-ready.sh deploy/restart-l2-node.sh deploy/install-l2-caddy.sh deploy/recover-l2-caddy.sh deploy/verify-l2-network.py deploy/install-l2-node-config.sh deploy/check-l2-uncommitted.py \
             "deploy:$stage/"
@@ -237,3 +250,7 @@ jobs:
       - name: Remove the ssh key and config
         if: always()
         run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+
+      - name: Remove the rendered node config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/l2-config"

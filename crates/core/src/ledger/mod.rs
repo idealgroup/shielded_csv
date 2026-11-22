@@ -70,7 +70,7 @@ use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof}
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore};
-use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, Sequencing};
+use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
 use crate::validator::ValidatorKey;
 use secp256k1::XOnlyPublicKey;
@@ -99,6 +99,8 @@ pub struct LedgerConfig {
     /// diverge, so like the consensus it is part of a data directory's
     /// identity; the constructors leave it empty.
     pub marker: &'static str,
+    /// Use the unbound identity shared by in-process test fixtures.
+    pub unbound_for_testing: bool,
     /// Explicit first DA height to replay, inclusive. `Some(0)` replays from
     /// DA genesis; `None` lets a fresh node seed its cursor at the current tip.
     /// Nodes replaying a network's history must agree on its starting height.
@@ -141,6 +143,7 @@ impl LedgerConfig {
         Self {
             consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
             marker: "",
+            unbound_for_testing: true,
             scan_start_height: None,
             retention: uniqueness_window,
             persist_snapshots: false,
@@ -159,6 +162,7 @@ impl LedgerConfig {
         Self {
             consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
             marker: "",
+            unbound_for_testing: true,
             scan_start_height: None,
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
@@ -176,6 +180,21 @@ impl LedgerConfig {
         Self {
             persist_snapshots: true,
             ..Self::with_retention(uniqueness_window, u32::MAX)
+        }
+    }
+
+    /// Derive the network identity from the consensus, DA marker and pinned
+    /// keys. In-process fixtures can use the unbound identity.
+    pub fn network(&self) -> NetworkId {
+        if self.unbound_for_testing {
+            NetworkId::unbound()
+        } else {
+            NetworkId::derive(
+                &self.consensus,
+                self.marker,
+                self.publisher.as_ref(),
+                self.validator.as_ref(),
+            )
         }
     }
 
@@ -237,23 +256,29 @@ pub struct StateRoot(pub Digest);
 
 impl StateRoot {
     /// The all-zero digest, which is no ledger's root: every history starts
-    /// at [`Self::genesis`], and an MMR root is a Keccak digest. It marks a
-    /// [`Coin`](crate::claim::coin::Coin) not yet timed.
+    /// at its network's [`Self::genesis_of`], and an MMR root is a Keccak
+    /// digest. It marks a [`Coin`](crate::claim::coin::Coin) not yet timed.
     pub fn empty() -> Self {
         Self(crate::hash::ZERO_DIGEST)
     }
 
-    /// The root every ledger starts from: the history MMR holding only the
-    /// genesis leaf ([`genesis_leaf`]). A protocol constant, so a wallet
-    /// binds it offline and is anchored in real history from birth — every
-    /// later root proves itself an append-only extension of this one.
+    /// The root `network`'s ledger starts from: the history MMR holding only
+    /// its genesis leaf ([`genesis_leaf`]). A constant of the network, so a
+    /// wallet configured for it binds the root offline and is anchored in
+    /// that network's history from birth: every later root proves itself an
+    /// append-only extension of this one, and no other network has it.
+    pub fn genesis_of(network: &NetworkId) -> Self {
+        let mut history = MmrAccumulator::new();
+        history.append(genesis_leaf(network));
+        Self(history.get_root())
+    }
+
+    /// The genesis root of the unbound identity ([`NetworkId::unbound`]):
+    /// where unbound test ledgers start.
+    #[cfg(any(test, feature = "testing"))]
     pub fn genesis() -> Self {
         static ROOT: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-        Self(*ROOT.get_or_init(|| {
-            let mut history = MmrAccumulator::new();
-            history.append(genesis_leaf());
-            history.get_root()
-        }))
+        Self(*ROOT.get_or_init(|| Self::genesis_of(&NetworkId::unbound()).0))
     }
 
     /// The 32-byte root digest — e.g. a sigil's anchor (see
@@ -283,8 +308,10 @@ pub struct BlockOutcome {
 /// The history MMR leaf for one nullifier-bearing block:
 ///
 /// ```text
-/// leaf = H(height_le ‖ smt_root ‖ sigil_root)   // 4 + 32 + 32 = 68 bytes
+/// leaf = H(0x27 ‖ height_le ‖ smt_root ‖ sigil_root)   // 1 + 4 + 32 + 32 = 69 bytes
 /// ```
+///
+/// under the tag [`tag::HISTORY_LEAF`](crate::resource::id::tag::HISTORY_LEAF).
 ///
 /// `height` names the block, `smt_root` is the window SMT after it (what
 /// historical non-inclusion verifies against), and `sigil_root` is the root of
@@ -295,26 +322,39 @@ pub struct BlockOutcome {
 /// `height` is the block's own (nullifier-bearing) height: blocks without
 /// accepted sigils leave no leaf, so it can lag the last ingested DA height.
 pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Digest {
-    let mut preimage = [0u8; 68];
-    preimage[..4].copy_from_slice(&height.to_le_bytes());
-    preimage[4..36].copy_from_slice(smt_root);
-    preimage[36..].copy_from_slice(sigil_root);
+    let mut preimage = [0u8; 69];
+    preimage[0] = crate::resource::id::tag::HISTORY_LEAF;
+    preimage[1..5].copy_from_slice(&height.to_le_bytes());
+    preimage[5..37].copy_from_slice(smt_root);
+    preimage[37..].copy_from_slice(sigil_root);
     crate::hash::hash_bytes(&preimage)
 }
 
 /// The history MMR's first leaf, at ordinal 0: a synthetic block at height
-/// 0 with no sigils and the empty window — `H(0 ‖ empty SMT root ‖ empty
-/// sigil root)`. It gives every root a newest leaf and every account a real
-/// block to anchor at, so no proof ever has an empty root to verify under.
-pub fn genesis_leaf() -> Digest {
-    history_leaf(0, &SmtAccumulator::new().get_root(), &block_tree::root(&[]))
+/// 0 with the empty window and no sigils, whose sigil-root field holds the
+/// network's identity instead,
+///
+/// ```text
+/// genesis_leaf = history_leaf(0, empty SMT root, network)
+/// ```
+///
+/// It gives every root a newest leaf and every account a real block to
+/// anchor at, so no proof ever has an empty root to verify under. And since
+/// every later root commits to this leaf, it makes each root, each account
+/// identity bound to one and each proof under one particular to the network:
+/// two networks have no root in common. The leaf stays an ordinary history
+/// leaf, opened by an ordinary [`BlockCommitment`]; no block's sigil root
+/// can equal the identity, the two being hashes under different tags.
+/// **Consensus format.**
+pub fn genesis_leaf(network: &NetworkId) -> Digest {
+    history_leaf(0, &SmtAccumulator::new().get_root(), &network.0)
 }
 
 /// One nullifier-bearing block's history leaf, opened for a verifier: the
 /// leaf's preimage plus the MMR path binding it at `ordinal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCommitment {
-    /// The block's DA height.
+    /// The block's DA height; 0 for the genesis block.
     pub height: u32,
     /// The block's 0-based leaf index in the history MMR — its position among
     /// all nullifier-bearing blocks, bound by `history_proof` (see
@@ -322,7 +362,9 @@ pub struct BlockCommitment {
     pub ordinal: u64,
     /// The window SMT root after this block (post-apply, post-expiry).
     pub smt_root: Digest,
-    /// The root of the block's sigil tree ([`block_tree`]).
+    /// The root of the block's sigil tree ([`block_tree`]). The genesis
+    /// block has no sigils, and this field of it is the network's identity
+    /// ([`genesis_leaf`]).
     pub sigil_root: Digest,
     /// Inclusion of the history leaf at `ordinal`.
     pub history_proof: MmrInclusionProof,
@@ -393,7 +435,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 21;
+const SIDECAR_FORMAT: u32 = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -494,6 +536,11 @@ struct Sidecar {
     /// ([`LedgerConfig::marker`]); [`Ledger::open`] rejects a mismatch.
     /// Meaningful only once `consensus` is set.
     marker: String,
+    /// The identity of the network this checkpoint was written under
+    /// ([`LedgerConfig::network`]): its genesis leaf is the history's first,
+    /// so [`Ledger::open`] rejects a mismatch. `None` only in a freshly
+    /// defaulted (never saved) sidecar.
+    network: Option<NetworkId>,
     /// The immutable DA bootstrap policy, saved even before the first scanned
     /// block. `None` seeds a fresh node at the tip; the saved scan cursor then
     /// determines its restart position. `Some(height)` requests historical
@@ -525,6 +572,7 @@ impl Default for Sidecar {
             history_counts: None,
             consensus: None,
             marker: String::new(),
+            network: None,
             scan_start_height: None,
             publisher: None,
             validator: None,
@@ -604,6 +652,8 @@ pub fn share<I: SigilStore>(ledger: Ledger<I>) -> SharedLedger<I> {
 /// surfaces over one of these.
 pub struct Ledger<I: SigilStore> {
     config: LedgerConfig,
+    /// The network's identity ([`LedgerConfig::network`]), derived once.
+    network: NetworkId,
     /// The accumulators every shape maintains.
     window: WindowState,
     openings: LeafOpenings,
@@ -685,6 +735,7 @@ impl<I: SigilStore> Ledger<I> {
         );
         let mut ledger = Self {
             config,
+            network: config.network(),
             window: WindowState::default(),
             openings: LeafOpenings::Memory(Vec::new()),
             sigils: I::default(),
@@ -709,15 +760,16 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Record the genesis leaf as the history's first block, if the history
-    /// is still empty: ordinal 0, height 0, no sigils, the empty window.
-    /// Retained like any block, so the tile and block commitment under
-    /// [`StateRoot::genesis`] can be served, and logged like any block, so an
-    /// archival log stays one block per history leaf.
+    /// is still empty: ordinal 0, height 0, no sigils, the empty window, and
+    /// the network's identity where a block has its sigil root
+    /// ([`genesis_leaf`]). Retained like any block, so the tile and block
+    /// commitment under the genesis root can be served, and logged like any
+    /// block, so an archival log stays one block per history leaf.
     fn seed_genesis(&mut self) {
         if self.window.history().leaf_count() > 0 {
             return;
         }
-        let sigil_root = block_tree::root(&[]);
+        let sigil_root = self.network.0;
         let smt_root = self.window.smt().get_root();
         self.blocks.push_back(BlockEntry {
             height: 0,
@@ -728,7 +780,7 @@ impl<I: SigilStore> Ledger<I> {
         self.openings.append(0, smt_root, sigil_root);
         self.window.record_history(0, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
-        debug_assert_eq!(self.root(), StateRoot::genesis());
+        debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
@@ -828,6 +880,22 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        // Last of the identity checks: the consensus, marker and pinned keys
+        // above are all part of the identity and each has its own message.
+        if sidecar
+            .network
+            .is_some_and(|saved| saved != config.network())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under a different network identity than the one \
+                     configured; its history starts from that network's genesis root — re-sync \
+                     into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
         let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
         WindowState::check_history_files(&dir, history_leaves, history_nodes)?;
         if let Some(SigilCheckpoint::Log { records, blocks }) = sidecar.sigils.as_ref() {
@@ -869,6 +937,7 @@ impl<I: SigilStore> Ledger<I> {
         window.apply(&window_nullifiers);
         let mut ledger = Self {
             config,
+            network: config.network(),
             window,
             openings: LeafOpenings::Disk(openings),
             sigils,
@@ -1247,6 +1316,7 @@ impl<I: SigilStore> Ledger<I> {
             history_counts: Some(self.window.history_counts()),
             consensus: Some(self.config.consensus),
             marker: self.config.marker.to_string(),
+            network: Some(self.network),
             scan_start_height: self.config.scan_start_height,
             publisher: self.config.publisher,
             validator: self.config.validator,
@@ -1259,6 +1329,12 @@ impl<I: SigilStore> Ledger<I> {
 
     pub fn config(&self) -> &LedgerConfig {
         &self.config
+    }
+
+    /// The identity of the network this ledger is one node of: what its
+    /// genesis leaf commits and its validator's signatures are made under.
+    pub fn network(&self) -> NetworkId {
+        self.network
     }
 
     /// The accumulators (window SMT + history MMR), which every shape has.
@@ -1551,7 +1627,7 @@ impl<I: SigilStore> Ledger<I> {
     /// Checks available without the predecessor state, which are all a
     /// block ahead of the ledger gets before it is deferred. They include
     /// the validator's signature over the block ([`CarriedBlock::signed_by`]):
-    /// this bundle, reaching this root, at this ordinal. The ordinal a batch
+    /// this bundle, reaching this root, at this ordinal of this network. The ordinal a batch
     /// states is then the validator's word, not the poster's. Without that,
     /// anyone could copy a block off the DA layer into a batch under an
     /// ordinal the ledger never reaches, and it would be deferred for ever,
@@ -1569,7 +1645,7 @@ impl<I: SigilStore> Ledger<I> {
         let Some(validator) = self.config.validator else {
             return Err(refuse("no validator is pinned to check it against"));
         };
-        if !block.signed_by(&validator, self.config.consensus.version) {
+        if !block.signed_by(&validator, &self.network) {
             return Err(refuse("the pinned validator did not sign it as this block"));
         }
         let bundle = &block.bundle;
@@ -1599,7 +1675,7 @@ impl<I: SigilStore> Ledger<I> {
 
     /// Under validator sequencing, order `sigils` from `publisher` into the
     /// next ledger block, which `publisher` signs as a bundle, and sign the
-    /// block with `key` (the consensus version, its ordinal, bundle and
+    /// block with `key` (its network, ordinal, bundle and
     /// root): the validator's side
     /// of [`Self::apply_block`]. The
     /// sigils the rules accept, in publication order (by anchor, then
@@ -1642,7 +1718,7 @@ impl<I: SigilStore> Ledger<I> {
         self.append_block(block_height(ordinal), accepted.records);
         let root = self.root();
         let bundle = publisher.sign(accepted.sigils);
-        let signature = key.sign_block(self.config.consensus.version, ordinal, &bundle, &root);
+        let signature = key.sign_block(&self.network, ordinal, &bundle, &root);
         Some(L2Block {
             ordinal,
             publisher: bundle.publisher,
@@ -2051,8 +2127,11 @@ impl<I: SigilStore> Ledger<I> {
             .and_then(|idx| self.blocks.get(usize::try_from(idx).ok()?))
         {
             Some(entry) => (entry.height, entry.smt_root, entry.sigil_root),
-            // Beyond the deque only an archival log still opens the leaf.
-            None => self.sigils.block_leaf(ordinal)?,
+            // Beyond the deque only an archival ledger still serves the
+            // block. Its leaf's preimage is read back as it was recorded,
+            // the genesis block's like any other.
+            None if self.sigils.keeps_block(ordinal) => self.openings.get(ordinal)?,
+            None => return None,
         };
         Some(BlockCommitment {
             height,
@@ -2144,7 +2223,6 @@ mod tests {
     use super::*;
     use crate::hash::ZERO_DIGEST;
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
-    use crate::parameters::CONSENSUS_VERSION;
     use crate::testing::{bundle, sigil};
 
     /// A distinct, validly-signed filler sigil anchored at `anchor`, for
@@ -2190,8 +2268,10 @@ mod tests {
         let root = node.root();
         let leaves = node.history_leaf_count();
         let ordinal = leaves - 1;
-        // A single-sigil block's tree roots as its one leaf.
-        let sigil_root = sigil(10).inclusion_leaf(&crate::testing::test_publisher().public());
+        // A single-sigil block's sigil root: its one leaf, bound to the count.
+        let sigil_root = block_tree::root(&[
+            sigil(10).inclusion_leaf(&crate::testing::test_publisher().public())
+        ]);
         let leaf = history_leaf(
             node.last_height().unwrap(),
             &node.window().smt().get_root(),
@@ -3106,6 +3186,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A checkpoint is reopened only under the network identity it recorded.
+    #[test]
+    fn reopening_under_another_network_identity_is_refused() {
+        let dir = std::env::temp_dir().join(format!("scsv_network_id_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            marker: "5c05",
+            unbound_for_testing: false,
+            ..LedgerConfig::new(4)
+        };
+        let genesis = StateRoot::genesis_of(&config.network());
+        assert_ne!(genesis, StateRoot::genesis());
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(node.root(), genesis);
+        // The genesis block opens as an ordinary history leaf whose
+        // sigil-root field is the network's identity.
+        let opened = node.retained_block_commitment(0).unwrap();
+        assert_eq!(opened.sigil_root, config.network().0);
+        assert!(opened.verify_tip(&genesis.digest()));
+        node.commit_block(
+            1,
+            [1u8; 32],
+            [bundle(&[crate::testing::sigil_anchored(1, genesis)])],
+        )
+        .unwrap();
+        let tip = node.root();
+        assert_ne!(tip, genesis);
+        drop(node);
+        for (other, named) in [
+            (
+                LedgerConfig {
+                    publisher: Some(crate::testing::publisher_key(7).public()),
+                    ..config
+                },
+                "pinned publisher",
+            ),
+            (
+                LedgerConfig {
+                    marker: "5c06",
+                    ..config
+                },
+                "DA marker",
+            ),
+        ] {
+            assert_ne!(other.network(), config.network());
+            let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+                panic!("reopening under another identity must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(named), "{err}");
+        }
+        let unbound = LedgerConfig {
+            unbound_for_testing: true,
+            ..config
+        };
+        let Err(err) = Ledger::<Archival>::open_for_testing(unbound, dir.clone()) else {
+            panic!("reopening under another network identity must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("different network identity"),
+            "{err}"
+        );
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(node.root(), tip);
+        assert_eq!(node.network(), config.network());
+        assert_eq!(node.root_after(0), Some(genesis));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An archival ledger whose retention no longer covers the genesis
+    /// block still opens it, with the network's identity where a block has
+    /// its sigil root: leaves are opened from their recorded preimages, not
+    /// recomputed from a block's sigils. A later block opens the same way.
+    #[test]
+    fn an_archival_ledger_opens_the_genesis_block_past_retention() {
+        let config = LedgerConfig {
+            marker: "5c05",
+            unbound_for_testing: false,
+            ..LedgerConfig::with_retention(2, 2)
+        };
+        let mut node = Ledger::<Archival>::new_for_testing(config);
+        let genesis = node.root();
+        for height in 1..=4u32 {
+            let sigil = crate::testing::sigil_anchored(height as u128, node.root());
+            node.ingest_block(height, [bundle(&[sigil])]);
+        }
+        assert_eq!(node.blocks.len(), 2, "the genesis block left the deque");
+        let opened = node.retained_block_commitment(0).unwrap();
+        assert_eq!(opened.sigil_root, config.network().0);
+        assert_eq!(opened.leaf(), genesis_leaf(&config.network()));
+        assert!(opened.verify_tip(&genesis.digest()));
+        let first = node.retained_block_commitment(1).unwrap();
+        assert!(first.verify_tip(&node.root_after(1).unwrap().digest()));
+        // A pruned ledger serves nothing past its retention.
+        let mut pruned = Ledger::<Pruned>::new_for_testing(config);
+        for height in 1..=4u32 {
+            let sigil = crate::testing::sigil_anchored(height as u128, pruned.root());
+            pruned.ingest_block(height, [bundle(&[sigil])]);
+        }
+        assert!(pruned.retained_block_commitment(0).is_none());
+        assert!(pruned.retained_block_commitment(3).is_some());
+    }
+
     /// The layout is unchanged by count-bound MMR roots. The saved consensus
     /// must reject old-root data before restoration can trim its crash tail.
     #[test]
@@ -3415,41 +3599,50 @@ mod tests {
         assert_eq!(follower.root(), validator.root());
     }
 
-    /// A network restarted under a new consensus version keeps its keys and
-    /// scans the same DA range, where the batches of the network before it
-    /// still are. The validator's block signature covers the version, so a
-    /// fresh ledger of the new version takes none of those blocks, next in
-    /// number or ahead, and defers none: the old history cannot become the
-    /// new network's.
+    /// A validator's blocks verify only under the network identity it signed.
     #[test]
-    fn a_ledger_of_another_version_takes_no_block_of_the_old_network() {
-        let old = sequenced_config(8);
+    fn a_ledger_of_another_network_takes_no_block_of_the_old_one() {
+        use crate::testing::sigil_anchored;
+        let old = LedgerConfig {
+            marker: "5c05",
+            unbound_for_testing: false,
+            ..sequenced_config(8)
+        };
         let mut source = Ledger::<Archival>::new(old);
-        let blocks = [
-            sequence(&mut source, &[sigil(1)]),
-            sequence(&mut source, &[sigil(2)]),
-        ];
-        let mut new = old;
-        new.consensus.version += 1;
-        let mut fresh = Ledger::<Archival>::new(new);
-        let outcome = fresh.ingest_block(10, [Batch::encode_blocks(&blocks)]);
-        assert_eq!((outcome.accepted, outcome.rejected), (0, 2));
-        assert_eq!(fresh.history_leaf_count(), 1);
-        assert!(fresh.deferred_from.is_none());
-        assert_eq!(fresh.root(), StateRoot::genesis());
-        // The same ledger sequences its own first block as usual, and a
-        // ledger of the old version refuses that one in turn.
-        let own = sequence(&mut fresh, &[sigil(1)]);
-        assert_eq!(own.ordinal, 1);
-        let mut stale = Ledger::<Archival>::new(old);
-        assert!(matches!(
-            stale.apply_block(&CarriedBlock::from(&own)),
-            Err(BlockViolation::Refused(_))
-        ));
+        let first = sigil_anchored(1, source.root());
+        let first = sequence(&mut source, &[first]);
+        let second = sigil_anchored(2, source.root());
+        let blocks = [first, sequence(&mut source, &[second])];
+        let mut newer_version = old;
+        newer_version.consensus.version += 1;
+        let other_marker = LedgerConfig {
+            marker: "5c06",
+            ..old
+        };
+        for new in [newer_version, other_marker] {
+            assert_ne!(new.network(), old.network());
+            let mut fresh = Ledger::<Archival>::new(new);
+            let genesis = fresh.root();
+            let outcome = fresh.ingest_block(10, [Batch::encode_blocks(&blocks)]);
+            assert_eq!((outcome.accepted, outcome.rejected), (0, 2));
+            assert_eq!(fresh.history_leaf_count(), 1);
+            assert!(fresh.deferred_from.is_none());
+            assert_eq!(fresh.root(), genesis);
+            // The same ledger sequences its own first block as usual, and
+            // a ledger of the old network refuses that one in turn.
+            let own = sigil_anchored(1, genesis);
+            let own = sequence(&mut fresh, &[own]);
+            assert_eq!(own.ordinal, 1);
+            let mut stale = Ledger::<Archival>::new(old);
+            assert!(matches!(
+                stale.apply_block(&CarriedBlock::from(&own)),
+                Err(BlockViolation::Refused(_))
+            ));
+        }
     }
 
-    /// A carried block counts only if the pinned validator signed it (the
-    /// consensus version, its ordinal, bundle and root), its pinned publisher
+    /// A carried block counts only if the pinned validator signed it (its
+    /// network, ordinal, bundle and root), its pinned publisher
     /// signed its bundle, the rules accept all of it, and it produces the
     /// root signed. A signature copied onto another body, ordinal or root
     /// authenticates nothing.
@@ -3482,15 +3675,20 @@ mod tests {
         }));
         // The same block signed by another validator.
         let signed = |key: &ValidatorKey, block: &CarriedBlock| CarriedBlock {
-            signature: key.sign_block(CONSENSUS_VERSION, block.ordinal, &block.bundle, &block.root),
+            signature: key.sign_block(
+                &NetworkId::unbound(),
+                block.ordinal,
+                &block.bundle,
+                &block.root,
+            ),
             ..block.clone()
         };
         assert!(refused(&signed(&validator_key(6), &good)));
         // The same block signed by the pinned validator for another
-        // consensus version: a block of another network under the same key.
+        // network: a block of another history under the same key.
         assert!(refused(&CarriedBlock {
             signature: test_validator().sign_block(
-                CONSENSUS_VERSION + 1,
+                &NetworkId([9; 32]),
                 good.ordinal,
                 &good.bundle,
                 &good.root
@@ -3822,7 +4020,7 @@ mod tests {
 
     /// A block ahead of the ledger cannot be applied yet, so it is deferred
     /// on what can be checked as it is read. That is the validator's
-    /// signature over the block: the consensus version, its ordinal, bundle
+    /// signature over the block: its network, ordinal, bundle
     /// and root. A
     /// copy of a genuine block under any other ordinal is rejected at once:
     /// it is never deferred, so it never forces a replay, however many

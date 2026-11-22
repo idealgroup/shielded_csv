@@ -1,10 +1,16 @@
 //! Protocol-wide constants (`protocol.md`, "System parameters").
 //!
-//! A network is identified by its [`Consensus`]: the [`CONSENSUS_VERSION`]
+//! A network's rules are its [`Consensus`]: the [`CONSENSUS_VERSION`]
 //! plus its `A`, `B` and [`Sequencing`] mode. Any change to a hash preimage, wire or persistence
-//! format, ingest rule or relation bumps [`CONSENSUS_VERSION`].
+//! format, ingest rule or relation bumps [`CONSENSUS_VERSION`]. One history
+//! under those rules is named by its [`NetworkId`], which adds the DA marker
+//! and the pinned publishing and sequencing keys.
 
+use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
+
+use crate::hash::{Digest, hash_bytes};
+use crate::resource::id::{PublicKey, tag};
 
 /// The maximum age, in Shielded CSV blocks, of a sigil's `anchor`: ingest
 /// accepts an anchor only among the last `A` roots of its own history. The
@@ -30,7 +36,11 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // Lightning invoice commitment domain. Existing onchain hashes are unchanged.
 // Version 13 carries each validator-sequenced block in a batch as a signed
 // bundle with its root, under a validator signature over the whole block.
-pub const CONSENSUS_VERSION: u32 = 13;
+// Version 14 tags every hashed byte string, binds the sigil count into a
+// block's sigil root, and commits the network identity in the genesis leaf
+// and in the validator's root and block signatures. It changes every hash,
+// root and signature.
+pub const CONSENSUS_VERSION: u32 = 14;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
@@ -147,6 +157,148 @@ impl std::fmt::Display for Consensus {
     }
 }
 
+/// The identity of one network: one ledger history under one set of rules.
+///
+/// ```text
+/// network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
+///                  ‖ len(marker)_le32 ‖ marker
+///                  ‖ publisher ‖ sequencer)
+/// ```
+///
+/// with `sequencing` one byte, `0` for L1 and `1` for validator, the DA
+/// marker as its configured UTF-8 string, and `publisher` the pinned
+/// publisher: `0x01` and its 32-byte key, or the
+/// single byte `0x00` for a ledger that pins none. `sequencer` is encoded
+/// the same way: under validator sequencing the pinned validator, which
+/// orders the blocks, and under L1 sequencing always `0x00`.
+/// **Protocol format.**
+///
+/// The publisher is in it because the pinned key decides which bundles
+/// count: two deployments alike in everything else but pinning different
+/// publishers accept different bundles and so build different histories,
+/// which must not share a genesis root or a validator's signatures. The
+/// sequencer is in it for the same reason under validator sequencing, where
+/// a ledger takes only the blocks its pinned validator signed: two ledgers
+/// pinning different validators follow different histories. Under L1
+/// sequencing the validator orders nothing; whose root signatures a wallet
+/// takes is settled by the key it pins.
+///
+/// Two things bind it. The ledger's genesis leaf commits it
+/// ([`genesis_leaf`](crate::ledger::genesis_leaf)), so every root of the
+/// history, every account identity bound to one, and every proof under one
+/// belong to this network alone. And a validator signs a root together with
+/// it ([`crate::validator`]), so a signature made on one network verifies on
+/// no other, including an abandoned history the same key once signed.
+///
+/// Deployments that share their consensus and pinned keys use distinct DA markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NetworkId(pub Digest);
+
+/// The most bytes a DA marker can have, the length of a Bitcoin txid: no
+/// txid starts with a longer one. It is configured as twice as many hex
+/// digits.
+pub const DA_MARKER_MAX_BYTES: usize = 32;
+
+/// Require `marker`, a DA marker as configured, to be one a network can run
+/// under: whole bytes of hex, in either case, at most
+/// [`DA_MARKER_MAX_BYTES`] of them; the empty marker is none. A node and a
+/// wallet both hash the marker as configured into the [`NetworkId`], so both
+/// apply this one rule, whichever DA backend the node runs: a marker only
+/// one of them took would give a network the other cannot join, and
+/// correcting it afterwards makes another network.
+pub fn check_da_marker(marker: &str) -> Result<(), InvalidDaMarker> {
+    if marker.len().is_multiple_of(2)
+        && marker.len() <= 2 * DA_MARKER_MAX_BYTES
+        && marker.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(())
+    } else {
+        Err(InvalidDaMarker)
+    }
+}
+
+/// A configured DA marker that [`check_da_marker`] refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDaMarker;
+
+impl std::fmt::Display for InvalidDaMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "marker must be the network's DA txid marker: an even number of hex digits, at \
+             most {}, or empty for none",
+            2 * DA_MARKER_MAX_BYTES
+        )
+    }
+}
+
+impl std::error::Error for InvalidDaMarker {}
+
+impl NetworkId {
+    /// The identity of the network running `consensus` on the DA `marker`
+    /// and accepting bundles from `publisher` (any key if `None`). Under
+    /// validator sequencing it also requires blocks to be signed by the
+    /// pinned `validator` alone. Under L1 sequencing `validator` is not part
+    /// of the identity and is ignored.
+    pub fn derive(
+        consensus: &Consensus,
+        marker: &str,
+        publisher: Option<&PublicKey>,
+        validator: Option<&XOnlyPublicKey>,
+    ) -> Self {
+        let sequencer = match consensus.sequencing {
+            Sequencing::L1 => None,
+            Sequencing::Validator => validator,
+        };
+        let mut preimage = Vec::with_capacity(1 + 13 + 4 + marker.len() + 66);
+        preimage.push(tag::NETWORK);
+        preimage.extend_from_slice(&consensus.version.to_le_bytes());
+        preimage.extend_from_slice(&consensus.max_anchor_age.to_le_bytes());
+        preimage.extend_from_slice(&consensus.uniqueness_window.to_le_bytes());
+        preimage.push(match consensus.sequencing {
+            Sequencing::L1 => 0,
+            Sequencing::Validator => 1,
+        });
+        let length = u32::try_from(marker.len()).expect("a configured marker fits a u32");
+        preimage.extend_from_slice(&length.to_le_bytes());
+        preimage.extend_from_slice(marker.as_bytes());
+        match publisher {
+            Some(key) => {
+                preimage.push(1);
+                preimage.extend_from_slice(&key.to_bytes());
+            }
+            None => preimage.push(0),
+        }
+        match sequencer {
+            Some(key) => {
+                preimage.push(1);
+                preimage.extend_from_slice(&key.serialize());
+            }
+            None => preimage.push(0),
+        }
+        Self(hash_bytes(&preimage))
+    }
+
+    /// The identity of a ledger bound to no network, `H(0x2c)`: what tests
+    /// and in-process fixtures run, whatever their consensus, so that one
+    /// set of fixtures serves ledgers of every window. No derived identity
+    /// equals it, since [`Self::derive`] hashes more than the tag. A node
+    /// and a wallet always derive theirs.
+    pub fn unbound() -> Self {
+        static ID: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+        Self(*ID.get_or_init(|| hash_bytes(&[tag::NETWORK])))
+    }
+}
+
+impl std::fmt::Display for NetworkId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 /// A peer running another [`Consensus`] than ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusMismatch {
@@ -207,6 +359,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_da_marker_is_whole_bytes_of_hex_no_longer_than_a_txid() {
+        for marker in ["", "5c05", "5C05", &"ab".repeat(DA_MARKER_MAX_BYTES)] {
+            assert_eq!(check_da_marker(marker), Ok(()), "{marker:?}");
+        }
+        let too_long = "ab".repeat(DA_MARKER_MAX_BYTES + 1);
+        for marker in ["5c0", "5c0g", "0x5c05", " 5c05", "5c05 ", &too_long] {
+            assert_eq!(check_da_marker(marker), Err(InvalidDaMarker), "{marker:?}");
+        }
+    }
+
+    #[test]
     fn the_max_anchor_age_may_reach_but_not_exceed_the_uniqueness_window() {
         assert_eq!(Consensus::new(200, 200).check_bounds(), Ok(()));
         assert_eq!(
@@ -244,6 +407,114 @@ mod tests {
             ours.same_as(&ours.with_sequencing(Sequencing::Validator))
                 .is_err()
         );
+    }
+
+    /// The network identity is protocol format, so it is pinned, and it
+    /// moves with every parameter it names: the version, `A`, `B`, the
+    /// sequencing mode, the DA marker and the pinned publisher.
+    #[test]
+    fn the_network_identity_binds_every_parameter_and_is_pinned() {
+        let consensus = Consensus {
+            version: 13,
+            max_anchor_age: 100,
+            uniqueness_window: 200,
+            sequencing: Sequencing::L1,
+        };
+        let publisher = crate::testing::publisher_key(7).public();
+        let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
+        assert_eq!(
+            id.to_string(),
+            "df6e4fb34acb568d8f933fa5d15609d41d561fcdcda58f741ee63ccadedecdc0"
+        );
+        let mut preimage = vec![tag::NETWORK];
+        preimage.extend_from_slice(&13u32.to_le_bytes());
+        preimage.extend_from_slice(&100u32.to_le_bytes());
+        preimage.extend_from_slice(&200u32.to_le_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(&4u32.to_le_bytes());
+        preimage.extend_from_slice(b"5c05");
+        preimage.push(1);
+        preimage.extend_from_slice(&publisher.to_bytes());
+        // No sequencer under L1 sequencing, whatever validator is named.
+        preimage.push(0);
+        assert_eq!(id.0, hash_bytes(&preimage));
+        let validator = crate::testing::validator_key(5).public();
+        let other_validator = crate::testing::validator_key(6).public();
+        assert_eq!(
+            NetworkId::derive(&consensus, "5c05", Some(&publisher), Some(&validator)),
+            id
+        );
+        // Under validator sequencing the pinned validator is the sequencer,
+        // and part of the identity.
+        let sequenced = consensus.with_sequencing(Sequencing::Validator);
+        let l2 = |validator| NetworkId::derive(&sequenced, "5c05", Some(&publisher), validator);
+        let mut l2_preimage = preimage.clone();
+        l2_preimage[13] = 1;
+        let end = l2_preimage.len() - 1;
+        l2_preimage[end] = 1;
+        l2_preimage.extend_from_slice(&validator.serialize());
+        assert_eq!(l2(Some(&validator)).0, hash_bytes(&l2_preimage));
+        assert_ne!(l2(Some(&validator)), l2(Some(&other_validator)));
+        assert_ne!(l2(Some(&validator)), l2(None));
+        assert_ne!(l2(None), id);
+        // A ledger that pins no publisher hashes one zero byte there.
+        let unpinned = NetworkId::derive(&consensus, "5c05", None, None);
+        let len = preimage.len() - 34;
+        preimage.truncate(len);
+        preimage.extend_from_slice(&[0, 0]);
+        assert_eq!(unpinned.0, hash_bytes(&preimage));
+
+        let others = [
+            NetworkId::derive(
+                &Consensus {
+                    version: 14,
+                    ..consensus
+                },
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(
+                &Consensus {
+                    max_anchor_age: 99,
+                    ..consensus
+                },
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(
+                &Consensus {
+                    uniqueness_window: 201,
+                    ..consensus
+                },
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(
+                &consensus.with_sequencing(Sequencing::Validator),
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(&consensus, "5c06", Some(&publisher), None),
+            NetworkId::derive(&consensus, "", Some(&publisher), None),
+            NetworkId::derive(&consensus, "5C05", Some(&publisher), None),
+            NetworkId::derive(
+                &consensus,
+                "5c05",
+                Some(&crate::testing::publisher_key(8).public()),
+                None,
+            ),
+            unpinned,
+            NetworkId::unbound(),
+        ];
+        for (i, other) in others.iter().enumerate() {
+            assert_ne!(*other, id, "variant {i}");
+            assert!(!others[..i].contains(other), "variant {i} repeats");
+        }
+        assert_eq!(NetworkId::unbound().0, hash_bytes(&[tag::NETWORK]));
     }
 
     #[test]

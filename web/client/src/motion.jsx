@@ -18,6 +18,19 @@ export const FADE = {
   exit: { opacity: 0, transition: OUT },
 };
 
+// A fading child of AnimatePresence that holds controls. While it fades out
+// it keeps the props of its last render, so a button in it would still act
+// on what it showed then; it takes no taps from the moment it starts to leave.
+export function Fade({ ref, as = "div", className, children }) {
+  const present = useIsPresent();
+  const Tag = motion[as];
+  return (
+    <Tag ref={ref} {...FADE} inert={!present} className={className}>
+      {children}
+    </Tag>
+  );
+}
+
 // Content that changes in place, such as a label, an icon or a status: the
 // new one fades in while the old one fades out over it. `id` names the
 // content, so a change of `id` is what animates.

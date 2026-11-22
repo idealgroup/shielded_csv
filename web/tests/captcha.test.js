@@ -47,6 +47,29 @@ test("a challenge is solved before confirming the queued welcome", async () => {
   assert.equal(terminated, true);
 });
 
+test("a welcome whose address is no longer held once its challenge is solved posts no solution", async () => {
+  const challenge = { parameters: { nonce: "test" } };
+  globalThis.CAPTCHA_WORKER_URL = "worker";
+  globalThis.Worker = class {
+    postMessage() { this.onmessage({ data: { counter: 1 } }); }
+    terminate() {}
+  };
+  for (const ask of [welcome, retryWelcome]) {
+    let calls = 0;
+    globalThis.fetch = async () => (++calls === 1 ? { ok: true, json: async () => ({ challenge }) } : { ok: true, json: async () => ({ welcome: true }) });
+    // The wallet changed while the worker solved the challenge.
+    const gone = () => { throw new Error("The saved wallet no longer holds this request's receiving address"); };
+    await assert.rejects(ask("request", { recheck: gone }), /no longer holds/);
+    assert.equal(calls, 1, "the POST that authorizes the payment is not made");
+    // Still held, the solution is posted.
+    calls = 0;
+    let rechecked = 0;
+    await ask("request", { recheck: async () => { rechecked++; } });
+    assert.equal(calls, 2);
+    assert.equal(rechecked, 1);
+  }
+});
+
 test("welcome retries use their own endpoint", async () => {
   globalThis.fetch = async (url, options) => {
     assert.equal(url, "https://wallet.test/welcome-retry");

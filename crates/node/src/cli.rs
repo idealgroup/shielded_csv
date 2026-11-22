@@ -62,6 +62,7 @@ use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
 use glass_core::parameters::Consensus;
+use glass_core::parameters::NetworkId;
 use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
@@ -127,6 +128,8 @@ struct Settings {
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
+    /// Use the unbound network identity in in-process test nodes.
+    unbound_for_testing: bool,
     /// Inclusive network replay boundary, persisted with the ledger.
     scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA.
@@ -144,6 +147,23 @@ struct Settings {
     bridge: Option<BridgeSettings>,
     /// How `da = "regtest"` reaches its bitcoind.
     bitcoind: crate::da::network::RpcConfig,
+}
+
+impl Settings {
+    /// The identity of the network this node is one of: what its ledger's
+    /// genesis leaf commits and its validator signs under.
+    fn network(&self) -> NetworkId {
+        if self.unbound_for_testing {
+            NetworkId::unbound()
+        } else {
+            NetworkId::derive(
+                &self.consensus,
+                self.marker,
+                Some(&self.publisher_key),
+                self.validator_pubkey.as_ref(),
+            )
+        }
+    }
 }
 
 struct BridgeSettings {
@@ -424,6 +444,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
     let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
     consensus.check_bounds()?;
+    // Checked here for every DA backend, the in-memory one too: the marker
+    // is in the network identity whichever carries the data, and a wallet
+    // refuses one this rule does.
+    let marker = opts.marker.or(file.marker.clone()).unwrap_or_default();
+    glass_core::parameters::check_da_marker(&marker)?;
     let validator_enabled = file.validator.enable.unwrap_or(false);
     let validator_pubkey = match sequencing {
         Sequencing::L1 => None,
@@ -630,7 +655,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             .secret
             .or(file.secret)
             .or_else(|| std::env::var(DA_SECRET_ENV).ok()),
-        marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
+        marker: marker.leak(),
+        unbound_for_testing: false,
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,
         publisher: file
@@ -1058,6 +1084,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         None => LedgerConfig {
             consensus: settings.consensus,
             marker: settings.marker,
+            unbound_for_testing: settings.unbound_for_testing,
             scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
             validator: settings.validator_pubkey,
@@ -1075,6 +1102,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         uniqueness_window: settings.consensus.uniqueness_window,
         max_anchor_age: settings.consensus.max_anchor_age,
     };
+    println!("network identity {}", settings.network());
     println!(
         "services [{label}] share one {} ledger under consensus {} (retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
@@ -1191,6 +1219,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         persist_snapshots: archive.persist_snapshots,
         consensus: settings.consensus,
         marker: settings.marker,
+        unbound_for_testing: settings.unbound_for_testing,
         scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
         validator: settings.validator_pubkey,
@@ -1958,7 +1987,7 @@ where
         _ => match &s.validator_url {
             Some(url) => {
                 println!("proofs relay the signatures of the validator at {url}");
-                Attestations::remote(url, s.consensus, s.marker)
+                Attestations::remote(url, s.consensus, s.marker, s.network())
             }
             None => Attestations::None,
         },
@@ -2474,6 +2503,48 @@ payout_secret = "{}"
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A node refuses a DA marker its wallets would, on the in-memory DA
+    /// too, which reads no transaction for it: the marker is in the network
+    /// identity either way.
+    #[tokio::test]
+    async fn a_marker_no_wallet_would_take_is_refused_on_every_da() {
+        for (name, da, marker) in [
+            ("memory-odd", "memory", "5c0".to_string()),
+            ("memory-long", "memory", "5c".repeat(33)),
+            ("regtest-odd", "regtest", "5c0".to_string()),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "glass-node-marker-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                format!("da = \"{da}\"\nmarker = \"{marker}\"\n[publisher]\nenable = true\n"),
+            )
+            .unwrap();
+            let refused = run(NodeArgs {
+                config: Some(path.clone()),
+                da: None,
+                da_publish: None,
+                uniqueness_window: None,
+                max_anchor_age: None,
+                secret: None,
+                marker: None,
+                scan_start_height: None,
+                validator_secret: None,
+                sequencing: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                refused.starts_with("marker must be the network's DA txid marker"),
+                "{name}: {refused}"
+            );
+        }
+    }
+
     /// Under validator sequencing the validator orders what the publisher
     /// admits, so a node that publishes must run it; and a node that does
     /// not run it must name it, to check carried blocks against.
@@ -2752,6 +2823,7 @@ payout_secret = "{}"
             publisher_key: test_publisher().public(),
             validator_pubkey: validator,
             secret: None,
+            unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
             carrier: Carrier::Annex,

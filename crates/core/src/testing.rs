@@ -146,11 +146,12 @@ pub fn validator_key(byte: u8) -> ValidatorKey {
     ValidatorKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())
 }
 
-/// `root` as attested by `key` and checked against it — what a client holds
-/// after asking the validator it pins.
+/// `root` as attested by `key` on the unbound test network and checked
+/// against it — what a client holds after asking the validator it pins.
 pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
-    key.sign(root)
-        .attested(&key.public())
+    let network = crate::parameters::NetworkId::unbound();
+    key.sign(&network, root)
+        .attested(&key.public(), &network)
         .expect("the key's own signature")
 }
 
@@ -206,7 +207,7 @@ pub fn test_publisher() -> PublisherKey {
 pub fn rebundled(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
     let bundle = test_publisher().sign(sigils);
     let signature = test_validator().sign_block(
-        crate::parameters::CONSENSUS_VERSION,
+        &crate::parameters::NetworkId::unbound(),
         block.ordinal,
         &bundle,
         &block.root,

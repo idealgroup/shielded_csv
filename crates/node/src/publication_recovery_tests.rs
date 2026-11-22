@@ -8,6 +8,7 @@ fn settings(dir: PathBuf) -> Settings {
         publisher_key: test_publisher().public(),
         validator_pubkey: None,
         secret: None,
+        unbound_for_testing: true,
         marker: "",
         scan_start_height: Some(0),
         carrier: Carrier::Annex,

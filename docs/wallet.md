@@ -421,7 +421,7 @@ non-derivable fields keeps one field list instead of two as the state grows its
 finalisation half.
 
 **The `accumulator` in those preimages is `StateRoot::digest()`** — the history
-MMR root itself (the genesis root when no later root is supplied). The bound
+MMR root itself (the network's genesis root when no later root is supplied). The bound
 value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
 consistency proof against any later root (the spec's *Update Global
@@ -482,9 +482,11 @@ empty, and `request_courier` keeps the request's for a later `deliver` that
 names no destination.
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
-`generate` never needs connectivity. `Wallet::generate_at` binds the best root the
-device knows; `Wallet::generate` falls back to the genesis root
-(`StateRoot::genesis()`), a protocol constant. Either way the account's
+creating an account never needs connectivity. `Wallet::generate_at` binds the best root the
+device knows; with none, `WalletService::create` binds the network's genesis root
+(`Network::genesis`), a constant the wallet computes from its configured
+consensus settings, DA marker and pinned keys
+([network identity](consensus.md#network-identity)). Either way the account's
 `ledger_state` starts at the bound root — the spec's Genesis constraint (set
 `ledgerState` to the bound accumulator) — and every later root must prove
 itself an append-only successor by consistency proof; no wallet ever takes a
@@ -505,13 +507,16 @@ A gift hands a coin to someone who has no wallet yet, or has one but no
 address to give. It is an ordinary payment to a throwaway account, and a link
 that carries the account's secret.
 
-- `Gift::generate` makes a 16-byte secret (32 hex digits). The account is the
+- `Gift::new_secret` makes a 16-byte secret (32 hex digits). The account is the
   one its 12 BIP39 words derive (`Wallet::from_mnemonic`), bound to the
-  genesis root so that the secret alone derives it again. Its first
+  network's genesis root so that the secret and the network's configuration
+  derive it again (`Gift::from_secret`). The genesis root is particular to a
+  network, so one secret names a different account, at a different address,
+  on each. Its first
   address is the gift's address; the account's first spend therefore proves its
   key unspent over the whole history, a longer range than a wallet bound at a
   recent root needs.
-- `WalletService::give(gift, courier, amount, ..)` pays that address with `pay`:
+- `WalletService::give(gift, courier, amount, ..)` checks that the gift secret derives its supplied address on the sender’s network before paying with `pay`:
   the coin goes to the courier, as it does for any payee (pending, right
   after the publisher's receipt, or as its proof), where the gift account
   pulls its address's mailbox. `gift_status` reports a pending coin `Ready`
@@ -524,7 +529,23 @@ that carries the account's secret.
   paying fails: a signed or submitted payment may exist despite an error, and
   a failed wallet-state read cannot prove otherwise. This can leave an
   unfunded gift entry, which the giver can remove explicitly. Each giver gift
-  is stored separately (`glass_given_gift:<id>`, with a random record id);
+  is stored separately (`glass_given_gift:<id>`, with a random record id),
+  with the address its secret names on the network it was made on. The same
+  secret names another address on every other network, so Activity offers a
+  gift's link, and asks for its status, only while the stored address is the
+  one the secret names on the active network. After a restart under another
+  identity an earlier gift keeps its row, to be removed, without a link.
+  Until the wallet's WASM has loaded the address cannot be derived, and the
+  row of a record that carries one offers nothing: neither its link, which
+  on another network would name an address nothing was paid to, nor Remove,
+  which would delete the secret of a gift that may be this network's. A
+  record saved before records carried the address gets one (a marker beside
+  it, `:address`) once the active network has verified the gift was made
+  there: the wallet open there, which is that network's, paid the address the
+  secret names there, or the gift's claim is attested there. A coin proof
+  waiting at the courier is not evidence: it is read before it is verified,
+  and the address, once saved, hides the link for good on the network the
+  gift was made on. Until then the record keeps its row without a link.
   status replies write only
   independent status markers, never a tab's cached list of secrets. Status
   markers advance monotonically even when replies arrive out of order.
@@ -559,8 +580,39 @@ that carries the account's secret.
   not a running publisher. The browser stops waiting after 15 minutes even if the service
   keeps reporting an unlanded sweep; opening the link again resumes the saved
   state. Recovery entries are kept separately per gift address, so completing
-  one claim cannot erase another; a reload resumes every pending claim. Older
-  single-gift recovery entries remain readable until that gift finishes.
+  one claim cannot erase another.
+  On reload the browser resumes only pending entries whose stored address
+  matches the gift secret on the active network. An older single-secret
+  entry names no network, so it is resumed on whichever network the page
+  runs, and never discarded short of a completed claim: it waits for a gift
+  at the address its secret names there before any sweep account is made.
+  When that wait runs out with the courier answering that nothing is there,
+  the entry is set aside for that network (the time, under the address) and
+  not resumed as the page opens for the next day; a courier that gave no
+  answer sets nothing aside. After the day the address is looked at again,
+  for a gift that landed late. Opening the gift's link tries it at once. An
+  entry whose sweep has saved its account there is never set aside: that
+  sweep found the gift, and every page opening resumes it.
+  A claim takes its destination request before it waits for the gift, and
+  the wallet that issued it can be replaced or removed meanwhile. The browser
+  prepares the gift and checks its proofs before taking the receiving wallet's
+  lock. Under that lock, it checks the destination against the current keyfile,
+  signs the sweep and saves the pending sigil. Publication, ratcheting and
+  delivery run after the lock is released. A new sweep can take a fresh address
+  from the receiving wallet if it no longer holds the original request.
+  An interrupted sweep with an unsigned outgoing payment still has a
+  destination recorded in its keyfile. Before signing, the browser verifies
+  that the current receiving wallet holds that address. If the address is
+  missing, the gift stays saved until its receiving wallet is restored.
+  A sweep whose signature was already saved resumes with its original
+  destination and preserves the state needed for publication and delivery.
+  The resume never signs (`WalletService::resume_sweep`, the browser's
+  `sweep_gift`). If the saved signature's anchor has gone stale before a
+  publisher took it, the resume proves it dead and drops it, as an ordinary
+  payment's would be, but does not sign again: the sweep is left unsigned,
+  its payment still naming its destination (`GiftSweepUnsigned`), and is
+  prepared again, so the receiving wallet is checked under its lock before
+  the new signature as before the first.
   Sweep requests explicitly name the network's default courier, even when the
   receiving wallet normally requests payment by file or uses another courier.
   A network with no default courier refuses a gift sweep before it starts.
@@ -760,7 +812,12 @@ wallet" restores this way and says when there is no backup. It replaces
 only the unused wallet its login screen made ahead, or a keyfile this version
 cannot read: `GlassWallet.restore` and `import_keyfile` refuse to save over
 any other stored wallet unless the caller says it is that one, and the app
-says so only while no tab has taken that wallet as the user's.
+says so only while no tab has taken that wallet as the user's. A stored
+wallet made on another network is also preserved: `GlassWallet.stored_on_other_network` tells it apart
+without opening it, `GlassWallet.previous_network_keyfile` hands its file out for
+saving, and only the user's explicit choice in the web app clears it
+(`clear_keyfile`) before a new wallet is made or restored
+([web app](../web/README.md)).
 
 **Trust.** The courier sees the backup's public key and ciphertext, its size,
 and when it changes, so it can tell how often an account changes, but not the
@@ -985,8 +1042,11 @@ rules are unchanged, but repository versioning policy versions these protocol
 formats together: all wallets and services must match, and existing node data
 directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
 19, format 21 the withdrawal token of an unacknowledged claim, and format 22
-drops the DA height and confirmations from a paid outcome; older
-formats are refused.
+drops the DA height and confirmations from a paid outcome. Format 23 adds
+typed Lightning withdrawal openings and pending payout state. Format 24 adds
+the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
+identifier and root a keyfile holds; older formats are refused, and a wallet
+is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -1666,7 +1726,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 23 add typed Lightning withdrawal openings and
+Wallet keyfile and backup format 24 add the identity of the network the account
+was made on, under consensus version 14's hashes: a wallet opened or restored
+under another network's configuration is refused (`Error::OtherNetwork`). Format 23 adds typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an

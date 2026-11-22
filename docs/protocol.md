@@ -18,12 +18,13 @@ rotates keys.
 The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
-(`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
+(`bundle_signing_message`, protocol format: `0x26 ‖ publisher ‖ count_le ‖ sigil…`, each
 sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
 fails, exactly like an undecodable one. In the permissioned iteration ingest also
 **pins the publisher**: every node is configured with the one publisher key whose
-bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`), and a validly
+bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`; the spec's
+publisher key, a [consensus parameter](spec.md#parameters)), and a validly
 signed bundle under any other key is rejected whole. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
@@ -173,16 +174,16 @@ issued indices.) Receiving the *same* coin twice stays a separate check, unaffec
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
 what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
-`H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
+`H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
 (`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
 the spec's recipient-unique identifier with no prescribed derivation.
 The account's two coin sets are **accumulators over coin leaves**,
 and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
 and the **finalised index**, so the sigil signs a state's coins' terms onto
 DA through them. A coin has two leaf forms, both protocol format: its
-**outgoing leaf** `H(identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
+**outgoing leaf** `H(0x24 ‖ identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
 immutable and untimed, which the sender's accumulator holds and a coin proof
-opens; and its **received leaf** `H(identifier ‖ payee ‖ amount ‖ anchor)`
+opens; and its **received leaf** `H(0x23 ‖ identifier ‖ payee ‖ amount ‖ anchor)`
 (`Coin::received_leaf`), the coin as credited, time included, which the
 receiver's accumulator holds. `received_coins` (the spec's `receivedCoins`) is a
 sparse Merkle tree keyed by `key_of(identifier)` and holding each coin's
@@ -251,26 +252,21 @@ from being lifted onto another publisher. The sender hands the receipt to each
 payee inside its pending coin, so the payee holds the same promise, and checks
 it under the same key.
 
-The preimage binds no network. The protocol has no per-network identifier that
-both publisher and wallet hold: the genesis root is a constant shared by every
-ledger, the wallet's `Chain` is a coarse payment-request prefix the publisher
-does not know (Mutinynet and any other test network are both `tscsv`), and the
-validator key belongs to another role. Publisher keys therefore have to be
-per-network, and where two deployments share one (the default demo key, which the example
-config, `scripts/demo.sh` and the deployed demo node all use), a receipt for a sigil anchored at a root both
-ledgers share, the genesis root at the least, verifies on both. A later anchor
-names one ledger's history, since history leaves commit to its SMT and sigil
-roots, and a genesis-anchored sigil is itself valid on both networks, so the
-receipt adds no reach the sigil lacks. Pin a distinct publisher key per network;
-adding a network identifier to the preimage would need a new protocol concept.
+The preimage names no network, and does not need to. The sigil inside it is
+anchored at a ledger root, and every root commits to its network's genesis
+leaf, which commits the [network identity](consensus.md#network-identity):
+two networks share no root, so a sigil, and a receipt for it, belongs to
+one. Where two deployments share a publisher key (the default demo key, which
+the example config, `scripts/demo.sh` and the deployed demo node all use), a
+receipt signed on one still verifies as a signature on the other, but it is
+for a sigil the other ledger refuses as stale, so it promises nothing there.
 
 Under validator sequencing the validator signs the receipt instead
 (`ValidatorKey::receipt`, same message with the validator's key in place of the
 publisher's), and wallets check it against the validator key they pin for
-roots. A nonempty MMR root is the `hash_bytes` of the 41-byte counted preimage
-(tag, leaf count, bagged peaks), while a receipt is over the `hash_bytes` of
-193 bytes, so neither can pass for the other short of a hash
-collision.
+roots. The validator signs a root as `H(0x2d ‖ network ‖ root)` and a receipt
+as `H(0x07 ‖ …)`: the tags differ, so neither signature can pass for the
+other short of a hash collision.
 
 ## Batches
 
@@ -289,16 +285,14 @@ is the ledger root right after the block, and `validator_sig` is the
 validator's signature over the block as a whole:
 
 ```
-H(0x13 ‖ version_le32 ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 4 + 8 + 32 + 32 bytes
+H(0x13 ‖ network ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 32 + 8 + 32 + 32 bytes
 ```
 
 (`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
-where `version` is the network's consensus version and `bundle_message` is
-the digest the publisher signed the bundle over. The version is there
-because a network is its consensus version: one restarted under a new
-version keeps its keys, marker and scan start height, so the batches of the
-network before it are in its scan range. Signed for another version, none of
-their blocks verifies, and a fresh ledger cannot take up the old history.
+where `network` is the [network identity](consensus.md#network-identity) and
+`bundle_message` is the digest the publisher signed the bundle over. The
+signature verifies only under the network identity the validator signed, even
+when the same key signs for multiple networks.
 Everything signed is in the batch, so a node verifies the signature as it
 reads a block, before it has the blocks ahead of it, and a copy of a block
 under another ordinal fails there
@@ -482,3 +476,34 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   (`ledger/mmr.rs`); binding the count prevents a proof from relabelling a
   leaf's ordinal by claiming another MMR size. This changes every non-empty
   MMR root, including ledger genesis, and is identified by consensus version 3.
+- **Every byte string hashed opens with a tag of its own.** `hash_bytes`
+  separates a byte string from a node merge, not one byte string from
+  another, so each protocol preimage starts with one byte from the registry
+  in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
+  such as a sparse Merkle tree base node and a sigil's signing message at 65
+  bytes each, are then different hashes whatever their contents. Values
+  `0x01` to `0x10` are the account-side derivations, receipts, backups,
+  requests, the MMR root and withdrawals, given where each is described;
+  the ledger-side ones are:
+
+  | Tag | Preimage after the tag | Function |
+  |---|---|---|
+  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le | `AccountState::commit`, the commitment `cm(σ)` a sigil signs |
+  | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountState::hash`, the base of coin identifiers |
+  | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
+  | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
+  | `0x24` | identifier ‖ recipient ‖ amount_le | `Coin::outgoing_leaf` |
+  | `0x25` | nullifier ‖ cm(σ) ‖ sig ‖ publisher | `inclusion_leaf`, a sigil's leaf in its block's tree |
+  | `0x26` | publisher ‖ count_le32 ‖ sigil… | `bundle_signing_message` |
+  | `0x27` | height_le32 ‖ smt_root ‖ sigil_root | `history_leaf` |
+  | `0x28` | the bytes the tree writes | every digest of the sparse Merkle trees (`KeccakSmtHasher`) |
+  | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |
+  | `0x2a` | item | an MMR leaf (`ledger/mmr.rs`) |
+  | `0x2b` | leaf_count_le32 ‖ tree_root | a block's sigil root (`ledger/block_tree.rs`) |
+  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
+  | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
+
+  The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
+  (`0x24`); the tags keep the two apart. None of the untagged forms these
+  replace was known to collide with another; the tags remove the reliance on
+  lengths happening to differ.

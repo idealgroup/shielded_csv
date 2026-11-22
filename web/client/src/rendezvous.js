@@ -32,19 +32,25 @@ async function mailbox(direction, secret) {
   return `${network.courier}/${hex(await hash(direction, secret))}`;
 }
 
-// Post `message` (JSON) for the side reading `direction`.
-export async function post(secret, direction, message) {
+// Post `message` (JSON) for the side reading `direction`. An optional
+// `dispatch` callback controls when the prepared fetch starts.
+export async function post(secret, direction, message, { signal, dispatch } = {}) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await key(secret), encoder.encode(JSON.stringify(message)));
   const body = new Uint8Array(12 + sealed.byteLength);
   body.set(iv);
   body.set(new Uint8Array(sealed), 12);
-  const res = await fetch(await mailbox(direction, secret), {
+  const url = await mailbox(direction, secret);
+  const send = () => fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body,
+    signal,
   });
-  if (!res.ok) throw new Error(`The courier refused the message (${res.status})`);
+  const res = await (dispatch ? dispatch(send) : send());
+  // `status`: the courier answered, so whether it kept the message is known
+  // from it (a 4xx kept nothing).
+  if (!res.ok) throw Object.assign(new Error(`The courier refused the message (${res.status})`), { status: res.status });
 }
 
 // Call `onMessage` with each message for `direction`, those already waiting

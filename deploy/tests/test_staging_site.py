@@ -40,6 +40,11 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(network['faucet_wallet_origin'], 'https://staging.example.org')
         self.assertEqual(network['chain'], 'test')
         self.assertEqual(network['sequencing'], 'validator')
+        # The app copies the marker from the deployed node configuration.
+        top = config.split('\n[', 1)[0]
+        marker = re.search(r'(?m)^marker = "([0-9a-f]*)"$', top).group(1)
+        self.assertEqual(network['marker'], marker)
+        self.assertNotEqual(marker, json.loads((ROOT / 'web/client/network.json').read_text())['marker'])
         # Each pinned key is the one its section of the config sets.
         for key, section in [('validator', 'validator'), ('publisher_key', 'publisher'), ('bridge_key', 'bridge')]:
             body = config.split(f'\n[{section}]\n', 1)[1].split('\n[', 1)[0]
@@ -47,6 +52,69 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(len({network['validator'], network['publisher_key'], network['bridge_key']}), 3)
         # No address of the checked-in local file survives.
         self.assertNotIn('127.0.0.1', json.dumps(network))
+
+    def build_with(self, config):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'glass_coins.toml'
+            path.write_text(config)
+            network = Path(temporary) / 'network.json'
+            shutil.copy2(ROOT / 'web/client/network.json', network)
+            result = subprocess.run(
+                [sys.executable, str(STAGING / 'network-json.py'), 'staging.example.org',
+                 'faucet.staging.example.org', str(path), str(network)],
+                capture_output=True, text=True)
+            return result, json.loads(network.read_text())
+
+    def test_settings_with_inline_comments_are_read_and_unreadable_ones_fail(self):
+        # A new marker reaches the app, including when it has a trailing comment.
+        config = (STAGING / 'glass_coins.toml').read_text()
+        marker = "d3b7"
+        commented = re.sub(r'(?m)^marker = .*$', f'marker = "{marker}"  # new prefix', config, count=1)
+        for key in ['sequencing', 'pubkey', 'url']:
+            commented = re.sub(rf'(?m)^({key} = "[^"]*")$', r'\1  # comment', commented)
+        result, network = self.build_with(commented)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, plain = self.build()
+        self.assertEqual(network['marker'], marker)
+        for key in ['sequencing', 'validator', 'publisher_key', 'bridge_key', 'faucet', 'faucet_page']:
+            self.assertEqual(network[key], plain[key], key)
+        # A setting that is there but cannot be read stops the build, for
+        # the defaulted identity settings and the required ones alike.
+        for pattern, broken in [
+            (r'(?m)^marker = .*$', "marker = 'd3b6'"),
+            (r'(?m)^marker = .*$', 'marker = d3b6'),
+            (r'(?m)^marker = .*$', 'marker = "d3b6"\nmarker = "d3b7"'),
+            (r'(?m)^sequencing = .*$', 'sequencing = "validator" trailing'),
+            (r'(?m)^pubkey = .*$', "pubkey = '466d'"),
+        ]:
+            with self.subTest(broken=broken):
+                result, _ = self.build_with(re.sub(pattern, lambda _: broken, config, count=1))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot read', result.stderr)
+
+    def test_network_json_takes_the_validator_key_and_windows_from_the_config(self):
+        config = (STAGING / 'glass_coins.toml').read_text()
+        validator = config.split('\n[validator]\n', 1)[1].split('\n[', 1)[0]
+        old = re.search(r'(?m)^pubkey = "([0-9a-f]{64})"$', validator).group(1)
+        custom = 'dd' * 32
+        edited = config.replace(f'pubkey = "{old}"', f'pubkey = "{custom}"')
+        edited = re.sub(r'(?m)^max_anchor_age = .*$', 'max_anchor_age = 90', edited, count=1)
+        edited = re.sub(r'(?m)^uniqueness_window = .*$', 'uniqueness_window = 300', edited, count=1)
+        result, network = self.build_with(edited)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(network['validator'], custom)
+        self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (300, 90))
+        _, plain = self.build()
+        self.assertEqual(plain['validator'], old)
+        self.assertEqual((plain['uniqueness_window'], plain['max_anchor_age']), (200, 100))
+        # Unset windows are the node's defaults, not the local file's.
+        result, network = self.build_with(re.sub(r'(?m)^(uniqueness_window|max_anchor_age) = .*\n', '', config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (10000, 100))
+        # An escaped key is the node's setting, which the build cannot read.
+        result, network = self.build_with(re.sub(r'(?m)^marker = .*$', r'"\\u006darker" = "d3b6"', config, count=1))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(network['chain'], 'local')
 
     def test_dev_faucet_page_and_api_keep_the_staging_wallet_and_courier(self):
         result, network = self.build('dev-wallet.ideal.group', 'dev-faucet.ideal.group')

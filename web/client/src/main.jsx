@@ -3,12 +3,14 @@
 // the balance on top, and a segmented control switching the pane below it
 // between the activity, a request QR, and sending.
 //
-// Nothing on screen waits for the wasm: a stored wallet renders at once with
+// Little on screen waits for the wasm: a stored wallet renders at once with
 // the balance and history it last showed (kept in localStorage next to the
-// keyfile), the Request screen shows a request the wallet issued ahead, the
-// onboarding QR carries a secret made here, and a payment shows as its
-// pending row in Activity while the screen moves on. The wasm loads underneath; calls
-// that need it wait on `opened`.
+// keyfile), the onboarding QR carries a secret made here, and a payment
+// shows as its pending row in Activity while the screen moves on. The wasm
+// loads underneath; calls that need it wait on `opened`. The Request screen
+// is the exception: it shows a request the wallet issued ahead, without
+// waiting on the wallet's queue, but only once the wasm has read the stored
+// keyfile as the wallet that issued it (`openRequest`).
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
@@ -41,7 +43,7 @@ import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
-import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
@@ -375,7 +377,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = contacts?.[tx.counterparty]?.name;
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
@@ -413,16 +415,6 @@ function trackReceivedTransfers(transfers, seen) {
 function randomToken(bytes) {
   const raw = String.fromCharCode(...crypto.getRandomValues(new Uint8Array(bytes)));
   return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-// A gift link, /#gift=<secret>: the secret of a throwaway account the sender
-// paid, in the fragment so it reaches no server. Otherwise the gift this
-// browser was sweeping when it was closed, if a wallet is here to take it.
-function getGiftLink() {
-  const secret = giftFromLink(location.href);
-  if (secret) return { secret };
-  const [pending] = wallet.pendingGifts();
-  return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
 }
 
 // The link that hands out a gift.
@@ -469,14 +461,145 @@ function payLinkRoom(value) {
   }
 }
 
-function offerPaymentLink() {
+// Links offered whose request is not posted yet.
+const pendingLinks = new Map();
+// The request each link has posted, or may have (a post with no answer), and
+// the wallet that issued it, by link: Request checks it is still held while
+// the link shows (`recheckShown`).
+const postedLinks = new Map();
+const PAY_LINK_RETRY_MS = 3000;
+const PAY_LINK_RETRY_MAX_MS = 30_000;
+// How long one post to the courier may take before it is tried again.
+const PAY_LINK_POST_MS = 20_000;
+
+// A link is worth nothing until its request is posted, and whoever opens it
+// waits on that (`PAY_LINK_WAIT_MS`). So a request that cannot be made or
+// posted now (the wallet not open yet, its storage or the courier failing)
+// is tried again, at growing intervals, for as long as a payer who opened
+// the link at once would wait. The link may have been copied already, so
+// leaving Request, or opening it again, does not end the tries. Each post is
+// cut short at `PAY_LINK_POST_MS`, and at the end of that wait: a courier
+// that never answers holds up neither the next try nor the end.
+//
+// Each try checks the stored wallet first, and posts only a request that
+// wallet issued and its keyfile holds: one made for an earlier try is
+// dropped if another wallet is here by now, or an older file of it was
+// restored, since a payment to it would never be received. A request issued
+// ahead that cannot be taken (its cache could not be written) is passed over
+// for one made under the wallet's lock. But once a post may have reached the
+// courier (it failed with no answer from it, or a 5xx), the link is bound to
+// that request: the payer takes the first one in the mailbox, so posting
+// another wallet's after it would not stop the first being paid. A bound
+// link only posts that request again, while its wallet still holds it; when
+// it does not, the link ends there.
+//
+// `onExpired(link)` hears of a link that ends with nothing known posted, at
+// once: its payer's wait is up, or it is bound to a wallet no longer here.
+// A payer opening it now would wait for a request that never comes, or pay
+// one that is never received.
+function offerPaymentLink(onExpired = () => {}) {
   const secret = randomToken(18);
+  const link = `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
+  const offer = { live: true, expired: false, posted: false, wake: null, abort: null };
+  pendingLinks.set(link, offer);
+  // The link ends: the try under way, or the wait before the next, ends now,
+  // and the link is no longer offered. Whatever the try under way is waiting
+  // on (the unlock, the check, a request made under the wallet's lock), the
+  // screen does not wait for it.
+  const end = () => {
+    if (offer.expired) return;
+    offer.expired = true;
+    offer.wake?.();
+    offer.abort?.abort();
+    if (!offer.posted && offer.live) onExpired(link);
+  };
+  const deadline = setTimeout(end, PAY_LINK_WAIT_MS);
+  const going = () => offer.live && !offer.expired;
   (async () => {
-    await opened;
-    const invoice = wallet.takeIssuedRequest() ?? (await wallet.createLightningInvoice()).encoded_invoice;
-    await rendezvous.post(secret, "payer", { type: "request", request: invoice });
-  })().catch(() => {});
-  return `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
+    let invoice = null;
+    let owner = null;
+    // A post of `invoice` may have reached the courier.
+    let bound = false;
+    for (let wait = PAY_LINK_RETRY_MS; going(); wait = Math.min(wait * 2, PAY_LINK_RETRY_MAX_MS)) {
+      try {
+        await walletOpened();
+        const check = await wallet.checkStored();
+        if (!going()) break;
+        if (typeof check.owner !== "string") throw new Error("The wallet stored here could not be verified");
+        if (owner !== check.owner || (invoice !== null && !check.holds(invoice))) {
+          if (bound) {
+            end();
+            break;
+          }
+          invoice = null;
+        }
+        if (invoice === null) {
+          let taken = null;
+          try {
+            taken = check.take();
+          } catch {}
+          const made = taken ?? (await wallet.createLightningInvoice());
+          invoice = typeof made === "string" ? made : made.encoded_invoice;
+          owner = typeof made === "string" ? check.owner : made.owner;
+          // Made under the lock by a wallet newer than the one checked:
+          // kept, and posted once a check has found that wallet.
+          if (owner !== check.owner) throw new Error("The wallet stored here changed");
+        }
+        if (!going()) break;
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), PAY_LINK_POST_MS);
+        offer.abort = abort;
+        let dispatching = false;
+        try {
+          postedLinks.set(link, { invoice, owner });
+          await rendezvous.post(secret, "payer", { type: "request", request: invoice }, {
+            signal: abort.signal,
+            // Check under the same lock that starts the prepared fetch.
+            // The wallet can change while issuance or encryption waits.
+            dispatch: (send) => wallet.dispatchForRequest(owner, invoice, () => {
+              abort.signal.throwIfAborted();
+              dispatching = true;
+              return send();
+            }),
+          });
+        } catch (e) {
+          if (dispatching && !(e?.status >= 400 && e.status < 500)) bound = true;
+          if (!bound) postedLinks.delete(link);
+          throw e;
+        } finally {
+          clearTimeout(timer);
+          offer.abort = null;
+        }
+        offer.posted = true;
+        break;
+      } catch {}
+      if (!going()) break;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, wait);
+        offer.wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      offer.wake = null;
+    }
+    clearTimeout(deadline);
+    pendingLinks.delete(link);
+  })();
+  return link;
+}
+
+// Stop a link whose destination changed, or whose page is going.
+function stopPaymentLink(link) {
+  const offer = pendingLinks.get(link);
+  if (!offer) return;
+  offer.live = false;
+  offer.wake?.();
+  offer.abort?.abort();
+}
+
+function stopPaymentLinks() {
+  for (const link of pendingLinks.keys()) stopPaymentLink(link);
 }
 
 // The request behind a payment link, once its payee has posted it. Its
@@ -512,7 +635,8 @@ function awaitPaymentLink({ secret }) {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-const giftLink = getGiftLink();
+const linkedGiftSecret = giftFromLink(location.href);
+const giftLink = linkedGiftSecret ? { secret: linkedGiftSecret } : null;
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
 // Kept here until a wallet is open to take them.
@@ -542,6 +666,38 @@ let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
+
+// `opened`, for a call that can wait and try again: when the stored wallet
+// did not unlock only because the copy shared between tabs could not be read
+// then (`WalletUnreconciled`), it is unlocked again, once per failure, and
+// every call waiting on `opened` from then on waits on that.
+function walletOpened() {
+  const current = opened;
+  if (!current) return Promise.resolve();
+  return current.catch((e) => {
+    if (e?.code !== "WalletUnreconciled" || !wallet.hasStoredWallet()) throw e;
+    if (opened === current) {
+      opened = wallet.unlockStored();
+      opened.catch(() => {});
+    }
+    return opened;
+  });
+}
+// Whether `opened` has settled with the wallet open, asked without waiting.
+// Told at the next microtask at the earliest: ask, pause, then read. An
+// unlock that found no wallet to open (`unlocked: false`: another tab
+// removed it meanwhile) opened nothing.
+const openedDone = new WeakSet();
+const openedAsked = new WeakSet();
+function walletIsOpen() {
+  const current = opened;
+  if (!current) return false;
+  if (!openedAsked.has(current)) {
+    openedAsked.add(current);
+    current.then((result) => result?.unlocked !== false && openedDone.add(current), () => {});
+  }
+  return openedDone.has(current);
+}
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued. Where
 // Create waits for the server, it makes the wallet once the server lets it,
@@ -582,6 +738,55 @@ const SETTINGS_ICON =
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
+
+// Whether a view may still hand out `value`, a receiving address it shows
+// as verified: asked as Copy or Share is pressed, and again before a copy's
+// second try (`useCopyToClipboard`). The count of wallet changes is noted
+// when the view first renders the value, and moves as the wallet's event
+// arrives, before any view has rendered what the event changes: a press
+// in between, on a button still holding the old address, hands out nothing.
+// Nor does one from an earlier render, once the view offers something else.
+let walletChanges = 0;
+wallet.subscribeEvents((event) => {
+  if (event.type === "wallet_changed" || event.type === "wallet_reloaded") walletChanges += 1;
+});
+// `check`: what verified the value, where the view is given one; the same
+// value verified again after a change of wallet is offered again.
+//
+// That much is what this tab has heard. `handOut` asks the stored wallet
+// itself, at the press: `start` (the copy, or the share) is begun under the
+// wallet's lock only if the keyfile stored then holds the address `request`
+// pays (`handOutRequest`), and the view still offers what was pressed.
+// Otherwise nothing is handed out, and the wallet's event has the views
+// check again. `request`: the request, or a function giving it at each
+// step, for what can come to have one after it is put on screen: a payment
+// link carries no address until its request is posted (`postedLinks`), and
+// from then on leads its payer to that one. With none there is nothing to
+// ask.
+function handOut(request, offered, start) {
+  if (!offered()) return;
+  // `checked`: for a step `start` takes later (a copy's second try), which
+  // is checked the same way again.
+  const checked = (step) => {
+    const now = typeof request === "function" ? request() : request;
+    return now ? wallet.handOutRequest(now, () => offered() && step()) : Promise.resolve(offered() && step());
+  };
+  checked(() => start(checked)).catch(() => {});
+}
+// Not once the view has gone, either, or has stopped offering the value
+// for a while (the QR left for the contacts, and come back to): a press
+// that waited for the wallet's lock is dropped, whatever shows by then.
+function useOffered(value, check = null) {
+  const held = useRef({ value: "", check: null, at: walletChanges });
+  if (held.current.value !== value || held.current.check !== check) held.current = { value, check, at: walletChanges };
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => void (mounted.current = false);
+  }, []);
+  const mine = held.current;
+  return () => mounted.current && held.current === mine && walletChanges === mine.at;
+}
 
 // Copy as a PressDepth, like every other button; it says when it copied.
 // `copier`: a useCopyToClipboard shared with another way to copy the same.
@@ -1149,56 +1354,82 @@ function MyContact({ onBack }) {
   const storage = useRef(null);
   const card = useRef(null);
   const issued = useRef(null);
+  const issuing = useRef(null);
   const [name, setName] = useState("");
   const currentName = useRef("");
   const editedName = useRef(false);
   const mounted = useRef(true);
-  const [attempt, setAttempt] = useState(0);
+  const [load, setLoad] = useState({ retry: false });
+  const loadVersion = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   // The card as handed out, with its courier and contact key.
   const [shared, setShared] = useState("");
   const link = shared && contactUrl(shared, name);
-  const { copy, status } = useCopyToClipboard();
+  // By the card, not the link: a new name is the same card.
+  const offered = useOffered(shared);
+  const copier = useCopyToClipboard();
+  const { status } = copier;
+  const copy = (text) => handOut(card.current?.request, offered, (checked) => copier.copy(text, offered, checked));
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  const reload = (retry = false) => {
+    loadVersion.current++;
+    setShared("");
+    setLoad({ retry });
+  };
+  useEffect(() => wallet.subscribeEvents((event) => {
+    if (event.type === "wallet_changed" || event.type === "wallet_reloaded") reload();
+  }), []);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
     let live = true;
+    const version = loadVersion.current;
+    const current = () => live && version === loadVersion.current;
     setBusy(true);
     setError(null);
     (async () => {
       await opened;
       // Retry activation under the SDK lock too, so a recovered browser
       // store does not depend on a background refresh to become usable.
-      if (attempt) await wallet.cleanupMetadata();
-      if (!live) return;
+      if (load.retry) await wallet.cleanupMetadata();
+      if (!current()) return;
       const owner = initialOwner ?? metadata.identity;
       if (!metadata.isCurrent(owner)) return;
       const bound = metadata.bind(owner);
       // Initial loading is not a wallet replacement. Read its actual saved
       // card before issuing an address, including when mounted before WASM.
       let saved = JSON.parse(bound.getItem(CARD_KEY) ?? "null");
-      if (!saved) {
+      const check = await wallet.checkStored();
+      if (!current()) return;
+      if (check.owner !== owner) throw new Error("Your contact card changed; please retry");
+      const stale = saved && !check.holds(saved.request) ? saved.request : null;
+      if (!saved || stale !== null) {
         // Retain an issued address if its first save fails, so retrying the
-        // card does not consume another address.
-        issued.current ??= { request: await wallet.createRequest(0, "") };
-        if (!live) return;
+        // card does not consume another address unless the wallet lost it.
+        if (issued.current && !check.holds(issued.current.request)) issued.current = null;
+        if (!issued.current) {
+          issuing.current ??= wallet.createRequest(0, "").then((request) => {
+            issued.current = { request };
+          }).finally(() => { issuing.current = null; });
+          await issuing.current;
+        }
+        if (!current()) return;
       }
       // Recheck and install under the wallet lock: another tab may have
       // saved a card while issuance waited. An unreadable card is never
       // treated as a missing card, either here or on an explicit retry.
       saved = await bound.transact((view) => {
         const existing = JSON.parse(view.getItem(CARD_KEY) ?? "null");
-        const next = existing ?? issued.current;
+        const next = existing && existing.request !== stale ? existing : issued.current && { ...existing, ...issued.current };
         if (!next) throw new Error("Your contact card changed; please retry");
         const updated = editedName.current ? { ...next, name: currentName.current.trim() } : next;
         if (!existing || JSON.stringify(updated) !== JSON.stringify(existing)) view.setItem(CARD_KEY, JSON.stringify(updated));
         return updated;
       });
-      if (!live) return;
+      if (!current()) return;
       storage.current = bound;
       card.current = saved;
       issued.current = null;
@@ -1207,13 +1438,14 @@ function MyContact({ onBack }) {
         setName(currentName.current);
       }
       const request = await wallet.contactRequest(saved.request);
+      if (!request) throw new Error("Your contact card changed; please retry");
       bound.getItem(CARD_KEY); // A replaced wallet invalidates this binding.
-      if (live) setShared(request);
+      if (current()) setShared(request);
     })().catch((failure) => {
-      if (live) setError({ stage: "load", message: uiError(failure, "Your contact card could not be loaded") });
-    }).finally(() => { if (live) setBusy(false); });
+      if (current()) setError({ stage: "load", message: uiError(failure, "Your contact card could not be loaded") });
+    }).finally(() => { if (current()) setBusy(false); });
     return () => void (live = false);
-  }, [attempt]);
+  }, [load]);
   const changeName = (value) => {
     editedName.current = true;
     currentName.current = value;
@@ -1242,7 +1474,7 @@ function MyContact({ onBack }) {
       {error && (
         <div role="alert" className="flex flex-col gap-2 text-[12.5px] leading-snug">
           <p>{error.stage === "save" ? "Contact name not saved." : "Contact card unavailable."} {error.message}</p>
-          <PressDepth onClick={() => setAttempt((value) => value + 1)} disabled={busy}>Retry contact card</PressDepth>
+          <PressDepth onClick={() => reload(true)} disabled={busy}>Retry contact card</PressDepth>
         </div>
       )}
       <div className="flex flex-col items-center gap-2.5 pt-1">
@@ -1252,7 +1484,7 @@ function MyContact({ onBack }) {
             <TextAction
               icon={SHARE_ICON}
               disabled={!link}
-              onClick={() => navigator.share({ url: link }).catch(() => {})}
+              onClick={() => handOut(card.current?.request, offered, () => navigator.share({ url: link }).catch(() => {}))}
             >
               Share
             </TextAction>
@@ -2725,7 +2957,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet }) {
+export function RequestPanel({ request, link, shown, checked = null, contacts, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, onContact, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2757,7 +2989,8 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
   // sheet is no shorter a way to hand a request over.
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   // A new amount or message asks a new request with the other kept; with
-  // neither, the any-amount request shows again. One at a time, each
+  // neither, the any-amount request shows again, once checked to be the
+  // stored wallet's (`onReveal`). One at a time, each
   // replacing the request the one before made, so edits made in quick
   // succession leave one request, not one each.
   const made = useRef(undefined);
@@ -2769,7 +3002,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
-      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
+      let entry = null;
+      if (amount || memo) entry = await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current);
+      else await onReveal();
       made.current = entry?.request ?? null;
       setShown(entry);
     });
@@ -2792,7 +3027,17 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     const timer = setTimeout(() => onAsk(null), 450);
     return () => clearTimeout(timer);
   }, [asked, present]);
-  const uri = taking ? "" : current ? payUrl(current) : link;
+  // None once the tab starts to leave: this panel fades out with the
+  // request it last rendered, and its card and foot, in the frame's header
+  // and foot, are outside the pane that takes no taps while it leaves. The
+  // code comes off the card and Copy has nothing to copy.
+  const uri = !present || taking ? "" : current ? payUrl(current) : link;
+  // Offered by the code's own view alone: a press on its Copy that waited
+  // for the wallet is dropped once the contacts or the pad show instead.
+  const offered = useOffered(view === "show" && mode === "qr" ? uri : "", checked);
+  // What Copy and Share ask the stored wallet for: the request, or the one
+  // the link has posted, or may have.
+  const handed = () => current || postedLinks.get(link)?.invoice || "";
   const askedAmount = taking?.amount ?? shown?.amount ?? 0;
   const askedMemo = taking?.memo ?? shown?.memo ?? "";
 
@@ -2893,11 +3138,11 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     view === "show" && mode === "qr" ? (
       <div className="flex w-full justify-center">
         {canShare ? (
-          <TextAction icon={SHARE_ICON} onClick={() => uri && share()} disabled={!uri}>
+          <TextAction icon={SHARE_ICON} onClick={() => uri && handOut(handed, offered, () => share())} disabled={!uri}>
             Share
           </TextAction>
         ) : (
-          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!uri}>
+          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && handOut(handed, offered, (checked) => copy(uri, offered, checked))} disabled={!uri}>
             {status === "copied" ? "Copied" : "Copy"}
           </TextAction>
         )}
@@ -2994,6 +3239,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     ) : (
       <span className="min-w-0 flex-1" />
     );
+  // Both the top section and the foot fade out with the request they last
+  // rendered (`Fade`), which the wallet may no longer hold by then: they
+  // take no taps while they leave, and the card drops its code.
   // The top section: the field and the buttons, as on Send; in QR mode the
   // card instead, from the buttons' top down over the pane (`QrCard`).
   const room = useRef(null);
@@ -3031,9 +3279,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
       {header &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            <motion.div key={view === "show" && mode === "qr" ? "card" : "field"} {...FADE} className="absolute inset-0">
+            <Fade key={view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
               {top}
-            </motion.div>
+            </Fade>
           </AnimatePresence>,
           header,
         )}
@@ -3041,9 +3289,9 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
             {footContent && (
-              <motion.span key={`${view}-${mode}`} {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+              <Fade as="span" key={`${view}-${mode}`} className="flex w-full min-w-0 items-center justify-between gap-1">
                 {footContent}
-              </motion.span>
+              </Fade>
             )}
           </AnimatePresence>,
           foot,
@@ -3199,7 +3447,9 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
 // outline, which is one path with the notch cut out of it: the same border,
 // corners, depth, highlight, press and focus ring as the buttons beside
 // it, on a face that stays white for the code. A press opens the pad.
-function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
+function QrCard({ uri: current, amount, memo, price, room, buttons, onClick }) {
+  // A card fading out keeps the request it last rendered: no code to scan.
+  const uri = useIsPresent() ? current : "";
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [tagHeight, setTagHeight] = useState(0);
   const tag = useRef(null);
@@ -3639,10 +3889,14 @@ function useGift() {
   };
 
   useEffect(() => {
-    if (freshGift || !wallet.hasStoredWallet()) return;
-    const pending = new Set(wallet.pendingGifts());
-    if (giftLink) pending.add(giftLink.secret);
-    for (const secret of pending) take(secret);
+    if (freshGift || !opened || !wallet.hasStoredWallet()) return;
+    // Gift addresses are derived by WASM. Wait for the stored wallet to
+    // open before deciding which pending entries belong to this network.
+    opened.then(() => {
+      const pending = new Set(wallet.pendingGifts());
+      if (giftLink) pending.add(giftLink.secret);
+      for (const secret of pending) take(secret);
+    }, () => {});
   }, []);
 
   const create = () => {
@@ -3756,6 +4010,61 @@ function GiftLanding({ secret, onCreate }) {
   );
 }
 
+// The two ways on from a stored wallet of the network this app ran before a
+// restart: save its file, which restores it wherever that network still
+// runs, or remove it from this browser so a new wallet can be made. Removing
+// takes a second tap, after the warning that it is gone from here.
+function PreviousNetworkWallet({ onRemoved }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Not awaited before the share: the share sheet opens only within the tap.
+  const save = () => {
+    setError("");
+    wallet.savePreviousNetworkKeyfile().catch((e) => setError(uiError(e, "Could not save the wallet file")));
+  };
+  const start = async () => {
+    setError("");
+    // Both taps are for one revision of the keyfile: if a newer one is
+    // stored by either, the warning is withdrawn, and where a file was
+    // saved, until the newer one is saved.
+    if (!confirming) {
+      try {
+        wallet.askToDiscardPreviousNetworkWallet();
+      } catch (e) {
+        return setError(uiError(e, "Could not remove the previous wallet"));
+      }
+      return setConfirming(true);
+    }
+    setBusy(true);
+    try {
+      await wallet.discardPreviousNetworkWallet();
+      onRemoved();
+    } catch (e) {
+      setError(uiError(e, "Could not remove the previous wallet"));
+      setConfirming(false);
+      setBusy(false);
+    }
+  };
+  // The warning takes the explanation's place, so the banner stays short.
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-[12.5px] leading-relaxed text-black dark:text-white">
+        {confirming
+          ? "This removes the previous wallet from this browser. Without its saved file or its 12 words, it can't be recovered."
+          : "The network was restarted, so this wallet's coins can't be used here. Save its file to keep it, then start a new wallet."}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <PressDepth onClick={save} className="h-8!">Save previous wallet</PressDepth>
+        <PressDepth onClick={start} disabled={busy} className="h-8!">
+          {confirming ? "Remove it and start new" : "Start new wallet"}
+        </PressDepth>
+      </div>
+      {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
+
 // The wallet's 12 words, read from its keyfile, in the same grid: with the
 // encrypted backup at the courier they restore the wallet. The wallet file
 // restores it without the courier.
@@ -3835,9 +4144,19 @@ function QueuedButton({ landing, onResend, onRemove }) {
 }
 
 // A gift link's row button: copy the link again, or remove the row. Once the
-// gift is received the link is no more offered, only Remove.
-function GiftButton({ secret, received, onRemove }) {
+// gift is received the link is no more offered, only Remove; nor is the link
+// of a gift made on another network (`received` is set for both).
+function GiftButton({ secret, received, unverified, onRemove }) {
   const [open, setOpen] = useState(false);
+  // Whether the gift is this network's is not known yet (the wasm is
+  // loading): nothing is offered until it is.
+  if (unverified && !received) {
+    return (
+      <PressDepth aria-label="Gift link" disabled className="h-8! w-8! px-0!">
+        <Icon path={COPY_ICON} className="size-[14px]" />
+      </PressDepth>
+    );
+  }
   if (received) {
     return (
       <PressDepth aria-label="Remove" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -4107,15 +4426,26 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
     created: q.created,
     queued: q,
   }));
-  const given = [...gifts].reverse().map((g) => ({
-    id: `gift-${g.id}`,
-    direction: "OUTGOING",
-    amount: g.amount,
-    status: "GIFT",
-    created: g.created,
-    memo: g.status === "claimed" ? "" : "Not claimed yet. Copy the link to share it.",
-    gift: g,
-  }));
+  // A gift made on another network (before a restart of this one) keeps its
+  // row, to be removed, but its link is not offered: opened here it names
+  // another address than the one the gift was paid to.
+  // Before the wasm is in, where a gift was made cannot be told
+  // (`undefined`): its row offers neither its link, which on another network
+  // names an address nothing was paid to, nor Remove, which would delete
+  // the secret of a gift that may be this network's.
+  const given = [...gifts].reverse().map((g) => {
+    const here = wallet.givenHere(g);
+    return {
+      id: `gift-${g.id}`,
+      direction: "OUTGOING",
+      amount: g.amount,
+      status: "GIFT",
+      created: g.created,
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : "Not claimed yet. Copy the link to share it.",
+      gift: g,
+      giftHere: here,
+    };
+  });
   const rows = [...transfers];
   for (const row of [
     ...requests.map((entry) => ({
@@ -4169,7 +4499,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                       {tx.queued ? (
                         <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                       ) : tx.gift ? (
-                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed"} onRemove={() => onRemoveGift(tx.gift)} />
+                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed" || tx.giftHere === false} unverified={tx.giftHere === undefined} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
                         tx.withdrawal?.needsToken ? (
                           <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
@@ -4270,15 +4600,46 @@ export function App() {
   };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
+  // Which network a gift was made on is known once the wasm has loaded: its
+  // row is drawn again then.
+  useEffect(() => {
+    let live = true;
+    Promise.resolve(opened).catch(() => {}).then(() => live && syncGifts());
+    return () => void (live = false);
+  }, []);
   useEffect(() => {
     const sync = (event) => givenGiftStore.handlesStorageEvent(event) && syncGifts();
     addEventListener("storage", sync);
     return () => removeEventListener("storage", sync);
   }, []);
   const [request, setRequest] = useState("");
+  // The wallet `request` was issued by, and the wallet verified to be
+  // stored here since Request was last opened (`{ owner }`, `null` while the
+  // check is pending): until it is, no request is shown, and one is shown
+  // only for the wallet that issued it. The count tells a later opening, or
+  // a change of wallet, from the one a check was started for.
+  const requestOwner = useRef(null);
+  const [requestCheck, setRequestCheck] = useState(null);
+  const requestOpening = useRef(0);
+  useEffect(() => stopPaymentLinks, []);
+  // What `request`, the link and the check hold now, for a check started
+  // outside a render.
+  const requestNow = useRef(request);
+  requestNow.current = request;
+  const requestLinkNow = useRef("");
+  const requestCheckNow = useRef(null);
+  requestCheckNow.current = requestCheck;
+  // Set with its ref: a check started before the next render (a wallet event
+  // right after a link's expiry) must see what was just set, not what the
+  // last render showed.
+  const setCheck = (check) => {
+    requestCheckNow.current = check;
+    setRequestCheck(check);
+  };
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
+  requestLinkNow.current = requestLink;
   // Activity opens a code for this visit without changing the preferred mode.
   const [requestInitialMode, setRequestInitialMode] = useState(null);
   // The top section above the tab bar: Send puts the balance or the payments there.
@@ -4363,6 +4724,8 @@ export function App() {
   // any-amount one; picked there or from its row in Activity.
   const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
   useStoredBy(SHOWN_REQUEST_KEY, setShownRequest, null);
+  const shownRequestNow = useRef(shownRequest);
+  shownRequestNow.current = shownRequest;
   const showRequest = (request) => {
     if (renderedGeneration !== walletGeneration.current || !metadata.identity || (metadataIdentity && !metadata.isCurrent(metadataIdentity))) return;
     writeJson(SHOWN_REQUEST_KEY, request);
@@ -4394,7 +4757,14 @@ export function App() {
   };
   const createRequest = async (...args) => {
     const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
-    return actions.create(...args);
+    const entry = await actions.create(...args);
+    // The request just made is shown as a saved one, so for the wallet
+    // verified to be stored now: the one that issued it, which may not have
+    // been here, or opened, when Request was. The same check decides the
+    // any-amount request behind it: if another wallet is here by now, or
+    // none can be told, that one is not left on screen in its place.
+    await revealHeld();
+    return entry;
   };
   const askContactRequest = async (...args) => {
     const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
@@ -4436,6 +4806,8 @@ export function App() {
         setRequest("");
         setRequestLink("");
         requestUsed.current = false;
+        requestOwner.current = null;
+        requestOpening.current++;
         setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
         setView({ tab: "activity", dir: 1 });
         setFailure(null);
@@ -4476,6 +4848,21 @@ export function App() {
     giftsChecked.current = Date.now();
     for (const g of readGifts()) {
       if (g.status === "claimed" || Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS) continue;
+      // A record saved before records carried the address its gift was made
+      // at says nothing of its network: it is offered again once this
+      // network shows the gift was made here.
+      if (typeof g.address !== "string") {
+        try {
+          const address = await wallet.giftMadeHere(g.secret);
+          if (address) {
+            givenGiftStore.locate(g.id, address);
+            syncGifts();
+            g.address = address;
+          }
+        } catch {}
+      }
+      // A gift of another network has no status on this one.
+      if (!wallet.givenHere(g)) continue;
       try {
         const { status } = await wallet.giftStatus(g.secret);
         givenGiftStore.advance(g.id, status);
@@ -4520,7 +4907,12 @@ export function App() {
         requestUsed.current = true;
       }
       if (fresh && live.current.tab === "request") showTab("activity");
-    } catch {}
+    } catch {
+    } finally {
+      // A refresh follows every change another tab makes to the wallet, and
+      // fails once it is gone: Request is checked again either way.
+      if (live.current.tab === "request") verifyShownRef.current?.();
+    }
   }, []);
   refreshRef.current = refresh;
 
@@ -4581,6 +4973,21 @@ export function App() {
       },
       (e) => {
         if (cancelled) return;
+        // One made on the network this app ran before a restart never opens
+        // here: Retry would only fail again. The user saves its file or
+        // removes it (`PreviousNetworkWallet`). Removed, the page loads again
+        // as on a first visit, with nothing kept of the failed open: the
+        // login (or a gift link's landing), where Create, the words and a
+        // saved file work as in a browser that never held a wallet.
+        if (wallet.hasStoredWallet() && wallet.storedIsOtherNetwork()) {
+          setFailure({
+            key: Date.now(),
+            title: "This wallet is from before a restart",
+            persistent: true,
+            body: <PreviousNetworkWallet onRemoved={() => location.reload()} />,
+          });
+          return;
+        }
         // A wallet stored here stays on screen with the reason and Retry:
         // the login's Create would replace it. One this app cannot read
         // goes to the login, where a new wallet or a saved file replaces it.
@@ -4599,6 +5006,7 @@ export function App() {
       },
     );
     const unsubscribe = wallet.subscribeEvents((event) => {
+      if (event.type === "wallet_changed" || event.type === "wallet_reloaded") invalidateShownRef.current?.();
       if (event.type.startsWith("stream_") || timer) return;
       timer = setTimeout(() => {
         timer = null;
@@ -4642,18 +5050,164 @@ export function App() {
     if (payment || contact) openSend(payment, 0, null, contact);
   }, [screen, openSend]);
 
+  // Put on Request what one check of the stored wallet allows: `held`, the
+  // request it showed before, if the wallet verified is the one that issued
+  // it, else a request that wallet issued ahead, else a payment link. No
+  // address shows unless the wallet stored here is verified to be the one
+  // that issued it (`checkStored`): another tab can have replaced the
+  // wallet, or the network restarted as another, since it was issued, and a
+  // payment to such an address is lost. One check gives the owner and, with
+  // no pause after it, the request shown for that owner: two checks could
+  // find two wallets, and show one's request, or its saved list, as verified
+  // for the other. A check that fails, or a request that cannot be taken
+  // (its cache could not be written), shows no address either.
+  const showChecked = async (held, opening, again = false) => {
+    let owner;
+    let holds = () => false;
+    let next = "";
+    try {
+      walletIsOpen();
+      const check = await wallet.checkStored();
+      if (opening !== requestOpening.current) return;
+      // No address before the wallet is this tab's to use: Create shows the
+      // wallet while the one made ahead is still being taken as the user's
+      // (`takeWallet`), and until that succeeds a restore in another tab
+      // may replace it, and with it any address handed out here. A link
+      // shows meanwhile, which posts nothing until the wallet has opened,
+      // and the check is made again then (`again`: that link stays if
+      // there is still no request to show). A wallet that does not open
+      // shows no address.
+      if (!walletIsOpen()) {
+        // Once, and only when the opening awaited did open a wallet: one
+        // that ended with none open (`unlocked: false`) has already
+        // settled, and would bring this check straight back, over and over.
+        if (!again) {
+          walletOpened().then(
+            (result) => result?.unlocked !== false && opening === requestOpening.current && showChecked(held, opening, true),
+            () => {},
+          );
+        }
+        throw new Error("The wallet is not open yet");
+      }
+      owner = check.owner;
+      holds = check.holds;
+      if (held && owner && owner === requestOwner.current && holds(held)) next = held;
+      else {
+        // A request that cannot be taken (its cache could not be written)
+        // leaves a link, for the wallet this check did verify: the owner
+        // stands, so the link is not taken for another wallet's and replaced
+        // at every later check.
+        try {
+          next = check.take() || "";
+        } catch {}
+      }
+    } catch {
+      if (opening !== requestOpening.current) return;
+      owner = undefined;
+      holds = () => false;
+      next = "";
+    }
+    if (next !== held) requestUsed.current = false;
+    requestOwner.current = next ? owner : null;
+    // Noted at once, as the link below is: a check made again before the
+    // next render (the wallet changed in another tab) must test the address
+    // just selected, not find none and keep it for the owner's sake.
+    requestNow.current = next;
+    setRequest(next);
+    // Without a request (the wallet cannot issue one yet) a payment link
+    // shows instead. One offered before keeps trying for its own payer.
+    // (Noted at once, not at the next render: the check made again as the
+    // wallet opens can come before it, and would offer a second link.)
+    const link = next ? "" : (again && requestLinkNow.current) || offerPaymentLink(expireLink);
+    requestLinkNow.current = link;
+    setRequestLink(link);
+    setCheck({ owner: owner ?? null, holds });
+  };
+
+  // A link whose request was never posted in its payer's wait is no longer
+  // offered: a payer opening it now would wait for nothing. On Request, a
+  // fresh one, or a request, takes its place.
+  const expireLink = (link) => {
+    if (requestLinkNow.current !== link) return;
+    requestLinkNow.current = "";
+    setRequestLink("");
+    if (live.current.tab !== "request") return;
+    const opening = ++requestOpening.current;
+    setCheck(null);
+    showChecked("", opening);
+  };
+
+  // While Request is open, look again at the wallet stored here, and at the
+  // destination on show: the request, the saved request picked to show, or
+  // the request a link has posted (or may have: `postedLinks`). When the
+  // wallet is no longer the one Request was checked for, or its keyfile no
+  // longer holds that destination (an older file of it restored), what shows
+  // is replaced as on a new opening; a saved request no longer held stops
+  // showing. A request is never left on screen for a wallet that is not
+  // verified to be here; a link that has posted nothing, whose request is
+  // posted only for the wallet verified at its try, stays while the wallet
+  // cannot be told.
+  //
+  // `hide`: another tab has just changed the wallet. A destination on show
+  // is taken off at once, before any call this tab has queued settles, and
+  // shows again only once this check, made outside the wallet's queue, finds
+  // it still held. A check under way when the change came is started again:
+  // it may have read the wallet from before.
+  const recheckShown = async (hide) => {
+    if (live.current.tab !== "request") return;
+    const checked = requestCheckNow.current;
+    const opening = ++requestOpening.current;
+    if (!checked) {
+      setCheck(null);
+      return showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", opening);
+    }
+    const request = requestNow.current;
+    const link = requestLinkNow.current;
+    if (hide && (request || shownRequestNow.current || postedLinks.has(link))) setCheck(null);
+    let check = { owner: undefined, holds: () => false };
+    try {
+      check = await wallet.checkStored();
+    } catch {}
+    if (opening !== requestOpening.current) return;
+    const { owner, holds } = check;
+    const posted = postedLinks.get(link) ?? null;
+    const keep =
+      typeof owner === "string" && owner === checked.owner
+        ? (!request || holds(request)) && (!posted || (posted.owner === owner && holds(posted.invoice)))
+        : !request && !posted && (owner === undefined || (owner === null && checked.owner === null));
+    if (keep) {
+      setCheck(typeof owner === "string" ? { owner, holds } : { owner: checked.owner, holds: () => false });
+      return;
+    }
+    if (posted && (owner === null || (typeof owner === "string" && (posted.owner !== owner || !holds(posted.invoice))))) {
+      stopPaymentLink(link);
+    }
+    setCheck(null);
+    await showChecked("", opening);
+  };
+  const verifyShown = () => recheckShown(false);
+  const verifyShownRef = useRef(null);
+  verifyShownRef.current = verifyShown;
+  const invalidateShown = () => recheckShown(true);
+  const invalidateShownRef = useRef(null);
+  invalidateShownRef.current = invalidateShown;
+
+  // A request held from before shows again, once more for the wallet
+  // verified to be stored now (the amount and message cleared on the pad).
+  const revealHeld = () => showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", ++requestOpening.current);
+
   const openRequest = (initialMode = null) => {
     setRequestInitialMode(initialMode);
     // The request shown last time stays until a payment comes in: each
-    // address issued is one more for every sync to look up.
-    if (request && !requestUsed.current) return showTab("request");
-    requestUsed.current = false;
-    // The request issued ahead shows in the first frame; without one (the
-    // wallet cannot issue one yet) a payment link shows instead.
-    const issued = wallet.takeIssuedRequest();
-    setRequest(issued || "");
-    setRequestLink(issued ? "" : offerPaymentLink());
+    // address issued is one more for every sync to look up. Nothing shows
+    // while the check is pending: not that request, and not a saved request
+    // picked to show, which is the wallet's whose saved list this tab has
+    // open.
+    const held = request && !requestUsed.current ? request : "";
+    const opening = ++requestOpening.current;
+    setCheck(null);
     showTab("request");
+    showChecked(held, opening);
   };
 
   // Ask `contact` to pay: a request for `amount` (any, with 0) and `memo`,
@@ -4958,7 +5512,9 @@ export function App() {
     // Unfunded attempts can be removed explicitly from Activity.
     const secret = await wallet.giveGift(amount, (fresh) => {
       // Persist this gift before paying. A storage error aborts the payment.
-      givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
+      // The address its secret names here marks the network it is made on:
+      // on another, the same link would name an address nothing was paid to.
+      givenGiftStore.add({ secret: fresh, address: wallet.giftAddress(fresh), amount, created: new Date().toISOString() });
       syncGifts();
     });
     refresh().then(() => wallet.deliverPending());
@@ -5114,9 +5670,12 @@ export function App() {
             </PressDepth>
           )
         }
+        dismissible={!failure.persistent}
         onDismiss={() => setFailure(null)}
         dismissLabel="Dismiss"
-      />
+      >
+        {failure.body}
+      </CollapsibleBanner>
     ),
     ...Object.values(metadataFailures).filter((error) => !error.dismissed).map((error) => (
       <CollapsibleBanner
@@ -5297,9 +5856,10 @@ export function App() {
                     )}
                     {tab === "request" && (
                       <RequestPanel
-                        request={request}
-                        link={requestLink}
-                        shown={requests.find((entry) => entry.request === shownRequest) ?? null}
+                        request={requestCheck ? request : ""}
+                        link={requestCheck ? requestLink : ""}
+                        checked={requestCheck}
+                        shown={(requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                         contacts={contacts}
                         price={price}
                         initialMode={requestInitialMode}
@@ -5307,6 +5867,7 @@ export function App() {
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
+                        onReveal={revealHeld}
                         onShow={showRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                         onContact={updateContact}

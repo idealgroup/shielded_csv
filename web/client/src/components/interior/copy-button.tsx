@@ -73,7 +73,14 @@ export function useCopyToClipboard({
     setTicket(0);
   }, []);
 
-  const copy = useCallback(async (text: string) => {
+  // `current`: asked before the second try, which comes after a wait for
+  // the first to fail. Where the text is no longer what the caller offers
+  // (a receiving address of a wallet replaced meanwhile), nothing is copied;
+  // nor where the view that offered it has gone.
+  // `checked`: runs the second try, for a caller whose first try was started
+  // under a check of its own (the stored wallet asked, under its lock): the
+  // second is started under the same check, made again, or not at all.
+  const copy = useCallback(async (text: string, current?: () => boolean, checked?: (start: () => void) => Promise<unknown>) => {
     if (!text) return false;
 
     let ok = false;
@@ -89,7 +96,9 @@ export function useCopyToClipboard({
     } catch (error) {
       reason = error;
       try {
-        ok = writeFallback(text);
+        if (!mounted.current || (current && !current())) ok = false;
+        else if (checked) await checked(() => void (ok = writeFallback(text)));
+        else ok = writeFallback(text);
       } catch {
         ok = false;
       }

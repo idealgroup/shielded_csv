@@ -17,7 +17,12 @@ FIXTURES = ROOT / "crates/wallet/tests/fixtures"
 WALLET = ROOT / "crates/wallet/src/wallet.rs"
 
 SOURCE = r'''
-use glass_core::{archive::Archive, parameters::CONSENSUS_VERSION, resource::value::Value};
+use glass_core::{
+    archive::Archive,
+    ledger::{LedgerConfig, StateRoot},
+    parameters::{CONSENSUS_VERSION, Consensus, NetworkId, Sequencing},
+    resource::value::Value,
+};
 use glass_wallet::Wallet;
 use rand::SeedableRng;
 
@@ -28,9 +33,27 @@ fn main() {
     assert!(args.next().is_none());
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(165);
-    let mut wallet = Wallet::generate(&mut rng);
+    // The network of web/client/src/pending-import-wasm.test.mjs, which
+    // imports this keyfile: validator sequencing, A = 100, B = 200, an
+    // empty DA marker and the test's publisher and validator keys.
+    let key = |hex: &str| {
+        let bytes: [u8; 32] = hex::decode(hex).unwrap().try_into().unwrap();
+        glass_core::resource::id::PublicKey::from_bytes(bytes).unwrap()
+    };
+    let publisher = key("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5");
+    let validator = key("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0;
+    let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
+    let network = NetworkId::derive(&consensus, "", Some(&publisher), Some(&validator));
+    let mut wallet =
+        Wallet::generate_at(&mut rng, StateRoot::genesis_of(&network)).on_network(network);
     wallet.mint(Value(5)).unwrap();
-    let archive = Archive::new_for_testing(200);
+    let archive = Archive::with_config(LedgerConfig {
+        consensus,
+        unbound_for_testing: false,
+        publisher: Some(publisher),
+        validator: Some(validator),
+        ..LedgerConfig::unbounded_retention(200)
+    });
     let range = archive
         .range_non_inclusion(wallet.next_nullifier(), &wallet.anchor())
         .unwrap();

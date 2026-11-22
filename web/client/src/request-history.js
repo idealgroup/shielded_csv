@@ -127,7 +127,8 @@ export function createRequestActions({ wallet, ready, history, beforeAsk = () =>
       await wallet.sendRequest(target, entry.request);
     } catch (error) {
       const reason = deliveryReason(error);
-      const refused = refusedDelivery(error);
+      const missingAddress = error?.code === "RequestAddressMissing";
+      const refused = missingAddress || refusedDelivery(error);
       let saved;
       try {
         saved = await history.update((list) => {
@@ -150,6 +151,7 @@ export function createRequestActions({ wallet, ready, history, beforeAsk = () =>
       const current = saved.find((e) => e.request === entry.request);
       if (delivered(current)) return;
       if (refused && !current) throw new Error(reason);
+      if (missingAddress) throw new Error(`${reason}. The earlier attempt is kept in Activity.`);
       throw new Error(`${reason}. Delivery unconfirmed. The request is kept in Activity; retrying sends the same request.`);
     }
     await history.update((list) => keepRequestHistory(list.map((e) => e.request === entry.request ? { ...e, delivery: fulfilled(e) ? "fulfilled" : "sent", lastDeliveryError: undefined } : e)));

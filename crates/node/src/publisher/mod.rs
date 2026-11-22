@@ -281,7 +281,8 @@ impl<D: NullifierDa> Publisher<D, Pruned> {
         Ok(publisher)
     }
 
-    fn validator_config(config: PublisherConfig) -> LedgerConfig {
+    /// The ledger config a standalone publisher runs.
+    pub fn validator_config(config: PublisherConfig) -> LedgerConfig {
         LedgerConfig {
             consensus: Consensus::new(config.max_anchor_age, config.uniqueness_window),
             ..LedgerConfig::new(config.uniqueness_window)

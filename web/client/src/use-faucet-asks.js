@@ -80,6 +80,17 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const [inspectionRevision, setInspectionRevision] = useState(0);
   const sameContext = (bound) => live.current.context.token === bound.token;
   const current = (bound) => sameContext(bound) && bound.current();
+  // The receiver handed to the faucet as a token is redeemed: `request`, for
+  // the wallet that asked, and only while the keyfile stored holds its
+  // address, checked under the wallet's lock. The identity alone does not
+  // tell an older file of the same wallet, restored since the request was
+  // saved, from the one that issued it.
+  const heldRequest = async (bound, request) => {
+    requireCurrent(bound);
+    await wallet.requireRequestHeld(request);
+    requireCurrent(bound);
+    return request;
+  };
   const requireCurrent = (bound) => {
     if (!sameContext(bound)) throw new Error("Wallet changed; retry with the current wallet");
     // A denied read is an error, not evidence that a different wallet won.
@@ -303,7 +314,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         // The receiver is handed over only while the wallet is still the
         // one that asked: it is the last step before a token is redeemed.
         const actions = createFaucetActions({ ...claimOptions(bound, entry), navigate: () => {},
-          request: async () => { requireCurrent(bound); return entry.request; } });
+          request: () => heldRequest(bound, entry.request) });
         await actions.resume(resume, { again });
       });
       if (!acquired.acquired && !again) await failed("Another tab was submitting this wallet's request. Claim today's coins from the Faucet.");
@@ -398,7 +409,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
           // lost to whatever is asked next.
           if (going) {
             await createFaucetActions({ ...claimOptions(bound, going.entry), navigate: () => {},
-              request: async () => { requireCurrent(bound); return going.entry.request; } })
+              request: () => heldRequest(bound, going.entry.request) })
               .resume(going.resume);
             requireCurrent(bound);
           }
@@ -460,10 +471,12 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         requireCurrent(bound);
         const actions = createFaucetActions({
           ...claimOptions(bound, entry),
-          request: async () => { requireCurrent(bound); return request; },
+          request: () => heldRequest(bound, request),
           submit: (to) => {
             requireCurrent(bound);
-            return (first ? welcome : retryWelcome)(to, { details: true });
+            // Checked again once a challenge is solved: an older file of
+            // the wallet may have been restored while the worker solved it.
+            return (first ? welcome : retryWelcome)(to, { details: true, recheck: () => heldRequest(bound, to) });
           },
           navigate: (url) => { requireCurrent(bound); return navigate(url, { attempt: entry.attempt, scope: bound.token }); },
           onUnavailable: async (reason) => {

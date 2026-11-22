@@ -61,7 +61,7 @@ impl Validator {
 
     /// Sign the ledger's current root.
     pub fn attest(&self) -> SignedRoot {
-        self.key.sign(self.ledger.root())
+        self.key.sign(&self.ledger.network(), self.ledger.root())
     }
 }
 
@@ -81,7 +81,7 @@ impl State for Validator {
         // state being advanced — not just any valid signature.
         assert_eq!(ledger_validity_proof.validator, self.key.public());
         assert_eq!(ledger_validity_proof.root, self.ledger.root());
-        assert!(ledger_validity_proof.verify());
+        assert!(ledger_validity_proof.verify(&self.ledger.network()));
         assert!(sigil.verify(signature));
         let height = self.ledger.last_height().map_or(0, |h| h + 1);
         let bundle = self.publisher.sign(vec![*sigil]);
@@ -161,12 +161,12 @@ mod tests {
     fn validator_serves_real_inclusion_and_non_inclusion_proofs() {
         let mut validator = validator();
         let genesis = validator.attest();
-        assert!(genesis.verify());
+        assert!(genesis.verify(&validator.ledger().network()));
 
         let (spent, sig) = signed_sigil(1);
         let attestation = validator.update(&spent, &sig, &genesis);
         // The returned proof attests the *new* root, by this validator.
-        assert!(attestation.verify());
+        assert!(attestation.verify(&validator.ledger().network()));
         assert_eq!(attestation.root, validator.ledger().root());
         assert_eq!(attestation.validator, validator.public().0);
 

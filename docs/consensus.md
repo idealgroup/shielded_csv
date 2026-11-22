@@ -14,7 +14,7 @@ validator signs — the **history MMR** root, and nothing else.
 The history MMR holds one leaf per nullifier-bearing block:
 
 ```
-history_leaf = H(height ‖ smt_root ‖ sigil_root)
+history_leaf = H(0x27 ‖ height ‖ smt_root ‖ sigil_root)
 ```
 
 so it transitively commits to every accepted sigil *and* every historical window
@@ -44,10 +44,16 @@ Three structures hang off that one root:
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
-   `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
-   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
-   fixed by the leaf count, with no duplicated trailing node — and
+   `H(0x25 ‖ nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
+   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree,
+   with no duplicated trailing node, and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
+   The block's sigil root is the tree's root bound to the sigil count,
+   `H(0x2b ‖ leaf_count_le32 ‖ tree_root)`: a path alone is laid out by its
+   leaf's node in the tree's heap, which leaf 1 of 4, leaf 2 of 3 and leaf 0
+   of 5 all share, so the tree's own root would let a proof restate a sigil's
+   position and its block's size. A proof's `leaf_count` therefore has to be
+   the block's, and the path then fixes its `index`.
    Answers "was this ever accepted?" → **finality**.
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
    `uniqueness_window` (**B**), its post-block root in that block's history leaf.
@@ -66,11 +72,13 @@ account-chain PCD needs and a flat all-sigils MMR cannot express.
 A current-window non-inclusion proof is just a tip-anchored historical one, so
 both share the `HistoricalNonInclusion` type. Every history MMR starts with a
 **genesis leaf** at ordinal 0 (`ledger::genesis_leaf`: height 0, the empty
-SMT root, the empty sigil root — a synthetic block with no sigils), so every
-root, the very first included, has a newest leaf to anchor a proof at.
-`StateRoot::genesis()` is that first root, a protocol constant every node
-computes identically; the all-zero `StateRoot::empty()` is never a ledger root
-and survives only as the "untimed" sentinel on a coin that has not been
+SMT root and, where a block has its sigil root, the
+[network's identity](#network-identity) — a synthetic block with no sigils),
+so every root, the very first included, has a newest leaf to anchor a proof
+at. `StateRoot::genesis_of(network)` is that first root, a constant of the
+network that each of its nodes and wallets computes from its configuration;
+no other network has it. The all-zero `StateRoot::empty()` is never a ledger
+root and survives only as the "untimed" sentinel on a coin that has not been
 finalised.
 
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
@@ -115,7 +123,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 21; a directory written in an
+rewrites the log. This layout is sidecar format 22; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -270,7 +278,7 @@ config:
   cached candidate ahead of a later eligible candidate. This rule makes honest
   followers of the same DA history agree even when the validator signs two
   alternatives at an ordinal. Deferred source and replay bounds are checkpointed
-  with the scan cursor in sidecar format 21.
+  with the scan cursor in the sidecar.
 
   On the validator's node the explorer reads the blocks from the publisher's
   record rather than the DA layer, and labels each `sequenced`, `posted` or
@@ -284,17 +292,128 @@ like the consensus and the publisher.
 
 ### Consensus version
 
-A network is identified by its `Consensus` (`crates/core/src/parameters.rs`):
+A network's rules are its `Consensus` (`crates/core/src/parameters.rs`):
 `CONSENSUS_VERSION`, which any change to a hash preimage, wire or persistence
 format, ingest rule or relation bumps, together with its `A`, `B` and
 sequencing mode. Two parties agree on which sigils the ledger accepts, and so
-on every root, only if all four match. On chain, networks are already kept apart by the DA txid marker
-(`marker`): a node scans only transactions whose txid starts with it, so the
-ledger and its roots do not commit to the consensus. The marker and configured
-optional replay origin (`scan_start_height`) are node-only DA identity:
-changing which publications are scanned can change
-the ledger history. Nodes record both with their data directory; wallets
-rely on their pinned validator rather than configuring the scan origin.
+on every root, only if all four match. On chain, networks are kept apart by the DA txid marker
+(`marker`): a node scans only transactions whose txid starts with it. The
+configured optional replay origin (`scan_start_height`) is node-only DA
+identity: changing which publications are scanned can change the ledger
+history. Nodes record it with their data directory; wallets rely on their
+pinned validator rather than configuring the scan origin.
+
+### Network identity
+
+One history under those rules is named by its `NetworkId`
+(`crates/core/src/parameters.rs`; **protocol format**):
+
+```
+network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
+                 ‖ len(marker)_le32 ‖ marker
+                 ‖ publisher ‖ sequencer)
+```
+
+`sequencing` is one byte, `0` for L1 and `1` for validator. `marker` is the DA
+marker as configured, length-prefixed UTF-8. `publisher` is
+the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
+for a ledger that pins none, which only tests run. The pinned key decides
+which bundles count, so two deployments alike in everything else but pinning
+different publishers build different histories; without the key in the
+identity they would share a genesis root, and a root the validator signed for
+one would pass for a root of the other. `sequencer` is encoded the same way:
+under validator sequencing it is the pinned validator, which orders the
+blocks, since two ledgers pinning different validators take different signed
+blocks; under L1 sequencing it is always `0x00`, the validator ordering
+nothing there. Every node and every wallet of the
+network sets the same things and derives the same identity; nothing is
+fetched and nothing is trusted on first contact.
+
+Two things bind the identity:
+
+- **The genesis leaf commits it**, in the field where a block has its sigil
+  root: `genesis_leaf = history_leaf(0, empty SMT root, network)`. The
+  history MMR is append-only, so every root of the ledger commits to that
+  leaf. Two networks therefore have no root in common, the genesis root
+  included, and everything that binds a root is particular to its network:
+  an account identity (it hashes the root the account was created against),
+  a sigil's anchor, a coin's time, and every proof. A sigil anchored on one
+  network is stale on every other.
+- **The validator signs it with each root.** A root signature is over
+  `H(0x2d ‖ network ‖ root)` (`crates/core/src/validator.rs`), not over the
+  bare root. A client verifies it under its own identity, so a signature made
+  for another network verifies for nobody on this one.
+
+Either binding alone would leave a gap. With only the genesis leaf, a client
+that has no root of its own yet, or that follows a served root without first
+proving it extends one it holds, could still be handed another history's
+root under a signature that verifies. With only the signature, the roots,
+account identities and addresses of two networks would coincide at genesis.
+
+A re-sync uses the same parameters and replays the same DA history from
+the same origin. Incompatible protocol changes bump the consensus version.
+Independent deployments with the same consensus and pinned keys use distinct
+DA markers. Starting a fresh history with every input unchanged reuses the
+identity and genesis root, so wallets still accept the previous history’s root
+signatures under the same validator key. The L1 chain, scan origin and bridge
+script are outside the identity preimage.
+
+Tests and in-process fixtures can use the **unbound identity**, `H(0x2c)`.
+It lets one set of fixtures serve ledgers of every window. The node, CLI
+wallet and browser wallet derive their identities from configuration, even
+when the DA marker is empty.
+
+**Compatibility.** The identity changes the genesis leaf, so every ledger
+root, account identity, address, commitment and signed root differs from
+consensus version 13, with the other format changes of version 14. Data
+directories and keyfiles written before are refused (the sidecar is format
+22, the keyfile format 24) and are not migrated: the ledger is re-synced and
+wallets are created anew. In both sequencing modes a wallet needs the
+network's `marker`, windows, sequencing mode and publisher key. Under
+validator sequencing it also needs the validator key to derive the identity.
+A wallet is not made, opened or restored without them, nor under a marker
+that is not whole bytes of hex, at most the 32 of a txid: made under `5c0`,
+it would be another network's once the marker is corrected. A node refuses
+the same markers at startup by the same rule (`check_da_marker`), on the
+in-memory DA as on Bitcoin. A valid marker keeps the case it is configured
+in, which the identity hashes.
+The CLI reads its settings from the shared config file, and the
+browser wallet from `network.json`, which each deploy workflow fills from the
+node config it deploys (`deploy/network-identity.py`,
+`deploy/staging/network-json.py`): the marker, both window sizes,
+the sequencing mode and the publisher and validator keys, with the node's
+defaults for a window the config leaves unset. Both read the config through
+`deploy/node_config.py`, which takes only plain `key = "value"` lines under
+bare `[section]` headers and stops the build on anything else in the file,
+so a setting written in an unsupported form stops the build. It also stops
+on a value the node itself would refuse at startup: a marker that is not an
+even number of hex digits, at most 64, and a pinned key that is not an x-only
+secp256k1 key (64 hex digits are not one unless they are the x coordinate of
+a point on the curve). A wallet whose
+identity differs from the node's rejects its root signatures. A wallet configured for a network without
+its publisher key, or under validator sequencing without its validator key,
+would derive the identity of a network no node runs, so it is refused
+(`Network::require_identity`) before an account is made, opened, restored or
+imported. The network configuration lets a wallet start offline at the
+network's genesis root.
+
+**A stored wallet names its network.** A keyfile and a backup record the
+identity of the network the account was made on (`Wallet::network`). The
+keyfile format stays the same when a deployment changes its DA marker.
+The old keyfile can still be read, and the same words still find the old
+backup at the courier. `WalletService::open`, `restore` and `open_gift`, and the browser's
+keyfile import before it writes anything, compare the record
+with the configured network first (`Network::check`) and refuse another with
+`Error::OtherNetwork`, before any address is issued: the old account's roots
+are not this network's, so it could never spend what such an address
+received. The L2 deploy's identity check (`deploy/verify-l2-network.py`)
+checks the DA marker, scan origin, pinned keys, both windows and sequencing
+mode. It applies the node defaults for the windows and sequencing mode
+(B = 10000, A = 100, L1 sequencing). It refuses to install changes to these
+settings over an existing L2 network because they can invalidate its
+checkpoint and its signed blocks. The L2 deploy renders
+its node config once (`deploy/render-l2-node-config.sh`) and builds the
+browser's `network.json` from that rendered file, the one it installs.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
@@ -305,7 +424,10 @@ and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
 separate commitment domain for Lightning invoices; account relations
 and L1 commitment hashes are unchanged. Version 13 carries each
 validator-sequenced block in a batch as a signed bundle with its root, the
-validator signing the block as a whole; both modes now report version 13.
+validator signing the block as a whole. Version 14 gives every hashed byte
+string a tag of its own, binds the sigil count into a block's sigil root, and
+commits the [network identity](#network-identity) in the genesis leaf and in
+the validator's root and block signatures; both modes now report version 14.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -313,25 +435,30 @@ version 3's counted encoding; withdrawal hash domains are specified in
 
 The consensus travels with every root a wallet relies on and every status:
 
-- The ledger sidecar records the consensus, marker and `scan_start_height`, and
-  `Ledger::open` refuses a data directory written under another version, `A`,
-  `B`, marker or start height.
+- The ledger sidecar records the consensus, marker, network identity and
+  `scan_start_height`, and `Ledger::open` refuses a data directory written
+  under different consensus settings, a different DA marker, different pinned
+  keys or a different start height.
   `glass node` then exits 65 and the deploy moves the data directory aside and
   re-syncs, so a version bump re-syncs every node.
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
-  root with its ledger's consensus and marker. `ValidatorClient::attest`
-  refuses one made under another consensus than the wallet's
-  (`Error::OtherConsensus`), so no root is accepted across a mismatch.
+  root with its ledger's consensus and marker. The two labels are not signed.
+  `ValidatorClient::attest` compares the consensus with the wallet's first, so
+  that a mismatch is reported as one (`Error::OtherConsensus`), and then
+  verifies the signature under the wallet's own network identity. That check,
+  not the label, is what refuses a root from another network or from a
+  history the validator has abandoned.
 - Every proof the vRPC and archive serve carries their ledger's consensus
   (`AttestedResponse::consensus`), and the wallet's `VrpcClient` and
   `ArchiveClient` refuse one served under another (`Error::OtherConsensus`)
   before looking at it: the wallet checks every proof it receives, not only
   what the publisher and validator say. A node that relays the signatures of
   a validator at `[validator] url` compares the consensus and marker of each
-  `RootAttestation` with its own and relays nothing across a mismatch: the
+  `RootAttestation` with its own, verifies the signature under its own
+  network identity, and relays nothing across a mismatch: the
   proof goes out unsigned, nothing is cached, and the first refusal is logged.
-  A relayed signature thus never reaches a wallet from a validator on another
-  network, and a wallet on another consensus is refused by the proof itself.
+  A wallet checks a relayed signature exactly as one it fetched, so a relay is
+  never what a wallet's acceptance rests on.
 - The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
   `uniqueness_window`, `marker` and `scan_start_height` in `/status`.
   `WalletService::publish` compares the publisher's consensus with the wallet's
@@ -339,8 +466,8 @@ The consensus travels with every root a wallet relies on and every status:
   a mismatch (`Error::OtherConsensus`): a sigil signed and then not
   submitted would hold the account until its anchor aged out.
 
-A wallet's version is always the build's `CONSENSUS_VERSION`; its `A` and `B`
-come from its configuration.
+A wallet's version is always the build's `CONSENSUS_VERSION`; its `A`, `B`,
+sequencing mode, DA marker and pinned keys come from its configuration.
 
 ### DA reorganisations: the ledger never rolls back
 
@@ -491,7 +618,8 @@ has the genesis leaf as its anchor's newest block: its range starts there —
 the widest span any account can be asked for. Note this is a property of the
 accumulator an account *binds*, not of how it was created: an offline wallet
 binds whatever root its device already knows (`Wallet::generate_at`), and
-only `Wallet::generate` — no root at all — falls back to the genesis root.
+one that knows none binds its network's genesis root, which it computes
+from its configuration (`Network::genesis`).
 The anchor is the root the account's *own* proof
 chain attests — the ID binding for genesis, the previous transition's
 publication after that — so successive range proofs stay consistent with the
@@ -737,8 +865,10 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 13 refuse
-older data. Version 13 changed the batch format to carry each block as a signed
+truncates uncheckpointed tails. Sidecar format 22 and consensus version 14 refuse
+older data. Version 14 changed every hash, root and signature (see
+[Consensus version](#consensus-version)) and added the network identity to
+the sidecar, which is why the sidecar format moved with it. Version 13 changed the batch format to carry each block as a signed
 bundle with its root, under a validator signature over the whole block, and
 publisher logs written before it cannot be replayed. Such a log is recognised by its first line
 before anything is replayed, as above, and the node exits 66. A log of the
@@ -754,19 +884,17 @@ rebuild; on status 66, and only then, they move both to the dated backup
 with the ledger and start the node again. That is a new network under the
 same keys, marker and scan start height: every coin of the old one is gone.
 The old network's batches are still on the DA layer in the new one's scan
-range. The validator signs each block over the consensus version
-([protocol](protocol.md#batches)), so none of them verifies under the new
+range. The validator signs each block, and each root, together with the
+[network identity](#network-identity) ([protocol](protocol.md#batches)),
+which covers the consensus version, so none of them verifies under the new
 version whatever else the version changed, and the rescan rejects and skips
-them: the new ledger cannot take up the old history. Keeping the
-keys has a cost: a receipt and a signed root name no network, so the old
-network's still verify under the key the new one pins. A payment of the old
-network can therefore look preconfirmed to a wallet of the new one. It can
-get no further, because its sigil is not on the new ledger and no
-consistency proof joins an old root to a new one. A network that must rule
-this out starts under new keys, which is an operator's step and not the
-deploy's. The L1-sequenced demo, which starts its whole data directory over
-for status 65 or 66 under the same publisher key, has the same property for
-receipts. Publisher index format 6 indexes outstanding bundles in publication
+them: the new ledger cannot take up the old history, and no wallet of the new
+network takes an old root as signed. A receipt names no network, so a
+receipt of the old network still verifies under the key the new one pins.
+It promises nothing there: its sigil is anchored at a root of the old
+network, which the new ledger refuses as stale. The L1-sequenced demo, which
+starts its whole data directory over for status 65 or 66 under the same
+publisher key, has the same property for receipts. Publisher index format 6 indexes outstanding bundles in publication
 order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
@@ -778,7 +906,9 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile and backup format 21 add the withdrawal token an
+Wallet keyfile and backup format 24 add the identity of the network the account
+was made on, under version 14's hashes. Format 23 added typed Lightning withdrawal openings and pending payout
+state; format 21 added the withdrawal token an
 unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
 openings and outcomes to
 format 19's prepared handoffs, independent confirmation and delivery tracking,

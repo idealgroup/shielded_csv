@@ -176,6 +176,8 @@ impl ValidatorNode {
                 .await,
             ),
             consensus: CONSENSUS,
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,

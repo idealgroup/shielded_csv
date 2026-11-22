@@ -127,6 +127,8 @@ impl Nodes {
             publisher_key: Some(publisher_key.public().0),
             validator_url: Some(validator_url),
             consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,
