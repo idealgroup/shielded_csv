@@ -6,7 +6,7 @@
 //! backup.
 
 use glass_core::hash::Digest;
-use glass_core::resource::id::Address;
+use glass_core::resource::id::{Address, AddressOpening, PublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use crate::request::PaymentRequest;
@@ -54,6 +54,39 @@ pub struct SentRequest {
     pub request: Card,
 }
 
+/// An outgoing rotation, retained until the new mailbox receives its acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingRotation {
+    pub previous: u32,
+    pub recipient: AddressOpening,
+    pub time: u64,
+    pub envelope: Vec<u8>,
+    /// Return routes a peer might use until this rotation is acknowledged.
+    pub couriers: Vec<String>,
+}
+
+impl PendingRotation {
+    pub fn keep_courier(&mut self, courier: &str) {
+        if !self.couriers.iter().any(|known| known == courier) {
+            self.couriers.push(courier.to_owned());
+        }
+    }
+}
+
+/// An applied incoming rotation that may need another acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AppliedRotation {
+    pub previous: PublicKey,
+    pub card: Card,
+    pub time: u64,
+}
+
+impl AppliedRotation {
+    pub(crate) fn matches(&self, card: &PaymentRequest, time: u64) -> bool {
+        self.time == time && self.card.0 == *card
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
     pub id: ContactId,
@@ -67,7 +100,7 @@ pub struct Contact {
     /// until the contact accepts: its mailbox takes introductions only.
     pub pending: bool,
     /// The blind indices of this wallet's cards for the contact, oldest
-    /// first: the last is the one the contact currently knows.
+    /// first: the last is current locally and may still be awaiting acknowledgement.
     pub mine: Vec<u32>,
     /// The courier this wallet's cards for the contact name, where it
     /// differs from the wallet's own.
@@ -88,12 +121,25 @@ pub struct Contact {
     pub due: bool,
     /// Hashes of the requests the contact cancelled, oldest first.
     cancelled: Vec<Digest>,
+    pub(crate) pending_rotation: Option<PendingRotation>,
+    pub(crate) applied_rotation: Option<AppliedRotation>,
+    /// The address of the first card this wallet held for the contact. It
+    /// never changes, so it tells this peer from another that a diverged
+    /// copy of the wallet gave the same id and card index.
+    pub(crate) origin: Address,
 }
 
 impl Contact {
     /// The blind index of this wallet's current card for the contact.
     pub fn my_card(&self) -> u32 {
         *self.mine.last().expect("a contact has a card of ours")
+    }
+
+    /// The last card this wallet knows the peer has learned.
+    pub(crate) fn acknowledged_card(&self) -> u32 {
+        self.pending_rotation
+            .as_ref()
+            .map_or_else(|| self.my_card(), |rotation| rotation.previous)
     }
 
     /// The contact's cards, current first.
@@ -152,6 +198,63 @@ impl Contacts {
         self.contacts.iter().find(|c| c.id == id)
     }
 
+    /// A newer backup must keep the card assignments and rotation progress
+    /// that this copy may already have exposed to its contacts, each for the
+    /// same peer ([`Contact::origin`]).
+    pub(crate) fn preserves_rotations(&self, saved: &Self) -> bool {
+        saved.contacts.iter().all(|contact| {
+            let Some(later) = self.get(contact.id) else {
+                return false;
+            };
+            if later.origin != contact.origin || !later.mine.starts_with(&contact.mine) {
+                return false;
+            }
+            if later.mine.len() == contact.mine.len()
+                && let Some(new) = &later.pending_rotation
+            {
+                let Some(old) = &contact.pending_rotation else {
+                    return false;
+                };
+                if old.previous != new.previous
+                    || old.recipient != new.recipient
+                    || old.time != new.time
+                    || old.envelope != new.envelope
+                    || !old
+                        .couriers
+                        .iter()
+                        .all(|courier| new.couriers.contains(courier))
+                {
+                    return false;
+                }
+            }
+            contact.applied_rotation.as_ref().is_none_or(|old| {
+                later
+                    .applied_rotation
+                    .as_ref()
+                    .is_some_and(|new| new == old || new.time > old.time)
+            })
+        })
+    }
+
+    /// A saved pending rotation must replace this contact's previous card
+    /// with its latest issued one.
+    pub(crate) fn valid_rotations(&self, addresses_issued: u32) -> bool {
+        self.contacts.iter().all(|contact| {
+            let Some(rotation) = &contact.pending_rotation else {
+                return true;
+            };
+            let [.., previous, current] = &contact.mine[..] else {
+                return false;
+            };
+            !contact.pending
+                && rotation.previous == *previous
+                && previous < current
+                && *current < addresses_issued
+                && rotation.time <= contact.sent_at
+                && !rotation.couriers.is_empty()
+        })
+    }
+
     pub(crate) fn get_mut(&mut self, id: ContactId) -> Option<&mut Contact> {
         self.contacts.iter_mut().find(|c| c.id == id)
     }
@@ -194,6 +297,7 @@ impl Contacts {
         self.contacts.push(Contact {
             id,
             name,
+            origin: card.address(),
             card: Card(card),
             earlier: Vec::new(),
             pending,
@@ -205,6 +309,8 @@ impl Contacts {
             sent_at,
             due: false,
             cancelled: Vec::new(),
+            pending_rotation: None,
+            applied_rotation: None,
         });
         id
     }
@@ -352,6 +458,24 @@ mod tests {
         let bob = contacts.get(id).unwrap();
         assert_eq!(bob.card.0, card(1));
         assert_eq!(bob.earlier, vec![Card(again)]);
+    }
+
+    /// Two copies of one wallet can each give a different peer the same
+    /// contact id and card index: neither is a later state of the other.
+    #[test]
+    fn a_fork_that_gives_the_card_to_another_peer_preserves_nothing() {
+        let mut saved = Contacts::default();
+        saved.add("bob".into(), card(1), 3, false, 0, None);
+        let mut fork = Contacts::default();
+        fork.add("eve".into(), card(5), 3, false, 0, None);
+        assert!(!fork.preserves_rotations(&saved));
+        assert!(!saved.preserves_rotations(&fork));
+
+        // The same peer still does, whatever its card has become since.
+        let mut later = saved.clone();
+        assert!(later.apply_update(0, card(2), 10));
+        later.get_mut(0).unwrap().name = "robert".into();
+        assert!(later.preserves_rotations(&saved));
     }
 
     #[test]

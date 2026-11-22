@@ -41,7 +41,7 @@ use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::contacts::{ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
-use crate::message::{CourierMessage, open_message};
+use crate::message::{CourierMessage, open_message, verifies_attribution};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
@@ -1058,6 +1058,16 @@ pub struct WalletService {
     proofs_seen: ProofsSeen,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Contact changes whose save returned an error and must be confirmed
+    /// before a rotation update or acknowledgement is posted.
+    unconfirmed_contact_saves: HashSet<ContactId>,
+    /// Contacts whose rotation state was loaded from a keyfile this session
+    /// has not saved: it is confirmed before the rotation steps that act on
+    /// it: posting a staged update, acknowledging an applied one again,
+    /// consuming an acknowledgement, and sending a message to a contact
+    /// whose rotation is pending or applied. A completed rotation of this
+    /// wallet's own card costs other messages nothing.
+    unconfirmed_loaded_rotations: HashSet<ContactId>,
     /// Couriers every issued address is also collected at, besides the
     /// wallet's own and the contacts'. Session state: it names nothing in a
     /// card.
@@ -1455,7 +1465,19 @@ impl WalletService {
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
         network.check(&wallet)?;
-        Ok(Self::new(wallet, network, transport, storage))
+        let mut service = Self::new(wallet, network, transport, storage);
+        // A failed save can leave a readable keyfile before its rename is
+        // durable. Confirm loaded rotation state before a rotation step uses
+        // it on the wire or consumes an acknowledgement: a rotation staged or
+        // applied, and one already completed (a second card of ours), whose
+        // acknowledgement is deleted once it is read.
+        service.unconfirmed_loaded_rotations = service
+            .contacts()
+            .iter()
+            .filter(|contact| contact.mine.len() > 1 || contact.applied_rotation.is_some())
+            .map(|contact| contact.id)
+            .collect();
+        Ok(service)
     }
 
     /// Reopen a newer shared keyfile as part of this live session.
@@ -1470,6 +1492,12 @@ impl WalletService {
             reopened.backed_up = self.backed_up;
             reopened.backup_due = self.backup_due;
             reopened.backup_too_large = self.backup_too_large;
+            reopened
+                .unconfirmed_contact_saves
+                .clone_from(&self.unconfirmed_contact_saves);
+            reopened
+                .unconfirmed_loaded_rotations
+                .clone_from(&self.unconfirmed_loaded_rotations);
         }
         Ok(reopened)
     }
@@ -1524,6 +1552,8 @@ impl WalletService {
             proofs_seen: ProofsSeen::default(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            unconfirmed_contact_saves: HashSet::new(),
+            unconfirmed_loaded_rotations: HashSet::new(),
             collect_couriers: Vec::new(),
             requests: Vec::new(),
             introductions: Vec::new(),
@@ -1601,12 +1631,24 @@ impl WalletService {
                         couriers.extend(contact.told.as_deref());
                         let now = contact.courier.as_deref().or(shared);
                         couriers.extend(now.filter(|now| !couriers.contains(now)));
+                        if let Some(rotation) = &contact.pending_rotation {
+                            for courier in &rotation.couriers {
+                                if !couriers.contains(&courier.as_str()) {
+                                    couriers.push(courier);
+                                }
+                            }
+                        }
                     }
                 }
                 Role::Public => couriers.extend(shared),
                 Role::Other => couriers.extend(default),
             }
-            for courier in &self.collect_couriers {
+            for courier in self
+                .wallet
+                .lookahead_couriers(index)
+                .iter()
+                .chain(&self.collect_couriers)
+            {
                 if !couriers.contains(&courier.as_str()) {
                     couriers.push(courier);
                 }
@@ -1622,7 +1664,7 @@ impl WalletService {
         groups
     }
 
-    /// The blind index of this wallet's current card for the contact whose
+    /// The blind index of this wallet's acknowledged card for the contact whose
     /// card, or whose request address, `recipient` is, whose key
     /// authenticates a message to it. `None` sends it anonymously: the
     /// recipient is no contact, or one that has not accepted the
@@ -1640,7 +1682,7 @@ impl WalletService {
                 contacts.get(listed?.from)?
             }
         };
-        (!contact.pending).then(|| contact.my_card())
+        (!contact.pending).then(|| contact.acknowledged_card())
     }
 
     fn now(&self) -> Option<u64> {
@@ -2152,7 +2194,11 @@ impl WalletService {
                 None,
                 &envelope,
             );
-            let Some(CourierMessage::Handoff { handoff }) = message else {
+            let Some(
+                CourierMessage::Handoff { handoff }
+                | CourierMessage::AttributedHandoff { handoff, .. },
+            ) = message
+            else {
                 continue;
             };
             match handoff {
@@ -4095,12 +4141,10 @@ impl WalletService {
         Ok(())
     }
 
-    /// The message `envelope` holds in the mailbox at blind index `index`,
-    /// and the contact whose card key authenticated it: tried in
-    /// authenticated mode under the cards of the contact the mailbox is kept
-    /// for, current first, then in anonymous mode. Never under another
-    /// contact's keys, so that no contact can tell which other addresses are
-    /// this wallet's.
+    /// Open a mailbox's message and, for a contact mailbox, verify its
+    /// sender. Payments open in base mode and may carry separate attribution.
+    /// Only the current contact key opens control messages, with one
+    /// exception for re-acknowledging an exact applied rotation.
     fn open_entry(
         &self,
         index: u32,
@@ -4109,27 +4153,50 @@ impl WalletService {
     ) -> Option<(Option<ContactId>, CourierMessage)> {
         let hrp = self.network.chain.hrp();
         let contacts = self.wallet.contacts();
-        if let Role::Contact(id) = contacts.role(index) {
-            let contact = contacts.get(id)?;
-            for (n, card) in contact.cards().enumerate() {
-                if let Some(message) = open_message(
-                    hrp,
-                    &mailbox.opening,
-                    &mailbox.key,
-                    Some(&card.opening.key),
-                    envelope,
-                ) {
-                    // An earlier card's key may have leaked, so it
-                    // authenticates nothing but a coin handoff, which
-                    // carries its own proof.
-                    if n == 0 || matches!(message, CourierMessage::Handoff { .. }) {
-                        return Some((Some(id), message));
-                    }
+        let contact = match contacts.role(index) {
+            Role::Contact(id) => contacts.get(id),
+            _ => None,
+        };
+        if let Some(message) = open_message(hrp, &mailbox.opening, &mailbox.key, None, envelope) {
+            return Some(match message {
+                CourierMessage::AttributedHandoff {
+                    handoff,
+                    attribution,
+                } => {
+                    let sender = contact.filter(|contact| {
+                        contact.cards().any(|card| {
+                            verifies_attribution(
+                                hrp,
+                                mailbox.address(),
+                                &mailbox.key,
+                                &card.opening.key,
+                                &handoff,
+                                &attribution,
+                            )
+                        })
+                    });
+                    (
+                        sender.map(|contact| contact.id),
+                        CourierMessage::Handoff { handoff },
+                    )
                 }
-            }
+                message => (None, message),
+            });
         }
-        open_message(hrp, &mailbox.opening, &mailbox.key, None, envelope)
-            .map(|message| (None, message))
+        let contact = contact?;
+        let open =
+            |sender| open_message(hrp, &mailbox.opening, &mailbox.key, Some(sender), envelope);
+        if let Some(message) = open(&contact.card.0.opening.key) {
+            return Some((Some(contact.id), message));
+        }
+        let rotation = contact.applied_rotation.as_ref()?;
+        let message = open(&rotation.previous)?;
+        if let CourierMessage::ContactUpdate { card, time } = &message
+            && rotation.matches(card, *time)
+        {
+            return Some((Some(contact.id), message));
+        }
+        None
     }
 
     /// Act on `message`, found as `entry` in the mailbox at `index`, opened
@@ -4161,6 +4228,7 @@ impl WalletService {
                 {
                     return Ok(Taken::Done(None));
                 }
+                self.finish_rotation(from, index, None, courier).await?;
                 self.seen.insert(entry.id);
                 if !self
                     .requests
@@ -4182,6 +4250,7 @@ impl WalletService {
                 Ok(Taken::Kept)
             }
             (Some(from), CourierMessage::Cancel { request_hash }) => {
+                self.finish_rotation(from, index, None, courier).await?;
                 self.wallet
                     .contacts_mut()
                     .tombstone(Some(from), request_hash);
@@ -4190,19 +4259,20 @@ impl WalletService {
                 Ok(Taken::Done(None))
             }
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {
-                if card.chain == self.network.chain
-                    && card.amount.is_none()
-                    && card.memo.is_none()
-                    && self.wallet.index_of(card.address()).is_none()
-                    && self
-                        .wallet
-                        .contacts()
-                        .holding(card.address())
-                        .is_none_or(|c| c.id == from)
-                    && self.wallet.contacts_mut().apply_update(from, card, time)
-                {
-                    self.persist().await?;
+                if let Some(address) = self.apply_contact_update(from, card, time).await? {
+                    if self.send_rotation_ack(from, address, time).await.is_ok() {
+                        self.delete_entry(courier, mailbox.address(), &entry.id)
+                            .await;
+                    }
+                    // The same envelope may be reposted if its acknowledgement
+                    // was lost. Leave it out of the session's seen set.
+                    return Ok(Taken::Kept);
                 }
+                Ok(Taken::Done(None))
+            }
+            (Some(from), CourierMessage::CardRotationAck { address, time }) => {
+                self.finish_rotation(from, index, Some((address, time)), courier)
+                    .await?;
                 Ok(Taken::Done(None))
             }
             (None, CourierMessage::Introduction { card }) if role == Role::Public => {
@@ -4814,7 +4884,9 @@ impl WalletService {
             Origin::Courier => {
                 // Best effort: the update stays due until it is sent.
                 let _ = self.send_contact_updates().await;
-                return self.pull().await;
+                let receipts = self.pull().await;
+                self.retry_rotations().await;
+                return receipts;
             }
             Origin::Handoff(handoff) => handoff,
             #[cfg(not(target_arch = "wasm32"))]

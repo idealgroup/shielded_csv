@@ -230,6 +230,8 @@ pub enum Purpose {
     Message = 0,
     /// A courier's response listing a mailbox.
     List = 1,
+    /// An authenticated commitment to a recoverable coin handoff.
+    Attribution = 2,
 }
 
 /// The envelope's HPKE `info`:

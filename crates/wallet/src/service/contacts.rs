@@ -4,7 +4,8 @@
 //! opens each entry under the keys of the contact its mailbox is kept for.
 
 use super::*;
-use crate::contacts::{Card, Contact, SentRequest};
+use crate::contacts::{AppliedRotation, Card, Contact, PendingRotation, SentRequest};
+use crate::message::seal_message;
 
 /// An introduction posted to this wallet's public card: a card for the
 /// wallet from someone who found its public card, waiting for the user to
@@ -238,7 +239,7 @@ impl WalletService {
     /// Delete entry `entry` of the mailbox of this wallet's address
     /// `mailbox` at `courier`, if the wallet can: it is best effort, since a
     /// copy that stays is refused again.
-    async fn delete_entry(&self, courier: &str, mailbox: Address, entry: &Digest) {
+    pub(super) async fn delete_entry(&self, courier: &str, mailbox: Address, entry: &Digest) {
         let (Some(index), Ok(client)) =
             (self.wallet.index_of(mailbox), self.courier_client(courier))
         else {
@@ -259,7 +260,23 @@ impl WalletService {
 
     /// Send `message` to contact `id`'s current card, authenticated under
     /// this wallet's current card for it.
-    async fn send_to_contact(&self, id: ContactId, message: &CourierMessage) -> Result<(), Error> {
+    async fn send_to_contact(
+        &mut self,
+        id: ContactId,
+        message: &CourierMessage,
+    ) -> Result<(), Error> {
+        // A message sealed under a card still being rotated in, or sent to
+        // a card applied from the peer's rotation, depends on that rotation:
+        // the peer takes a request or cancellation at its new card as an
+        // acknowledgement. Confirm such state a reopened keyfile held first.
+        let rotating = self
+            .contact(id)
+            .is_ok_and(|c| c.pending_rotation.is_some() || c.applied_rotation.is_some());
+        if rotating {
+            self.ensure_rotation_durable(id).await?;
+        } else {
+            self.ensure_contact_durable(id).await?;
+        }
         let contact = self.confirmed(id)?;
         let card = &contact.card.0;
         self.courier_client(card.courier.as_ref().ok_or(Error::NoCourier)?)?
@@ -381,6 +398,21 @@ impl WalletService {
             .update_time(id, self.now().unwrap_or(0));
         let card = self.card_at(contact.my_card(), contact.courier.as_ref())?;
         let told = card.courier.clone();
+        if contact.pending_rotation.is_some() {
+            // The peer may learn this route even if the POST reports an
+            // error. Collect it alongside the earlier advertised routes.
+            let before = self.wallet.clone();
+            let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
+            if let Some(courier) = told.as_deref() {
+                contact
+                    .pending_rotation
+                    .as_mut()
+                    .expect("pending rotation")
+                    .keep_courier(courier);
+            }
+            contact.sent_at = time;
+            self.persist_contact_state(id, before).await?;
+        }
         self.send_to_contact(id, &CourierMessage::ContactUpdate { card, time })
             .await?;
         let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
@@ -443,11 +475,31 @@ impl WalletService {
         Ok(())
     }
 
-    /// Give contact `id` a fresh card, for instance after a key leak: a
-    /// fresh address, sent in a contact update authenticated under the card
-    /// it replaces, and the card the contact uses from then on.
+    /// Give the contact a fresh card and keep its exact update until the
+    /// contact acknowledges it. An unsuccessful post leaves the rotation
+    /// queued for another pull under the key of the card it replaces.
     pub async fn new_contact_card(&mut self, id: ContactId) -> Result<(), Error> {
         let contact = self.confirmed(id)?;
+        if contact.card.0.courier.is_none() {
+            return Err(Error::NoCourier);
+        }
+        if contact.pending_rotation.is_some() {
+            return self.post_rotation(id).await;
+        }
+
+        if contact
+            .courier
+            .as_ref()
+            .or(self.wallet.contacts().courier())
+            .or(self.network.courier.as_ref())
+            .is_none()
+        {
+            return Err(Error::MissingConfig(
+                "a courier is required to receive a card rotation acknowledgement",
+            ));
+        }
+        let previous = contact.my_card();
+        let recipient = contact.card.0.opening;
         let courier = contact.courier.clone();
         let time = self
             .wallet
@@ -457,12 +509,196 @@ impl WalletService {
         let index = self.wallet.addresses_issued() - 1;
         let card = self.card_at(index, courier.as_ref())?;
         let told = card.courier.clone();
-        self.send_to_contact(id, &CourierMessage::ContactUpdate { card, time })
-            .await?;
+        let envelope = seal_message(
+            self.network.chain.hrp(),
+            &recipient,
+            Some(&self.wallet.address_key(previous)),
+            &CourierMessage::ContactUpdate { card, time },
+        )
+        .ok_or(courier::ClientError::Unsendable)?;
+
+        let before = self.wallet.clone();
         let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
+        let mut rotation = PendingRotation {
+            previous,
+            recipient,
+            time,
+            envelope,
+            couriers: contact.told.iter().cloned().collect(),
+        };
+        if let Some(courier) = told.as_deref() {
+            rotation.keep_courier(courier);
+        }
         contact.mine.push(index);
         contact.sent_at = time;
-        contact.told = told;
-        self.persist().await
+        contact.due = false;
+        contact.pending_rotation = Some(rotation);
+        self.persist_contact_state(id, before).await?;
+        self.post_rotation(id).await
+    }
+
+    async fn post_rotation(&mut self, id: ContactId) -> Result<(), Error> {
+        self.ensure_rotation_durable(id).await?;
+        let contact = self.confirmed(id)?;
+        let rotation = contact.pending_rotation.as_ref().expect("pending rotation");
+        let courier = contact.card.0.courier.as_deref().ok_or(Error::NoCourier)?;
+        // Use the original opening, which the envelope binds. Replaced
+        // mailboxes are still collected at the contact's current courier.
+        self.courier_client(courier)?
+            .post(&rotation.recipient, &rotation.envelope)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn retry_rotations(&mut self) {
+        let ids: Vec<_> = self
+            .contacts()
+            .iter()
+            .filter(|contact| contact.pending_rotation.is_some())
+            .map(|contact| contact.id)
+            .collect();
+        for id in ids {
+            let _ = self.post_rotation(id).await;
+        }
+    }
+
+    /// A save error can leave the updated state in memory. Keep it available
+    /// for retry, but confirm a successful save before using it over the wire.
+    async fn persist_contact_state(&mut self, id: ContactId, before: Wallet) -> Result<(), Error> {
+        let saved = self.persist_or_restore(before).await;
+        if saved.is_ok() {
+            self.unconfirmed_contact_saves.clear();
+            self.unconfirmed_loaded_rotations.clear();
+        } else {
+            self.unconfirmed_contact_saves.insert(id);
+        }
+        saved
+    }
+
+    async fn ensure_contact_durable(&mut self, id: ContactId) -> Result<(), Error> {
+        if self.unconfirmed_contact_saves.contains(&id) {
+            self.confirm_contact_saves().await?;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::ensure_contact_durable`], and also for rotation state a
+    /// reopened keyfile held: called by the steps that act on that state.
+    async fn ensure_rotation_durable(&mut self, id: ContactId) -> Result<(), Error> {
+        if self.unconfirmed_contact_saves.contains(&id)
+            || self.unconfirmed_loaded_rotations.contains(&id)
+        {
+            self.confirm_contact_saves().await?;
+        }
+        Ok(())
+    }
+
+    /// One successful save of the whole wallet confirms every contact.
+    async fn confirm_contact_saves(&mut self) -> Result<(), Error> {
+        self.save_snapshot(&self.wallet.to_keyfile()).await?;
+        self.unconfirmed_contact_saves.clear();
+        self.unconfirmed_loaded_rotations.clear();
+        Ok(())
+    }
+
+    /// Apply an incoming update, returning the address to acknowledge when
+    /// it rotates an existing contact's card or repeats an applied rotation.
+    pub(super) async fn apply_contact_update(
+        &mut self,
+        from: ContactId,
+        card: PaymentRequest,
+        time: u64,
+    ) -> Result<Option<Address>, Error> {
+        let address = card.address();
+        let contact = self.contact(from)?;
+        if contact.applied_rotation.as_ref().is_some_and(|applied| {
+            applied.matches(&card, time) && contact.card.0.address() == address
+        }) {
+            self.ensure_rotation_durable(from).await?;
+            return Ok(Some(address));
+        }
+        if card.chain != self.network.chain
+            || card.amount.is_some()
+            || card.memo.is_some()
+            || time <= contact.applied_at
+            || self.wallet.index_of(address).is_some()
+            || self
+                .wallet
+                .contacts()
+                .holding(address)
+                .is_some_and(|c| c.id != from)
+        {
+            self.ensure_contact_durable(from).await?;
+            return Ok(None);
+        }
+
+        let rotation =
+            (!contact.pending && contact.card.0.address() != address).then(|| AppliedRotation {
+                previous: contact.card.0.opening.key,
+                card: Card(card.clone()),
+                time,
+            });
+        let before = self.wallet.clone();
+        self.wallet.contacts_mut().apply_update(from, card, time);
+        let acknowledge = rotation.is_some();
+        if let Some(rotation) = rotation {
+            self.wallet
+                .contacts_mut()
+                .get_mut(from)
+                .expect("known contact")
+                .applied_rotation = Some(rotation);
+        }
+        self.persist_contact_state(from, before).await?;
+        Ok(acknowledge.then_some(address))
+    }
+
+    pub(super) async fn send_rotation_ack(
+        &mut self,
+        from: ContactId,
+        address: Address,
+        time: u64,
+    ) -> Result<(), Error> {
+        self.send_to_contact(from, &CourierMessage::CardRotationAck { address, time })
+            .await
+    }
+
+    /// Finish from an explicitly matching acknowledgement or validated
+    /// contact traffic addressed to the new card.
+    pub(super) async fn finish_rotation(
+        &mut self,
+        from: ContactId,
+        mailbox: u32,
+        acknowledgement: Option<(Address, u64)>,
+        courier: &str,
+    ) -> Result<(), Error> {
+        let contact = self.contact(from)?;
+        let Some(rotation) = &contact.pending_rotation else {
+            // An acknowledgement of a completed rotation is deleted next:
+            // the completion a reopened keyfile held is confirmed first.
+            return match acknowledgement {
+                Some(_) => self.ensure_rotation_durable(from).await,
+                None => self.ensure_contact_durable(from).await,
+            };
+        };
+        if contact.my_card() != mailbox
+            || acknowledgement.is_some_and(|(address, time)| {
+                address != self.wallet.address_at(mailbox) || time != rotation.time
+            })
+        {
+            return Ok(());
+        }
+        let before = self.wallet.clone();
+        let use_ack_route = (contact.sent_at == rotation.time || contact.due)
+            && rotation.couriers.iter().any(|route| route == courier);
+        let contact = self
+            .wallet
+            .contacts_mut()
+            .get_mut(from)
+            .expect("known contact");
+        if use_ack_route {
+            contact.told = Some(courier.to_owned());
+        }
+        contact.pending_rotation = None;
+        self.persist_contact_state(from, before).await
     }
 }

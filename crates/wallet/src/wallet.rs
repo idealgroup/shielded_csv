@@ -120,7 +120,7 @@ use chacha20poly1305::{
 use rand::{RngExt, rngs::StdRng};
 
 use crate::contacts::Contacts;
-use crate::request::{Chain, PaymentRequest, RequestError};
+use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
@@ -180,6 +180,9 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
+    /// The saved courier routes for each restored lookahead window, keyed by
+    /// the window's first address index. Retained across later restores.
+    lookahead_couriers: BTreeMap<u32, Vec<String>>,
     /// The contacts, the public card and the request tombstones.
     contacts: Contacts,
     /// The sigil [`Self::finalise`] signed over `state`, prepared, until
@@ -240,6 +243,8 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 28 persists contact-card rotations, the first card held for each
+// contact and restored lookahead courier routes.
 // Format 27 adds the contacts, the public card and the request tombstones,
 // and the card that tells a payee who paid.
 // Format 26 keeps the opening of the address each sent payment paid, which a
@@ -257,7 +262,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 27;
+const KEYFILE_FORMAT: u32 = 28;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
@@ -424,10 +429,12 @@ struct AccountRecord {
     /// The identity of the network the account was made on, whose root
     /// `id_accumulator` is ([`Wallet::network`]).
     network: NetworkId,
-    /// How many diversified addresses have been issued. The only address state
-    /// worth persisting — the blinds themselves re-derive from the seed, so a
-    /// seed-plus-counter recovery restores every address.
+    /// How many diversified addresses have been issued. The blinds re-derive
+    /// from the seed, so the counter suffices to reconstruct the addresses.
     addresses_issued: u32,
+    /// The saved courier routes for each restored lookahead window, keyed by
+    /// the window's first address index. Retained across later restores.
+    lookahead_couriers: BTreeMap<u32, Vec<String>>,
     /// The contacts, the public card and the request tombstones.
     contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
@@ -542,6 +549,7 @@ impl Wallet {
                 id_accumulator,
                 network: NetworkId::unbound(),
                 addresses_issued: 1,
+                lookahead_couriers: BTreeMap::new(),
                 contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,
@@ -594,6 +602,24 @@ impl Wallet {
         {
             return Err(WalletError::BadKeyfile);
         }
+        if !p.contacts.valid_rotations(p.addresses_issued) {
+            return Err(WalletError::BadKeyfile);
+        }
+        let mut next_window = 1;
+        for (&first, couriers) in &p.lookahead_couriers {
+            let end = first
+                .checked_add(RESTORE_LOOKAHEAD)
+                .ok_or(WalletError::BadKeyfile)?;
+            if first < next_window
+                || end > p.addresses_issued
+                || couriers.is_empty()
+                || !couriers.is_sorted_by(|left, right| left < right)
+                || couriers.iter().any(|courier| !is_courier_url(courier))
+            {
+                return Err(WalletError::BadKeyfile);
+            }
+            next_window = end;
+        }
         let mut wallet = Self {
             seed,
             index: p.index,
@@ -602,6 +628,7 @@ impl Wallet {
             network: p.network,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
+            lookahead_couriers: p.lookahead_couriers,
             contacts: p.contacts,
             pending: p.pending,
             finalisation: p.finalisation,
@@ -797,10 +824,19 @@ impl Wallet {
         &mut self.contacts
     }
 
-    /// How many addresses this wallet has issued — the only address state the
-    /// keyfile needs, since the keys and blinds re-derive from the seed.
+    /// How many addresses this wallet has issued.
     pub fn addresses_issued(&self) -> u32 {
         self.addresses_issued
+    }
+
+    /// Additional courier routes saved for this address when it was recovered
+    /// from beyond a backup's issued-address count.
+    pub(crate) fn lookahead_couriers(&self, index: u32) -> &[String] {
+        self.lookahead_couriers
+            .range(..=index)
+            .next_back()
+            .filter(|(first, _)| index - *first < RESTORE_LOOKAHEAD)
+            .map_or(&[], |(_, couriers)| couriers.as_slice())
     }
 
     /// The index of the issued address `address` is, if it is one of this
@@ -2051,6 +2087,7 @@ impl Wallet {
             id_accumulator: self.id_accumulator,
             network: self.network,
             addresses_issued: self.addresses_issued,
+            lookahead_couriers: self.lookahead_couriers.clone(),
             contacts: self.contacts.clone(),
             pending: self.pending.clone(),
             finalisation: self.finalisation.clone(),
@@ -2119,9 +2156,11 @@ impl Wallet {
     }
 
     /// Whether this wallet is an earlier state of `later`: the same account,
-    /// saved fewer times, with every ratchet, coin, address and transfer it
-    /// records recorded in `later` too, and its pending sigil, if any,
-    /// ratcheted on there or still pending there under the same key, as
+    /// saved fewer times, with every ratchet, coin, address, transfer and
+    /// restored routing window it records present in `later` too. The later
+    /// state must preserve contact-card assignments and rotation progress.
+    /// Its pending sigil, if any, must be ratcheted on there or still pending
+    /// under the same key, as
     /// itself or re-signed at a newer anchor once it went stale. Two copies of
     /// one wallet that have each moved on are not, nor is a copy that signed a
     /// sigil under a key a later-saved copy has not signed under: replacing it
@@ -2134,7 +2173,12 @@ impl Wallet {
             && later.received_coins.starts_with(&self.received_coins)
             && later.sent_coins.starts_with(&self.sent_coins)
             && self.addresses_issued <= later.addresses_issued
+            && self
+                .lookahead_couriers
+                .iter()
+                .all(|(first, couriers)| later.lookahead_couriers.get(first) == Some(couriers))
             && self.history.len() <= later.history.len()
+            && later.contacts.preserves_rotations(&self.contacts)
             && self.pending_sigil().is_none_or(|sigil| {
                 later.ratcheted.contains(&sigil.nullifier())
                     || later
@@ -2208,9 +2252,33 @@ impl Wallet {
     pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
         let entropy = entropy_of(mnemonic)?;
         let mut wallet = Self::restore(seed_of(entropy), Some(entropy), backup)?;
-        // Up to two cards revealed since the backup are collected too, and
-        // each contact is sent an update, which the backup may predate.
-        wallet.addresses_issued += RESTORE_LOOKAHEAD;
+        // Lookahead addresses have no saved contact assignment. Snapshot
+        // the wallet's advertised routes before a contact update can replace
+        // them ahead of the first pull.
+        let first = wallet.addresses_issued;
+        let end = first
+            .checked_add(RESTORE_LOOKAHEAD)
+            .ok_or(WalletError::BadBackup)?;
+        let mut couriers: Vec<_> = wallet
+            .contacts
+            .courier()
+            .into_iter()
+            .chain(wallet.contacts.list().iter().flat_map(|contact| {
+                contact.courier.iter().chain(&contact.told).chain(
+                    contact
+                        .pending_rotation
+                        .iter()
+                        .flat_map(|rotation| &rotation.couriers),
+                )
+            }))
+            .cloned()
+            .collect();
+        couriers.sort_unstable();
+        couriers.dedup();
+        if !couriers.is_empty() {
+            wallet.lookahead_couriers.insert(first, couriers);
+        }
+        wallet.addresses_issued = end;
         wallet.contacts.set_all_due();
         Ok(wallet)
     }
@@ -2737,6 +2805,7 @@ mod tests {
                 network: NetworkId::unbound(),
                 ratcheted: Vec::new(),
                 addresses_issued: 1,
+                lookahead_couriers: BTreeMap::new(),
                 contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,

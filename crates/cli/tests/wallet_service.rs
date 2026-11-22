@@ -1767,9 +1767,9 @@ async fn contacts_introduce_each_other_request_and_pay() {
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.requests().len(), 1);
 
-    // Alice pays it, telling Bob: the handoff is authenticated under her
-    // card for him, which opens it only in that mode. The request is
-    // settled and deleted from her courier mailbox.
+    // Alice pays it, telling Bob. The handoff opens with Bob's key, and
+    // Bob can also check its attribution against Alice's card for him.
+    // The request is settled and deleted from Alice's courier mailbox.
     alice
         .pay(vec![tell(&request, None)], Duration::ZERO, |_| async {})
         .await
@@ -1787,10 +1787,20 @@ async fn contacts_introduce_each_other_request_and_pay() {
     };
     let open =
         |sender| glass_wallet::message::open_message(hrp, &request.opening, &key, sender, envelope);
-    assert!(open(None).is_none());
-    assert!(matches!(
-        open(Some(&alices_card_key)),
-        Some(CourierMessage::Handoff { .. })
+    let Some(CourierMessage::AttributedHandoff {
+        handoff,
+        attribution,
+    }) = open(None)
+    else {
+        panic!("a recoverable handoff with attribution");
+    };
+    assert!(glass_wallet::message::verifies_attribution(
+        hrp,
+        request.address(),
+        &key,
+        &alices_card_key,
+        &handoff,
+        &attribution,
     ));
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (1, 0));
@@ -2066,6 +2076,57 @@ async fn a_reposted_request_is_ignored_after_pay_dismiss_and_cancel() {
 }
 
 #[tokio::test]
+async fn a_card_rotation_retries_after_expiry_and_after_a_lost_acknowledgement() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    let original = bob.contact_card(bob_id).unwrap();
+    let bobs_card = alice.contact_card(alice_id).unwrap();
+
+    alice.new_contact_card(alice_id).await.unwrap();
+    let index = alice.contact(alice_id).unwrap().my_card();
+    let rotated = alice.address_at(index).unwrap();
+    let [update] = &courier.list(&bobs_card.address(), 0).unwrap()[..] else {
+        panic!("one rotation update");
+    };
+    courier.delete(&bobs_card.address(), &update.id, 0).unwrap();
+
+    // Reload with the rotation still pending, then retry the same envelope.
+    let mut alice = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        courier.list(&bobs_card.address(), 0).unwrap()[0].id,
+        update.id
+    );
+    assert_eq!(bob.contact_card(bob_id).unwrap(), original);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.contact_card(bob_id).unwrap().address(), rotated);
+    let [ack] = &courier.list(&rotated, 0).unwrap()[..] else {
+        panic!("one acknowledgement");
+    };
+    courier.delete(&rotated, &ack.id, 0).unwrap();
+
+    // Trying to rotate again retries the original transition. The same Bob
+    // session acknowledges the replay even though he has applied it already.
+    alice.new_contact_card(alice_id).await.unwrap();
+    assert_eq!(alice.contact(alice_id).unwrap().my_card(), index);
+    bob.receive(Origin::Courier).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(courier.list(&bobs_card.address(), 0).unwrap().is_empty());
+    alice.new_contact_card(alice_id).await.unwrap();
+    assert_ne!(alice.contact(alice_id).unwrap().my_card(), index);
+    bob.receive(Origin::Courier).await.unwrap();
+    alice
+        .send_contact_request(alice_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.requests().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_pending_handoff_is_saved_before_the_courier_deletes_it_after_retry() {
     use glass_wallet::storage::StorageError;
     use glass_wallet::transport::BoxFuture;
@@ -2154,6 +2215,7 @@ async fn a_replayed_or_older_contact_update_does_nothing() {
     bob.new_contact_card(bobs_id).await.unwrap();
     let first = envelopes(&courier, &card.address());
     alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
     bob.new_contact_card(bobs_id).await.unwrap();
     // Two updates within a second still have strictly later times.
     let (t1, t2) = (
@@ -2264,15 +2326,22 @@ async fn a_restored_wallet_collects_two_beyond_the_backup_and_updates_its_contac
     let n = alice.wallet().addresses_issued();
     // Two more are issued and paid after the backup.
     let beyond = [
-        alice.new_request(None, None).await.unwrap(),
+        alice
+            .send_contact_request(alices_id, Some(Value(1)), None)
+            .await
+            .unwrap(),
         alice.new_request(None, None).await.unwrap(),
     ];
+    bob.receive(Origin::Courier).await.unwrap();
     // A third is out of reach of a restore.
     let lost = alice.new_request(None, None).await.unwrap();
     assert_eq!(alice.wallet().index_of(lost.address()), Some(n + 2));
-    let all = [&beyond[0], &beyond[1], &lost];
     bob.pay(
-        all.iter().map(|r| recipient(r, Some(1), None)).collect(),
+        vec![
+            tell(&beyond[0], None),
+            recipient(&beyond[1], Some(1), None),
+            recipient(&lost, Some(1), None),
+        ],
         Duration::ZERO,
         |_| async {},
     )
@@ -2293,7 +2362,7 @@ async fn a_restored_wallet_collects_two_beyond_the_backup_and_updates_its_contac
     assert_eq!(restored.wallet().contacts().due().len(), 1);
     // It collects n and n + 1, and not n + 2.
     let receipts = restored.receive(Origin::Courier).await.unwrap();
-    assert_eq!(receipts.pending, 2);
+    assert_eq!((receipts.pending, receipts.rejected), (2, 0));
     assert!(restored.wallet().contacts().due().is_empty());
     nodes.flush_and_scan().await;
     // Its contact applies the fresh update, which is later than the last.
@@ -2304,7 +2373,9 @@ async fn a_restored_wallet_collects_two_beyond_the_backup_and_updates_its_contac
     bob.send_contact_request(bobs_id, Some(Value(1)), None)
         .await
         .unwrap();
-    restored.receive(Origin::Courier).await.unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 2);
+    assert_eq!(restored.balance(), Value(2));
     assert_eq!(restored.requests().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -8922,4 +8993,697 @@ impl Storage for SharedStorage {
     fn describe(&self) -> String {
         self.0.describe()
     }
+}
+
+#[tokio::test]
+async fn a_payment_keeps_attribution_when_it_arrives_before_the_rotation() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let bob_card = alice.contact_card(alice_id).unwrap();
+    let old_alice_card = bob.contact_card(bob_id).unwrap();
+
+    alice.new_contact_card(alice_id).await.unwrap();
+    let [rotation] = &courier.list(&bob_card.address(), 0).unwrap()[..] else {
+        panic!("one rotation update");
+    };
+    courier
+        .delete(&bob_card.address(), &rotation.id, 0)
+        .unwrap();
+
+    alice
+        .pay(vec![tell(&bob_card, Some(1))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    // Only the completed proof reaches Bob, ahead of the rotation.
+    for entry in courier.list(&bob_card.address(), 0).unwrap() {
+        courier.delete(&bob_card.address(), &entry.id, 0).unwrap();
+    }
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    alice
+        .deliver(0, Destination::Courier(network.courier.clone().unwrap()))
+        .await
+        .unwrap();
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.received[0].from, Some(bob_id));
+    assert_eq!(bob.contact_card(bob_id).unwrap(), old_alice_card);
+    assert_eq!(bob.balance(), Value(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn restored_lookahead_keeps_saved_contact_routes_across_reopen() {
+    let (mut nodes, _default_store, dir, mut network) = contact_fixture().await;
+    network.backup = network.courier.clone();
+    let (contact_courier, courier_store, contact_dir) = nodes.courier_url().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    alice
+        .set_contacts_courier(Some(alice_id), Some(contact_courier.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let ordinary = alice.new_request(None, None).await.unwrap();
+    alice.back_up().await.unwrap();
+
+    let request = alice
+        .send_contact_request(alice_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    assert_eq!(request.courier.as_deref(), Some(contact_courier.as_str()));
+    bob.receive(Origin::Courier).await.unwrap();
+    bob.pay(vec![tell(&request, None)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(courier_store.list(&request.address(), 0).unwrap().len(), 1);
+    // A pre-backup ordinary address is never swept at the contact courier.
+    courier_store
+        .post(&ordinary.address(), b"unread mailbox", unix_now())
+        .unwrap();
+
+    let mut restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    // Changing the contact route before the first pull leaves the saved
+    // lookahead route intact. Reopen to test the persisted route snapshot.
+    restored
+        .set_contacts_courier(Some(alice_id), network.courier.clone())
+        .await
+        .unwrap();
+    let mut restored = open_saved_wallet(network, &restored.wallet().to_keyfile()).await;
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    assert!(
+        courier_store
+            .list(&request.address(), 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(courier_store.list(&ordinary.address(), 0).unwrap().len(), 1);
+    nodes.flush_and_scan().await;
+    assert_eq!(
+        restored
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(restored.balance(), Value(1));
+
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(contact_dir).unwrap();
+}
+
+/// Start a courier whose HTTP service can be switched off after contact setup.
+async fn rotation_outage_courier(
+    nodes: &Nodes,
+) -> (
+    String,
+    std::path::PathBuf,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use axum::{
+        extract::Request,
+        http::StatusCode,
+        middleware::{Next, from_fn},
+        response::IntoResponse,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_, store, dir) = nodes.courier_url().await;
+    let down = Arc::new(AtomicBool::new(false));
+    let flag = down.clone();
+    let url = glass_node::testing::spawn_courier_with(store, |router| {
+        router.layer(from_fn(move |request: Request, next: Next| {
+            let flag = flag.clone();
+            async move {
+                if flag.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(request).await
+            }
+        }))
+    })
+    .await;
+    (url, dir, down)
+}
+
+#[tokio::test]
+async fn failed_rotation_keeps_collecting_the_still_advertised_courier() {
+    use std::sync::atomic::Ordering;
+
+    let (nodes, old_store, old_dir, network) = contact_fixture().await;
+    let old_url = network.courier.clone();
+    let (bob_url, bob_dir, bob_down) = rotation_outage_courier(&nodes).await;
+    let (new_url, _, new_dir) = nodes.courier_url().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&Network {
+        courier: Some(bob_url),
+        ..network
+    })
+    .await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    bob_down.store(true, Ordering::SeqCst);
+
+    alice
+        .set_contacts_courier(Some(alice_id), Some(new_url))
+        .await
+        .unwrap();
+    assert_eq!(alice.contact(alice_id).unwrap().told, old_url);
+    assert!(matches!(
+        alice.new_contact_card(alice_id).await,
+        Err(Error::Courier(_))
+    ));
+    assert_eq!(alice.contact(alice_id).unwrap().told, old_url);
+
+    let card = bob.contact_card(bob_id).unwrap();
+    assert_eq!(card.courier, old_url);
+    bob.mint(Value(10)).await.unwrap();
+    let paid = bob
+        .pay(
+            vec![recipient(&card, Some(1), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(paid.deliveries[0].1.is_ok());
+    assert_eq!(old_store.list(&card.address(), 0).unwrap().len(), 1);
+    assert_eq!(alice.receive(Origin::Courier).await.unwrap().pending, 1);
+    assert!(old_store.list(&card.address(), 0).unwrap().is_empty());
+
+    for dir in [old_dir, bob_dir, new_dir] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replace_a_down_acknowledgement_courier_and_confirm_via_a_request() {
+    use std::sync::atomic::Ordering;
+
+    let (nodes, _, bob_dir, network) = contact_fixture().await;
+    let (old_url, old_dir, old_down) = rotation_outage_courier(&nodes).await;
+    let (new_url, new_store, new_dir) = nodes.courier_url().await;
+    let mut alice = fresh_wallet(&Network {
+        courier: Some(old_url),
+        ..network.clone()
+    })
+    .await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    alice.new_contact_card(alice_id).await.unwrap();
+    let index = alice.contact(alice_id).unwrap().my_card();
+    let address = alice.address_at(index).unwrap();
+
+    // Bob learns the new card but cannot post its acknowledgement.
+    old_down.store(true, Ordering::SeqCst);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.contact_card(bob_id).unwrap().address(), address);
+    alice
+        .set_contacts_courier(Some(alice_id), Some(new_url.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.contact_card(bob_id).unwrap().courier, Some(new_url));
+
+    // The exact replay can now elicit an ACK at the replacement courier.
+    // Simulate that ACK being lost too, then use authenticated traffic.
+    bob.receive(Origin::Courier).await.unwrap();
+    let acks = new_store.list(&address, 0).unwrap();
+    assert!(!acks.is_empty());
+    for ack in acks {
+        new_store.delete(&address, &ack.id, 0).unwrap();
+    }
+    bob.send_contact_request(bob_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+    alice.new_contact_card(alice_id).await.unwrap();
+    assert_ne!(alice.contact(alice_id).unwrap().my_card(), index);
+
+    for dir in [old_dir, bob_dir, new_dir] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[derive(Clone, Default)]
+struct RotationTestStorage {
+    stored: Arc<MemoryStorage>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+    fail_after_write: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Storage for RotationTestStorage {
+    fn load(
+        &self,
+    ) -> glass_wallet::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+    > {
+        self.stored.load()
+    }
+
+    fn save<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    {
+        use std::sync::atomic::Ordering;
+        Box::pin(async move {
+            self.stored.save(bytes).await?;
+            let write = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_after_write.load(Ordering::SeqCst) == write {
+                return Err(std::io::Error::other("controlled ambiguous storage write").into());
+            }
+            Ok(())
+        })
+    }
+
+    fn describe(&self) -> String {
+        self.stored.describe()
+    }
+}
+
+#[tokio::test]
+async fn rotation_reuses_the_staged_address_after_an_ambiguous_save() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    let bob_card = alice.contact_card(alice_id).unwrap();
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&alice.wallet().to_keyfile())
+        .await
+        .unwrap();
+    // Issuing the address saves first. Fail only after the rotation record
+    // itself has been written.
+    storage.fail_after_write.store(2, Ordering::SeqCst);
+    let mut alice = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        alice.new_contact_card(alice_id).await,
+        Err(Error::Storage(_))
+    ));
+    let durable = open_saved_wallet(network, &storage.load().await.unwrap().unwrap()).await;
+    let index = durable.contact(alice_id).unwrap().my_card();
+    assert_eq!(alice.contact(alice_id).unwrap().my_card(), index);
+    assert!(courier.list(&bob_card.address(), 0).unwrap().is_empty());
+
+    alice.new_contact_card(alice_id).await.unwrap();
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 3);
+    assert_eq!(alice.contact(alice_id).unwrap().my_card(), index);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        bob.contact_card(bob_id).unwrap().address(),
+        alice.address_at(index).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn replaying_a_durably_applied_rotation_does_not_write_the_wallet_again() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&bob.wallet().to_keyfile())
+        .await
+        .unwrap();
+    let mut bob = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    alice.new_contact_card(alice_id).await.unwrap();
+    let address = alice
+        .address_at(alice.contact(alice_id).unwrap().my_card())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let saved = storage.writes.load(Ordering::SeqCst);
+    assert_eq!(saved, 1);
+    let [ack] = &courier.list(&address, 0).unwrap()[..] else {
+        panic!("one acknowledgement");
+    };
+    courier.delete(&address, &ack.id, 0).unwrap();
+
+    alice.new_contact_card(alice_id).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(courier.list(&address, 0).unwrap().len(), 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), saved);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rotation_reopen_confirms_ambiguous_staging_before_post() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    let bob_card = alice.contact_card(alice_id).unwrap();
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&alice.wallet().to_keyfile())
+        .await
+        .unwrap();
+    storage.fail_after_write.store(2, Ordering::SeqCst);
+
+    let mut alice = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        alice.new_contact_card(alice_id).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(courier.list(&bob_card.address(), 0).unwrap().is_empty());
+
+    // The next process can read the renamed keyfile even though its final
+    // directory sync failed.
+    drop(alice);
+    let mut alice = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    storage.fail_after_write.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        alice.new_contact_card(alice_id).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(courier.list(&bob_card.address(), 0).unwrap().is_empty());
+    let revision = alice.wallet().revision();
+    alice.new_contact_card(alice_id).await.unwrap();
+    assert_eq!(alice.wallet().revision(), revision);
+    assert_eq!(courier.list(&bob_card.address(), 0).unwrap().len(), 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rotation_reopen_confirms_ambiguous_completion_before_consuming_the_ack() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    alice.new_contact_card(alice_id).await.unwrap();
+    let rotated = alice
+        .address_at(alice.contact(alice_id).unwrap().my_card())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), 1);
+
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&alice.wallet().to_keyfile())
+        .await
+        .unwrap();
+    let open = || {
+        WalletService::open(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+    };
+    let fail_next_write = || {
+        let next = storage.writes.load(Ordering::SeqCst) + 1;
+        storage.fail_after_write.store(next, Ordering::SeqCst);
+    };
+
+    // The save that completes the rotation is written but reports failure:
+    // the acknowledgement stays at the courier.
+    let mut alice = open().await.unwrap();
+    fail_next_write();
+    assert!(matches!(
+        alice.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), 1);
+
+    // The next process reads the completed rotation. It must not delete the
+    // acknowledgement before a save of that state has succeeded.
+    drop(alice);
+    let mut alice = open().await.unwrap();
+    fail_next_write();
+    assert!(matches!(
+        alice.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), 1);
+
+    let revision = alice.wallet().revision();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.wallet().revision(), revision);
+    assert!(courier.list(&rotated, 0).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A message to the card applied from a peer's rotation acts as an
+/// acknowledgement there, so a reopened wallet confirms the applied state
+/// before a cancellation goes out.
+#[tokio::test]
+async fn rotation_reopen_confirms_applied_state_before_a_cancellation() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    alice.new_contact_card(alice_id).await.unwrap();
+    let rotated = alice
+        .address_at(alice.contact(alice_id).unwrap().my_card())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let request = bob
+        .send_contact_request(bob_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    let posted = courier.list(&rotated, 0).unwrap().len();
+
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&bob.wallet().to_keyfile())
+        .await
+        .unwrap();
+    let mut bob = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    storage.fail_after_write.store(1, Ordering::SeqCst);
+    let hash = request.request_hash().unwrap();
+    assert!(matches!(
+        bob.cancel_contact_request(bob_id, hash).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), posted);
+
+    let revision = bob.wallet().revision();
+    bob.cancel_contact_request(bob_id, hash).await.unwrap();
+    assert_eq!(bob.wallet().revision(), revision);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), posted + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A reopened wallet confirms loaded rotation state only where a step
+/// depends on it: a completed rotation of its own card costs an ordinary
+/// message no extra save.
+#[tokio::test]
+async fn a_completed_rotation_costs_no_extra_save_after_reopen() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    alice.new_contact_card(alice_id).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+
+    {
+        let (wallet, id) = (&alice, alice_id);
+        let storage = RotationTestStorage::default();
+        storage
+            .stored
+            .save(&wallet.wallet().to_keyfile())
+            .await
+            .unwrap();
+        let mut reopened = WalletService::open(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        let revision = reopened.wallet().revision();
+        reopened
+            .send_contact_request(id, Some(Value(1)), None)
+            .await
+            .unwrap();
+        // Every write is a counted revision: none only re-confirms.
+        assert_eq!(
+            storage.writes.load(Ordering::SeqCst) as u64,
+            reopened.wallet().revision() - revision
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rotation_reopen_confirms_ambiguous_apply_before_ack() {
+    use std::sync::atomic::Ordering;
+
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, _) = befriend(&mut alice, &mut bob).await;
+    let storage = RotationTestStorage::default();
+    storage
+        .stored
+        .save(&bob.wallet().to_keyfile())
+        .await
+        .unwrap();
+    storage.fail_after_write.store(1, Ordering::SeqCst);
+    let mut bob = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    alice.new_contact_card(alice_id).await.unwrap();
+    let rotated = alice
+        .address_at(alice.contact(alice_id).unwrap().my_card())
+        .unwrap();
+
+    assert!(matches!(
+        bob.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(courier.list(&rotated, 0).unwrap().is_empty());
+
+    drop(bob);
+    let mut bob = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    storage.fail_after_write.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        bob.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(courier.list(&rotated, 0).unwrap().is_empty());
+    let revision = bob.wallet().revision();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.wallet().revision(), revision);
+    assert_eq!(courier.list(&rotated, 0).unwrap().len(), 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_wallet_backup_does_not_lose_contact_rotations_to_a_stale_copy() {
+    let (_nodes, _courier, dir, mut network) = contact_fixture().await;
+    network.backup = network.courier.clone();
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    let mut stale_alice = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    let mut stale_bob = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+
+    alice.new_contact_card(alice_id).await.unwrap();
+    let rotated_index = alice.contact(alice_id).unwrap().my_card();
+    let rotated_address = alice.address_at(rotated_index).unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.contact_card(bob_id).unwrap().address(), rotated_address);
+    alice.back_up().await.unwrap();
+    bob.back_up().await.unwrap();
+
+    // The stale copy issues the same deterministic address, but it has no
+    // assignment for that address to Bob and no record of the rotation.
+    assert_eq!(stale_alice.new_address().await.unwrap(), rotated_address);
+    while stale_alice.wallet().revision() <= alice.wallet().revision() {
+        stale_alice.new_address().await.unwrap();
+    }
+    assert!(matches!(
+        stale_alice.back_up().await,
+        Err(Error::BackupConflict)
+    ));
+
+    // The recipient's stale copy cannot discard the peer card it acknowledged.
+    while stale_bob.wallet().revision() <= bob.wallet().revision() {
+        stale_bob.new_address().await.unwrap();
+    }
+    assert!(matches!(
+        stale_bob.back_up().await,
+        Err(Error::BackupConflict)
+    ));
+
+    // An acknowledged copy and then a new rotation can advance the backup.
+    let mut later = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    later.receive(Origin::Courier).await.unwrap();
+    assert!(alice.wallet().precedes(later.wallet()));
+    later.back_up().await.unwrap();
+    while alice.wallet().revision() <= later.wallet().revision() {
+        alice.new_address().await.unwrap();
+    }
+    assert!(matches!(alice.back_up().await, Err(Error::BackupConflict)));
+
+    let mut later = open_saved_wallet(network, &later.wallet().to_keyfile()).await;
+    later.new_contact_card(alice_id).await.unwrap();
+    assert_ne!(later.contact(alice_id).unwrap().my_card(), rotated_index);
+    later.back_up().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

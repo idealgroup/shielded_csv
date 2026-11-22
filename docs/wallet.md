@@ -780,37 +780,30 @@ set last. The wallet's own courier is not needed to pull when some group is
 collected anywhere (`MissingConfig` only when there is none). A courier whose list
 or fetch fails does not end the pull: the other couriers are pulled, and the
 receipts name the failed ones (`Receipts::unreachable`; the CLI warns); an error is
-returned only when every courier failed. An entry on the mailbox of a card kept for a contact, or of a request
-sent to one, is tried in authenticated mode under that contact's cards, current
-first and then the earlier ones, and then anonymously. Any other mailbox,
-the public card included, is tried anonymously only, and one contact's keys are
-never tried on another's mailbox, so no contact can tell whether another address is
-the wallet's. Authenticated mode takes handoffs, requests, cancellations and
-updates, but a contact's earlier card keys open handoffs only: an earlier key may
-have leaked, so a request, cancellation or update is accepted only when
-authenticated under the contact's current card (the acceptance of an introduction
-is an update under the public card, which is the pending contact's current card).
-Anonymous mode takes handoffs, and introductions on the public card. Any other
-message is refused like junk. An entry that does not open on a mailbox kept for a
-contact is not deleted: it is left at the courier to expire and tried again by each
-later pull, since it may be sealed under a card key not yet learned (an update
-arriving later in the same mailbox) or by a leaked one. On the public card, which
-takes anonymous messages only, and on other addresses nothing legitimate is
-unopenable, so such an entry is refused and deleted.
+returned only when every courier failed.
 
-**Sending.** `send_contact_request`, `cancel_contact_request` and updates are
-always authenticated, under this wallet's current card for the contact, to the
-contact's current card at its courier. A handoff is authenticated only when the
-payment opted in (`Recipient::tell_sender`, `glass wallet pay --tell`) and the
-payee is a confirmed contact's card or the address of a request the contact sent
-that is listed; the card is recorded with the payment
-(`Transfer::sender_card`), so a later delivery uses the same key. The default is
-anonymous.
+A pull tries base mode first. A handoff always opens with the receiving address
+key. With opt-in attribution (`Recipient::tell_sender`, `glass wallet pay --tell`),
+the base envelope also carries a separate HPKE-authenticated commitment to the
+handoff. The receiving wallet checks it under the card keys of the one contact
+this mailbox is kept for, current first. While a rotation is pending, payments
+use the last card the peer acknowledged. The sender's card index is recorded
+on the payment (`Transfer::sender_card`) for delivery retries. Missing or unverifiable
+attribution leaves the handoff anonymous, and it still has to pass the coin
+checks.
+
+Introductions arrive in base mode on the public card. Requests, cancellations,
+updates and rotation acknowledgements arrive in authenticated mode under the
+contact's current key. The previous key may authenticate an exact replay of the
+last applied rotation, solely to get another acknowledgement. Other unopenable
+messages on contact mailboxes are kept for another pull, since a newer key may
+still be learned. Unsupported and unopenable entries on other mailboxes are
+discarded.
 
 **Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
 fresh address naming the courier this wallet's cards for that contact name, and
 keeps it with the contact: its address counts as one of the wallet's cards for
-the contact, so the contact's authenticated handoff to it opens. The recipient
+the contact, so the receiver can verify the payer's optional attribution. The recipient
 lists it with the contact whose key authenticated it (`requests`,
 `Requested::from`); one request posted by two contacts is listed for each. Paying
 a request and `dismiss_request(hash)` add its request hash to the tombstones (the
@@ -842,24 +835,59 @@ to save is returned. The courier set for all
 contacts is kept with them, so a card sent while the wallet collects at another
 courier (`set_collect_couriers`, as the web app does for each courier it uses) still
 names it, and so does a request sent to a contact. `new_contact_card(contact)`
-issues a fresh address for it, sent in an update authenticated under the card it
-replaces, and only on the user's request. Whether a contact is owed an update is
-kept per contact. A restore marks every contact due, a courier set for one
-contact marks that one and one set for all marks all, and a contact whose
-acceptance ends `pending` is marked, so it learns a courier that changed
-meanwhile. A pull first sends the updates that are due
+issues a fresh address for it on the user's request. Both parties need a courier.
+Before posting, the wallet durably saves the new mailbox and the exact update
+encrypted under the previous card key. A pull retries that envelope until the
+new mailbox receives a matching acknowledgement or a request or cancellation
+authenticated by the peer. Calling `new_contact_card` again while one is pending
+retries the same rotation and issues no further card: a pending rotation is not
+abandoned or replaced. Until it is acknowledged, the wallet seals its requests,
+cancellations and updates under the new card, which the peer opens once it has
+applied the rotation. A peer that can never open the update, such as one
+restored from a backup older than the card being replaced, leaves the rotation
+pending; the way out is a fresh introduction, which starts a new contact. An
+introduction to a public card an existing contact already holds is refused
+(`AlreadyContact`), so it goes in the direction not used the first time, or to
+a public card rotated since. The rotating wallet keeps polling the previously
+advertised courier and the couriers announced during the pending rotation.
+It can tell the peer about a replacement courier while waiting for confirmation.
+After reopening a keyfile, the wallet confirms the durability of saved rotation
+state before first posting or acknowledging a rotation, and before deleting the
+acknowledgement of a rotation the keyfile already records as completed. The same
+holds before sending any message to a contact whose rotation is pending here or
+whose rotated card this wallet applied: the peer takes a request or
+cancellation at its new card as an acknowledgement, so it must not go out ahead
+of the save. That is one save per session, made only when such a step happens;
+a completed rotation of this wallet's own card costs other messages nothing. The receiver saves a
+new card before acknowledging it. Later exact replays in the same session can be
+acknowledged at the current courier without another write.
+
+Courier-only updates have no peer acknowledgement. During a rotation, an
+acknowledgement for the card can end collection at the old courier before the
+peer reads a later courier update. The peer can still send payments to that old
+courier until it reads the update. Keeping the old courier as a collection
+courier lets the wallet continue to receive those payments.
+
+Courier updates are tracked per contact. A restore marks every contact due.
+Setting a courier marks the contacts affected by the change. When a contact
+accepts, the wallet marks it due so it learns any courier change made in the
+meantime. A pull first sends the updates that are due
 (`send_contact_updates`, to the due contacts only): a send clears its contact's
 flag, and a failure leaves only that contact due and does not stop the pull.
 
 **Restore.** The keyfile and backup hold the issued count and which addresses are
-the public card and each contact's cards. A backup older than a contact's last card
-cannot open that contact's later messages: they are sealed under a card key the
-restored wallet never had. Re-introduce the contact (a fresh introduction, accepted
-by them) to get a card whose key the wallet holds. A restore counts two more addresses as
+the public card and each contact's cards. A backup older than a rotation can
+leave the wallet unable to authenticate contact control messages until the
+contact accepts a fresh introduction. A restore counts two more addresses as
 issued than the backup does, so it collects the mailboxes of indices `0` to
-`n + 1`, and marks every contact due an update. A card revealed beyond that
-before the next upload is not collected after a restore. The wallet has no deposit
-addresses, so none are excluded from collection ([status](status.md)).
+`n + 1`, and marks every contact due an update. The wallet polls these two
+lookahead mailboxes at the default courier and at the wallet's own contact
+courier routes recorded in the backup. It keeps that routing across keyfile
+reopens and later restores. A handoff can open when the backup predates the
+mailbox's contact assignment, though its attribution is then unavailable.
+A card revealed beyond the lookahead before the next upload is not collected
+after a restore. The wallet has no deposit addresses, so none are excluded from
+collection ([status](status.md)).
 
 **Names.** The name shown for a request or payer is the contact whose card key
 authenticated the message. A name is the user's own note and decides nothing else.
@@ -967,17 +995,19 @@ upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
-to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
-fewer saves, every ratchet, coin, address and transfer it records also
-recorded here, and its pending sigil, if it holds one, ratcheted on here or
-still pending here under the same key, as itself or re-signed at another
-anchor; only the ledger tells a re-sign from a diverging copy's own sigil), or opens under this seed but holds an older format (an older
-version's backup, `WalletError::OlderBackup`); anything else — a copy of the
-wallet that moved on its own way, a copy holding a sigil under a key this
-wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
-can neither ratchet nor sign again), a newer format, or a backup of this
-format that does not decode — is
-`Error::BackupConflict`, and the backup is left in place. `precedes` orders
+to this wallet or an earlier state of it, or opens under this seed and holds
+an older format (`WalletError::OlderBackup`). An earlier state, as checked by
+`Wallet::precedes`, belongs to the same account, has fewer saves, and records
+ratchets, coins, addresses, transfers and recovered routing windows that the
+wallet still holds. The replacement also preserves saved contact-card
+assignments and rotation progress, each for the same peer: a contact is told
+apart by the address of the first card the wallet held for it, so a diverged
+copy that gave the same contact id and card index to someone else is refused. It can record an acknowledgement or a
+later rotation. A pending sigil in the earlier state must have ratcheted here
+or still be pending under the same key. Only the ledger distinguishes a
+re-sign from a diverging copy's sigil. If one of these checks fails, the wallet
+returns `Error::BackupConflict` and the stored backup stays in place.
+`precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
 the other saved more often, issuing addresses, say), the one with more saves
@@ -1910,8 +1940,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 27 adds the contacts, the public card and the
-request tombstones, and the card that tells a payee who paid; format 26 keeps
+Wallet keyfile and backup format 28 records pending and applied contact-card
+rotations and the known courier routes for restored lookahead addresses.
+Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
 with each sent payment the opening of the address it paid, which a post to its
 courier carries; format 25 follows the address-key preimage (old addresses no
 longer open); format 24 adds the identity of the network the account
@@ -1925,9 +1956,8 @@ openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
-delivery flags; older formats lack the combined recovery state. All formats
-through 22 are recognised as older from their format prefix and refused without
-migration. Keyfiles and encrypted backups use the same versioned account record.
+delivery flags. Keyfiles and encrypted backups use the same versioned account
+record and require format 28.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

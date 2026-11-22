@@ -7,9 +7,9 @@
 //! is carried as its bech32m text, which holds its own signature.
 
 use glass_core::courier::{Purpose, envelope_info, open, seal};
-use glass_core::hash::Digest;
+use glass_core::hash::{Digest, hash_bytes};
 use glass_core::relations::coin::CoinHandoff;
-use glass_core::resource::id::{AddressOpening, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, AddressOpening, PrivateKey, PublicKey};
 use glass_core::wire;
 use serde::{Deserialize, Serialize};
 
@@ -28,16 +28,42 @@ pub enum CourierMessage {
     Cancel { request_hash: Digest },
     /// The sender's card for the recipient, and when it was sent.
     ContactUpdate { card: PaymentRequest, time: u64 },
+    /// A base-mode handoff with a separate authenticated commitment to it.
+    AttributedHandoff {
+        handoff: CoinHandoff,
+        attribution: Vec<u8>,
+    },
+    /// An acknowledgement of a durably applied contact-card rotation.
+    CardRotationAck { address: Address, time: u64 },
 }
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
 #[derive(Serialize, Deserialize)]
 enum Wire {
-    Introduction { card: String },
-    Handoff { handoff: CoinHandoff },
-    Request { request: String },
-    Cancel { request_hash: Digest },
-    ContactUpdate { card: String, time: u64 },
+    Introduction {
+        card: String,
+    },
+    Handoff {
+        handoff: CoinHandoff,
+    },
+    Request {
+        request: String,
+    },
+    Cancel {
+        request_hash: Digest,
+    },
+    ContactUpdate {
+        card: String,
+        time: u64,
+    },
+    AttributedHandoff {
+        handoff: CoinHandoff,
+        attribution: Vec<u8>,
+    },
+    CardRotationAck {
+        address: Address,
+        time: u64,
+    },
 }
 
 impl CourierMessage {
@@ -60,6 +86,17 @@ impl CourierMessage {
                 card: text(card)?,
                 time: *time,
             },
+            Self::AttributedHandoff {
+                handoff,
+                attribution,
+            } => Wire::AttributedHandoff {
+                handoff: handoff.clone(),
+                attribution: attribution.clone(),
+            },
+            Self::CardRotationAck { address, time } => Wire::CardRotationAck {
+                address: *address,
+                time: *time,
+            },
         }))
     }
 
@@ -78,27 +115,59 @@ impl CourierMessage {
                 card: card(&text)?,
                 time,
             },
+            Wire::AttributedHandoff {
+                handoff,
+                attribution,
+            } => Self::AttributedHandoff {
+                handoff,
+                attribution,
+            },
+            Wire::CardRotationAck { address, time } => Self::CardRotationAck { address, time },
         })
     }
 }
 
-/// `message` sealed to the address `to` opens, as an envelope for its
-/// mailbox: in anonymous mode when `sender` is `None`, else authenticated by
-/// that card key. `None` if the message cannot be encoded.
+/// Seal a message to its recipient. A handoff opens with just the receiving
+/// key, including when it carries a separate authenticated attribution.
 pub fn seal_message(
     hrp: &str,
     to: &AddressOpening,
     sender: Option<&PrivateKey>,
     message: &CourierMessage,
 ) -> Option<Vec<u8>> {
-    let info = envelope_info(hrp, Purpose::Message, &to.address());
-    Some(seal(
-        &to.key,
-        sender,
-        &info,
-        &message.encode()?,
-        &mut rand::make_rng::<rand::rngs::StdRng>(),
-    ))
+    let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+    let address = to.address();
+    let info = envelope_info(hrp, Purpose::Message, &address);
+    if let (Some(sender), CourierMessage::Handoff { handoff }) = (sender, message) {
+        let attribution = seal(
+            &to.key,
+            Some(sender),
+            &envelope_info(hrp, Purpose::Attribution, &address),
+            &hash_bytes(&wire::encode(handoff)),
+            &mut rng,
+        );
+        let message = CourierMessage::AttributedHandoff {
+            handoff: handoff.clone(),
+            attribution,
+        };
+        return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
+    }
+    Some(seal(&to.key, sender, &info, &message.encode()?, &mut rng))
+}
+
+/// Verify the optional attribution against the exact handoff and mailbox.
+/// The caller chooses a sender key belonging to this mailbox's contact.
+pub fn verifies_attribution(
+    hrp: &str,
+    address: Address,
+    key: &PrivateKey,
+    sender: &PublicKey,
+    handoff: &CoinHandoff,
+    attribution: &[u8],
+) -> bool {
+    let info = envelope_info(hrp, Purpose::Attribution, &address);
+    open(key, Some(sender), &info, attribution)
+        .is_some_and(|digest| digest == hash_bytes(&wire::encode(handoff)))
 }
 
 /// The message `envelope` holds for the wallet whose address key is `key`,
@@ -173,6 +242,14 @@ mod tests {
                 card: card.clone(),
                 time: 1_700_000_000,
             },
+            CourierMessage::CardRotationAck {
+                address: card.address(),
+                time: 1_700_000_000,
+            },
+            CourierMessage::AttributedHandoff {
+                handoff: handoff(),
+                attribution: vec![1, 2, 3],
+            },
         ];
         for message in messages {
             let bytes = message.encode().unwrap();
@@ -193,6 +270,49 @@ mod tests {
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(CourierMessage::decode(&forged), None);
         assert_eq!(CourierMessage::decode(b"garbage"), None);
+    }
+
+    #[test]
+    fn attribution_binds_the_handoff_mailbox_and_contact_key() {
+        let (recipient, key) = card(1);
+        let (_, sender) = card(2);
+        let (other, other_key) = card(3);
+        let hrp = Chain::Local.hrp();
+        let envelope = seal_message(
+            hrp,
+            &recipient.opening,
+            Some(&sender),
+            &CourierMessage::Handoff { handoff: handoff() },
+        )
+        .unwrap();
+        let Some(CourierMessage::AttributedHandoff {
+            handoff,
+            attribution,
+        }) = open_message(hrp, &recipient.opening, &key, None, &envelope)
+        else {
+            panic!("the recipient key opens the handoff");
+        };
+
+        let verifies = |address, sender: &PublicKey, handoff: &CoinHandoff| {
+            verifies_attribution(hrp, address, &key, sender, handoff, &attribution)
+        };
+        let sender = sender.derive_pubkey();
+        assert!(verifies(recipient.address(), &sender, &handoff));
+        assert!(!verifies(other.address(), &sender, &handoff));
+        assert!(!verifies(
+            recipient.address(),
+            &other_key.derive_pubkey(),
+            &handoff
+        ));
+        let CoinHandoff::Proof(mut altered) = handoff else {
+            unreachable!();
+        };
+        altered.coin.amount = Value(4);
+        assert!(!verifies(
+            recipient.address(),
+            &sender,
+            &CoinHandoff::Proof(altered)
+        ));
     }
 
     /// A message opens only for its recipient, in the mode it was sealed in.

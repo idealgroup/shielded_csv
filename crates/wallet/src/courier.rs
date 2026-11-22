@@ -236,8 +236,8 @@ impl CourierClient {
         .await
     }
 
-    /// Post `message` sealed to the address `to` opens: in anonymous mode
-    /// when `sender` is `None`, else authenticated by that card key.
+    /// Post a message sealed to the address `to` opens. For a handoff,
+    /// `sender` adds authenticated attribution inside the base envelope.
     pub async fn send(
         &self,
         to: &AddressOpening,
