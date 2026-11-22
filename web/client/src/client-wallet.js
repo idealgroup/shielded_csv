@@ -842,8 +842,8 @@ async function syncAppDataLocked() {
   }
   const history = w.history();
   const owned = {
-    funded: new Set(history.filter((t) => t.direction === "OUTGOING").map((t) => t.counterparty)),
-    couriers: new Set([w.contacts_courier(), ...w.contacts().flatMap((c) => [c.courier, c.card_courier]), ...history.map((t) => t.courier)].filter(Boolean)),
+    funded: new Set(history.filter((t) => t.direction === "sent").map((t) => t.counterparty)),
+    couriers: new Set([w.contacts_courier(), ...w.contacts().flatMap((c) => [c.courier, c.card_courier]), ...history.flatMap((t) => [t.courier, t.request_courier])].filter(Boolean)),
   };
   const encoded = appData.encode(owned);
   if (encoded !== w.app_data()) await w.set_app_data(encoded);
