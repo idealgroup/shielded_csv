@@ -320,9 +320,10 @@ test("a given gift's link is offered only on the network it was made on", async 
   assert.equal(loading.givenHere(record), undefined);
   assert.equal(loading.givenHere({ secret: SECRET_A }), false);
   // Unknown offers nothing: neither the link nor Remove.
-  assert.match(main, /if \(unverified && !received\) \{\s+return \(\s+<PressDepth aria-label="Gift link" disabled/);
+  assert.match(main, /\{!\(unverified && !received\) && <BarAction icon=\{DELETE_ICON\}/);
+  assert.match(main, /<CopyLinkAction value=\{giftUrl\(tx\.gift\.secret\)\} disabled=\{unverified\} \/>/);
   // The Activity row offers the link only for a gift made here.
-  assert.match(main, /received=\{tx\.gift\.status === "claimed" \|\| tx\.giftHere === false\} unverified=\{tx\.giftHere === undefined\}/);
+  assert.match(main, /const received = tx\.gift\.status === "claimed" \|\| tx\.giftHere === false;\s+const unverified = tx\.giftHere === undefined;/);
   assert.match(main, /if \(!wallet\.givenHere\(g\)\) continue;/);
 });
 

@@ -182,7 +182,7 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
 
 // The Activity pane's layout: notices on top, then the history in a closed
 // frame filling the space left, its rows scrolling inside (no scrollbar),
-// and `foot` pinned at the frame's bottom right, under the rows. A notice
+// and `foot`, a menu bar under the rows behind a line. A notice
 // brings its own space below it, so it can open and close without a gap
 // jumping.
 export function ActivityLayout({ top, history, foot }) {
@@ -191,7 +191,7 @@ export function ActivityLayout({ top, history, foot }) {
       {top}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-        {foot && <div className="flex shrink-0 justify-end px-1.5 pb-1">{foot}</div>}
+        {foot && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
       </div>
     </div>
   );
@@ -260,18 +260,21 @@ export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettin
 }
 
 
-// Activity's foot: the backup on the left, and on the right `right`, the
-// withdrawal where the network has a bridge.
-export function WalletCorners({ backup, right }) {
+// The history card's foot: the backup on the left, and on the right the
+// withdrawal where the network has a bridge, and the block explorer.
+export function ActivityFoot({ backup, withdraw }) {
   return (
     <>
       {backup}
-      {right}
+      <div className="flex items-center">
+        {withdraw}
+        <ExplorerLink />
+      </div>
     </>
   );
 }
 
-// The block explorer, at the foot of Activity's history.
+// The block explorer, in the history card's foot.
 export function ExplorerLink() {
   return (
     <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
@@ -297,7 +300,7 @@ export function WithdrawButton({ onClick }) {
 
 const WITHDRAW_ICON = "m216-160-56-56 464-464H360v-80h400v400h-80v-264L216-160Z";
 
-const EXPLORE_ICON =
+export const EXPLORE_ICON =
   "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";
 
 // At the foot, behind a hold: backing up is rare, and holding guards the
@@ -332,10 +335,9 @@ export function NewWalletShell({ balance, withdraw = false }) {
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
-      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} right={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<ExplorerLink />} />
+        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot backup={<BackupWordsButton onClick={() => {}} />} withdraw={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />} />
       </div>
     </WalletFrame>
   );
