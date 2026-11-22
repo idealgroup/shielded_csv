@@ -19,9 +19,9 @@ test("a sent request reads You asked <Name> and shows how it ended", () => {
   assert.deepEqual([paid.label, paid.muted], ["Paid", false]);
   assert.equal(requestTitle(declined), "You asked Alice");
   assert.deepEqual([declined.label, declined.muted], ["Declined", true]);
-  assert.equal(requestMeta(declined), "Declined by Alice · never paid · Rent");
+  assert.equal(requestMeta(declined), "Never paid · Rent");
   assert.deepEqual([cancelled.label, cancelled.muted], ["Cancelled", true]);
-  assert.equal(requestMeta(cancelled), "Cancelled · never paid · Rent");
+  assert.equal(requestMeta(cancelled), "Never paid · Rent");
   assert.equal(requestMeta(open), "Rent");
 });
 
@@ -30,9 +30,9 @@ test("a received request reads <Name> requests and shows how it ended", () => {
   assert.equal(requestTitle(open), "Alice requests");
   assert.deepEqual([open.label, open.muted, paid.label, paid.muted], ["Open", false, "Paid", false]);
   assert.deepEqual([dismissed.label, dismissed.muted], ["Declined", true]);
-  assert.equal(requestMeta(dismissed), "Declined · never paid · Pizza");
+  assert.equal(requestMeta(dismissed), "Never paid · Pizza");
   assert.deepEqual([cancelled.label, cancelled.muted], ["Cancelled", true]);
-  assert.equal(requestMeta(cancelled), "Alice cancelled · never paid · Pizza");
+  assert.equal(requestMeta(cancelled), "Never paid · Pizza");
 });
 
 test("rows are newest first and an open received request takes its request to pay from the listing", () => {
