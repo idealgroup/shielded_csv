@@ -995,7 +995,7 @@ function nameTaken(contacts, name, except) {
 // Add a contact from its public card, scanned or pasted, under a name; or,
 // with `introduction`, accept the one who introduced themselves under a name,
 // or dismiss them.
-function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onBack }) {
+function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss }) {
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
   const [nameError, setNameError] = useState("");
@@ -1087,15 +1087,12 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
         />
       )}
       <div className="flex justify-end gap-2 pt-1">
-        <PressDepth onClick={onBack}>
-          Back
-        </PressDepth>
         {introduction ? (
           <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
         ) : (
           <PressDepth onClick={() => setScanning(true)} aria-label="Scan a contact card">Scan</PressDepth>
         )}
-        <PressDepth type="submit" disabled={busy}>
+        <PressDepth type="submit" disabled={busy || (!introduction && !card.trim())}>
           {introduction ? "Accept" : "Add"}
         </PressDepth>
       </div>
@@ -1180,7 +1177,6 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
       )}
       {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
       <div className="flex justify-end gap-2 pt-1">
-        <PressDepth onClick={onBack}>Back</PressDepth>
         <PressDepth onClick={rename} disabled={busy}>Save</PressDepth>
       </div>
     </div>
@@ -1190,7 +1186,7 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
 // This wallet's public card, for anyone to add it as a contact: its QR, and
 // Copy (Share where there is a share sheet). A new card takes over from the
 // one handed out, which then takes no more introductions.
-function MyCard({ actions, onBack }) {
+function MyCard({ actions }) {
   const [card, setCard] = useState("");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -1257,9 +1253,6 @@ function MyCard({ actions, onBack }) {
         </div>
         {replacing && <p className="text-center text-[12px] leading-snug">A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected.</p>}
       </div>
-      <PressDepth onClick={onBack} wrapperClassName="self-end">
-        Back
-      </PressDepth>
     </div>
   );
 }
@@ -1275,7 +1268,7 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
       {shown?.card ? (
-        <MyCard actions={actions} onBack={onClose} />
+        <MyCard actions={actions} />
       ) : shown?.contact ? (
         <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
       ) : shown?.introduction ? (
@@ -1291,7 +1284,6 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
             await actions.dismissIntroduction(shown.introduction.address);
             onClose();
           }}
-          onBack={onClose}
         />
       ) : shown?.add ? (
         <AddContact
@@ -1302,7 +1294,6 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
             await actions.addContact(name, card);
             onClose();
           }}
-          onBack={onClose}
         />
       ) : null}
     </Modal>
@@ -2101,7 +2092,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     }
     if (!request?.address) return "";
     const via = request.courier ? hostOf(request.courier) : "No courier";
-    return [shortAddress(request.address), via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
+    return [via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
   };
 
   // The payments listed, in Activity's frame.
@@ -2134,6 +2125,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           </motion.div>
         ))}
       </AnimatePresence>
+      <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>
     </div>
   );
 
@@ -2155,6 +2147,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           <Balance balance={balance} usd={formatUsd(balance, price)} />
         </Slide>
       )
+    ) : mode === "gift" ? (
+      <Slide key="gift-balance" dir={side} className="absolute inset-0">
+        <Balance balance={balance} usd={formatUsd(balance, price)} />
+        <div className="absolute left-0 top-0 z-10">
+          <TextAction icon={CHEVRON_LEFT_ICON} onClick={() => go("to")}>Back</TextAction>
+        </div>
+      </Slide>
     ) : (
       // Above the body: on a short screen the steps and Back reach past
       // the header's box, and the pad below would take Back's presses.
@@ -2166,12 +2165,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
                 : mode === "unlock"
                   ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]
-                  : mode === "gift"
-                    ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
-                    : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
+                  : ["Send the link or show the QR", "Their wallet opens and takes the coins"]
             }
           />
-          {mode === "gift" && <PressDepth onClick={() => go("to")}>Back</PressDepth>}
           {mode === "unlock" && <PressDepth onClick={() => {
             if (start.unlock) { cancelRead(); onDone(); }
             else go("pad");
@@ -2207,7 +2203,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
-          <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
+          <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
             <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
               <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
                 <Icon path={SCAN_ICON} className="size-[26px]" />
@@ -2232,11 +2228,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                 {reading && <span role="status">Reading request…</span>}
               </div>
             )}
+            {/* Over the list's foot, so the list keeps its place. */}
             <AnimatePresence initial={false}>
               {(recipientError || sendError) && (
-                <Collapse key={recipientError || sendError}>
-                  <p role="alert" className="pt-3 text-[12px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
-                </Collapse>
+                <motion.div key={recipientError || sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
+                  <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                  <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
+                    <Icon path={CLOSE_ICON} className="size-[12px]" />
+                  </PressDepth>
+                </motion.div>
               )}
             </AnimatePresence>
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
@@ -2406,7 +2406,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                   editEntries(entered.slice(0, -1), entered.at(-1));
                 }}
                 onChange={(event) => editEntries(entered, event.target.value)}
-                className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] dark:border-white dark:bg-black"
+                className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] outline-none dark:border-white dark:bg-black"
               />
               <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
             </>
@@ -3003,7 +3003,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                   leave; the pad scrolls on short screens. */}
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
                 <div className="flex min-h-full flex-col">
-                  {!picked?.faucet ? <div className="-mt-[12px] flex min-h-[80px] flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
+                  {!picked?.faucet ? <div className="flex min-h-[80px] flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
                   <div className="shrink-0 pt-2">
                     <AmountLine
                       amount={amount}
@@ -3398,7 +3398,7 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
           >
             <span className="w-full truncate text-[14px] font-medium">{c.name}</span>
             <span className="w-full truncate text-[12px]">
-              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
+              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : hostOf(c.card_courier)}
             </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
@@ -5346,7 +5346,7 @@ export function App() {
       <CollapsibleBanner
         key="backup"
         title="Not backed up"
-        description={backupFailure}
+        description={/moved on/.test(backupFailure) ? "Another copy of this wallet has moved on since, so this one was not backed up over it." : backupFailure.charAt(0).toUpperCase() + backupFailure.slice(1)}
         icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
         dismissible={false}
       />
