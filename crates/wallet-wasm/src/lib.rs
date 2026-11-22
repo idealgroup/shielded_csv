@@ -1345,6 +1345,85 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// The requests this wallet sent contacts, oldest first, each with how
+    /// it stands: `[{ contact, contact_name, request, hash, address, amount,
+    /// memo, created, state, changed_at }]`. `state` is `"open"`, `"paid"`
+    /// (a coin to its address was credited, pending or complete),
+    /// `"declined"` (by the contact) or `"cancelled"` (by this wallet);
+    /// `created` and `changed_at` are unix seconds (`0` without a clock).
+    /// `contact_name` is `null` for a contact since removed.
+    pub fn sent_requests(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            contact: u32,
+            contact_name: Option<String>,
+            request: String,
+            hash: String,
+            address: String,
+            amount: Option<u64>,
+            memo: Option<String>,
+            created: u64,
+            state: &'static str,
+            changed_at: u64,
+        }
+        let service = self.service()?;
+        let views = service
+            .sent_requests()
+            .into_iter()
+            .map(|(id, sent)| {
+                Ok(View {
+                    contact: id,
+                    contact_name: service.contact(id).ok().map(|c| c.name.clone()),
+                    request: sent.request.0.encode().map_err(error)?,
+                    hash: hex::encode(sent.request.0.request_hash().map_err(error)?),
+                    address: hex::encode(sent.request.0.opening.address().to_bytes()),
+                    amount: sent.request.0.amount.map(|a| a.0),
+                    memo: sent.request.0.memo.clone(),
+                    created: sent.created_at,
+                    state: sent.state.as_str(),
+                    changed_at: sent.changed_at,
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
+    /// The requests contacts sent this wallet that it listed, oldest first
+    /// (the newest 100), kept after the courier no longer holds them: `[{
+    /// contact, contact_name, hash, amount, memo, received, state,
+    /// changed_at }]`. `state` is `"open"`, `"paid"` (by this wallet),
+    /// `"dismissed"` (by this wallet) or `"cancelled"` (by the contact).
+    /// `received` and `changed_at` are unix seconds.
+    pub fn received_requests(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            contact: u32,
+            contact_name: Option<String>,
+            hash: String,
+            amount: Option<u64>,
+            memo: Option<String>,
+            received: u64,
+            state: &'static str,
+            changed_at: u64,
+        }
+        let service = self.service()?;
+        let views: Vec<View> = service
+            .received_requests()
+            .iter()
+            .map(|r| View {
+                contact: r.from,
+                contact_name: service.contact(r.from).ok().map(|c| c.name.clone()),
+                hash: hex::encode(r.hash),
+                amount: r.amount.map(|a| a.0),
+                memo: r.memo.clone(),
+                received: r.received_at,
+                state: r.state.as_str(),
+                changed_at: r.changed_at,
+            })
+            .collect();
+        to_js(&views)
+    }
+
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
     pub fn holds_receipt(&self) -> Result<bool, JsValue> {
@@ -1696,7 +1775,9 @@ impl GlassWallet {
     }
 
     /// Dismiss the request with `hash` (hex): it is deleted from the courier
-    /// and ignored if posted again. Paying a request does the same.
+    /// and ignored if posted again, and the contact that sent it is sent a
+    /// decline, which a later `receive` retries if it cannot be sent now.
+    /// Paying a request does the rest, without the decline.
     pub async fn dismiss_request(&self, hash: String) -> Result<(), JsValue> {
         let hash = parse_hash32(&hash)?;
         let turn = self.turn.clone();

@@ -119,7 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::Contacts;
+use crate::contacts::{Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 37 adds the outcomes of requests sent and listed, and the declines
+// owed to contacts.
 // Format 36 adds the payment a `pay` is making, kept until it has returned,
 // and the caller's intent each sent payment was made under.
 // Format 35 drops the finalised index from the account state, its commitment
@@ -284,7 +286,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 36;
+const KEYFILE_FORMAT: u32 = 37;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -353,6 +355,9 @@ pub struct PaymentAttempt<P: AccountProver = Mock> {
     /// The paid and dismissed request tombstones before it, in order: put
     /// back whole if it is unmade.
     tombstones: Vec<Digest>,
+    /// The requests listed before it, with the outcomes they had: paying one
+    /// marks it paid, so they are put back whole if it is unmade.
+    received: Vec<ReceivedRequest>,
 }
 
 /// The longest intent a sent payment may be made under
@@ -1748,6 +1753,7 @@ impl<P: AccountProver> Wallet<P> {
             blind: before.state_blind,
             proof: before.proof.clone(),
             tombstones: before.contacts.paid_tombstones().to_vec(),
+            received: before.contacts.received().to_vec(),
         });
     }
 
@@ -1835,6 +1841,7 @@ impl<P: AccountProver> Wallet<P> {
         self.sent_coins.truncate(coins);
         self.history.truncate(transfers);
         self.contacts.restore_tombstones(attempt.tombstones);
+        self.contacts.restore_received(attempt.received);
         self.withdrawals
             .retain(|w| (w.payment as usize) < transfers);
         Some(attempt.payments)
@@ -3071,6 +3078,27 @@ mod tests {
         assert!(w.account().verify(&prover));
         w.send(wallet(2).address(), Value(3)).unwrap();
         assert!(w.account().verify(&prover));
+    }
+
+    /// Paying a contact's request marks its record paid; a payment unmade
+    /// as interrupted puts the record back open, with its tombstone gone.
+    #[test]
+    fn an_unmade_payment_reopens_the_requests_it_paid() {
+        use crate::contacts::RequestState;
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let hash = [7; 32];
+        w.contacts_mut().record_received(hash, 0, None, None, 1);
+        let before = w.clone();
+        w.send(wallet(2).address(), Value(3)).unwrap();
+        w.contacts_mut().tombstone(None, hash);
+        w.contacts_mut()
+            .settle_received(&hash, None, RequestState::Paid, 2);
+        w.begin_payment(&before);
+        assert_eq!(w.unmake_payment(), Some(vec![0]));
+        assert_eq!(w.contacts().received(), before.contacts().received());
+        assert_eq!(w.contacts().received()[0].state, RequestState::Open);
+        assert!(!w.contacts().is_tombstoned(&hash, 0));
     }
 
     #[test]
@@ -4692,8 +4720,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1786,
-                "b7b98a9571c20ffc7bfee1ee34dcd1f513f53405c03d54fd1b0fe614f0012098".to_string()
+                1787,
+                "0dc6cef5f24013e9eb256ccae710abe6638a4a757b25525f6e589d4ad6d2fb01".to_string()
             )
         );
     }

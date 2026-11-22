@@ -28,6 +28,7 @@ use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
 use glass_node::validator::{Attestations, ValidatorLedger};
+use glass_wallet::contacts::RequestState;
 use glass_wallet::message::CourierMessage;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -3324,6 +3325,264 @@ async fn a_pending_handoff_is_saved_before_the_courier_deletes_it_after_retry() 
         1
     );
     assert_eq!(bob.balance(), Value(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn sent_state(wallet: &WalletService, hash: [u8; 32]) -> RequestState {
+    wallet
+        .sent_requests()
+        .into_iter()
+        .find(|(_, r)| r.request.0.request_hash().unwrap() == hash)
+        .unwrap()
+        .1
+        .state
+}
+
+fn received_state(wallet: &WalletService, hash: [u8; 32]) -> RequestState {
+    wallet
+        .received_requests()
+        .iter()
+        .find(|r| r.hash == hash)
+        .unwrap()
+        .state
+}
+
+/// Dismissing a contact's request declines it: the requester shows it
+/// declined, and a forged, misdirected or replayed decline changes nothing.
+#[tokio::test]
+async fn a_dismissed_request_is_declined_and_only_a_genuine_decline_counts() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let (bobs_id_of_carol, carols_id) = befriend(&mut bob, &mut carol).await;
+    let hash = |r: &PaymentRequest| r.request_hash().unwrap();
+    let first = bob
+        .send_contact_request(bobs_id, Some(Value(1)), Some("a".into()))
+        .await
+        .unwrap();
+    let second = bob
+        .send_contact_request(bobs_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let to_carol = bob
+        .send_contact_request(bobs_id_of_carol, Some(Value(3)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let listed = alice.received_requests();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|r| r.state == RequestState::Open));
+    assert_eq!(listed[0].memo.as_deref(), Some("a"));
+    assert_eq!(listed[0].amount, Some(Value(1)));
+    assert_eq!(listed[0].from, alices_id);
+
+    alice.dismiss_request(hash(&first)).await.unwrap();
+    assert_eq!(
+        received_state(&alice, hash(&first)),
+        RequestState::Dismissed
+    );
+    assert_eq!(received_state(&alice, hash(&second)), RequestState::Open);
+    assert!(alice.wallet().contacts().declines_due().is_empty());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(sent_state(&bob, hash(&first)), RequestState::Declined);
+    assert_eq!(sent_state(&bob, hash(&second)), RequestState::Open);
+    // Declines that are not genuine: under another key, for a request
+    // never sent, for a request sent to another contact, and from another
+    // contact, all of which leave the requests open.
+    let mailbox_of = |wallet: &WalletService, id| {
+        wallet
+            .wallet()
+            .opening_at(wallet.contact(id).unwrap().my_card())
+    };
+    let key_for = |wallet: &WalletService, id| {
+        wallet
+            .wallet()
+            .mailbox_key(wallet.contact(id).unwrap().my_card())
+    };
+    let hrp = Chain::Local.hrp();
+    let post = |opening: &MailboxOpening,
+                key: &glass_core::resource::id::PrivateKey,
+                request_hash: [u8; 32]| {
+        let envelope = glass_wallet::message::seal_message(
+            hrp,
+            opening,
+            Some(key),
+            &CourierMessage::Decline { request_hash },
+        )
+        .unwrap();
+        courier
+            .post(&opening.mailbox(), &envelope, unix_now())
+            .unwrap();
+    };
+    let bobs_card = mailbox_of(&bob, bobs_id);
+    let alices_key = key_for(&alice, alices_id);
+    post(&bobs_card, &carol.wallet().mailbox_key(0), hash(&second));
+    post(&bobs_card, &alices_key, [7; 32]);
+    post(&bobs_card, &alices_key, hash(&to_carol));
+    post(
+        &mailbox_of(&bob, bobs_id_of_carol),
+        &key_for(&carol, carols_id),
+        hash(&second),
+    );
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(sent_state(&bob, hash(&second)), RequestState::Open);
+    assert_eq!(sent_state(&bob, hash(&to_carol)), RequestState::Open);
+
+    // A replay of the genuine decline does not move it again.
+    let before = bob
+        .sent_requests()
+        .into_iter()
+        .find(|(_, r)| hash(&r.request.0) == hash(&first))
+        .unwrap()
+        .1
+        .clone();
+    post(&bobs_card, &alices_key, hash(&first));
+    bob.receive(Origin::Courier).await.unwrap();
+    let after = bob
+        .sent_requests()
+        .into_iter()
+        .find(|(_, r)| hash(&r.request.0) == hash(&first))
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(before, after);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A decline that cannot be sent when the request is dismissed is kept and
+/// sent by a later pull.
+#[tokio::test]
+async fn a_decline_is_retried_when_the_courier_was_down() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let url = network.courier.clone().unwrap();
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let request = bob
+        .send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    let hash = request.request_hash().unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    // Bob's card for Alice moves to a courier that is down.
+    bob.set_contacts_courier(None, Some("http://127.0.0.1:1".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    alice.dismiss_request(hash).await.unwrap();
+    assert_eq!(received_state(&alice, hash), RequestState::Dismissed);
+    assert_eq!(alice.wallet().contacts().declines(alices_id), &[hash]);
+
+    // It is back; Alice learns it, and the next pull sends the decline.
+    bob.set_contacts_courier(None, Some(url)).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.wallet().contacts().declines_due().is_empty());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(sent_state(&bob, hash), RequestState::Declined);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A cancelled request stays in the payee's list as cancelled, though the
+/// courier no longer offers it.
+#[tokio::test]
+async fn a_cancelled_request_stays_in_the_payees_history() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (_, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let request = bob
+        .send_contact_request(bobs_id, Some(Value(4)), None)
+        .await
+        .unwrap();
+    let hash = request.request_hash().unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+    bob.cancel_contact_request(bobs_id, hash).await.unwrap();
+    assert_eq!(sent_state(&bob, hash), RequestState::Cancelled);
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.requests().is_empty());
+    assert_eq!(received_state(&alice, hash), RequestState::Cancelled);
+    // A later session still has it.
+    let later = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    assert_eq!(received_state(&later, hash), RequestState::Cancelled);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Paying a request settles it on both sides, and a restore from the backup
+/// keeps the outcomes.
+#[tokio::test]
+async fn a_paid_request_is_paid_on_both_sides_and_a_restore_keeps_outcomes() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let (_, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let paid = bob
+        .send_contact_request(bobs_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let declined = bob
+        .send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    alice
+        .pay(
+            vec![recipient(&paid, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    alice
+        .dismiss_request(declined.request_hash().unwrap())
+        .await
+        .unwrap();
+    let (paid, declined) = (
+        paid.request_hash().unwrap(),
+        declined.request_hash().unwrap(),
+    );
+    assert_eq!(received_state(&alice, paid), RequestState::Paid);
+    assert_eq!(sent_state(&bob, paid), RequestState::Open);
+    // Bob takes the pending coin: the request is paid, and the decline lands.
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(sent_state(&bob, paid), RequestState::Paid);
+    assert_eq!(sent_state(&bob, declined), RequestState::Declined);
+    // A dismissal of a paid request does not unsettle it.
+    alice.dismiss_request(paid).await.unwrap();
+    assert_eq!(received_state(&alice, paid), RequestState::Paid);
+
+    bob.back_up().await.unwrap();
+    let words = bob.wallet().mnemonic().unwrap().to_string();
+    let restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent_state(&restored, paid), RequestState::Paid);
+    assert_eq!(sent_state(&restored, declined), RequestState::Declined);
+    alice.back_up().await.unwrap();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    let restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(received_state(&restored, paid), RequestState::Paid);
+    assert_eq!(received_state(&restored, declined), RequestState::Dismissed);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

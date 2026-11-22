@@ -16,7 +16,7 @@
 //! wallet contact accept <address> <name>｜dismiss <address>
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
 //! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
-//! wallet request cancel <contact> <hash>｜list｜dismiss <hash>
+//! wallet request cancel <contact> <hash>｜list [--all]｜dismiss <hash>
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet pay --to <request> [amount] [courier｜file] ...
 //!   (the whole sender side for every --to on one sigil: coins, publish,
@@ -58,6 +58,7 @@ use glass_core::resource::id::MailboxId;
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
+use glass_wallet::contacts::RequestState;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, RatchetOutcome,
@@ -443,10 +444,17 @@ enum RequestCommand {
     /// `send` printed it).
     Cancel { contact: u32, hash: String },
     /// Pull the courier and list the requests contacts sent, with their
-    /// hash and the contact's name.
-    List,
+    /// hash and the contact's name, and the requests sent to contacts, each
+    /// with how it stands: open, paid, declined, cancelled or dismissed.
+    /// Only open ones unless `--all`.
+    List {
+        /// Include requests that are paid, declined, cancelled or dismissed.
+        #[arg(long)]
+        all: bool,
+    },
     /// Pull the courier and dismiss a request by its hash: it is not offered
-    /// again, even if posted again.
+    /// again, even if posted again, and the contact that sent it is told it
+    /// was declined.
     Dismiss { hash: String },
 }
 
@@ -790,22 +798,55 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
                 .cancel_contact_request(contact, parse_hash(&hash)?)
                 .await?
         }
-        RequestCommand::List => {
+        RequestCommand::List { all } => {
             wallet.receive(Origin::Courier).await?;
-            if wallet.requests().is_empty() {
-                println!("no requests waiting");
-            }
+            let name = |id| wallet.contact(id).map_or("?", |c| c.name.as_str());
+            let amount = |a: Option<Value>| a.map_or("any amount".to_string(), |a| a.0.to_string());
+            let mut listed = false;
             for r in wallet.requests() {
-                let from = wallet.contact(r.from).map_or("?", |c| c.name.as_str());
+                listed = true;
                 println!(
-                    "{}  from {from}  {}  {}  {}",
+                    "{}  from {}  {}  {}  open  {}",
                     hex::encode(r.hash()),
-                    r.request
-                        .amount
-                        .map_or("any amount".to_string(), |a| a.0.to_string()),
+                    name(r.from),
+                    amount(r.request.amount),
                     r.request.memo.as_deref().unwrap_or(""),
                     r.request.encode()?
                 );
+            }
+            if all {
+                for r in wallet
+                    .received_requests()
+                    .iter()
+                    .filter(|r| r.state != RequestState::Open)
+                {
+                    listed = true;
+                    println!(
+                        "{}  from {}  {}  {}  {}",
+                        hex::encode(r.hash),
+                        name(r.from),
+                        amount(r.amount),
+                        r.memo.as_deref().unwrap_or(""),
+                        r.state.as_str()
+                    );
+                }
+            }
+            for (id, sent) in wallet.sent_requests() {
+                if !all && sent.state != RequestState::Open {
+                    continue;
+                }
+                listed = true;
+                println!(
+                    "{}  to {}  {}  {}  {}",
+                    hex::encode(sent.request.0.request_hash()?),
+                    name(id),
+                    amount(sent.request.0.amount),
+                    sent.request.0.memo.as_deref().unwrap_or(""),
+                    sent.state.as_str()
+                );
+            }
+            if !listed {
+                println!("no requests waiting");
             }
         }
         RequestCommand::Dismiss { hash } => {
