@@ -26,12 +26,17 @@ use sparse_merkle_tree::{
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
 use super::compact_store::CompactStore;
 use crate::hash::{Digest, KeccakSmtHasher, hash_bytes};
+use crate::resource::id::tag;
 
 type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
 
-/// Derive the SMT key under which `item` is stored.
+/// Derive the SMT key under which `item` is stored: `H(0x29 ‖ item)`, under
+/// the tag [`tag::SMT_KEY`]. **Consensus format.**
 pub fn key_of(item: &Digest) -> Digest {
-    hash_bytes(item)
+    let mut preimage = [0u8; 33];
+    preimage[0] = tag::SMT_KEY;
+    preimage[1..].copy_from_slice(item);
+    hash_bytes(&preimage)
 }
 
 fn to_h256(d: &Digest) -> H256 {

@@ -6,9 +6,8 @@
 //! does not implement `RemovableAccumulator` or `NonInclusionAccumulator`.
 //!
 //! Items are addressed by their leaf index (insertion order). Leaves are
-//! domain-separated from internal nodes: a leaf is `hash_bytes(item)`
-//! (length-prefixed absorption) while internal nodes use the arity-2
-//! `hash_pair`.
+//! domain-separated from internal nodes: a leaf is a tagged `hash_bytes` of
+//! the item ([`leaf_hash`]) while internal nodes use the arity-2 `hash_pair`.
 //!
 //! The root the accumulator exposes is the bagged peaks **bound to the leaf
 //! count** ([`bound_root`]). Bagging alone does not fix the count: peaks are
@@ -50,6 +49,15 @@ impl Merge for KeccakMerge {
     fn merge(left: &Digest, right: &Digest) -> MmrResult<Digest> {
         Ok(hash_pair(left, right))
     }
+}
+
+/// An item's leaf in the MMR: `H(0x2a ‖ item)`, under the tag
+/// [`tag::MMR_LEAF`]. **Consensus format.**
+fn leaf_hash(item: &Digest) -> Digest {
+    let mut preimage = [0u8; 33];
+    preimage[0] = tag::MMR_LEAF;
+    preimage[1..].copy_from_slice(item);
+    hash_bytes(&preimage)
 }
 
 /// The root of a non-empty MMR: its bagged peaks bound to its leaf count,
@@ -352,7 +360,7 @@ impl Accumulator for MmrAccumulator {
         let items: Vec<Digest> = items.into_iter().collect();
         let mut mmr = self.mmr();
         for item in &items {
-            mmr.push(hash_bytes(item)).expect("mmr store append");
+            mmr.push(leaf_hash(item)).expect("mmr store append");
         }
         let new_size = mmr.mmr_size();
         mmr.commit().expect("mmr store commit");
@@ -443,7 +451,7 @@ impl MmrPeaks {
     pub fn append(&self, item: &Digest) -> Self {
         let store = self.store();
         let mut mmr = MMR::<Digest, KeccakMerge, &MemStore<Digest>>::new(self.mmr_size, &store);
-        mmr.push(hash_bytes(item)).expect("peaks suffice to append");
+        mmr.push(leaf_hash(item)).expect("peaks suffice to append");
         let mmr_size = mmr.mmr_size();
         mmr.commit().expect("in-memory store");
         let peaks = get_peaks(mmr_size)
@@ -562,7 +570,7 @@ impl InclusionAccumulator for MmrAccumulator {
             return false;
         }
         MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
-            .calculate_root(vec![(proof.pos, hash_bytes(item))])
+            .calculate_root(vec![(proof.pos, leaf_hash(item))])
             .map(|bagged| bound_root(leaf_count, &bagged) == *root)
             .unwrap_or(false)
     }
@@ -581,7 +589,7 @@ pub struct MmrConsistencyProof {
     /// Sibling/peak hashes proving the prior peaks live in the current MMR.
     items: Vec<Digest>,
     /// The leaf *node values* appended since `prev_leaves` (as stored in the
-    /// MMR, i.e. `hash_bytes(item)`), oldest first.
+    /// MMR, i.e. [`leaf_hash`] of the item), oldest first.
     incremental: Vec<Digest>,
 }
 
@@ -630,7 +638,7 @@ impl ConsistencyParts {
         MmrConsistencyProof {
             mmr_size: self.mmr_size,
             items: self.items,
-            incremental: self.leaves.iter().map(|leaf| hash_bytes(leaf)).collect(),
+            incremental: self.leaves.iter().map(leaf_hash).collect(),
         }
     }
 }
@@ -999,7 +1007,7 @@ mod tests {
     /// A node of the honest tree over leaves `lo..hi` (a power-of-two span).
     fn node(lo: u8, hi: u8) -> Digest {
         if hi - lo == 1 {
-            return hash_bytes(&item(lo));
+            return leaf_hash(&item(lo));
         }
         let mid = lo + (hi - lo) / 2;
         hash_pair(&node(lo, mid), &node(mid, hi))
@@ -1124,7 +1132,7 @@ mod tests {
         let new_root = acc.get_root();
         let proof = acc.consistency_proof_between(4, 7).unwrap();
         let mut too_many = proof.clone();
-        too_many.incremental = (0..7).map(|i| hash_bytes(&item(i))).collect();
+        too_many.incremental = (0..7).map(|i| leaf_hash(&item(i))).collect();
         assert!(!MmrAccumulator::verify_consistency(
             &new_root, &prev_root, &too_many
         ));

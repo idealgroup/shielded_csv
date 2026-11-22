@@ -31,7 +31,8 @@ max_anchor_age = 100
 # (each anchor written once per group of sigils sharing it); v4 carried an
 # anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
 # bundles were bare sigil lists. A node records it with its ledger and refuses a
-# data directory written under another (exit 65); wallets ignore it.
+# data directory written under another (exit 65). Wallets scan nothing, but
+# must use the same marker to derive the network identity.
 marker = "5c05"
 
 # Optional historical replay origin, inclusive; 0 scans from DA genesis.
@@ -221,7 +222,9 @@ data_dir = ".data/bridge"
 
 # Optional real Lightning payouts from a dedicated LND node on the same
 # Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
-# and chooses the exact sats to receive; this bridge sponsors routing fees.
+# and chooses the exact sats to receive (or an invoice naming them, as a
+# Lightning address gives through GET /lightning/address/…, which this bridge
+# then serves); this bridge sponsors routing fees.
 # Needs persistent data_dir. Keep LND's identity AND payment database: recovery
 # looks up the original payment hash, so deleting payment history is unsafe.
 # LND is checked against the DA backend's current block at startup, including

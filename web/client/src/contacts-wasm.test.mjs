@@ -30,7 +30,7 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     return response;
   };
   await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", uniqueness_window: 200, max_anchor_age: 100 };
+  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   // One wallet lives in the browser store: take the other's card, then replace it.
   const other = (await GlassWallet.create(network)).wallet;
   const othersCard = await other.public_card();

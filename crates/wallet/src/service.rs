@@ -62,15 +62,16 @@ use glass_core::backup::backup_digest;
 use glass_core::claim::coin::CoinAccumulatorRoot;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::claim::withdrawal::{
-    L1Network, PolicyError, WithdrawalOpening, parse_amountless_invoice, validate_lightning_amount,
-    verify_acknowledgement,
+    L1Network, PolicyError, WithdrawalOpening, parse_lightning_invoice, verify_acknowledgement,
 };
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
     StateRoot,
     mmr::{MmrAccumulator, MmrConsistencyProof},
 };
-use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
+use glass_core::parameters::{
+    Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing, check_da_marker,
+};
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::resource::{
     id::{Address, AddressOpening, PrivateKey, PublicKey},
@@ -149,6 +150,12 @@ pub struct Network {
     /// the network's maximum anchor age `A` and uniqueness window `B`
     /// ([`Consensus::new`]). The publisher and validator must run the same.
     pub consensus: Consensus,
+    /// The network's DA txid marker (hex, as its nodes configure it). The
+    /// wallet scans nothing; the marker is here because it is part of the
+    /// network's identity ([`Self::id`]).
+    pub marker: String,
+    /// Use the unbound identity of in-process ledger fixtures.
+    pub unbound_for_testing: bool,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
@@ -161,6 +168,93 @@ pub struct Network {
 }
 
 impl Network {
+    /// Derive the network identity from the consensus, DA marker and pinned
+    /// publishing and sequencing keys. The identity fixes the genesis root
+    /// an offline account binds and scopes the validator's signatures.
+    pub fn id(&self) -> NetworkId {
+        if self.unbound_for_testing {
+            NetworkId::unbound()
+        } else {
+            NetworkId::derive(
+                &self.consensus,
+                &self.marker,
+                self.publisher_key.map(PublicKey).as_ref(),
+                self.validator.as_ref(),
+            )
+        }
+    }
+
+    /// Require the keys the network's identity covers. Every node pins a
+    /// publisher, and under validator sequencing a validator, and its
+    /// identity commits to both ([`NetworkId::derive`]). A wallet configured
+    /// without one would derive the identity of a network no node runs:
+    /// it could make and save an account there, and then be refused as
+    /// another network's once the key is supplied. So a configured network
+    /// is refused without them, before anything is made, opened or stored.
+    /// So is one whose DA marker no node could run under
+    /// (not whole bytes of hex, or longer than a txid), for the same reason.
+    /// The unbound identity of tests needs none of this.
+    pub fn require_identity(&self) -> Result<(), Error> {
+        if self.unbound_for_testing {
+            return Ok(());
+        }
+        // The marker is hashed as configured, case and all, but it has to be
+        // one a node can run: whole bytes of hex, no more of them than a
+        // txid has, the rule a node applies at startup. A wallet made under
+        // any other marker would be another network's once the marker is
+        // corrected.
+        if check_da_marker(&self.marker).is_err() {
+            return Err(Error::MissingConfig(
+                "marker must be the network's DA txid marker: an even number of hex digits, at \
+                 most 64, or empty for none",
+            ));
+        }
+        if self.publisher_key.is_none() {
+            return Err(Error::MissingConfig(
+                "publisher_key is required: the network's identity covers the publisher its \
+                 nodes pin ([publisher] pubkey)",
+            ));
+        }
+        if self.consensus.sequencing == Sequencing::Validator && self.validator.is_none() {
+            return Err(Error::MissingConfig(
+                "validator is required under validator sequencing: the network's identity \
+                 covers the validator that orders its blocks ([validator] pubkey)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Require `wallet` to have been made on this network. A keyfile or a
+    /// backup can be from a different network. Opened here it would
+    /// issue addresses and take payments it can never spend, since no root
+    /// of this network extends its own.
+    ///
+    /// Settings no network runs under say nothing of the wallet: missing
+    /// keys or windows out of bounds are the settings' own error, never
+    /// [`Error::OtherNetwork`]. Their identity is no network's, so every
+    /// wallet would differ from it, and a wallet that opens once the
+    /// settings are corrected would be offered for removal as another
+    /// network's.
+    pub fn check(&self, wallet: &Wallet) -> Result<(), Error> {
+        self.require_identity()?;
+        self.consensus.check_bounds()?;
+        let (made_on, configured) = (wallet.network(), self.id());
+        if made_on == configured {
+            Ok(())
+        } else {
+            Err(Error::OtherNetwork {
+                wallet: made_on,
+                configured,
+            })
+        }
+    }
+
+    /// The root the network's ledger starts from, which no other network
+    /// has: what an account made offline binds.
+    pub fn genesis(&self) -> StateRoot {
+        StateRoot::genesis_of(&self.id())
+    }
+
     /// The key receipts are signed under: whoever orders sigils signs them,
     /// the publisher under L1 sequencing and the validator under validator
     /// sequencing. `publish` checks its own receipt against it, and a payee
@@ -618,6 +712,13 @@ pub enum Error {
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
+    /// The stored wallet was made on another network than the one
+    /// configured: another consensus, marker or pinned key.
+    /// Its account is bound to that network's history and is not opened.
+    OtherNetwork {
+        wallet: NetworkId,
+        configured: NetworkId,
+    },
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -659,8 +760,16 @@ pub enum Error {
     Io(std::io::Error),
     /// A gift secret that is not 32 hex digits.
     BadGift,
+    /// The supplied gift address differs from the one its secret derives on this network.
+    GiftAddressMismatch,
     /// The gift account holds no coin and has paid nothing out.
     NothingToSweep,
+    /// An unsigned sweep already records a different receiving address.
+    GiftRecipientMismatch,
+    /// The sweep being resumed holds no signature: it never signed, or the
+    /// one it signed was proven dead and dropped. Its destination has to be
+    /// checked again before it signs ([`WalletService::prepare_gift_sweep`]).
+    GiftSweepUnsigned,
     /// Another copy swept the gift, on validator-attested inclusion evidence:
     /// either this copy never signed, or a different sigil spent its key.
     AlreadySwept,
@@ -771,6 +880,13 @@ impl std::fmt::Display for Error {
                  from the newer keyfile or backup"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
+            Error::OtherNetwork { wallet, configured } => write!(
+                f,
+                "this wallet was made on network {wallet}, but the configured network is \
+                 {configured}: its account belongs to that network's ledger and cannot be used \
+                 on this one. If the network was started over, create a new wallet; otherwise \
+                 check the DA marker, consensus settings and pinned keys"
+            ),
             Error::PublisherBacklogged => write!(
                 f,
                 "the publisher is backlogged; the finalisation stays pending — publish again later"
@@ -819,9 +935,19 @@ impl std::fmt::Display for Error {
             ),
             Error::Io(e) => write!(f, "handoff file: {e}"),
             Error::BadGift => write!(f, "a gift secret is 32 hex digits"),
+            Error::GiftAddressMismatch => write!(
+                f,
+                "the gift address does not match its secret on this network"
+            ),
             Error::NothingToSweep => write!(
                 f,
                 "the gift account holds no coin: its proof has not reached the courier yet"
+            ),
+            Error::GiftRecipientMismatch => {
+                f.write_str("this gift was prepared for a different receiving address")
+            }
+            Error::GiftSweepUnsigned => f.write_str(
+                "this gift's sweep is not signed: its destination is checked before it signs",
             ),
             Error::AlreadySwept => write!(f, "this gift was already received"),
             Error::BadHandoff => write!(
@@ -1099,37 +1225,56 @@ pub struct Gift {
 }
 
 impl Gift {
-    /// A fresh gift account.
-    pub fn generate() -> Self {
+    /// A fresh gift secret: 32 hex digits, naming one gift account on each
+    /// network ([`Self::from_secret`]).
+    pub fn new_secret() -> String {
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let entropy: [u8; 16] = rand::RngExt::random(&mut rng);
-        Self::from_secret(&hex::encode(entropy)).expect("32 hex digits")
+        hex::encode(entropy)
     }
 
-    /// The gift account `secret` names.
-    pub fn from_secret(secret: &str) -> Result<Self, Error> {
+    /// A fresh gift account on `network`.
+    pub fn generate(network: &Network) -> Self {
+        Self::from_secret(network, &Self::new_secret()).expect("32 hex digits")
+    }
+
+    /// The gift account `secret` names on `network`: its keys derive from
+    /// the secret and the network's genesis root, which its identity binds,
+    /// so one secret names a different account, at a different address, on
+    /// each network.
+    pub fn from_secret(network: &Network, secret: &str) -> Result<Self, Error> {
         let secret = secret.to_ascii_lowercase();
-        let address = Self::wallet(&secret)?.address();
+        let address = Self::wallet(network, &secret)?.address();
         Ok(Self { secret, address })
     }
 
-    fn wallet(secret: &str) -> Result<Wallet, Error> {
+    fn wallet(network: &Network, secret: &str) -> Result<Wallet, Error> {
         let entropy = hex::decode(secret)
             .ok()
             .filter(|e| e.len() == 16)
             .ok_or(Error::BadGift)?;
         let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
         let mut rng: rand::rngs::StdRng = rand::make_rng();
-        Ok(Wallet::from_mnemonic(
-            &mut rng,
-            &mnemonic,
-            StateRoot::genesis(),
-        ))
+        Ok(Wallet::from_mnemonic(&mut rng, &mnemonic, network.genesis()).on_network(network.id()))
+    }
+
+    fn checked_wallet(&self, network: &Network) -> Result<Wallet, Error> {
+        let wallet = Self::wallet(network, &self.secret)?;
+        if wallet.address() != self.address {
+            return Err(Error::GiftAddressMismatch);
+        }
+        Ok(wallet)
     }
 
     /// The request that pays the gift account, naming `courier` for its proof.
-    pub fn request(&self, chain: Chain, courier: Option<String>) -> Result<PaymentRequest, Error> {
-        Ok(Self::wallet(&self.secret)?.signed_request(chain, 0, courier, None, None)?)
+    pub fn request(
+        &self,
+        network: &Network,
+        courier: Option<String>,
+    ) -> Result<PaymentRequest, Error> {
+        Ok(self
+            .checked_wallet(network)?
+            .signed_request(network.chain, 0, courier, None, None)?)
     }
 }
 
@@ -1153,6 +1298,52 @@ pub struct Swept {
     pub delivered: bool,
 }
 
+/// A gift sweep with its network preflight complete. Its account and the
+/// checked exclusion range stay together until the receiving wallet has
+/// verified the destination and the sweep is signed.
+pub struct PreparedGiftSweep {
+    service: WalletService,
+    range: RangeNonInclusionResponse,
+    recipient: Option<Address>,
+}
+
+impl PreparedGiftSweep {
+    /// The receiving address already bound to a saved unsigned payment, if
+    /// any. The receiving wallet must still hold this address before signing.
+    pub fn recipient(&self) -> Option<Address> {
+        self.recipient
+    }
+
+    /// Sign and persist the sweep without contacting any network service. A
+    /// subsequent [`WalletService::sweep`] finishes the signed payment.
+    pub async fn sign(self, to: &PaymentRequest) -> Result<(), Error> {
+        let Self {
+            mut service,
+            range,
+            recipient,
+        } = self;
+        match recipient {
+            Some(address) if address != to.address() => return Err(Error::GiftRecipientMismatch),
+            Some(_) => {}
+            None => {
+                let amount = to.amount_to_pay(Some(service.wallet.balance()))?;
+                let courier = to.courier.clone().ok_or(Error::NoDestination)?;
+                service.create_coin(
+                    to.opening,
+                    amount,
+                    Some(courier.clone()),
+                    Some(courier),
+                    false,
+                )?;
+            }
+        }
+        service
+            .wallet
+            .finalise(range, service.network.consensus.uniqueness_window)?;
+        service.persist().await
+    }
+}
+
 impl WalletService {
     /// How long [`Self::pay`] waits between asks for its sigil on this
     /// network.
@@ -1166,7 +1357,8 @@ impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
     ///
     /// The ID binds the best root the device can get: a vRPC root the
-    /// validator attests, else the ledger's genesis root. A vRPC that is
+    /// validator attests, else the network's genesis root
+    /// ([`Network::genesis`]). A vRPC that is
     /// unreachable or whose root the pinned validator does not attest is
     /// not an error — binding a later
     /// root only shortens the lifetime-uniqueness range a first spend has
@@ -1178,6 +1370,7 @@ impl WalletService {
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -1216,8 +1409,14 @@ impl WalletService {
         };
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let (wallet, binding) = match bound {
-            Ok(root) => (Wallet::generate_at(&mut rng, root), Binding::Root { root }),
-            Err(reason) => (Wallet::generate(&mut rng), Binding::Offline { reason }),
+            Ok(root) => (
+                Wallet::generate_at(&mut rng, root).on_network(network.id()),
+                Binding::Root { root },
+            ),
+            Err(reason) => (
+                Wallet::generate_at(&mut rng, network.genesis()).on_network(network.id()),
+                Binding::Offline { reason },
+            ),
         };
         let mut service = Self::new(wallet, network, transport, storage);
         // A fresh seed has no backup yet.
@@ -1244,6 +1443,7 @@ impl WalletService {
             .await?
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
+        network.check(&wallet)?;
         Ok(Self::new(wallet, network, transport, storage))
     }
 
@@ -1274,6 +1474,7 @@ impl WalletService {
         words: &str,
     ) -> Result<Self, Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
         let mnemonic = &bip39::Mnemonic::parse_in(bip39::Language::English, words.trim())
             .map_err(|_| WalletError::BadMnemonic)?;
         if storage.load().await?.is_some() {
@@ -1288,6 +1489,7 @@ impl WalletService {
             .await?
             .ok_or(Error::NoBackup)?;
         let wallet = Wallet::from_backup(mnemonic, &backup)?;
+        network.check(&wallet)?;
         let mut service = Self::new(wallet, network, transport, storage);
         service.storage.save(&service.wallet.to_keyfile()).await?;
         service.backed_up = Some(backup_digest(&backup));
@@ -1610,8 +1812,9 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        gift.checked_wallet(&self.network)?;
         let recipient = Recipient {
-            to: gift.request(self.network.chain, Some(courier))?,
+            to: gift.request(&self.network, Some(courier))?,
             amount: Some(amount),
             destination: None,
             tell_sender: false,
@@ -1630,16 +1833,74 @@ impl WalletService {
         gift: &Gift,
     ) -> Result<Self, Error> {
         network.consensus.check_bounds()?;
+        network.require_identity()?;
+        let derived = gift.checked_wallet(&network)?;
         if let Some(bytes) = storage.load().await? {
             let wallet = Wallet::from_keyfile(&bytes)?;
             if wallet.address() == gift.address {
+                network.check(&wallet)?;
                 return Ok(Self::new(wallet, network, transport, storage));
             }
             return Err(Error::WalletExists(storage.describe()));
         }
-        let mut service = Self::new(Gift::wallet(&gift.secret)?, network, transport, storage);
+        let mut service = Self::new(derived, network, transport, storage);
         service.persist().await?;
         Ok(service)
+    }
+
+    /// Prepare a gift sweep without holding the receiving wallet's lock.
+    /// Returns `None` after a signature or settled payment was saved, when
+    /// its original destination is already committed and [`Self::sweep`]
+    /// can finish it. The gift's own lock must cover preparation, signing
+    /// and completion so no other attempt changes its saved account.
+    pub async fn prepare_gift_sweep(mut self) -> Result<Option<PreparedGiftSweep>, Error> {
+        if self.wallet.ratchet_pending() {
+            return Ok(None);
+        }
+        let recipient = self
+            .wallet
+            .unconfirmed_payments()
+            .next()
+            .map(|payment| payment.counterparty);
+        if recipient.is_none() {
+            if self
+                .history()
+                .iter()
+                .any(|t| t.direction == Direction::Sent)
+            {
+                return Ok(None);
+            }
+            self.receive_gift().await?;
+        } else {
+            self.check_gift_unswept().await?;
+        }
+        self.checked_publisher().await?;
+        let (_, range) = self.prepare_publication().await?;
+        Ok(Some(PreparedGiftSweep {
+            service: self,
+            range,
+            recipient,
+        }))
+    }
+
+    async fn check_gift_unswept(&self) -> Result<(), Error> {
+        // The account's first nullifier in the ledger means another copy
+        // of the account swept the gift: nothing this copy signs can publish.
+        if let Some(proofs) = self.proofs()?
+            && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+        {
+            return Err(Error::AlreadySwept);
+        }
+        Ok(())
+    }
+
+    async fn receive_gift(&mut self) -> Result<(), Error> {
+        self.check_gift_unswept().await?;
+        self.receive(Origin::Courier).await?;
+        if self.wallet.balance() == Value::default() {
+            return Err(Error::NothingToSweep);
+        }
+        Ok(())
     }
 
     /// Sweep this gift account (from [`Self::open_gift`]) into the wallet
@@ -1658,6 +1919,36 @@ impl WalletService {
     pub async fn sweep<S, F>(
         &mut self,
         to: &PaymentRequest,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.sweep_with(Some(to), timeout, sleep).await
+    }
+
+    /// Finish a sweep whose signature is saved, as [`Self::sweep`] does,
+    /// without ever signing: for a caller that checks the destination
+    /// before every signature ([`Self::prepare_gift_sweep`], then
+    /// [`PreparedGiftSweep::sign`]). A sweep that holds no signature is
+    /// [`Error::GiftSweepUnsigned`], and so is one whose saved signature the
+    /// publisher refuses as stale: it is proven dead and dropped, as
+    /// [`Self::publish`] would before signing again, and left unsigned, its
+    /// payment still naming its destination, for that check.
+    pub async fn resume_sweep<S, F>(&mut self, timeout: Duration, sleep: S) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.sweep_with(None, timeout, sleep).await
+    }
+
+    /// [`Self::sweep`] to `to`; with none, [`Self::resume_sweep`].
+    async fn sweep_with<S, F>(
+        &mut self,
+        to: Option<&PaymentRequest>,
         timeout: Duration,
         mut sleep: S,
     ) -> Result<Swept, Error>
@@ -1681,19 +1972,11 @@ impl WalletService {
                 .any(|t| t.direction == Direction::Sent)
         };
         if !sent(self) {
-            // The account's first nullifier in the ledger means another copy
-            // of the account swept the gift: nothing this copy signs can
-            // publish.
-            if let Some(proofs) = self.proofs()?
-                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
-            {
-                return Err(Error::AlreadySwept);
-            }
-            self.receive(Origin::Courier).await?;
+            self.receive_gift().await?;
+            let Some(to) = to else {
+                return Err(Error::GiftSweepUnsigned);
+            };
             let amount = self.wallet.balance();
-            if amount == Value::default() {
-                return Err(Error::NothingToSweep);
-            }
             let recipient = Recipient {
                 to: to.clone(),
                 amount: Some(amount),
@@ -1727,22 +2010,23 @@ impl WalletService {
             // expires. Resubmitting first would get StaleAnchor, then fail
             // to prove that this already-published sigil can be abandoned.
             if let RatchetOutcome::NotLanded { .. } = self.ratchet().await.map_err(sweep_error)? {
-                // A previous submit may have failed after signing. Resend
-                // the identical saved state only when it has not landed.
-                self.publish().await.map_err(sweep_error)?;
+                // A sweep signed separately has yet to back up its sigil.
+                // Only submit the saved state once it is known not to be landed.
+                let _ = self.back_up().await;
+                self.publish_with(to.is_some()).await.map_err(sweep_error)?;
             }
         } else if self.wallet.unconfirmed_payments().next().is_some() {
             // pay may have saved the outgoing coin but failed before signing.
             // Another copy could have spent the key in the meantime, so do
             // not infer terminality from a failed lifetime-exclusion proof.
-            if let Some(proofs) = self.proofs()?
-                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
-            {
-                return Err(Error::AlreadySwept);
+            self.check_gift_unswept().await?;
+            if to.is_none() {
+                return Err(Error::GiftSweepUnsigned);
             }
             self.publish().await.map_err(sweep_error)?;
         }
         if self.wallet.ratchet_pending() {
+            self.deliver_pending().await;
             self.ratchet_until(timeout, &mut waited, &mut sleep)
                 .await
                 .map_err(sweep_error)?;
@@ -1788,12 +2072,13 @@ impl WalletService {
         transport: SharedTransport,
         gift: &Gift,
     ) -> Result<GiftStatus, Error> {
+        let wallet = gift.checked_wallet(network)?;
         let proofs = Self::proofs_for(network, &transport)?;
-        let account = Gift::wallet(&gift.secret)?;
-        if let Some(proofs) = &proofs
-            && Self::attested_inclusion(proofs, &account.next_nullifier()).await?
-        {
-            return Ok(GiftStatus::Claimed);
+        if let Some(proofs) = &proofs {
+            let first = wallet.next_nullifier();
+            if Self::attested_inclusion(proofs, &first).await? {
+                return Ok(GiftStatus::Claimed);
+            }
         }
         let url = network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to look for a gift's coin proof",
@@ -1801,8 +2086,8 @@ impl WalletService {
         let client = CourierClient::with_transport(&url, transport, network.chain.hrp())?
             .with_clock(default_clock(), Arc::default());
         let mailbox = Mailbox {
-            opening: account.opening_at(0),
-            key: account.address_key(0),
+            opening: wallet.opening_at(0),
+            key: wallet.address_key(0),
         };
         let entries = client.list(std::slice::from_ref(&mailbox)).await?.remove(0);
         for entry in entries {
@@ -2278,9 +2563,11 @@ impl WalletService {
             .await
     }
 
-    /// Withdraw an explicitly chosen amount to an amountless BOLT11 invoice.
-    /// The bridge sponsors its routing fee; the coin amount is what the
-    /// recipient receives. An invoice already containing an amount is refused.
+    /// Withdraw an explicitly chosen amount to a BOLT11 invoice: an amountless
+    /// one, or one naming exactly `amount` (what a Lightning address's
+    /// LNURL-pay service hands out). The bridge sponsors its routing fee; the
+    /// coin amount is what the recipient receives. An invoice naming another
+    /// amount is refused before anything is spent.
     /// The original invoice is retained through failures and retries.
     pub async fn withdraw_lightning_with<S, F>(
         &mut self,
@@ -2356,18 +2643,20 @@ impl WalletService {
                 let now = self.now().ok_or(Error::MissingConfig(
                     "a clock is required to check Lightning invoice expiry",
                 ))?;
-                let parsed = parse_amountless_invoice(invoice, Some(network), now)
+                let parsed = parse_lightning_invoice(invoice, Some(network), now)
                     .map_err(|e| Error::Lightning(e.to_string()))?;
                 parsed
                     .check_lifetime(now)
                     .map_err(|e| Error::Lightning(e.to_string()))?;
-                validate_lightning_amount(amount).map_err(|e| Error::Lightning(e.to_string()))?;
+                parsed
+                    .check_amount(amount)
+                    .map_err(|e| Error::Lightning(e.to_string()))?;
                 status.policy.check_value(amount).map_err(Error::Policy)?;
                 if self.wallet.withdrawals().iter().any(|withdrawal| {
                     withdrawal
                         .opening
                         .lightning_invoice()
-                        .and_then(|invoice| parse_amountless_invoice(invoice, None, 0).ok())
+                        .and_then(|invoice| parse_lightning_invoice(invoice, None, 0).ok())
                         .is_some_and(|previous| previous.payment_hash == parsed.payment_hash)
                 }) {
                     return Err(Error::Lightning("this invoice was already used for a withdrawal; retry that withdrawal or request a new invoice".into()));
@@ -2705,7 +2994,7 @@ impl WalletService {
                         return Ok(outcome_of(state));
                     }
                     let evidence = payout.lightning.as_ref().ok_or(Error::WrongPayout)?;
-                    let parsed = parse_amountless_invoice(invoice, None, 0)
+                    let parsed = parse_lightning_invoice(invoice, None, 0)
                         .map_err(|_| Error::WrongPayout)?;
                     let preimage: Digest = hex::decode(&evidence.preimage)
                         .ok()
@@ -2765,29 +3054,7 @@ impl WalletService {
         }
     }
 
-    /// Finalise the account state: one sigil over it, every pending payment
-    /// included, submitted to the publisher.
-    ///
-    /// A state is signed once. A sigil still pending from an earlier attempt
-    /// is resent unchanged; only if the publisher answers that its anchor
-    /// has gone stale — no block will ever accept it — does the wallet prove
-    /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
-    /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending. Before it
-    /// signs anything the wallet checks the publisher runs its consensus:
-    /// the same version, `A` and `B`; a publisher on another, or one that
-    /// cannot be asked, leaves the state unsigned.
-    ///
-    /// A sigil just signed is uploaded in the wallet's backup, where a
-    /// backup courier is configured, before it is submitted
-    /// ([`Self::back_up`], best effort).
-    ///
-    /// A fresh signing first proves the next nullifier unspent over the
-    /// key's lifetime and moves the wallet onto the root that range reaches,
-    /// so the sigil anchors where its exclusion evidence was checked; the
-    /// range is kept with the sigil for the ratchet relation. The spec's
-    /// payment-flow steps 2 and 3.
-    pub async fn publish(&mut self) -> Result<Finalised, Error> {
+    async fn checked_publisher(&mut self) -> Result<(PublisherClient, XOnlyPublicKey), Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
         // Whoever orders the sigil signs its receipt: the publisher under L1
@@ -2820,6 +3087,61 @@ impl WalletService {
                 .map_err(Error::OtherConsensus)?;
             self.consensus_checked = true;
         }
+        Ok((publisher, receipt_key))
+    }
+
+    async fn prepare_publication(&mut self) -> Result<(Checks, RangeNonInclusionResponse), Error> {
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc, validator and validator_url are required to publish: the next \
+             nullifier has to be proven unspent before it is signed",
+        ))?;
+        match self.check_lifetime_uniqueness(&proofs).await {
+            Ok(checked) => Ok(checked),
+            Err(e) => {
+                // If the ledger holds a sigil under the key, the wallet is
+                // behind its own account and a retry cannot sign.
+                let spent = Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await;
+                Err(if matches!(spent, Ok(true)) {
+                    Error::StaleWallet
+                } else {
+                    e
+                })
+            }
+        }
+    }
+
+    /// Finalise the account state: one sigil over it, every pending payment
+    /// included, submitted to the publisher.
+    ///
+    /// A state is signed once. A sigil still pending from an earlier attempt
+    /// is resent unchanged; only if the publisher answers that its anchor
+    /// has gone stale — no block will ever accept it — does the wallet prove
+    /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
+    /// submitted, so whatever the publisher answers a retry resends that
+    /// same sigil; any other submit failure leaves it pending. Before it
+    /// signs anything the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`; a publisher on another, or one that
+    /// cannot be asked, leaves the state unsigned.
+    ///
+    /// A sigil just signed is uploaded in the wallet's backup, where a
+    /// backup courier is configured, before it is submitted
+    /// ([`Self::back_up`], best effort).
+    ///
+    /// A fresh signing first proves the next nullifier unspent over the
+    /// key's lifetime and moves the wallet onto the root that range reaches,
+    /// so the sigil anchors where its exclusion evidence was checked; the
+    /// range is kept with the sigil for the ratchet relation. The spec's
+    /// payment-flow steps 2 and 3.
+    pub async fn publish(&mut self) -> Result<Finalised, Error> {
+        self.publish_with(true).await
+    }
+
+    /// [`Self::publish`]; with `sign` false, only a sigil already signed is
+    /// submitted. Where `publish` would sign (none is pending, or the
+    /// pending one was just proven dead and dropped), this stops with
+    /// [`Error::GiftSweepUnsigned`], the state saved unsigned.
+    async fn publish_with(&mut self, sign: bool) -> Result<Finalised, Error> {
+        let (publisher, receipt_key) = self.checked_publisher().await?;
         let mut resigned = false;
         let mut resubmitted = false;
         let mut checks = None;
@@ -2833,27 +3155,10 @@ impl WalletService {
                     tx
                 }
                 None => {
-                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-                        "vrpc, validator and validator_url are required to publish: the next \
-                         nullifier has to be proven unspent before it is signed",
-                    ))?;
-                    let (fresh, range) = match self.check_lifetime_uniqueness(&proofs).await {
-                        Ok(checked) => checked,
-                        // The key cannot be shown unspent. Where that is
-                        // because the ledger holds a sigil under it, say so:
-                        // this wallet is behind its own account, and no
-                        // retry will sign.
-                        Err(e) => {
-                            let spent =
-                                Self::attested_inclusion(&proofs, &self.wallet.next_nullifier())
-                                    .await;
-                            return Err(if matches!(spent, Ok(true)) {
-                                Error::StaleWallet
-                            } else {
-                                e
-                            });
-                        }
-                    };
+                    if !sign {
+                        return Err(Error::GiftSweepUnsigned);
+                    }
+                    let (fresh, range) = self.prepare_publication().await?;
                     checks = Some(fresh);
                     signed_now = true;
                     self.wallet
@@ -4558,8 +4863,9 @@ impl WalletService {
     }
 
     /// The proof services, if a vRPC and a validator (its key and its
-    /// endpoint) are all configured. Only some of the three is a
-    /// configuration error.
+    /// endpoint) are all configured; `None` with neither endpoint, whether
+    /// or not the validator key is set. One endpoint without the other, or
+    /// both without the key, is a configuration error.
     fn proofs(&self) -> Result<Option<Proofs>, Error> {
         Self::proofs_for(&self.network, &self.transport)
     }
@@ -4575,12 +4881,16 @@ impl WalletService {
                     validator_url,
                     validator,
                     network.consensus,
+                    network.id(),
                     transport.clone(),
                 ),
             })),
-            (None, None, None) => Ok(None),
+            // No proof service at all. The validator key may still be set:
+            // it is part of the network identity under validator sequencing,
+            // so a wallet working offline names it without any endpoint.
+            (None, _, None) => Ok(None),
             _ => Err(Error::MissingConfig(
-                "vrpc, validator and validator_url must be configured together",
+                "vrpc and validator_url must be configured together, with the validator key",
             )),
         }
     }
@@ -4699,6 +5009,8 @@ mod tests {
             publisher_key: None,
             validator_url: None,
             consensus: Consensus::new(2, 1),
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,

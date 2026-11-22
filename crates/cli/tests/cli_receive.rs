@@ -28,6 +28,40 @@ use tokio::sync::Mutex;
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
+/// The genesis root of the network the `glass wallet` binary is on in these
+/// tests: it is given the window and derives its identity with an empty DA marker. The
+/// in-process nodes run the same network ([`on_the_binarys_network`]), and
+/// wallets made here bind its genesis root.
+fn genesis() -> glass_core::ledger::StateRoot {
+    glass_core::ledger::StateRoot::genesis_of(
+        &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+    )
+}
+
+/// A fresh wallet as the binary would make one offline: bound to the genesis
+/// root of the binary's network and recorded as made on it, so the binary
+/// opens its keyfile.
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+    let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
+    Wallet::generate_at(rng, genesis()).on_network(network)
+}
+
+/// Configure the binary's network with its pinned publisher, consensus
+/// window and default DA marker.
+fn on_the_binarys_network(
+    config: glass_core::ledger::LedgerConfig,
+) -> glass_core::ledger::LedgerConfig {
+    glass_core::ledger::LedgerConfig {
+        consensus: glass_core::parameters::Consensus::new(
+            glass_core::parameters::MAX_ANCHOR_AGE,
+            WINDOW,
+        ),
+        unbound_for_testing: false,
+        publisher: Some(PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public()),
+        ..config
+    }
+}
+
 /// A filler sigil distinct per `i`, from a throwaway key.
 fn filler(i: u8) -> Sigil {
     let mut bytes = [0u8; 32];
@@ -35,10 +69,7 @@ fn filler(i: u8) -> Sigil {
     bytes[31] = 1;
     glass_core::resource::id::IDSeed(bytes)
         .genesis_privkey(&[0u8; 32])
-        .sign_account_state(
-            &AccountStateCommitment([i; 32]),
-            StateRoot::genesis().digest(),
-        )
+        .sign_account_state(&AccountStateCommitment([i; 32]), genesis().digest())
 }
 
 fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
@@ -74,11 +105,19 @@ async fn spawn_vrpc() -> (
 ) {
     let validator = validator_key();
     let validator_hex = hex::encode(validator.public().serialize());
-    let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-        uniqueness_window: WINDOW,
-        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-        retention: 2 * WINDOW,
-    })));
+    let vrpc = Arc::new(Mutex::new({
+        let config = VrpcConfig {
+            uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 2 * WINDOW,
+        };
+        FullVrpc::with_ledger(
+            config,
+            glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                FullVrpc::ledger_config(config),
+            ))),
+        )
+    }));
     let index = PublicationIndex::default();
     let url = serve(server::router(
         vrpc.clone(),
@@ -113,6 +152,14 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
             .arg("--keyfile")
             .arg(&keyfile)
             .args(["--uniqueness-window", &WINDOW.to_string()])
+            .args([
+                "--publisher-key",
+                &hex::encode(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                        .public()
+                        .to_bytes(),
+                ),
+            ])
             .args(&args)
             .output()
             .expect("the glass binary runs");
@@ -166,7 +213,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let dir = scratch("older-coin");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
 
     // Payment 1, confirmed at root 1.
@@ -243,7 +290,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     )
     .await;
     assert!(!ok);
-    assert!(err.contains("must be configured together"), "{err}");
+    assert!(err.contains("vrpc and validator_url are required"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     let (ok, out, err) = glass(
@@ -322,7 +369,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     let dir = scratch("ahead");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, mut bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, mut bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
     let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
     let code = CoinCode::new(&coin).to_string();
@@ -350,9 +397,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         let mut e = elsewhere.lock().await;
         e.ingest_block(1, [bundle(vec![filler(7)])]);
         let root = e.ledger().lock().unwrap().root();
-        let chain = e
-            .root_consistency_between(&StateRoot::genesis(), &root)
-            .unwrap();
+        let chain = e.root_consistency_between(&genesis(), &root).unwrap();
         bob.update_ledger_state(root, &chain.proof).unwrap();
     }
     save(&bob_key, &bob);
@@ -393,7 +438,7 @@ async fn a_bare_coin_code_is_refused() {
     let dir = scratch("bare-code");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
     let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
     {
@@ -467,7 +512,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     let dir = scratch("receive-pending-ratchet");
     let bob_key = dir.join("bob.bin");
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, mut bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, mut bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     bob.mint(Value(1)).unwrap();
     let (_, own_tx) = pay(&mut bob, &*vrpc.lock().await, alice.address(), Value(1));
     alice.mint(Value(3)).unwrap();

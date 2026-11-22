@@ -23,7 +23,7 @@ test("WASM token requests are the wallet's own, repeatable, and complete only fr
   };
   globalThis.fetch = async () => { throw new Error("offline"); };
   await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", uniqueness_window: 200, max_anchor_age: 100 };
+  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   // Two valid compressed P-384 points stand in for day keys: the generator
   // and its negation.
   const point = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7";

@@ -28,6 +28,11 @@
 //!
 //! Both tags and both layouts are consensus format: every node must compute the
 //! same digest for the same input.
+//!
+//! Those two tags separate a byte string from a node merge. What separates
+//! one byte string from another is a second tag, the first byte of the
+//! string itself: every protocol preimage passed to [`hash_bytes`] opens
+//! with its own value from [`crate::resource::id::tag`].
 
 use sparse_merkle_tree::{H256, traits::Hasher};
 
@@ -150,10 +155,25 @@ pub fn hash_pair(left: &Digest, right: &Digest) -> Digest {
 }
 
 /// Adapter implementing the [`sparse_merkle_tree`] byte-sink [`Hasher`] on
-/// top of [`hash_bytes`].
-#[derive(Default)]
+/// top of [`hash_bytes`]: every digest the tree asks for is
+///
+/// ```text
+/// H(0x28 ‖ the bytes the tree wrote)
+/// ```
+///
+/// under the tag [`SMT_NODE`](crate::resource::id::tag::SMT_NODE), so no
+/// node of the tree, whatever the tree writes, is also another protocol
+/// hash. **Consensus format.**
 pub struct KeccakSmtHasher {
     buf: Vec<u8>,
+}
+
+impl Default for KeccakSmtHasher {
+    fn default() -> Self {
+        Self {
+            buf: vec![crate::resource::id::tag::SMT_NODE],
+        }
+    }
 }
 
 impl Hasher for KeccakSmtHasher {
@@ -248,13 +268,27 @@ mod tests {
         );
     }
 
+    /// The SMT's digests are tagged apart from every other preimage. A base
+    /// node hashes a height byte and two digests, 65 bytes, which is also
+    /// the shape of a sigil's signing message (`0x06 ‖ cm ‖ anchor`): at
+    /// height 6 the two would be one hash without the tag.
     #[test]
-    fn smt_hasher_matches_hash_bytes() {
+    fn smt_hasher_tags_its_digests() {
+        use crate::resource::id::tag;
+        let (a, b) = (hash_bytes(b"a"), hash_bytes(b"b"));
         let mut hasher = KeccakSmtHasher::default();
-        hasher.write_byte(1);
-        hasher.write_h256(&hash_bytes(b"x").into());
-        let mut expected = vec![1u8];
-        expected.extend_from_slice(&hash_bytes(b"x"));
-        assert_eq!(hasher.finish(), hash_bytes(&expected).into());
+        hasher.write_byte(tag::SIGIL_MESSAGE);
+        hasher.write_h256(&a.into());
+        hasher.write_h256(&b.into());
+        let digest: Digest = hasher.finish().into();
+
+        let mut untagged = vec![tag::SIGIL_MESSAGE];
+        untagged.extend_from_slice(&a);
+        untagged.extend_from_slice(&b);
+        assert_ne!(digest, hash_bytes(&untagged));
+
+        let mut expected = vec![tag::SMT_NODE];
+        expected.extend_from_slice(&untagged);
+        assert_eq!(digest, hash_bytes(&expected));
     }
 }

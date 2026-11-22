@@ -2026,7 +2026,11 @@ async fn login(
         .get("sec-fetch-site")
         .is_some_and(|site| site != "same-origin" && site != "same-site")
     {
-        return (StatusCode::FORBIDDEN, "a login starts from the wallet app").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "a login starts from the wallet or faucet page",
+        )
+            .into_response();
     }
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
@@ -2211,6 +2215,8 @@ mod tests {
             publisher_key: None,
             validator_url: None,
             consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,
@@ -2313,6 +2319,8 @@ mod tests {
             publisher_key: None,
             validator_url: None,
             consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,
@@ -2578,6 +2586,8 @@ mod tests {
             publisher_key: None,
             validator_url: None,
             consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,

@@ -14,8 +14,9 @@ a log that is exactly that line records nothing signed and is admissible.
 The publisher SQLite cache is rebuildable and is created before origin
 validation: only the known empty schema is admissible, its log offset zero
 or the length of that one line.
-Ledger files may already hold genesis and a format-21 scan checkpoint before
-catch-up starts. Bound their histories to one genesis entry and sigils to zero;
+Ledger files may already hold genesis and a scan checkpoint before catch-up
+starts, of the current format 22 or of format 21, which a first install
+interrupted before this format left behind. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
 history beyond genesis pins identity. Bounds mirror the fixed records in
 core/ledger/{store,mmr,sigil_log,block_log}.rs, not a general ledger decoder.
@@ -45,6 +46,9 @@ FILE_SIZES = {
 }
 DIRECTORIES = {'archive', 'archive/history', 'archive/snapshots'}
 CHECKPOINTS = {'archive/state.bin', 'archive/state.bin.tmp'}
+# The checkpoint formats whose first byte is known here. Both lay the ledger
+# files out as FILE_SIZES bounds them.
+CHECKPOINT_FORMATS = {21, 22}
 INDEX_FILES = {
     'archive/publisher-index.sqlite',
     'archive/publisher-index.sqlite-wal',
@@ -73,7 +77,7 @@ def empty_index(path, log_size):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() != (5,):
+            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,)):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False
@@ -142,7 +146,7 @@ def replaceable(config_dir, node_dir):
             if not 1 <= path.stat().st_size <= 65536:
                 return False
             with path.open('rb') as checkpoint:
-                if checkpoint.read(1) != bytes([21]):
+                if checkpoint.read(1) not in {bytes([known]) for known in CHECKPOINT_FORMATS}:
                     return False
         elif relative == LOG:
             # Bounded read: the one admissible log is a single short line.

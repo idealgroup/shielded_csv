@@ -3,12 +3,14 @@
 // the balance on top, and a segmented control switching the pane below it
 // between the activity, a request QR, and sending.
 //
-// Nothing on screen waits for the wasm: a stored wallet renders at once with
+// Little on screen waits for the wasm: a stored wallet renders at once with
 // the balance and history it last showed (kept in localStorage next to the
-// keyfile), the Request screen shows a request the wallet issued ahead, the
-// onboarding QR carries a secret made here, and a payment shows as its
-// pending row in Activity while the screen moves on. The wasm loads underneath; calls
-// that need it wait on `opened`.
+// keyfile), the onboarding QR carries a secret made here, and a payment
+// shows as its pending row in Activity while the screen moves on. The wasm
+// loads underneath; calls that need it wait on `opened`. The Request screen
+// is the exception: it shows a request the wallet issued ahead, without
+// waiting on the wallet's queue, but only once the wasm has read the stored
+// keyfile as the wallet that issued it (`openRequest`).
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
@@ -41,8 +43,8 @@ import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
-import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, isLightningInvoice, isPostAddress, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
@@ -219,6 +221,45 @@ function normalizeScannedPayment(value) {
   return address.trim();
 }
 
+// Lists accept ordinary request links, request strings and Glass addresses.
+function ordinaryListRequest(value) {
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      if (giftFromLink(value)) return "";
+      value = linkParam(url, "pay")?.trim() ?? "";
+    } catch {
+      return "";
+    }
+  }
+  return value.replace(/^(web\+)?scsv:/i, "").trim();
+}
+
+// How a BOLT11 invoice is written: its prefix and amount, the separator,
+// then bech32 data far longer than a contact name. The checksum, lifetime
+// and network are the parser's to judge.
+const BOLT11_FORM = /^ln(?:bc|tb)[a-z0-9]*1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{80,}$/i;
+
+// A single-line entry whose own commas are not separators: a `bitcoin:`
+// URI (its label may hold one). Whether a piece after one of those commas
+// is a recipient in its own right is for the wallet's parsers to say, when
+// the entry is submitted.
+function standaloneEntry(text) {
+  const raw = text.trim();
+  if (!raw || /[\r\n]/.test(raw)) return false;
+  return /^bitcoin:/i.test(raw);
+}
+
+// A list editor's text as its entries: those finished by a line break or a
+// comma (`done`), and the one still being typed (`draft`).
+function listParts(text) {
+  const raw = String(text ?? "");
+  if (standaloneEntry(raw)) return { done: [], draft: raw };
+  const parts = raw.split(/\r\n?|\n|,/);
+  const draft = parts.pop().trimStart();
+  return { done: parts.map((part) => part.trim()).filter(Boolean), draft };
+}
+
 // A link's `key`: in its fragment (`#pay=…`), which never reaches a server,
 // or in its query, as links handed out before carry it.
 function linkParam(url, key) {
@@ -285,7 +326,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, nameOf) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = nameOf?.(tx.counterparty);
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
@@ -325,16 +366,6 @@ function randomToken(bytes) {
   return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-// A gift link, /#gift=<secret>: the secret of a throwaway account the sender
-// paid, in the fragment so it reaches no server. Otherwise the gift this
-// browser was sweeping when it was closed, if a wallet is here to take it.
-function getGiftLink() {
-  const secret = giftFromLink(location.href);
-  if (secret) return { secret };
-  const [pending] = wallet.pendingGifts();
-  return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
-}
-
 // The link that hands out a gift.
 function giftUrl(secret) {
   return `${location.origin}${location.pathname}#gift=${secret}`;
@@ -366,7 +397,8 @@ function inAppBrowser() {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-const giftLink = getGiftLink();
+const linkedGiftSecret = giftFromLink(location.href);
+const giftLink = linkedGiftSecret ? { secret: linkedGiftSecret } : null;
 let pendingProtocolPayment = protocolPayload();
 // Kept here until a wallet is open to take them.
 clearProtocolPayload();
@@ -395,6 +427,38 @@ let gifted = null;
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
+
+// `opened`, for a call that can wait and try again: when the stored wallet
+// did not unlock only because the copy shared between tabs could not be read
+// then (`WalletUnreconciled`), it is unlocked again, once per failure, and
+// every call waiting on `opened` from then on waits on that.
+function walletOpened() {
+  const current = opened;
+  if (!current) return Promise.resolve();
+  return current.catch((e) => {
+    if (e?.code !== "WalletUnreconciled" || !wallet.hasStoredWallet()) throw e;
+    if (opened === current) {
+      opened = wallet.unlockStored();
+      opened.catch(() => {});
+    }
+    return opened;
+  });
+}
+// Whether `opened` has settled with the wallet open, asked without waiting.
+// Told at the next microtask at the earliest: ask, pause, then read. An
+// unlock that found no wallet to open (`unlocked: false`: another tab
+// removed it meanwhile) opened nothing.
+const openedDone = new WeakSet();
+const openedAsked = new WeakSet();
+function walletIsOpen() {
+  const current = opened;
+  if (!current) return false;
+  if (!openedAsked.has(current)) {
+    openedAsked.add(current);
+    current.then((result) => result?.unlocked !== false && openedDone.add(current), () => {});
+  }
+  return openedDone.has(current);
+}
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued. Where
 // Create waits for the server, it makes the wallet once the server lets it,
@@ -435,6 +499,52 @@ const SETTINGS_ICON =
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
+
+// Whether a view may still hand out `value`, a receiving address it shows
+// as verified: asked as Copy or Share is pressed, and again before a copy's
+// second try (`useCopyToClipboard`). The count of wallet changes is noted
+// when the view first renders the value, and moves as the wallet's event
+// arrives, before any view has rendered what the event changes: a press
+// in between, on a button still holding the old address, hands out nothing.
+// Nor does one from an earlier render, once the view offers something else.
+let walletChanges = 0;
+wallet.subscribeEvents((event) => {
+  if (event.type === "wallet_changed" || event.type === "wallet_reloaded") walletChanges += 1;
+});
+// `check`: what verified the value, where the view is given one; the same
+// value verified again after a change of wallet is offered again.
+//
+// That much is what this tab has heard. `handOut` asks the stored wallet
+// itself, at the press: `start` (the copy, or the share) is begun under the
+// wallet's lock only if the keyfile stored then holds the address `request`
+// pays (`handOutRequest`), and the view still offers what was pressed.
+// Otherwise nothing is handed out, and the wallet's event has the views
+// check again. `request`: the request, or a function giving it at each
+// step. With none there is nothing to ask.
+function handOut(request, offered, start) {
+  if (!offered()) return;
+  // `checked`: for a step `start` takes later (a copy's second try), which
+  // is checked the same way again.
+  const checked = (step) => {
+    const now = typeof request === "function" ? request() : request;
+    return now ? wallet.handOutRequest(now, () => offered() && step()) : Promise.resolve(offered() && step());
+  };
+  checked(() => start(checked)).catch(() => {});
+}
+// Not once the view has gone, either, or has stopped offering the value
+// for a while (the QR left for the contacts, and come back to): a press
+// that waited for the wallet's lock is dropped, whatever shows by then.
+function useOffered(value, check = null) {
+  const held = useRef({ value: "", check: null, at: walletChanges });
+  if (held.current.value !== value || held.current.check !== check) held.current = { value, check, at: walletChanges };
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => void (mounted.current = false);
+  }, []);
+  const mine = held.current;
+  return () => mounted.current && held.current === mine && walletChanges === mine.at;
+}
 
 // Copy as a PressDepth, like every other button; it says when it copied.
 // `copier`: a useCopyToClipboard shared with another way to copy the same.
@@ -1078,8 +1188,20 @@ function MyCard({ actions, onBack }) {
   const [attempt, setAttempt] = useState(0);
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
-  const { copy, status } = useCopyToClipboard();
+  // Copy and Share hand the card out only while the stored wallet holds its
+  // address (`handOut`).
+  const offered = useOffered(card);
+  const copier = useCopyToClipboard();
+  const { status } = copier;
+  const copy = (text) => handOut(card, offered, (checked) => copier.copy(text, offered, checked));
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  // Another wallet is stored now: its card is loaded, and this one is not on show.
+  useEffect(() => wallet.subscribeEvents((event) => {
+    if (event.type === "wallet_changed" || event.type === "wallet_reloaded") {
+      setCard("");
+      setAttempt((value) => value + 1);
+    }
+  }), []);
   useEffect(() => {
     let live = true;
     setError("");
@@ -1113,7 +1235,7 @@ function MyCard({ actions, onBack }) {
         <QrCanvas text={card} onClick={() => card && copy(card)} label="Copy contact card" size={200} />
         <div className="flex items-center gap-3 whitespace-nowrap text-[12.5px]">
           {canShare ? (
-            <TextAction icon={SHARE_ICON} disabled={!card} onClick={() => navigator.share({ text: card }).catch(() => {})}>
+            <TextAction icon={SHARE_ICON} disabled={!card} onClick={() => handOut(card, offered, () => navigator.share({ text: card }).catch(() => {}))}>
               Share
             </TextAction>
           ) : (
@@ -1225,6 +1347,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   // unlocks withdrawals), and the side the view it brought came in from.
   const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
   const { mode, side } = view;
+  // The withdrawal waiting on the post step, as an attempt of its own
+  // (each slide that opens the step makes a new one): claimed,
+  // synchronously, by the first check of that attempt to answer, and
+  // dropped by any navigation or by Send leaving, so no later answer, and
+  // no answer from an earlier attempt, can send it.
+  const awaitingPost = useRef(start.unlock ? {} : null);
   const move = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
   // Navigation abandons the read that belonged to the previous view.
   const cancelRead = () => {
@@ -1233,6 +1361,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   };
   const go = (next) => {
     cancelRead();
+    awaitingPost.current = null;
     if (mode === "gift" || next === "gift") {
       amount.set(0);
       setAddress("");
@@ -1258,11 +1387,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const [modal, setModal] = useState(null);
   const nameField = useRef(null);
   const contacts = book.contacts;
-  // A request typed where the clipboard cannot be read.
+  const typedField = useRef(null);
+  // A request or list entered manually, or a pasted list being corrected.
   const [typing, setTyping] = useState(false);
   const [typed, setTyped] = useState("");
+  // Null means the editor is accepting either a single request or a list.
+  const [listErrors, setListErrors] = useState(null);
   const attempt = useRef(null);
   const reads = useRef(0);
+  // The read that may still land as a list. A list is built from the draft
+  // as it stood when its read began, so removing a payment abandons it.
+  const listRead = useRef(null);
   const [reading, setReading] = useState(false);
   useEffect(() => () => {
     if (attempt.current) attempt.current.closed = true;
@@ -1295,9 +1430,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   useEffect(() => {
     if (!present) {
       if (attempt.current) attempt.current.closed = true;
+      awaitingPost.current = null;
       cancelRead();
     }
   }, [present]);
+  useEffect(() => () => { awaitingPost.current = null; }, []);
 
   // Accepting the handoff starts the short transition to Activity. The
   // wallet operation continues in App, rather than holding this pad until
@@ -1343,7 +1480,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     setSendError("");
     if (!preserve) {
       amount.set(0);
-      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false } : p));
+      setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, kept: false, pasted: false } : p));
     }
     const fail = (message) => failRead(message, read);
     // A gift link is swept into this wallet, as when it is opened.
@@ -1359,22 +1496,44 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
-    if (!normalized) return fail(start.withdraw ? "Enter a Bitcoin address or amountless Lightning invoice" : "Enter a payment request");
-    // Bitcoin addresses and BOLT11 invoices withdraw through the bridge.
-    const lightning = isLightningInvoice(normalized);
+    if (!normalized) return fail(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
+    // Bitcoin addresses, BOLT11 invoices and Lightning addresses withdraw
+    // through the bridge. An address is resolved to what its service takes
+    // now, and asked for an invoice only once the amount is confirmed.
+    const named = wallet.withdrawals.available ? lightningAddress(normalized) : null;
+    const lightning = !!named || isLightningInvoice(normalized);
     if (wallet.withdrawals.available && (lightning || (await wallet.withdrawals.isAddress(normalized).catch(() => false)))) {
       if (read !== reads.current) return;
       let invoice = null;
-      if (lightning) {
+      if (named) {
+        try {
+          invoice = await resolveLightningAddress(named, { bridge: wallet.withdrawals.bridge });
+        } catch (e) {
+          if (read !== reads.current) return;
+          return fail(uiError(e, `Could not reach ${named}`));
+        }
+        if (read !== reads.current) return;
+      } else if (lightning) {
         try {
           invoice = await wallet.withdrawals.invoice(normalized);
         } catch (e) {
           if (read !== reads.current) return;
-          return fail(uiError(e, "Use an unexpired Lightning invoice with no amount"));
+          return fail(uiError(e, "Use an unexpired Lightning invoice"));
         }
         if (read !== reads.current) return;
+        // An invoice naming its amount fixes it, as a request does. The
+        // bridge pays whole sats.
+        if (invoice.amount_msat != null) {
+          if (invoice.amount_msat % 1000) return fail("Use a Lightning invoice for whole sats, or one with no amount");
+          setRequested(invoice.amount_msat / 1000);
+          amount.set(invoice.amount_msat / 1000);
+        }
       }
-      setRecipient({ withdraw: invoice?.invoice ?? normalized, lightning: invoice });
+      setRecipient({ withdraw: invoice?.invoice ?? invoice?.address ?? normalized, lightning: invoice });
+      // Details read again (a Lightning address's, after they changed)
+      // replace the slide control, so a slide begun before they arrived
+      // cannot confirm details its holder has not seen.
+      setConfirmation((value) => value + 1);
       setStatus("From a demo pool, while it lasts");
       setBridge(null);
       setReading(false);
@@ -1385,7 +1544,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           if (lightning && !status.lightning) {
             return fail("This bridge does not support Lightning withdrawals");
           }
-          if (lightning) {
+          if (lightning && !named) {
             try {
               const checked = await wallet.withdrawals.invoice(invoice.invoice, status.lightning.network);
               if (read !== reads.current) return;
@@ -1414,7 +1573,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     if (read !== reads.current) return;
     // Opened for a withdrawal: only a supported payout destination passes.
     if (start.withdraw) {
-      return fail("Enter a Bitcoin address or amountless Lightning invoice");
+      return fail(WITHDRAW_PROMPT);
     }
     try {
       const request = await wallet.parseRequest(normalized);
@@ -1494,29 +1653,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     nameField.current?.focus({ preventScroll: true });
   };
 
-  const enter = (value = "", { preserveError = false } = {}) => {
+  // Focus in the tap so iOS brings up the keyboard and its paste menu.
+  const paste = () => {
     cancelRead();
-    if (!preserveError) {
+    flushSync(() => {
       setRecipientError("");
       setSendError("");
-    }
-    setTyped(value);
-    setTyping(true);
-  };
-
-  const paste = async () => {
-    const read = ++reads.current;
-    setReading(true);
-    let text;
-    try {
-      text = await navigator.clipboard.readText();
-    } catch {
-      if (read === reads.current) enter();
-      return;
-    }
-    if (read !== reads.current) return;
-    const resolved = await resolve(text.trim(), { read });
-    if (resolved === false && read === reads.current) enter(text.trim(), { preserveError: true });
+      setTyped("");
+      setListErrors(null);
+      setTyping(true);
+    });
+    typedField.current?.focus({ preventScroll: true });
   };
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -1553,7 +1700,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
       }
       // The bridge's limits are checked before any coin is made: a coin it
       // will not pay is spent all the same.
-      const refusal = bridge ? withdrawalRefusal(bridge, sats, formatBtc) : "Checking the bridge";
+      const refusal = bridge ? withdrawalRefusal(bridge, sats, formatBtc) || lightningAddressRefusal(recipient.lightning, sats, formatBtc) : "Checking the bridge";
       if (refusal) {
         setStatus(refusal);
         shake();
@@ -1581,9 +1728,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const standing = withPad();
   const listed = standing.map((p, i) => ({ ...p, i })).filter((p) => p.address && (p.recipient || p.kept));
 
-  // Put payment `i` of `list` on the pad: its request read again (and its
-  // amount fixed if the request names one), its amount on the pad; one
-  // without a request yet goes to the first step.
+  // Put payment `i` on the pad. Pasted requests have already been parsed
+  // for this network. Other entries follow the usual recipient read.
   const show = (i, list) => {
     setPayments(list);
     setAt(i);
@@ -1593,12 +1739,141 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     setSendError("");
     setRequested(null);
     setRecipient(null);
-    setTell(!!list[i].tell);
-    setAddress(list[i].address);
-    amount.set(list[i].amount);
-    move(list[i].address ? "pad" : "to");
-    if (list[i].address) resolve(list[i].address, { preserve: true });
-    else setReading(false);
+    const payment = list[i];
+    setAddress(payment.address);
+    amount.set(payment.amount);
+    move(payment.address ? "pad" : "to");
+    setConfirmation((value) => value + 1);
+    if (payment.pasted && payment.recipient) {
+      setRecipient(payment.recipient);
+      setRequested(payment.recipient.amount == null ? null : Number(payment.recipient.amount));
+      setReading(false);
+    } else if (payment.address) {
+      resolve(payment.address, { preserve: true });
+    } else {
+      setReading(false);
+    }
+  };
+
+  // Whether text is something Send would take on its own: a link, a Glass
+  // request, or a withdrawal destination, each by the parser that reads it. Text marked as a request by its scheme counts even when
+  // it does not read, so a mistyped one is shown for correction.
+  const readsAsRecipient = async (piece) => {
+    if (/^(https?:\/\/|(web\+)?scsv:|bitcoin:|lightning:)/i.test(piece)) return true;
+    // A gift is recognised by its fragment alone, as the single read does.
+    if (giftFromLink(piece)) return true;
+    try {
+      if ((await wallet.parseRequest(piece))?.address) return true;
+    } catch {}
+    if (!wallet.withdrawals.available) return false;
+    if (lightningAddress(piece)) return true;
+    try {
+      // The prefix only chooses the parser. The parser also refuses an
+      // invoice that has expired or is for another network, which is an
+      // invoice all the same and must stay in view: one it refuses still
+      // counts when it is written as an invoice is, which no name is.
+      if (isLightningInvoice(piece)) return BOLT11_FORM.test(piece) || !!(await wallet.withdrawals.invoice(piece));
+      return !!(await wallet.withdrawals.isAddress(piece));
+    } catch {
+      return false;
+    }
+  };
+
+  const submitRequests = async (text, { editingList = false } = {}) => {
+    const read = ++reads.current;
+    // One request to an entry, numbered as the editor lists them.
+    const entries = (source) => {
+      const { done, draft } = listParts(source);
+      return [...done, draft.trim()].filter(Boolean).map((value, n) => ({ value, line: n + 1 }));
+    };
+    let lines = entries(text);
+    // A Bitcoin URI keeps its own commas, unless a piece
+    // after one is a recipient by the parsers Send reads with. Then the
+    // text was a list, and is read as one: its pieces become entries, so
+    // none is lost in a label or a name.
+    if (standaloneEntry(text) && text.includes(",")) {
+      const pieces = text.split(",").map((piece) => piece.trim()).filter(Boolean);
+      const further = await Promise.all(pieces.slice(1).map(readsAsRecipient));
+      if (read !== reads.current) return;
+      if (further.some(Boolean)) {
+        text = pieces.join("\n");
+        lines = entries(text);
+      }
+    }
+    const single = async () => {
+      listRead.current = null;
+      setListErrors(null);
+      setTyping(false);
+      // The entry itself: a comma or line break typed after it is no part of it.
+      const resolved = await resolve(lines[0]?.value ?? "", { read });
+      if (resolved === false && read === reads.current) {
+        setListErrors(editingList ? [] : null);
+        setTyping(true);
+      }
+    };
+    if (!editingList && lines.length < 2) return single();
+
+    listRead.current = read;
+    setReading(true);
+    setRecipientError("");
+    setSendError("");
+    setListErrors([]);
+    const existing = payments.filter((p, i) => i !== at && p.recipient);
+    const seen = new Set(existing.map((p) => p.recipient.address));
+    const unread = (line) => ({ line, error: "Use a Glass payment request", unread: true });
+    const row = async (request, line) => {
+      try {
+        const recipient = request && await wallet.parseRequest(request);
+        if (!recipient?.address) return unread(line);
+        const fixed = Number(recipient.amount ?? 0);
+        if (recipient.amount != null && (!Number.isSafeInteger(fixed) || fixed <= 0)) {
+          return { line, error: "Invalid requested amount" };
+        }
+        return { line, address: request, recipient, amount: fixed };
+      } catch {
+        return unread(line);
+      }
+    };
+    const parsed = await Promise.all(lines.map(({ value, line }) => row(ordinaryListRequest(value), line)));
+    if (read !== reads.current) return;
+    // A list corrected down to one line that is no ordinary request is
+    // read as a request entered on its own would be: a gift or withdrawal
+    // destination. One that does not read comes back to the field, still as
+    // a list being corrected: the next attempt is checked against the
+    // draft, and its text is kept if it fails too.
+    if (parsed.length === 1 && parsed[0].unread) return single();
+    setReading(false);
+
+    const errors = [];
+    for (const row of parsed) {
+      if (row.error) errors.push({ entry: row.line, message: row.error });
+      else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
+      else seen.add(row.recipient.address);
+    }
+    if (errors.length) {
+      setTyped(text);
+      setListErrors(errors);
+      setTyping(true);
+      return;
+    }
+
+    const imported = parsed.map(({ address, recipient, amount }) => ({
+      ...fresh(), address, recipient, amount, kept: amount > 0, pasted: true,
+    }));
+    const first = imported.findIndex((p) => !p.amount);
+    setTyping(false);
+    show(existing.length + Math.max(0, first), [...existing, ...imported]);
+  };
+
+  // The request editor: each entry finished by a comma or a line break is
+  // shown as a bubble that can be removed, with the one being typed after
+  // them. `typed` stays the whole text, one entry to a line.
+  const { done: entered, draft: entering } = listParts(typed);
+  const editEntries = (entries, draft) => {
+    cancelRead();
+    setTyped([...entries, draft].join("\n"));
+    setRecipientError("");
+    setListErrors((errors) => errors && []);
   };
 
   // +: the payment on the pad is kept, and a new one is begun.
@@ -1609,12 +1884,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   };
 
   // A payment listed, tapped: it comes onto the pad to check or change,
-  // once the one on the pad can be paid, so every payment kept can be. On
-  // the first step the one being chosen is left as it was kept, or dropped
-  // if it never was.
+  // once the one on the pad can be paid. Pasted rows are already parsed,
+  // so they can be reviewed in any order while their amounts are filled in.
+  // From recipient selection, choosing another row drops the active draft.
   const pick = (i) => {
     if (mode === "pad") {
       if (i === at) return;
+      if (payments[at].pasted && recipient?.address) {
+        show(i, withPad(sats > 0));
+        return;
+      }
       if (!ready(true)) return;
       show(i, withPad(true));
       return;
@@ -1630,6 +1909,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const drop = (i) => {
     const list = withPad().filter((_, j) => j !== i);
     if (i !== at) {
+      // A pending list must not restore a payment removed during its read.
+      // A single request being read replaces only the active payment.
+      if (mode === "to" && listRead.current === reads.current) cancelRead();
+      // A refusal of the batch as it was gives way to its new total, and
+      // a slide begun on that batch cannot confirm the one left.
+      setStatus("");
+      setConfirmation((value) => value + 1);
       setPayments(list);
       if (i < at) setAt(at - 1);
       return;
@@ -1689,9 +1975,14 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const reject = (failure) => {
       if (current.closed || attempt.current !== current) return;
       current.closed = true;
-      const { reason, removedQueued } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      const { reason, removedQueued, payeeChanged } = typeof failure === "string" ? { reason: failure } : failure ?? {};
       removeQueuedPayments(removedQueued);
       setSubmitting(false);
+      // A Lightning address whose payment details changed since the slide
+      // is read again here, so the pad shows them as they are now, and
+      // the next slide confirms those; until it answers there is nothing
+      // to slide for.
+      if (payeeChanged && payment.withdraw?.metadata != null) resolve(payment.withdraw.to, { preserve: true });
       setSendError(reason || "Could not send payment");
       setConfirmation((value) => value + 1);
     };
@@ -1705,6 +1996,32 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     return true;
   };
 
+  // A Lightning address's payment details (its description among them) go
+  // with it as shown and confirmed here, and its invoice must match them.
+  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+
+  // The post checked. Read through a ref when the check answers, so it
+  // sees Send as it is then. Only the first answer while the withdrawal
+  // still waits acts: after Back, Send closing, or an earlier answer, it
+  // does nothing more (the tokens are kept for the next slide).
+  const unlocked = useRef(null);
+  const unlockFor = (attempt) => () => unlocked.current(attempt);
+  unlocked.current = (attempt) => {
+    if (!attempt || awaitingPost.current !== attempt) return;
+    awaitingPost.current = null;
+    // For a waiting withdrawal there is nothing more to do here: Activity
+    // claims it with the new token.
+    if (start.unlock) {
+      onUnlocked?.();
+      return onDone();
+    }
+    // The withdrawal the slide asked for goes out with the token just
+    // earned, with no second slide. From the pad, where a refusal's reason
+    // shows; an invoice that expired meanwhile moves on to the first step.
+    go("pad");
+    if (ready(false)) dispatch(withdrawal());
+  };
+
   const confirm = () => {
     if (submitting) return false;
     // Called by a control since replaced: its payee and amount are stale.
@@ -1716,15 +2033,24 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         // with none kept, the post that earns them comes first.
         if (bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
           go("unlock");
+          awaitingPost.current = {};
           return false;
         }
-        return dispatch({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
+        return dispatch(withdrawal());
       }
       return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, contact: recipient.contact ?? null, tell: !!recipient.contact && tell });
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.withdraw)) {
-      setStatus("Check each payment before sending");
+      setStatus(batch.some((p) => p.pasted && !p.amount) ? "Choose an amount for each payment" : "Check each payment before sending");
+      shake();
+      return false;
+    }
+    // A list refuses a repeated receiving address when it is read; one
+    // added to its batch afterwards is refused here.
+    const paid = new Set();
+    if (batch.some((p) => p.pasted) && batch.some((p) => paid.size === paid.add(p.recipient.address).size)) {
+      setStatus("Two payments have the same recipient");
       shake();
       return false;
     }
@@ -1733,7 +2059,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
 
   // A listed payment's name: its contact's, or the address it pays.
   const label = (p) => {
-    if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${shortAddress(p.recipient.withdraw)}`;
+    if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${p.recipient.lightning?.address ?? shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
     return p.recipient?.contact?.name || (to && nameOf(to)) || shortAddress(to || p.address);
   };
@@ -1744,6 +2070,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const request = p.recipient;
     // A withdrawal is made on its own, so the bridge is the pad's.
     if (request?.withdraw) {
+      if (bridge && request.lightning?.address) {
+        const { min, max } = lightningAddressRange(bridge, request.lightning);
+        return `${formatBtc(min)} to ${formatBtc(max)} · routing fee covered`;
+      }
       return bridge
         ? request.lightning ? "Choose how much to receive · routing fee covered" : `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
         : "Checking the bridge";
@@ -1770,8 +2100,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
               <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
             </PressDepth>
             <div className="text-right tabular-nums">
-              <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
-              <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+              {p.pasted && !p.amount ? <div className="text-[12px]">Enter amount</div> : (
+                <>
+                  <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
+                  <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+                </>
+              )}
             </div>
             <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-8! w-8! border-0! px-0!">
               <Icon path={CLOSE_ICON} className="size-[12px]" />
@@ -1809,7 +2143,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
               mode === "scan"
                 ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
                 : mode === "unlock"
-                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
+                  ? ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]
                   : mode === "gift"
                     ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
                     : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
@@ -1870,10 +2204,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                 </PressDepth>
               )}
             </div>
-            <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
-              <TextAction icon={EDIT_ICON} onClick={() => enter()}>{start.withdraw ? "Enter address or invoice" : "Enter request"}</TextAction>
-              {reading && <span role="status">Reading request…</span>}
-            </div>
+            {(start.withdraw || reading) && (
+              <div className="flex items-center justify-between gap-2 pt-2 text-[12.5px]">
+                {start.withdraw && <TextAction icon={EDIT_ICON} onClick={paste}>Enter address or invoice</TextAction>}
+                {reading && <span role="status">Reading request…</span>}
+              </div>
+            )}
             <AnimatePresence initial={false}>
               {(recipientError || sendError) && (
                 <Collapse key={recipientError || sendError}>
@@ -1915,19 +2251,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         )}
         {mode === "unlock" && bridge?.gate && (
           <Slide key="unlock" dir={side} className="flex flex-1 flex-col">
-            <UnlockWithdrawals
-              bridge={bridge}
-              onUnlocked={() => {
-                // For a waiting withdrawal there is nothing more to do
-                // here: Activity claims it with the new token.
-                if (start.unlock) {
-                  onUnlocked?.();
-                  return onDone();
-                }
-                setStatus(`Unlocked: ${withdrawalTokens.left(bridge.owner, bridge.gate)} withdrawals`);
-                go("pad");
-              }}
-            />
+            {/* Its checks answer for the attempt it was opened for. */}
+            <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} />
           </Slide>
         )}
         {mode === "unlock" && !bridge?.gate && (
@@ -1952,7 +2277,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                   </TextAction>
                 </div>
               )}
-              {mode === "pad" && recipient?.lightning && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
+              {/* What a Lightning address's service says the payment is
+                  for, in full: the slide confirms it, and its invoice must
+                  carry exactly these details. */}
+              {mode === "pad" && recipient?.lightning?.address && recipient.lightning.description && (
+                <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-snug">
+                  “{recipient.lightning.description}”
+                </p>
+              )}
+              {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
               <AmountLine
                 amount={amount}
                 price={price}
@@ -1976,6 +2309,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
               <div className="mt-2">
                 <SlideToConfirm
                   key={confirmation}
+                  // Nothing to slide for while the payee is being read.
+                  disabled={mode === "pad" && reading}
                   onConfirm={mode === "gift" ? makeGift : confirm}
                   label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
                   confirmedLabel={mode === "gift" ? "Made" : "Sending"}
@@ -1987,19 +2322,74 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
       </AnimatePresence>
       {/* Left as it is while it closes, so it fades out whole. */}
       <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
-      <Modal open={typing} onClose={() => setTyping(false)} title={start.withdraw ? "Bitcoin address or Lightning invoice" : "Payment request"}>
+      <Modal open={typing} onClose={() => { if (!start.withdraw) cancelRead(); setTyping(false); }} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            setTyping(false);
-            if (typed.trim()) resolve(typed.trim());
-            else setRecipientError(start.withdraw ? "Enter a Bitcoin address or amountless Lightning invoice" : "Enter a payment request");
+            if (!typed.trim()) {
+              setTyping(false);
+              setRecipientError(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
+            } else if (start.withdraw) {
+              setTyping(false);
+              resolve(typed.trim());
+            } else {
+              submitRequests(typed, { editingList: listErrors !== null });
+            }
           }}
           className="flex flex-col gap-2"
         >
           {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
-          <FloatingLabelInput label={start.withdraw ? "Bitcoin address or Lightning invoice" : wallet.withdrawals.available ? "Request or address" : "Payment request"} value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} autoComplete="off" hintRow={false} />
-          <PressDepth type="submit" wrapperClassName="self-end">
+          {listErrors?.length > 0 && (
+            <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12.5px] text-red-600 dark:text-red-400">
+              {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
+            </ul>
+          )}
+          {start.withdraw ? (
+            <FloatingLabelInput label="Address, invoice or name@domain" value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
+          ) : (
+            <>
+              {entered.length > 0 && (
+                <ul aria-label="Requests entered" className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                  {entered.map((value, i) => (
+                    <li
+                      key={`${i}:${value}`}
+                      className={`flex max-w-full items-center gap-1 rounded-full border py-0.5 pl-2.5 pr-1 text-[12px] ${listErrors?.some((error) => error.entry === i + 1) ? "border-red-600 text-red-600 dark:border-red-400 dark:text-red-400" : "border-black dark:border-white"}`}
+                    >
+                      <span className="max-w-[14rem] truncate">{value}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove entry ${i + 1}`}
+                        onClick={() => editEntries(entered.filter((_, j) => j !== i), entering)}
+                        className="grid size-5 shrink-0 place-items-center rounded-full"
+                      >
+                        <Icon path={CLOSE_ICON} className="size-[9px]" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <textarea
+                ref={typedField}
+                aria-label={wallet.withdrawals.available ? "Request or address" : "Payment request"}
+                aria-invalid={listErrors?.length ? true : undefined}
+                aria-describedby={listErrors?.length ? "send-list-help send-list-errors" : "send-list-help"}
+                autoComplete="off"
+                spellCheck={false}
+                rows={2}
+                value={entering}
+                onKeyDown={(event) => {
+                  // Backspace in an empty field brings the last entry back to edit.
+                  if (event.key !== "Backspace" || entering || !entered.length) return;
+                  event.preventDefault();
+                  editEntries(entered.slice(0, -1), entered.at(-1));
+                }}
+                onChange={(event) => editEntries(entered, event.target.value)}
+                className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] dark:border-white dark:bg-black"
+              />
+              <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
+            </>
+          )}
+          <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
             Done
           </PressDepth>
         </form>
@@ -2245,7 +2635,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, shown, book, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, actions, onAsk, faucet }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2275,7 +2665,8 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
   // sheet is no shorter a way to hand a request over.
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   // A new amount or message asks a new request with the other kept; with
-  // neither, the any-amount request shows again. One at a time, each
+  // neither, the any-amount request shows again, once checked to be the
+  // stored wallet's (`onReveal`). One at a time, each
   // replacing the request the one before made, so edits made in quick
   // succession leave one request, not one each.
   const made = useRef(undefined);
@@ -2287,7 +2678,9 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
-      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
+      let entry = null;
+      if (amount || memo) entry = await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current);
+      else await onReveal();
       made.current = entry?.request ?? null;
       setShown(entry);
     });
@@ -2310,7 +2703,16 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
     const timer = setTimeout(() => onAsk(null), 450);
     return () => clearTimeout(timer);
   }, [asked, present]);
-  const uri = taking ? "" : current ? payUrl(current) : "";
+  // None once the tab starts to leave: this panel fades out with the
+  // request it last rendered, and its card and foot, in the frame's header
+  // and foot, are outside the pane that takes no taps while it leaves. The
+  // code comes off the card and Copy has nothing to copy.
+  const uri = !present || taking ? "" : current ? payUrl(current) : "";
+  // Offered by the code's own view alone: a press on its Copy that waited
+  // for the wallet is dropped once the contacts or the pad show instead.
+  const offered = useOffered(view === "show" && mode === "qr" ? uri : "", checked);
+  // What Copy and Share ask the stored wallet for.
+  const handed = () => current || "";
   const askedAmount = taking?.amount ?? shown?.amount ?? 0;
   const askedMemo = taking?.memo ?? shown?.memo ?? "";
 
@@ -2403,11 +2805,11 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
     view === "show" && mode === "qr" ? (
       <div className="flex w-full justify-center">
         {canShare ? (
-          <TextAction icon={SHARE_ICON} onClick={() => uri && share()} disabled={!uri}>
+          <TextAction icon={SHARE_ICON} onClick={() => uri && handOut(handed, offered, () => share())} disabled={!uri}>
             Share
           </TextAction>
         ) : (
-          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!uri}>
+          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && handOut(handed, offered, (checked) => copy(uri, offered, checked))} disabled={!uri}>
             {status === "copied" ? "Copied" : "Copy"}
           </TextAction>
         )}
@@ -2504,6 +2906,9 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
     ) : (
       <span className="min-w-0 flex-1" />
     );
+  // Both the top section and the foot fade out with the request they last
+  // rendered (`Fade`), which the wallet may no longer hold by then: they
+  // take no taps while they leave, and the card drops its code.
   // The top section: the field and the buttons, as on Send; in QR mode the
   // card instead, from the buttons' top down over the pane (`QrCard`).
   const room = useRef(null);
@@ -2541,9 +2946,9 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
       {header &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            <motion.div key={view === "show" && mode === "qr" ? "card" : "field"} {...FADE} className="absolute inset-0">
+            <Fade key={view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
               {top}
-            </motion.div>
+            </Fade>
           </AnimatePresence>,
           header,
         )}
@@ -2551,9 +2956,9 @@ export function RequestPanel({ request, shown, book, price, header, foot, initia
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
             {footContent && (
-              <motion.span key={`${view}-${mode}`} {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+              <Fade as="span" key={`${view}-${mode}`} className="flex w-full min-w-0 items-center justify-between gap-1">
                 {footContent}
-              </motion.span>
+              </Fade>
             )}
           </AnimatePresence>,
           foot,
@@ -2686,7 +3091,9 @@ function ModeButtons({ mode, gearOn, onMode, onGear }) {
 // outline, which is one path with the notch cut out of it: the same border,
 // corners, depth, highlight, press and focus ring as the buttons beside
 // it, on a face that stays white for the code. A press opens the pad.
-function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
+function QrCard({ uri: current, amount, memo, price, room, buttons, onClick }) {
+  // A card fading out keeps the request it last rendered: no code to scan.
+  const uri = useIsPresent() ? current : "";
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [tagHeight, setTagHeight] = useState(0);
   const tag = useRef(null);
@@ -3144,10 +3551,14 @@ function useGift() {
   };
 
   useEffect(() => {
-    if (freshGift || !wallet.hasStoredWallet()) return;
-    const pending = new Set(wallet.pendingGifts());
-    if (giftLink) pending.add(giftLink.secret);
-    for (const secret of pending) take(secret);
+    if (freshGift || !opened || !wallet.hasStoredWallet()) return;
+    // Gift addresses are derived by WASM. Wait for the stored wallet to
+    // open before deciding which pending entries belong to this network.
+    opened.then(() => {
+      const pending = new Set(wallet.pendingGifts());
+      if (giftLink) pending.add(giftLink.secret);
+      for (const secret of pending) take(secret);
+    }, () => {});
   }, []);
 
   const create = () => {
@@ -3261,6 +3672,61 @@ function GiftLanding({ secret, onCreate }) {
   );
 }
 
+// The two ways on from a stored wallet of the network this app ran before a
+// restart: save its file, which restores it wherever that network still
+// runs, or remove it from this browser so a new wallet can be made. Removing
+// takes a second tap, after the warning that it is gone from here.
+function PreviousNetworkWallet({ onRemoved }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Not awaited before the share: the share sheet opens only within the tap.
+  const save = () => {
+    setError("");
+    wallet.savePreviousNetworkKeyfile().catch((e) => setError(uiError(e, "Could not save the wallet file")));
+  };
+  const start = async () => {
+    setError("");
+    // Both taps are for one revision of the keyfile: if a newer one is
+    // stored by either, the warning is withdrawn, and where a file was
+    // saved, until the newer one is saved.
+    if (!confirming) {
+      try {
+        wallet.askToDiscardPreviousNetworkWallet();
+      } catch (e) {
+        return setError(uiError(e, "Could not remove the previous wallet"));
+      }
+      return setConfirming(true);
+    }
+    setBusy(true);
+    try {
+      await wallet.discardPreviousNetworkWallet();
+      onRemoved();
+    } catch (e) {
+      setError(uiError(e, "Could not remove the previous wallet"));
+      setConfirming(false);
+      setBusy(false);
+    }
+  };
+  // The warning takes the explanation's place, so the banner stays short.
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-[12.5px] leading-relaxed text-black dark:text-white">
+        {confirming
+          ? "This removes the previous wallet from this browser. Without its saved file or its 12 words, it can't be recovered."
+          : "The network was restarted, so this wallet's coins can't be used here. Save its file to keep it, then start a new wallet."}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <PressDepth onClick={save} className="h-8!">Save previous wallet</PressDepth>
+        <PressDepth onClick={start} disabled={busy} className="h-8!">
+          {confirming ? "Remove it and start new" : "Start new wallet"}
+        </PressDepth>
+      </div>
+      {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
+
 // The wallet's 12 words, read from its keyfile, in the same grid: with the
 // encrypted backup at the courier they restore the wallet. The wallet file
 // restores it without the courier.
@@ -3340,9 +3806,19 @@ function QueuedButton({ landing, onResend, onRemove }) {
 }
 
 // A gift link's row button: copy the link again, or remove the row. Once the
-// gift is received the link is no more offered, only Remove.
-function GiftButton({ secret, received, onRemove }) {
+// gift is received the link is no more offered, only Remove; nor is the link
+// of a gift made on another network (`received` is set for both).
+function GiftButton({ secret, received, unverified, onRemove }) {
   const [open, setOpen] = useState(false);
+  // Whether the gift is this network's is not known yet (the wasm is
+  // loading): nothing is offered until it is.
+  if (unverified && !received) {
+    return (
+      <PressDepth aria-label="Gift link" disabled className="h-8! w-8! px-0!">
+        <Icon path={COPY_ICON} className="size-[14px]" />
+      </PressDepth>
+    );
+  }
   if (received) {
     return (
       <PressDepth aria-label="Remove" onClick={onRemove} className="h-8! w-8! px-0!">
@@ -3566,15 +4042,26 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
     created: q.created,
     queued: q,
   }));
-  const given = [...gifts].reverse().map((g) => ({
-    id: `gift-${g.id}`,
-    direction: "OUTGOING",
-    amount: g.amount,
-    status: "GIFT",
-    created: g.created,
-    memo: g.status === "claimed" ? "" : "Copy the link until it is received",
-    gift: g,
-  }));
+  // A gift made on another network (before a restart of this one) keeps its
+  // row, to be removed, but its link is not offered: opened here it names
+  // another address than the one the gift was paid to.
+  // Before the wasm is in, where a gift was made cannot be told
+  // (`undefined`): its row offers neither its link, which on another network
+  // names an address nothing was paid to, nor Remove, which would delete
+  // the secret of a gift that may be this network's.
+  const given = [...gifts].reverse().map((g) => {
+    const here = wallet.givenHere(g);
+    return {
+      id: `gift-${g.id}`,
+      direction: "OUTGOING",
+      amount: g.amount,
+      status: "GIFT",
+      created: g.created,
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : "Not claimed yet. Copy the link to share it.",
+      gift: g,
+      giftHere: here,
+    };
+  });
   const rows = [...transfers];
   for (const row of [
     ...requests.map((entry) => ({
@@ -3628,7 +4115,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                       {tx.queued ? (
                         <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                       ) : tx.gift ? (
-                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed"} onRemove={() => onRemoveGift(tx.gift)} />
+                        <GiftButton secret={tx.gift.secret} received={tx.gift.status === "claimed" || tx.giftHere === false} unverified={tx.giftHere === undefined} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
                         tx.withdrawal?.needsToken ? (
                           <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
@@ -3727,12 +4214,39 @@ export function App() {
   };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
+  // Which network a gift was made on is known once the wasm has loaded: its
+  // row is drawn again then.
+  useEffect(() => {
+    let live = true;
+    Promise.resolve(opened).catch(() => {}).then(() => live && syncGifts());
+    return () => void (live = false);
+  }, []);
   useEffect(() => {
     const sync = (event) => givenGiftStore.handlesStorageEvent(event) && syncGifts();
     addEventListener("storage", sync);
     return () => removeEventListener("storage", sync);
   }, []);
   const [request, setRequest] = useState("");
+  // The wallet `request` was issued by, and the wallet verified to be
+  // stored here since Request was last opened (`{ owner }`, `null` while the
+  // check is pending): until it is, no request is shown, and one is shown
+  // only for the wallet that issued it. The count tells a later opening, or
+  // a change of wallet, from the one a check was started for.
+  const requestOwner = useRef(null);
+  const [requestCheck, setRequestCheck] = useState(null);
+  const requestOpening = useRef(0);
+  // What `request` and the check hold now, for a check started outside a
+  // render.
+  const requestNow = useRef(request);
+  requestNow.current = request;
+  const requestCheckNow = useRef(null);
+  requestCheckNow.current = requestCheck;
+  // Set with its ref: a check started before the next render (a wallet event)
+  // must see what was just set, not what the last render showed.
+  const setCheck = (check) => {
+    requestCheckNow.current = check;
+    setRequestCheck(check);
+  };
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   // Activity opens a code for this visit without changing the preferred mode.
@@ -3816,6 +4330,8 @@ export function App() {
   // any-amount one; picked there or from its row in Activity.
   const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
   useStoredBy(SHOWN_REQUEST_KEY, setShownRequest, null);
+  const shownRequestNow = useRef(shownRequest);
+  shownRequestNow.current = shownRequest;
   const showRequest = (request) => {
     if (renderedGeneration !== walletGeneration.current || !metadata.identity || (metadataIdentity && !metadata.isCurrent(metadataIdentity))) return;
     writeJson(SHOWN_REQUEST_KEY, request);
@@ -3847,7 +4363,14 @@ export function App() {
   };
   const createRequest = async (...args) => {
     const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
-    return actions.create(...args);
+    const entry = await actions.create(...args);
+    // The request just made is shown as a saved one, so for the wallet
+    // verified to be stored now: the one that issued it, which may not have
+    // been here, or opened, when Request was. The same check decides the
+    // any-amount request behind it: if another wallet is here by now, or
+    // none can be told, that one is not left on screen in its place.
+    await revealHeld();
+    return entry;
   };
   // The contact calls, each followed by a refresh so the screen shows them.
   const contactActions = useMemo(() => {
@@ -3905,8 +4428,9 @@ export function App() {
         setPendingChanges(new Map());
         setWalletFrameKey(walletGeneration.current);
         setRequest("");
-        setRequestLink("");
         requestUsed.current = false;
+        requestOwner.current = null;
+        requestOpening.current++;
         setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
         setView({ tab: "activity", dir: 1 });
         setFailure(null);
@@ -3947,6 +4471,21 @@ export function App() {
     giftsChecked.current = Date.now();
     for (const g of readGifts()) {
       if (g.status === "claimed" || Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS) continue;
+      // A record saved before records carried the address its gift was made
+      // at says nothing of its network: it is offered again once this
+      // network shows the gift was made here.
+      if (typeof g.address !== "string") {
+        try {
+          const address = await wallet.giftMadeHere(g.secret);
+          if (address) {
+            givenGiftStore.locate(g.id, address);
+            syncGifts();
+            g.address = address;
+          }
+        } catch {}
+      }
+      // A gift of another network has no status on this one.
+      if (!wallet.givenHere(g)) continue;
       try {
         const { status } = await wallet.giftStatus(g.secret);
         givenGiftStore.advance(g.id, status);
@@ -3985,7 +4524,12 @@ export function App() {
         requestUsed.current = true;
       }
       if (fresh && live.current.tab === "request") showTab("activity");
-    } catch {}
+    } catch {
+    } finally {
+      // A refresh follows every change another tab makes to the wallet, and
+      // fails once it is gone: Request is checked again either way.
+      if (live.current.tab === "request") verifyShownRef.current?.();
+    }
   }, []);
   refreshRef.current = refresh;
 
@@ -4046,6 +4590,21 @@ export function App() {
       },
       (e) => {
         if (cancelled) return;
+        // One made on the network this app ran before a restart never opens
+        // here: Retry would only fail again. The user saves its file or
+        // removes it (`PreviousNetworkWallet`). Removed, the page loads again
+        // as on a first visit, with nothing kept of the failed open: the
+        // login (or a gift link's landing), where Create, the words and a
+        // saved file work as in a browser that never held a wallet.
+        if (wallet.hasStoredWallet() && wallet.storedIsOtherNetwork()) {
+          setFailure({
+            key: Date.now(),
+            title: "This wallet is from before a restart",
+            persistent: true,
+            body: <PreviousNetworkWallet onRemoved={() => location.reload()} />,
+          });
+          return;
+        }
         // A wallet stored here stays on screen with the reason and Retry:
         // the login's Create would replace it. One this app cannot read
         // goes to the login, where a new wallet or a saved file replaces it.
@@ -4064,6 +4623,7 @@ export function App() {
       },
     );
     const unsubscribe = wallet.subscribeEvents((event) => {
+      if (event.type === "wallet_changed" || event.type === "wallet_reloaded") invalidateShownRef.current?.();
       if (event.type.startsWith("stream_") || timer) return;
       timer = setTimeout(() => {
         timer = null;
@@ -4105,23 +4665,141 @@ export function App() {
     if (payment) openSend(payment);
   }, [screen, openSend]);
 
+  // Put on Request what one check of the stored wallet allows: `held`, the
+  // request it showed before, if the wallet verified is the one that issued
+  // it, else a request that wallet issued ahead, else one made now. No
+  // address shows unless the wallet stored here is verified to be the one
+  // that issued it (`checkStored`): another tab can have replaced the
+  // wallet, or the network restarted as another, since it was issued, and a
+  // payment to such an address is lost. One check gives the owner and, with
+  // no pause after it, the request shown for that owner: two checks could
+  // find two wallets, and show one's request, or its saved list, as verified
+  // for the other. A check that fails, or a request that cannot be taken
+  // (its cache could not be written), shows no address either.
+  const showChecked = async (held, opening, again = false) => {
+    let owner;
+    let holds = () => false;
+    let next = "";
+    try {
+      walletIsOpen();
+      const check = await wallet.checkStored();
+      if (opening !== requestOpening.current) return;
+      // No address before the wallet is this tab's to use: Create shows the
+      // wallet while the one made ahead is still being taken as the user's
+      // (`takeWallet`), and until that succeeds a restore in another tab
+      // may replace it, and with it any address handed out here. Nothing
+      // shows meanwhile, and the check is made again once the wallet has
+      // opened. A wallet that does not open shows no address.
+      if (!walletIsOpen()) {
+        // Once, and only when the opening awaited did open a wallet: one
+        // that ended with none open (`unlocked: false`) has already
+        // settled, and would bring this check straight back, over and over.
+        if (!again) {
+          walletOpened().then(
+            (result) => result?.unlocked !== false && opening === requestOpening.current && showChecked(held, opening, true),
+            () => {},
+          );
+        }
+        throw new Error("The wallet is not open yet");
+      }
+      owner = check.owner;
+      holds = check.holds;
+      if (held && owner && owner === requestOwner.current && holds(held)) next = held;
+      else {
+        // A request that cannot be taken (its cache could not be written)
+        // is made under the wallet's lock, for the wallet this check did
+        // verify: the owner stands, so a request of another wallet's is
+        // not taken for it.
+        try {
+          next = check.take() || "";
+        } catch {}
+        if (!next && typeof owner === "string") {
+          try {
+            const made = await wallet.createLightningInvoice();
+            if (made.owner === owner) next = made.encoded_invoice;
+          } catch {}
+          if (opening !== requestOpening.current) return;
+        }
+      }
+    } catch {
+      if (opening !== requestOpening.current) return;
+      owner = undefined;
+      holds = () => false;
+      next = "";
+    }
+    if (next !== held) requestUsed.current = false;
+    requestOwner.current = next ? owner : null;
+    // Noted at once: a check made again before the next render (the wallet
+    // changed in another tab) must test the address just selected, not find
+    // none and keep it for the owner's sake.
+    requestNow.current = next;
+    setRequest(next);
+    setCheck({ owner: owner ?? null, holds });
+  };
+
+  // While Request is open, look again at the wallet stored here, and at the
+  // destination on show: the request, or the saved request picked to show. When the
+  // wallet is no longer the one Request was checked for, or its keyfile no
+  // longer holds that destination (an older file of it restored), what shows
+  // is replaced as on a new opening; a saved request no longer held stops
+  // showing. A request is never left on screen for a wallet that is not
+  // verified to be here.
+  //
+  // `hide`: another tab has just changed the wallet. A destination on show
+  // is taken off at once, before any call this tab has queued settles, and
+  // shows again only once this check, made outside the wallet's queue, finds
+  // it still held. A check under way when the change came is started again:
+  // it may have read the wallet from before.
+  const recheckShown = async (hide) => {
+    if (live.current.tab !== "request") return;
+    const checked = requestCheckNow.current;
+    const opening = ++requestOpening.current;
+    if (!checked) {
+      setCheck(null);
+      return showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", opening);
+    }
+    const request = requestNow.current;
+    if (hide && (request || shownRequestNow.current)) setCheck(null);
+    let check = { owner: undefined, holds: () => false };
+    try {
+      check = await wallet.checkStored();
+    } catch {}
+    if (opening !== requestOpening.current) return;
+    const { owner, holds } = check;
+    const keep =
+      typeof owner === "string" && owner === checked.owner
+        ? !request || holds(request)
+        : !request && (owner === undefined || (owner === null && checked.owner === null));
+    if (keep) {
+      setCheck(typeof owner === "string" ? { owner, holds } : { owner: checked.owner, holds: () => false });
+      return;
+    }
+    setCheck(null);
+    await showChecked("", opening);
+  };
+  const verifyShown = () => recheckShown(false);
+  const verifyShownRef = useRef(null);
+  verifyShownRef.current = verifyShown;
+  const invalidateShown = () => recheckShown(true);
+  const invalidateShownRef = useRef(null);
+  invalidateShownRef.current = invalidateShown;
+
+  // A request held from before shows again, once more for the wallet
+  // verified to be stored now (the amount and message cleared on the pad).
+  const revealHeld = () => showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", ++requestOpening.current);
+
   const openRequest = (initialMode = null) => {
     setRequestInitialMode(initialMode);
     // The request shown last time stays until a payment comes in: each
-    // address issued is one more for every sync to look up.
-    if (request && !requestUsed.current) return showTab("request");
-    requestUsed.current = false;
-    // The request issued ahead shows in the first frame; without one (the
-    // wallet cannot issue one yet) the code is made as soon as it can.
-    const issued = wallet.takeIssuedRequest();
-    setRequest(issued || "");
-    if (!issued) {
-      const generation = walletGeneration.current;
-      opened.then(() => wallet.createRequest()).then((made) => {
-        if (generation === walletGeneration.current) setRequest((shown) => shown || made);
-      }, () => {});
-    }
+    // address issued is one more for every sync to look up. Nothing shows
+    // while the check is pending: not that request, and not a saved request
+    // picked to show, which is the wallet's whose saved list this tab has
+    // open.
+    const held = request && !requestUsed.current ? request : "";
+    const opening = ++requestOpening.current;
+    setCheck(null);
     showTab("request");
+    showChecked(held, opening);
   };
 
   // Ask `contact` to pay: a request for `amount` (any, with 0) and `memo`,
@@ -4136,12 +4814,12 @@ export function App() {
   // The faucet's ask stays on record until an actual payment answers it;
   // admission and proof recovery alone do not establish receipt.
   const offers = useFaucetOffers(wallet.FAUCET, WELCOME_RETRY);
-  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
+  const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
     offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
   });
   const faucetTab = useFaucetTab({
-    scope: faucetContext.token, onAsk: askFaucet, onReturn: returnToFaucet,
+    scope: faucetContext.token, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet,
     offers, asks: faucetAsks, welcomed, busy: faucetBusy,
     coordinationAvailable: canCoordinateFaucet, claims: faucetClaims, notice: faucetNotice,
   });
@@ -4349,16 +5027,21 @@ export function App() {
     if (current()) refresh();
   };
 
-  // Withdraw to a Bitcoin address through the bridge, with the next kept
+  // Withdraw to a Bitcoin address or Lightning through the bridge, with the next kept
   // token the bridge will take (`withdrawWithTokens`). Once the coin is made
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner }, report) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner, metadata }, report) => {
     try {
       await opened;
+      // A Lightning address is asked for an invoice of this amount now,
+      // before any token is taken or coin made; the withdrawal pays that.
+      const destination = lightningAddress(to)
+        ? await invoiceForLightningAddress(to, amount, { bridge: wallet.withdrawals.bridge, metadata, parse: (invoice) => wallet.withdrawals.invoice(invoice) })
+        : to;
       await withdrawWithTokens({
-        withdraw: (token) => wallet.withdrawals.withdraw(owner, to, amount, token),
+        withdraw: (token) => wallet.withdrawals.withdraw(owner, destination, amount, token),
         used: (token) => wallet.withdrawals.used(owner, token),
         tokens: withdrawalTokens,
         owner,
@@ -4383,14 +5066,14 @@ export function App() {
       report({
         key: Date.now(),
         landing,
-        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Withdrawing ${formatBtc(amount)} failed`,
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : e?.payeeChanged ? "Payment details changed" : `Withdrawing ${formatBtc(amount)} failed`,
         detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : uiError(e, "Could not withdraw"),
         actionLabel: "Retry",
         action: () => {
           setFailure(null);
           openSend(to, amount);
         },
-      }, "not-made");
+      }, "not-made", e?.payeeChanged ? { payeeChanged: true } : {});
     }
   };
 
@@ -4405,7 +5088,9 @@ export function App() {
     // Unfunded attempts can be removed explicitly from Activity.
     const secret = await wallet.giveGift(amount, (fresh) => {
       // Persist this gift before paying. A storage error aborts the payment.
-      givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
+      // The address its secret names here marks the network it is made on:
+      // on another, the same link would name an address nothing was paid to.
+      givenGiftStore.add({ secret: fresh, address: wallet.giftAddress(fresh), amount, created: new Date().toISOString() });
       syncGifts();
     });
     refresh().then(() => wallet.deliverPending());
@@ -4561,9 +5246,12 @@ export function App() {
             </PressDepth>
           )
         }
+        dismissible={!failure.persistent}
         onDismiss={() => setFailure(null)}
         dismissLabel="Dismiss"
-      />
+      >
+        {failure.body}
+      </CollapsibleBanner>
     ),
     ...Object.values(metadataFailures).filter((error) => !error.dismissed).map((error) => (
       <CollapsibleBanner
@@ -4746,8 +5434,9 @@ export function App() {
                     )}
                     {tab === "request" && (
                       <RequestPanel
-                        request={request}
-                        shown={requests.find((entry) => entry.request === shownRequest) ?? null}
+                        request={requestCheck ? request : ""}
+                        checked={requestCheck}
+                        shown={(requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                         book={book}
                         price={price}
                         initialMode={requestInitialMode}
@@ -4755,6 +5444,7 @@ export function App() {
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
+                        onReveal={revealHeld}
                         onShow={showRequest}
                         onCourier={async () => {
                           const shown = request;

@@ -25,6 +25,57 @@ use tokio::sync::Mutex;
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
+/// The genesis root of the network the `glass wallet` binary is on in these
+/// tests: it is given the window and derives its identity with an empty DA marker. The
+/// in-process nodes run the same network ([`on_the_binarys_network`]), and
+/// wallets made here bind its genesis root.
+fn genesis() -> glass_core::ledger::StateRoot {
+    glass_core::ledger::StateRoot::genesis_of(
+        &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+    )
+}
+
+/// What tells the binary which network a wallet is on, with no service to
+/// reach: the settings the network identity derives from. A keyfile is
+/// opened only under the network it was made on, so even an offline command
+/// is given these.
+fn offline_flags() -> Vec<String> {
+    vec![
+        "--publisher-key".into(),
+        hex::encode(
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                .public()
+                .to_bytes(),
+        ),
+        "--uniqueness-window".into(),
+        WINDOW.to_string(),
+    ]
+}
+
+/// A fresh wallet as the binary would make one offline: bound to the genesis
+/// root of the binary's network and recorded as made on it, so the binary
+/// opens its keyfile.
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+    let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
+    Wallet::generate_at(rng, genesis()).on_network(network)
+}
+
+/// Configure the binary's network with its pinned publisher, consensus
+/// window and default DA marker.
+fn on_the_binarys_network(
+    config: glass_core::ledger::LedgerConfig,
+) -> glass_core::ledger::LedgerConfig {
+    glass_core::ledger::LedgerConfig {
+        consensus: glass_core::parameters::Consensus::new(
+            glass_core::parameters::MAX_ANCHOR_AGE,
+            WINDOW,
+        ),
+        unbound_for_testing: false,
+        publisher: Some(PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public()),
+        ..config
+    }
+}
+
 /// A publisher, a vRPC and a validator over one in-memory DA, each served on
 /// an ephemeral port. The handles let the test flush and scan between CLI calls.
 struct Nodes {
@@ -46,23 +97,37 @@ impl Nodes {
         let da = MemoryDa::default();
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let validator_hex = hex::encode(validator.public().serialize());
-        let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-            uniqueness_window: WINDOW,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-            retention: 2 * WINDOW,
-        })));
+        let vrpc = Arc::new(Mutex::new({
+            let config = VrpcConfig {
+                uniqueness_window: WINDOW,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                retention: 2 * WINDOW,
+            };
+            FullVrpc::with_ledger(
+                config,
+                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                    FullVrpc::ledger_config(config),
+                ))),
+            )
+        }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
         let validator_url = serve(validator_server::router(validator, ledger)).await;
-        let publisher = Arc::new(Mutex::new(Publisher::new(
-            da.clone(),
-            PublisherConfig {
+        let publisher = Arc::new(Mutex::new({
+            let config = PublisherConfig {
                 max_bundle_size: 4,
                 max_queue: 10_000,
                 uniqueness_window: WINDOW,
                 max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-            },
-            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
-        )));
+            };
+            Publisher::with_ledger(
+                da.clone(),
+                config,
+                PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
+                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                    Publisher::<MemoryDa, glass_core::ledger::Pruned>::validator_config(config),
+                ))),
+            )
+        }));
         let vrpc_url = serve(vrpc_server::router(
             vrpc.clone(),
             glass_node::publications::PublicationIndex::default(),
@@ -219,9 +284,9 @@ async fn courier_delivery_and_receive_through_the_binary() {
     );
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, bob, carol) = (
-        Wallet::generate(&mut rng),
-        Wallet::generate(&mut rng),
-        Wallet::generate(&mut rng),
+        new_wallet(&mut rng),
+        new_wallet(&mut rng),
+        new_wallet(&mut rng),
     );
     alice.mint(Value(10)).unwrap();
     for (path, wallet) in [(&alice_key, &alice), (&bob_key, &bob), (&carol_key, &carol)] {
@@ -311,7 +376,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
         assert!(ok, "{err}");
         assert!(out.contains("nothing new at the courier"), "{out}");
     }
-    let (ok, _, err) = glass(&dir, &bob_key, &[], &["receive"]).await;
+    let (ok, _, err) = glass(&dir, &bob_key, &offline_flags(), &["receive"]).await;
     assert!(!ok);
     assert!(err.contains("courier is required"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(3));
@@ -380,7 +445,7 @@ async fn contacts_and_requests_through_the_binary() {
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     for path in [&alice_key, &bob_key] {
-        std::fs::write(path, Wallet::generate(&mut rng).to_keyfile()).unwrap();
+        std::fs::write(path, new_wallet(&mut rng).to_keyfile()).unwrap();
     }
     let flags = nodes.flags();
     let run = async |keyfile: &Path, args: &[&str]| {

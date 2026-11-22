@@ -100,7 +100,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       # The app for this network: its network.json names the staging origin
-      # and pins the keys and the sequencing mode the config beside it sets.
+      # and pins the keys, consensus windows, sequencing mode and DA marker
+      # from the node config it deploys.
       - name: Build the web app
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}

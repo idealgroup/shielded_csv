@@ -33,6 +33,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, applied_at: 0, sent_at: 0, requests: [] };
   const book = { contacts: [alice], introductions: [], requested: [], addresses: {} };
   const wallet = {
+    subscribeEvents: () => () => {},
+    handOutRequest: async (request, start) => { start(); },
     metadata,
     pendingGifts: () => [], hasStoredWallet: () => false, isGiftSecret: () => false,
     createWallet: async () => {}, courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
@@ -51,7 +53,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       // panel below with React DOM; there is no test flag in production code.
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
-        useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
+        useReducedMotion: () => true, useIsPresent: () => present, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
       if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name.includes("captcha")) return { GATED: true };
@@ -68,7 +70,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       // Rendering that exit frame lets assertions catch a blank/retitled panel.
       if (name.includes("modal")) return { Modal: ({ open, onClose, title, children }) => React.createElement("section", { "data-modal-open": String(open) },
         React.createElement("h2", null, title), React.createElement("button", { "aria-label": "Close modal", onClick: onClose }), children) };
-      if (name === "./motion.jsx") return { Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
+      if (name === "./motion.jsx") return { Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { formatBtc: amount => `₿ ${amount}`, useFit: () => () => {} };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
@@ -85,8 +87,10 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const pane = document.createElement("main"); host.append(pane);
   const requests = [];
   const root = createRoot(pane);
+  let present = true, rerender;
   function App() {
     const [entry, setEntry] = React.useState(shown);
+    rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
       header, foot, initialMode, onFoot() {}, actions: {}, onCourier() {}, onAsk: async () => {},
@@ -104,6 +108,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     card() { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label")?.startsWith("Change the amount or message")); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(action) { await act(async () => { action(); await tick(); }); },
+    // The tab starts to slide away: Motion tells the panel it is leaving.
+    async leave() { await act(async () => { present = false; rerender(); await tick(); }); },
     async close() { await act(async () => root.unmount()); host.remove(); },
   };
 }
@@ -122,6 +128,15 @@ test("real RequestPanel: reopening an in-flight QR edit preserves its terms and 
     await app.settle(() => gate.resolve());
     assert.equal(app.button("Copy").disabled, false);
   } finally { gate.resolve(); await app.close(); }
+});
+
+test("real RequestPanel: a tab that starts to leave offers nothing of the request it last showed", async () => {
+  const app = await harness();
+  try {
+    assert.equal(app.button("Copy").disabled, false);
+    await app.leave();
+    assert.equal(app.button("Copy").disabled, true);
+  } finally { await app.close(); }
 });
 
 test("real RequestPanel: an older QR save result cannot replace a newer pending draft", async () => {

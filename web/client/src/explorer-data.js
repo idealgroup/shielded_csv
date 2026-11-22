@@ -77,6 +77,36 @@ export function createBlockRefresh(get, pageSize) {
   };
 }
 
+// `/pending` lists a bounded part of what the publisher holds: the first
+// queued nullifiers and the oldest bundles in flight, with a count of each.
+// `count` is the sigils known to be pending: exact for the queue, and a lower
+// bound (`atLeast`) when bundles were left out, since their sizes are not
+// given. `partial` says some pending nullifier is not listed, so one absent
+// from the lists is not thereby known to have landed. Before the first answer
+// (`unread`) nothing is listed at all, which is partial too.
+export function pendingSummary(pending) {
+  const queued = pending.queued ?? [];
+  const bundles = pending.in_flight ? [pending.in_flight, ...(pending.additional_in_flight ?? [])] : [];
+  const queuedCount = Math.max(pending.queued_count ?? 0, queued.length);
+  const atLeast = (pending.in_flight_count ?? 0) > bundles.length;
+  return {
+    bundles,
+    count: queuedCount + bundles.reduce((count, bundle) => count + bundle.nullifiers.length, 0),
+    atLeast,
+    partial: Boolean(pending.unread) || atLeast || queuedCount > queued.length,
+  };
+}
+
+// Ask where each nullifier was published, one request at a time. `stopped`
+// is consulted before every request, so a caller whose reason for asking has
+// lapsed while one was in the air sends no further nullifier.
+export async function readPublications(lookup, nullifiers, stopped, onRead) {
+  for (const nullifier of nullifiers) {
+    if (stopped()) return;
+    if (await lookup.read(nullifier)) onRead();
+  }
+}
+
 // Keep raw lookup answers: sequencing mode may still be loading when a
 // response arrives. Only the current mode decides how a cached answer is shown.
 export function createPublicationLookup(get) {
@@ -193,7 +223,7 @@ function bundleBody(publisher, signature, groups, mine, prefix) {
 
 // A validator-sequenced block as a batch carries it: its bundle's length,
 // the bundle, the ledger root after the block, and the validator's
-// signature over the block (the consensus version, its ordinal, bundle and
+// signature over the block (its network, ordinal, bundle and
 // root).
 function carriedBlockParts(block, mine, formatDigits) {
   const o = block.ordinal;
@@ -202,7 +232,7 @@ function carriedBlockParts(block, mine, formatDigits) {
     { key: `len-${o}`, text: le(96 + 33 * block.groups.length + 128 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's bundle. Raw DA decoding alone does not establish acceptance." },
     ...bundleBody(block.publisher, block.bundle_signature, block.groups, mine, `${o}-`),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
-    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: the consensus version, its ordinal, its bundle and its root. This browser has not verified it." },
+    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: its network, its ordinal, its bundle and its root. This browser has not verified it." },
   ];
 }
 

@@ -10,6 +10,23 @@ import pathlib
 import re
 
 FIELDS = {(None, 'scan_start_height'), (None, 'marker'), ('publisher', 'pubkey'), ('validator', 'pubkey')}
+# The consensus windows and the sequencing mode are part of the network
+# identity. The comparison applies the node's defaults, so stating a
+# default explicitly (or dropping it) is no change, and a complete config
+# need not state them. The two window defaults are the node's
+# (DEFAULT_UNIQUENESS_WINDOW and DEFAULT_MAX_ANCHOR_AGE in node_config.py,
+# from crates/core/src/parameters.rs), repeated here because this script is
+# copied to the host alone; deploy/tests/test_l2_identity.py checks they agree.
+UNIQUENESS_WINDOW = (None, 'uniqueness_window')
+MAX_ANCHOR_AGE = (None, 'max_anchor_age')
+SEQUENCING = (None, 'sequencing')
+DEFAULT_UNIQUENESS_WINDOW = 10000
+DEFAULT_MAX_ANCHOR_AGE = 100
+DEFAULTS = {
+    UNIQUENESS_WINDOW: DEFAULT_UNIQUENESS_WINDOW,
+    MAX_ANCHOR_AGE: DEFAULT_MAX_ANCHOR_AGE,
+    SEQUENCING: 'l1',
+}
 
 # Read key paths rather than assuming quoted/dotted keys are absent. TOML's
 # literal keys need no decoding; basic keys use the JSON-compatible escapes.
@@ -68,7 +85,17 @@ def check_single_line_value(text):
 def identity(path):
     section = ()
     result = {}
-    for line in path.read_text().splitlines():
+    # TOML ends a line only at LF or CRLF. str.splitlines would also split at
+    # separators TOML keeps inside a comment or a string (U+2028, U+0085,
+    # form feed, ...), and read the rest of such a comment as a setting the
+    # node never sees. Bytes are decoded as they are, with no newline
+    # translation, and a lone CR is refused instead of ending a line.
+    text = path.read_bytes().decode('utf-8')
+    if re.search(r'\r(?!\n)', text):
+        raise SystemExit('unsupported network identity line ending; verify configuration manually')
+    for line in text.split('\n'):
+        if line.endswith('\r'):
+            line = line[:-1]
         header = HEADER.fullmatch(line)
         if header:
             section = key_path(header[1])
@@ -83,7 +110,7 @@ def identity(path):
         check_single_line_value(assignment[2])
         path = section + key_path(assignment[1])
         key = (None, path[0]) if len(path) == 1 else path
-        if key not in FIELDS:
+        if key not in FIELDS and key not in DEFAULTS:
             continue
         if key in result:
             raise SystemExit('duplicate network identity field')
@@ -97,6 +124,13 @@ def identity(path):
         if key[1] == 'scan_start_height':
             if type(value) is not int or not 0 <= value <= 4294967295:
                 raise SystemExit('invalid network scan origin')
+        elif key in (UNIQUENESS_WINDOW, MAX_ANCHOR_AGE):
+            # The node reads both as u32.
+            if type(value) is not int or not 0 <= value <= 4294967295:
+                raise SystemExit('invalid network consensus window')
+        elif key == SEQUENCING:
+            if value not in ('l1', 'validator'):
+                raise SystemExit('invalid network sequencing mode')
         elif not isinstance(value, str):
             raise SystemExit('invalid network identity string')
         result[key] = value.lower() if key[1] == 'pubkey' else value
@@ -115,7 +149,7 @@ if (args.require_origin or args.require_complete) and not old_path.exists():
     raise SystemExit('original config is missing; cannot verify its explicit network scan origin')
 if old_path.exists():
     old, new = identity(old_path), identity(new_path)
-    if args.require_complete and set(old) != FIELDS:
+    if args.require_complete and set(old) - set(DEFAULTS) != FIELDS:
         raise SystemExit('original config is missing a complete explicit network identity')
     if args.require_origin and (None, 'scan_start_height') not in old:
         raise SystemExit('original config is missing an explicit network scan origin')
@@ -123,6 +157,9 @@ if old_path.exists():
     # historical origin through L2_SCAN_START_HEIGHT; keys must still match.
     if (None, 'scan_start_height') not in old:
         old[(None, 'scan_start_height')] = new.get((None, 'scan_start_height'))
-    for key in FIELDS:
+    for key, default in DEFAULTS.items():
+        old.setdefault(key, default)
+        new.setdefault(key, default)
+    for key in sorted(FIELDS | set(DEFAULTS), key=str):
         if old.get(key) != new.get(key):
             raise SystemExit(f'refusing automatic network identity change: {key}; provision a new network explicitly')

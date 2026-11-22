@@ -72,7 +72,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
-- Amountless BOLT11 Lightning withdrawal destinations use a separate typed
+- BOLT11 Lightning withdrawal destinations (amountless, or naming exactly the
+  coin's amount, as LNURL-pay Lightning addresses hand out) use a separate typed
   commitment to the signed invoice. The invoice parser checks its signature,
   network and expiry without adding network access to core; the selected
   satoshi amount belongs to the coin's existing leaf. A Lightning payout
@@ -177,12 +178,19 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   relies on is still one that single key signed, whether the wallet fetched
   the signature or the serving node relayed it. A signature says the root
   was in the validator's history, not that it is current; freshness rests on
-  the publisher's anchor check at submit. Nor does a signed root or a receipt
-  name its network: the validator-sequenced deploys start a new network under
-  the same keys after a consensus version change
-  ([consensus](consensus.md#sequencer-recovery-indexing-and-service-limits)),
-  and the old network's roots and receipts still verify under the pinned key. Consistency proofs establish extension; they do
-  not establish honest consensus execution or prevent validator equivocation.
+  the publisher's anchor check at submit. A root signature covers the
+  [network identity](consensus.md#network-identity). A version or marker change
+  gives a new identity, even if the validator keeps its signing key. Receipts
+  bind to a network through the sigil's anchor.
+
+  If an operator abandons a ledger and starts another with the same identity
+  inputs, both histories have the same genesis root. Old wallets pass the
+  network check and open without the browser's previous-network recovery
+  offer. With the same validator key, signatures on abandoned roots still
+  verify. A consistency proof can establish that one root extends another.
+  A root signature alone cannot establish continuity. Clients still trust the
+  validator to enforce consensus and avoid equivocation.
+
 - **Coin proofs expose more than the spec's statement.** The spec's account
   coin proof exposes the coin, the sent-coin root and length, and the
   publication root. The implementation also exposes the coin's index and

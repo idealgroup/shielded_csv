@@ -76,24 +76,33 @@ export function solve(challenge) {
   }).finally(() => worker.terminate());
 }
 
+async function solved(challenge, recheck) {
+  const answer = await solve(challenge);
+  await recheck?.();
+  return answer;
+}
+
 // Ask the server to have the faucet welcome a wallet just made, paying
 // `request`, solving the challenge first when it asks for one: a wallet
 // already made has nothing to wait for, so no one is asked to tap.
 // Callers tracking exact payment targets opt into details; older callers
 // retain the status-string result.
-export async function welcome(request, { details = false } = {}) {
+// `recheck` runs once the challenge is solved, before the POST that carries
+// the solution and authorizes the payment: solving takes a while, and the
+// wallet `request` pays may have changed meanwhile. It throws to stop.
+export async function welcome(request, { details = false, recheck = null } = {}) {
   let answer = await createAnswer(undefined, request);
-  if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
+  if (answer.challenge) answer = await createAnswer(await solved(answer.challenge, recheck), request);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
   const receipt = faucetReceipt(answer);
   return details ? receipt : receipt.payment_status;
 }
 
 // Retries always solve a challenge and never spend a free wallet creation.
-export async function retryWelcome(request, { details = false } = {}) {
+export async function retryWelcome(request, { details = false, recheck = null } = {}) {
   if (!WELCOME_RETRY) throw welcomeFailure("disabled");
   let answer = await createAnswer(undefined, request, WELCOME_RETRY);
-  if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
+  if (answer.challenge) answer = await createAnswer(await solved(answer.challenge, recheck), request, WELCOME_RETRY);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
   const receipt = faucetReceipt(answer);
   return details ? receipt : receipt.payment_status;

@@ -53,7 +53,6 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::withdrawal::{L1Network, script_of_address};
-use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
@@ -87,7 +86,7 @@ pub struct WalletArgs {
 }
 
 /// The services a wallet talks to, over what the config file says.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct NetworkArgs {
     /// Publisher REST endpoint [default: http://127.0.0.1:8080].
     #[arg(long)]
@@ -120,6 +119,11 @@ pub struct NetworkArgs {
     /// `--validator`.
     #[arg(long)]
     sequencing: Option<String>,
+    /// The network's DA txid marker (hex), overriding `marker` in the
+    /// config file. It must match the node's marker for the wallet to
+    /// verify the validator's signatures.
+    #[arg(long)]
+    marker: Option<String>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -185,6 +189,8 @@ impl NetworkArgs {
                 Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None => glass_core::parameters::Sequencing::L1,
             }),
+            marker: self.marker.or(file.marker.clone()).unwrap_or_default(),
+            unbound_for_testing: false,
             explorer: self.explorer.or(file.wallet.explorer.clone()),
             bridge: self.bridge.or(file.wallet_bridge()),
             bridge_key: self
@@ -304,7 +310,7 @@ enum Commands {
         payment: String,
         destination: Option<String>,
     },
-    /// Withdraw to an L1 address or an amountless BOLT11 Lightning invoice.
+    /// Withdraw to an L1 address or a BOLT11 Lightning invoice (amountless, or naming exactly `--amount`).
     /// Pay a coin to a commitment to its destination,
     /// script, publish, and hand the bridge the claim — the coin's handoff
     /// and the opening — as soon as the receipt is held. The bridge completes
@@ -314,7 +320,7 @@ enum Commands {
     /// is made. `withdrawals` shows where each claim stands.
     Withdraw {
         /// A Bitcoin address of the DA chain's network, a `scriptPubKey`
-        /// as hex, or an amountless BOLT11 Lightning invoice.
+        /// as hex, or a BOLT11 Lightning invoice, amountless or naming exactly `--amount`.
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -591,6 +597,7 @@ async fn init(
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
 ) -> anyhow::Result<WalletService> {
+    let genesis = network.genesis();
     let (wallet, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
         .await
         .map_err(|e| match e {
@@ -607,7 +614,7 @@ async fn init(
     }
     match created.binding {
         // A real root, but the ledger's first: bound with no history behind it.
-        Binding::Root { root } if root == StateRoot::genesis() => println!(
+        Binding::Root { root } if root == genesis => println!(
             "  ledger:   bound at the genesis root — a first spend proves uniqueness over all \
              history"
         ),
@@ -1155,9 +1162,8 @@ async fn withdraw(
             )
             .await?
     } else {
-        let script = script_of_address(destination, address_network).context(
-            "--to must be a Bitcoin address, output script or amountless Lightning invoice",
-        )?;
+        let script = script_of_address(destination, address_network)
+            .context("--to must be a Bitcoin address, output script or Lightning invoice")?;
         wallet
             .withdraw_with(
                 script,

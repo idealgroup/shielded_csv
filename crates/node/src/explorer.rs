@@ -26,13 +26,13 @@
 //!   `"posted"` (its batch is in the mempool: `txs` names the transactions
 //!   sent, with no `height` yet) or `"l1_confirmed"` (its batch landed in the
 //!   DA block `height`, with `confirmations`, how many DA blocks since).
-//! - `GET /pending` — `{ queued, queued_count, in_flight }`: the first
-//!   [`MAX_PENDING`] nullifiers the publisher accepted, each with a receipt,
-//!   and has not bundled yet, how many it holds in all, and the bundle
-//!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
-//!   (`txids` empty until it is broadcast), or `null`. Both empty without a
-//!   co-located publisher. Under validator sequencing `in_flight` is always
-//!   `null`: a posted batch's blocks are listed by `/blocks` as `posted`.
+//! - `GET /pending` lists the first [`MAX_PENDING`] queued nullifiers and
+//!   the total queue count. `in_flight` holds the oldest unconfirmed L1 bundle
+//!   or `null`. `additional_in_flight` lists the next ones in publication
+//!   order, [`MAX_PENDING_BUNDLES`] bundles in all, and `in_flight_count`
+//!   counts every unconfirmed bundle.
+//!   Each bundle has its own `txids` and `nullifiers`. Under validator
+//!   sequencing, posted batches appear under `/blocks`.
 //! - `GET /bundle/{txid}` — the publication a DA transaction carried,
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
 //!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
@@ -89,6 +89,9 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 /// The most queued nullifiers `/pending` lists.
 const MAX_PENDING: usize = 100;
+/// The unconfirmed L1 bundles `/pending` lists. Each holds up to a full
+/// bundle of nullifiers and is read under the publisher lock.
+const MAX_PENDING_BUNDLES: usize = 8;
 
 /// An async read of node state the explorer serves.
 pub type Source<T> = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = T> + Send>> + Send + Sync>;
@@ -99,6 +102,8 @@ pub struct Pending {
     queued: Vec<String>,
     queued_count: usize,
     in_flight: Option<InFlightView>,
+    additional_in_flight: Vec<InFlightView>,
+    in_flight_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,26 +127,28 @@ where
             // A validator's batches have already been sequenced, including
             // orphaned historical carriers. Read only bounded queue metadata;
             // loading those bodies here would serve no part of this response.
-            let in_flight = publisher.in_flight_bundle();
-            Pending {
-                queued: publisher
-                    .queued_nullifiers(MAX_PENDING)
+            let queued = publisher.queued_nullifiers(MAX_PENDING);
+            let queued_count = publisher.pending();
+            let (bundles, in_flight_count) = publisher.in_flight_page(MAX_PENDING_BUNDLES);
+            drop(publisher);
+            let mut views = bundles.into_iter().map(|bundle| InFlightView {
+                txids: bundle
+                    .handles
+                    .iter()
+                    .filter_map(|h| serde_json::to_value(h).ok())
+                    .collect(),
+                nullifiers: bundle
+                    .nullifiers()
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
-                queued_count: publisher.pending(),
-                in_flight: in_flight.map(|bundle| InFlightView {
-                    txids: bundle
-                        .handles
-                        .iter()
-                        .filter_map(|h| serde_json::to_value(h).ok())
-                        .collect(),
-                    nullifiers: bundle
-                        .nullifiers()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                }),
+            });
+            Pending {
+                queued: queued.iter().map(ToString::to_string).collect(),
+                queued_count,
+                in_flight: views.next(),
+                additional_in_flight: views.collect(),
+                in_flight_count,
             }
         })
     })
@@ -1208,6 +1215,43 @@ mod tests {
         assert_eq!(pending.queued.len(), MAX_PENDING);
         assert_eq!(pending.queued_count, total);
         assert!(pending.in_flight.is_none());
+        assert_eq!(pending.in_flight_count, 0);
+    }
+
+    /// `/pending` lists the oldest `MAX_PENDING_BUNDLES` unconfirmed L1
+    /// bundles and counts them all.
+    #[tokio::test]
+    async fn pending_caps_the_bundles_it_lists_and_counts_them_all() {
+        use crate::da::memory::MemoryDa;
+        use crate::publisher::{Publisher, PublisherConfig};
+        use glass_core::parameters::MAX_ANCHOR_AGE;
+        use glass_core::testing::{sigil, test_publisher};
+
+        let mut publisher = Publisher::new(
+            MemoryDa::default(),
+            PublisherConfig {
+                max_bundle_size: 1,
+                max_queue: 10_000,
+                uniqueness_window: 200,
+                max_anchor_age: MAX_ANCHOR_AGE,
+            },
+            test_publisher(),
+        );
+        let total = MAX_PENDING_BUNDLES + 3;
+        for i in 0..total {
+            publisher.submit(sigil(i as u128)).unwrap();
+        }
+        assert_eq!(publisher.flush().await.unwrap().len(), total);
+
+        let pending = pending_from(Arc::new(tokio::sync::Mutex::new(publisher)))().await;
+
+        assert_eq!(
+            pending.in_flight.unwrap().nullifiers,
+            [sigil(0).nullifier().to_string()],
+            "oldest first"
+        );
+        assert_eq!(pending.additional_in_flight.len(), MAX_PENDING_BUNDLES - 1);
+        assert_eq!(pending.in_flight_count, total);
     }
     #[tokio::test]
     async fn scan_only_status_reports_the_configured_sequencing_mode() {

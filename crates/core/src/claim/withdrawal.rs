@@ -1,5 +1,5 @@
-//! Withdrawals: a coin paid to an L1 output script or an amountless
-//! Lightning invoice instead of an account.
+//! Withdrawals: a coin paid to an L1 output script or a BOLT11 Lightning
+//! invoice instead of an account.
 //!
 //! A withdrawal is an ordinary payment whose recipient is not an account.
 //! The coin's `recipient` field holds a [`WithdrawalOpening::commitment`]:
@@ -61,12 +61,22 @@ pub const MAX_INVOICE_BYTES: usize = lightning_invoice::MAX_LENGTH;
 /// A pre-spend rule only: a claim for a coin already spent is not held to it.
 pub const MIN_INVOICE_LIFETIME_SECS: u64 = 600;
 
-/// Validated amountless BOLT11 invoice, with canonical lowercase encoding.
+/// Validated BOLT11 invoice, with canonical lowercase encoding.
+///
+/// An invoice either names no amount, and the coin's value is what it pays,
+/// or names exactly the coin's value ([`LightningInvoiceInfo::check_amount`]):
+/// LNURL-pay services (Lightning addresses) answer with invoices for the
+/// amount asked. One whose amount differs from the coin's is never paid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightningInvoiceInfo {
     pub payment_hash: Digest,
     pub expires_at: u64,
     pub invoice: String,
+    /// The amount the invoice itself names, in millisatoshis, if any.
+    pub amount_msat: Option<u64>,
+    /// The SHA-256 of the description the invoice commits to by hash (`h`),
+    /// if it commits to one that way: LNURL-pay's metadata hash.
+    pub description_hash: Option<Digest>,
 }
 
 impl LightningInvoiceInfo {
@@ -83,13 +93,19 @@ impl LightningInvoiceInfo {
         }
         Ok(())
     }
+
+    /// Whether `amount` is one this invoice can be paid with: positive, and
+    /// the invoice's own amount if it names one. Returns it in millisatoshis.
+    pub fn check_amount(&self, amount: Value) -> Result<u64, LightningInvoiceError> {
+        check_invoice_amount(self.amount_msat, amount)
+    }
 }
 
 /// Why an invoice or a caller-selected Lightning amount is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightningInvoiceError {
     Invalid,
-    AmountSpecified,
+    AmountMismatch,
     WrongNetwork,
     Expired,
     ExpiresSoon,
@@ -101,7 +117,9 @@ impl std::fmt::Display for LightningInvoiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Invalid => "not a valid signed BOLT11 Lightning invoice",
-            Self::AmountSpecified => "Lightning withdrawal needs an amountless invoice",
+            Self::AmountMismatch => {
+                "the Lightning invoice asks for a different amount than the withdrawal"
+            }
             Self::WrongNetwork => "a Lightning invoice of another network",
             Self::Expired => "the Lightning invoice has expired",
             Self::ExpiresSoon => {
@@ -115,30 +133,35 @@ impl std::fmt::Display for LightningInvoiceError {
 
 impl std::error::Error for LightningInvoiceError {}
 
-fn amountless_invoice(invoice: &str) -> Result<Bolt11Invoice, LightningInvoiceError> {
+fn signed_invoice(invoice: &str) -> Result<Bolt11Invoice, LightningInvoiceError> {
     if invoice.len() > MAX_INVOICE_BYTES {
         return Err(LightningInvoiceError::Invalid);
     }
     // Bolt11Invoice's FromStr checks the signature and required fields.
-    let parsed: Bolt11Invoice = invoice
-        .parse()
-        .map_err(|_| LightningInvoiceError::Invalid)?;
-    if parsed.amount_milli_satoshis().is_some() {
-        return Err(LightningInvoiceError::AmountSpecified);
-    }
-    Ok(parsed)
+    invoice.parse().map_err(|_| LightningInvoiceError::Invalid)
 }
 
-/// Validate an amountless signed invoice against a configured Bitcoin network
+fn check_invoice_amount(
+    invoice_msat: Option<u64>,
+    amount: Value,
+) -> Result<u64, LightningInvoiceError> {
+    let msat = validate_lightning_amount(amount)?;
+    if invoice_msat.is_some_and(|invoice| invoice != msat) {
+        return Err(LightningInvoiceError::AmountMismatch);
+    }
+    Ok(msat)
+}
+
+/// Validate a signed invoice against a configured Bitcoin network
 /// and a caller-supplied Unix timestamp. No clock or network access is used.
 /// BOLT11's signet prefix cannot distinguish custom signets such as Mutinynet;
 /// routing and the connected Lightning node must enforce that distinction.
-pub fn parse_amountless_invoice(
+pub fn parse_lightning_invoice(
     invoice: &str,
     expected_network: Option<L1Network>,
     now: u64,
 ) -> Result<LightningInvoiceInfo, LightningInvoiceError> {
-    let parsed = amountless_invoice(invoice.trim())?;
+    let parsed = signed_invoice(invoice.trim())?;
     let expected_currency = expected_network.map(|network| match network {
         L1Network::Bitcoin => Currency::Bitcoin,
         L1Network::Testnet | L1Network::Testnet4 => Currency::BitcoinTestnet,
@@ -159,6 +182,13 @@ pub fn parse_amountless_invoice(
         payment_hash: parsed.payment_hash().to_byte_array(),
         expires_at,
         invoice: parsed.to_string(),
+        amount_msat: parsed.amount_milli_satoshis(),
+        description_hash: match parsed.description() {
+            lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
+                Some(hash.0.to_byte_array())
+            }
+            lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(_) => None,
+        },
     })
 }
 
@@ -218,7 +248,8 @@ pub fn script_of_address(
 
 /// The destination of a withdrawal and the random salt that hides it.
 /// Lightning invoices must use the canonical encoding returned by
-/// [`parse_amountless_invoice`]. **Protocol format, version 12.**
+/// [`parse_lightning_invoice`], and name no amount or exactly the coin's
+/// ([`WithdrawalOpening::validate_amount`]). **Protocol format, version 12.**
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithdrawalOpening {
     Onchain {
@@ -227,7 +258,7 @@ pub enum WithdrawalOpening {
         salt: Digest,
     },
     Lightning {
-        /// Canonical signed amountless BOLT11 invoice.
+        /// Canonical signed BOLT11 invoice, amountless or for the coin's value.
         invoice: String,
         salt: Digest,
     },
@@ -274,7 +305,7 @@ impl WithdrawalOpening {
         }
     }
 
-    /// Check destination bounds and canonical amountless invoice syntax,
+    /// Check destination bounds and canonical invoice syntax,
     /// independently of a clock or a network. Runtime admission also checks
     /// the network, expiry, and the selected value before spending or paying.
     pub fn validate(&self) -> Result<(), LightningInvoiceError> {
@@ -282,12 +313,25 @@ impl WithdrawalOpening {
             Self::Onchain { script, .. } if script.len() <= MAX_SCRIPT_BYTES => Ok(()),
             Self::Onchain { .. } => Err(LightningInvoiceError::Invalid),
             Self::Lightning { invoice, .. } => {
-                let parsed = amountless_invoice(invoice)?;
+                let parsed = signed_invoice(invoice)?;
                 if parsed.to_string() != *invoice {
                     return Err(LightningInvoiceError::Invalid);
                 }
                 parsed.expires_at().ok_or(LightningInvoiceError::Overflow)?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Whether a coin of `amount` can pay this destination: for Lightning, a
+    /// positive amount, and the invoice's own if it names one. On-chain
+    /// amounts are the policy's to check.
+    pub fn validate_amount(&self, amount: Value) -> Result<(), LightningInvoiceError> {
+        match self {
+            Self::Onchain { .. } => Ok(()),
+            Self::Lightning { invoice, .. } => {
+                let parsed = signed_invoice(invoice)?;
+                check_invoice_amount(parsed.amount_milli_satoshis(), amount).map(drop)
             }
         }
     }
@@ -498,7 +542,7 @@ pub enum ClaimError {
     WrongOpening,
     /// The script or value fails the bridge's policy.
     Policy(PolicyError),
-    /// The Lightning invoice is malformed, noncanonical, not amountless,
+    /// The Lightning invoice is malformed, noncanonical, names another amount,
     /// or the selected amount cannot be represented safely.
     Lightning(LightningInvoiceError),
 }
@@ -552,7 +596,9 @@ impl WithdrawalClaim {
                 .map_err(ClaimError::Policy),
             WithdrawalOpening::Lightning { .. } => {
                 self.opening.validate().map_err(ClaimError::Lightning)?;
-                validate_lightning_amount(self.coin().amount).map_err(ClaimError::Lightning)?;
+                self.opening
+                    .validate_amount(self.coin().amount)
+                    .map_err(ClaimError::Lightning)?;
                 policy
                     .check_value(self.coin().amount)
                     .map_err(ClaimError::Policy)
@@ -691,7 +737,7 @@ mod tests {
     #[test]
     fn amountless_invoices_validate_signature_network_expiry_and_canonical_text() {
         let invoice = invoice(Currency::Signet, None, 3_600);
-        let checked = parse_amountless_invoice(
+        let checked = parse_lightning_invoice(
             &invoice.to_uppercase(),
             Some(L1Network::Signet),
             1_700_000_001,
@@ -714,34 +760,63 @@ mod tests {
         );
         assert!(!checked.verifies_preimage(&[6u8; 32]));
         assert_eq!(
-            parse_amountless_invoice(&invoice, Some(L1Network::Bitcoin), 1_700_000_001),
+            parse_lightning_invoice(&invoice, Some(L1Network::Bitcoin), 1_700_000_001),
             Err(LightningInvoiceError::WrongNetwork)
         );
         assert_eq!(
-            parse_amountless_invoice(&invoice, None, 1_700_003_600),
+            parse_lightning_invoice(&invoice, None, 1_700_003_600),
             Err(LightningInvoiceError::Expired)
         );
         assert_eq!(
-            parse_amountless_invoice("lnbad", None, 0),
+            parse_lightning_invoice("lnbad", None, 0),
             Err(LightningInvoiceError::Invalid)
         );
         let mut invalid = invoice.into_bytes();
         let last = invalid.len() - 1;
         invalid[last] = if invalid[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(
-            parse_amountless_invoice(std::str::from_utf8(&invalid).unwrap(), None, 0),
+            parse_lightning_invoice(std::str::from_utf8(&invalid).unwrap(), None, 0),
             Err(LightningInvoiceError::Invalid)
         );
+        assert_eq!(checked.amount_msat, None);
+        assert_eq!(checked.check_amount(Value(5)), Ok(5_000));
+        let amounted = parse_lightning_invoice(
+            &self::invoice(Currency::Signet, Some(21_000), 3_600),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(amounted.amount_msat, Some(21_000));
+        assert_eq!(amounted.check_amount(Value(21)), Ok(21_000));
         assert_eq!(
-            parse_amountless_invoice(
-                &self::invoice(Currency::Signet, Some(1_000), 3_600),
-                None,
-                0
-            ),
-            Err(LightningInvoiceError::AmountSpecified)
+            amounted.check_amount(Value(22)),
+            Err(LightningInvoiceError::AmountMismatch)
         );
         assert_eq!(
-            parse_amountless_invoice(
+            amounted.check_amount(Value(0)),
+            Err(LightningInvoiceError::InvalidAmount)
+        );
+        assert_eq!(checked.description_hash, None);
+        let hashed = lightning_invoice::InvoiceBuilder::new(Currency::Signet)
+            .description_hash(bitcoin::hashes::sha256::Hash::hash(b"[]"))
+            .payment_hash(bitcoin::hashes::sha256::Hash::hash(&[7u8; 32]))
+            .payment_secret(lightning_invoice::PaymentSecret([8u8; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
+            .min_final_cltv_expiry_delta(18)
+            .build_signed(|message| {
+                SECP256K1
+                    .sign_ecdsa_recoverable(message, &SecretKey::from_slice(&[9u8; 32]).unwrap())
+            })
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            parse_lightning_invoice(&hashed, None, 0)
+                .unwrap()
+                .description_hash,
+            Some(bitcoin::hashes::sha256::Hash::hash(b"[]").to_byte_array())
+        );
+        assert_eq!(
+            parse_lightning_invoice(
                 &self::invoice(Currency::Simnet, None, 3_600),
                 Some(L1Network::Regtest),
                 0
@@ -749,7 +824,7 @@ mod tests {
             Err(LightningInvoiceError::WrongNetwork)
         );
         assert!(
-            parse_amountless_invoice(
+            parse_lightning_invoice(
                 &self::invoice(Currency::BitcoinTestnet, None, 3_600),
                 Some(L1Network::Testnet4),
                 0
@@ -844,11 +919,29 @@ mod tests {
                 min: Value(1_000)
             }))
         );
+        // An invoice for the coin's own value, as LNURL-pay hands out.
+        let amounted = WithdrawalOpening::Lightning {
+            invoice: invoice(Currency::Signet, Some(21_000), 3_600),
+            salt: [2u8; 32],
+        };
+        assert_eq!(amounted.validate(), Ok(()));
+        assert_eq!(amounted.validate_amount(Value(21)), Ok(()));
+        let coins = [coin_to(amounted.commitment(), 21, 1)];
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
+            opening: amounted,
+        };
+        assert_eq!(claim.verify(&policy), Ok(()));
         for (text, value, expected) in [
             (
                 invoice(Currency::Signet, Some(1_000), 3_600),
+                2,
+                LightningInvoiceError::AmountMismatch,
+            ),
+            (
+                invoice(Currency::Signet, Some(1_500), 3_600),
                 1,
-                LightningInvoiceError::AmountSpecified,
+                LightningInvoiceError::AmountMismatch,
             ),
             (
                 invoice(Currency::Signet, None, 3_600),

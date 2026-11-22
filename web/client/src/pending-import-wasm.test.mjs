@@ -32,6 +32,7 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
   const network = {
     publisher: "http://publisher.invalid", vrpc: "http://vrpc.invalid", validator_url: "http://validator.invalid",
     validator: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
     chain: "local", sequencing: "validator", uniqueness_window: 200, max_anchor_age: 100,
   };
   const fixtures = new URL("../../../crates/wallet/tests/fixtures/", import.meta.url);
@@ -60,7 +61,35 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
   try {
     await init({module_or_path:await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url))});
     const bytes = await fs.readFile(new URL(fixture.keyfile, fixtures));
-    GlassWallet.import_keyfile(new Uint8Array(bytes), false);
+    // A keyfile of another network is refused before anything is stored.
+    assert.throws(() => GlassWallet.import_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    assert.equal(saved.size, 0);
+    // A restore is checked and staged without storing: the same refusals,
+    // the keyfile entry's text handed back, and storage untouched.
+    assert.throws(() => GlassWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    const staged = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false);
+    assert.equal(staged, Buffer.from(bytes).toString("hex"));
+    assert.equal(saved.size, 0);
+    GlassWallet.import_keyfile(network, new Uint8Array(bytes), false);
+    assert.equal([...saved.values()][0], staged);
+    // Over a wallet stored here it is refused, as the import is.
+    assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /holds a wallet already/);
+    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), true), staged);
+    // A stored entry that cannot be read is not taken for none: the read's
+    // failure is the answer, and the wallet stored is not replaced.
+    const read = storage.getItem;
+    storage.getItem = () => { throw new Error("localStorage read failed"); };
+    try {
+      assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+      assert.throws(() => GlassWallet.import_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+    } finally {
+      storage.getItem = read;
+    }
+    assert.equal([...saved.values()][0], staged);
+    // One that reads and is not a keyfile may go.
+    saved.set("glass_wallet_keyfile", "not a keyfile");
+    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), staged);
+    saved.set("glass_wallet_keyfile", staged);
     const imported = await GlassWallet.open(network);
     wallets.push(imported);
     assert.equal(imported.ratchet_pending(), true);

@@ -16,3 +16,7 @@ prds/
 
 # Output of load/profile.sh
 load/runs/
+
+# Python bytecode
+__pycache__/
+*.pyc

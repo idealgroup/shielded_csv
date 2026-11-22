@@ -61,11 +61,11 @@ style. The ledger takes the most capable shape any enabled role needs:
   and anchor freshness (a sigil no block would take is refused at submit),
   bundles sigils to DA, and commits scanned blocks into its ledger view. A sigil
   it accepts is certain to be ingested, and its answer is a signed receipt
-  promising so: one sigil per key, one bundle in flight
-  at a time, a submission refused when too many bundles are ahead for its
-  anchor to stay admissible or the queue is full (`[publisher] max_queue`,
-  default 10 000), and the queue and a log of published bundles
-  written before it answers or broadcasts (`queue.bin`, `bundles.jsonl`, next
+  promising so. It holds one sigil per key and refuses a submission when
+  too many bundles are ahead for its anchor to stay admissible or the queue
+  is full (`[publisher] max_queue`, default 10 000). It writes the queue and
+  a log of published bundles before it answers or broadcasts
+  (`queue.bin`, `bundles.jsonl`, next
   to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
   `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in
   memory only, so a restart forgets accepted sigils and the guarantee holds
@@ -75,16 +75,18 @@ style. The ledger takes the most capable shape any enabled role needs:
   more blocks than their anchors stay fresh for. The node counts them at
   startup (`Publisher::queued_past_admission_bound`) and warns; they are
   dropped unless the larger value is restored. `[publisher] interval`, the
-  seconds between publish attempts, must be at least 1. The log is append-only and never compacted:
-  it grows with every bundle. Beside it the publisher keeps
+  seconds between publish attempts, must be at least 1. A flush sends as many
+  bundles as needed while every outstanding anchor can survive any landing
+  order. The append-only log grows with every bundle. Beside it the publisher keeps
   `publisher-index.sqlite`, an index derived from the log that holds every
   bundle's bytes and where it stands, so startup reads only the log events
   the index has not applied and no bundle history stays in memory
   (see [sequencer recovery](consensus.md#sequencer-recovery-indexing-and-service-limits)).
-  After a restart the ledger, not the
-  log, decides whether the newest bundle was ingested: by holding each of its
-  sigils, not just their nullifiers, since a nullifier may be spent again in the
-  block that pushes its last occurrence out of the window. A bundle the DA layer
+  After a restart an outstanding bundle counts as ingested when the log holds
+  a landing of it at or below the ledger’s scan cursor, whether or not the
+  ledger accepted every sigil in it. A spent nullifier is no such evidence: it
+  may be spent again in the block that pushes its last occurrence out of the
+  window. A bundle the DA layer
   loses — in flight, or disconnected by a reorganisation until a copy lands
   again — is published again, byte for byte. A submission carries no
   uniqueness proof: the publisher checks the sigil against its own ledger view,
@@ -133,8 +135,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
-  the typed opening of its recipient field to an L1 script or amountless
-  Lightning invoice), checks it as a payee would against the
+  the typed opening of its recipient field to an L1 script or Lightning
+  invoice), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
   acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
@@ -149,7 +151,10 @@ style. The ledger takes the most capable shape any enabled role needs:
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
   Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
-  BOLT11 invoices through a separately funded LND node on the same Bitcoin chain.
+  BOLT11 invoices, and ones naming exactly the coin's amount, through a
+  separately funded LND node on the same Bitcoin chain. While it is enabled,
+  `crates/node/src/lnurl.rs` resolves Lightning addresses for browser wallets
+  ([API](../API.md#lightning-addresses)) under SSRF limits.
   The coin's value is the amount received, with capped routing fees sponsored by
   the bridge. Finalised Lightning claims stay pending until LND's success
   evidence verifies; a durable intent and lookup by payment hash preserve

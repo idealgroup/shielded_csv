@@ -12,6 +12,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         publisher_key: test_publisher().public(),
         validator_pubkey: None,
         secret: None,
+        unbound_for_testing: true,
         marker: "",
         carrier: Carrier::Annex,
         scan_start_height: Some(scan_start_height),
@@ -232,7 +233,7 @@ async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
     let state = state.lock().unwrap();
     let signed = validator_key(5).attest(&state, &expected).unwrap();
     assert_eq!(
-        signed.checked_root(&validator_key(5).public()),
+        signed.checked_root(&validator_key(5).public(), &state.network()),
         Some(expected)
     );
     drop(state);

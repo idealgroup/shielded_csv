@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "glass"
 path = "src/bin/glass.rs"
 
+[[example]]
+name = "load_data"
+test = true
+
 [dependencies]
 glass-core.workspace = true
 glass-wallet.workspace = true

@@ -168,6 +168,8 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
   const faucetPage = faucetModule();
   const tabWindow = new dom.window.EventTarget();
   const tabIdentity = {};
+  // Requests whose address the stored keyfile no longer holds.
+  const missing = new Set();
   if (!browserViews.has(rawStorage)) browserViews.set(rawStorage, new Set());
   const tabView = { window: tabWindow, sync: null, welcome: null, token: null };
   let current, sdkHistory = sdkTransfers ?? transfers, uiHistory = transfers, suppliedOffers = offered;
@@ -249,7 +251,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       if (name === "react") return React;
       if (name === "react-dom") return { flushSync };
       if (name.includes("client-wallet")) return {
-        FAUCET: "/faucet", faucetRequest: async ({ provider = null, reuse = null } = {}) => {
+        FAUCET: "/faucet", requireRequestHeld: async (request) => { if (missing.has(request)) throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), { code: "RequestAddressMissing" }); }, faucetRequest: async ({ provider = null, reuse = null } = {}) => {
           if (!provider) return request;
           const key = `fixture_claim:${metadata.bind().token}:${provider}`;
           let cached = rawStorage.getItem(key) ?? reuse;
@@ -261,6 +263,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
           return cached;
         },
         parseRequest: async value => ({ address: value === request ? address : value.replace(request, address) }),
+        createRequest: async () => `${request}-receive-${++nextSignInRequest}`,
         getHistory: async (limit) => { assert.equal(limit, Number.MAX_SAFE_INTEGER); return { transfers: sdkHistory }; },
         // The wallet's side of the claim tokens, as plain strings naming
         // what they were made for.
@@ -363,7 +366,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       return result.error;
     },
     state: () => current, submitted, navigations, welcomeUpdates, inspected, storage, rawStorage, tabSession, metadata,
-    api, tokenStorage,
+    api, tokenStorage, missingRequests: missing,
     async settle() { await act(async () => { await tick(); await tick(); await tick(); }); },
     context: () => boundContext,
     // Asks come from the faucet page's bridge, which hands every ask its
@@ -2434,6 +2437,25 @@ test("a separate faucet page resumes only the saved attempt and redeems in the w
   } finally { await app.close(); }
 });
 
+test("a sign-in's return redeems nothing for a request the stored keyfile no longer holds", async () => {
+  dom.window.localStorage.clear();
+  const recorded = [];
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded }) });
+  let binding;
+  try {
+    await app.ask({ provider: "github", navigate: (url, value) => { binding = value; } });
+    const { request } = app.state().ask;
+    // While the user signed in, an older file of the same wallet was
+    // restored in another tab: the same identity, without this address.
+    app.missingRequests.add(request);
+    recorded.push("ask:github:3");
+    await act(async () => { await app.state().onReturn({ ...binding, search: "?faucet=issued&provider=github" }); await tick(); });
+    assert.equal(app.api.calls.some(call => call.url.endsWith("/redeem")), false);
+    assert.equal(app.state().ask.state, "failed");
+    assert.match(app.state().ask.note, /no longer holds/);
+  } finally { await app.close(); }
+});
+
 test("a separate-page return is answered once its outcome is saved, and its claim goes on after", async () => {
   dom.window.localStorage.clear();
   const recorded = ["ask:github:3"];
@@ -2955,4 +2977,29 @@ test("a try that finds another tab submitting is not spent, and is made once tha
     await app.elapse(60 * 60_000);
     assert.equal(app.submitted.length, 1);
   } finally { release?.(); await app.close(); }
+});
+
+test("a claim uses the address shown for its method and refuses a stale address before saving", async () => {
+  const faucet = await harness({ owner: "wallet-prefill" });
+  try {
+    const github = await faucet.state().onDestination("github");
+    const x = await faucet.state().onDestination("x");
+    assert.notEqual(github, x);
+    assert.equal(faucet.state().asks.length, 0);
+    // The faucet page's own claims get an address no ask is paid to.
+    const direct = await faucet.state().onDestination("direct");
+    assert.ok(![github, x].includes(direct));
+    assert.notEqual(await faucet.state().onDestination("direct"), direct);
+    assert.equal(faucet.state().asks.length, 0);
+
+    await assert.rejects(faucet.ask({ provider: "github", expectedAddress: x }), /receiving address changed/);
+    assert.equal(faucet.navigations.length, 0);
+    assert.equal(faucet.state().asks.length, 0);
+
+    await faucet.ask({ provider: "github", expectedAddress: github });
+    assert.equal(faucet.navigations.length, 1);
+    assert.equal(faucet.state().asks[0].address, github);
+  } finally {
+    await faucet.close();
+  }
 });

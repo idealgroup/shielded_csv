@@ -8,14 +8,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / 'deploy/check-l2-uncommitted.py'
-VERSION_LINE = b'{"event":"version","consensus":12}\n'
+VERSION_LINE = b'{"event":"version","consensus":14}\n'
 
 
 def startup_index(path):
     db = sqlite3.connect(path)
     db.executescript('''
         PRAGMA journal_mode=WAL;
-        PRAGMA user_version=5;
+        PRAGMA user_version=6;
         CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
         INSERT INTO progress VALUES (1,0);
         CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
@@ -41,7 +41,7 @@ def initialize_startup(node_dir, checkpoint=True):
     # The node names the log's consensus version as it opens the directory.
     (archive / 'bundles.jsonl').write_bytes(VERSION_LINE)
     if checkpoint:
-        (archive / 'state.bin').write_bytes(bytes([21]) + b'public checkpoint')
+        (archive / 'state.bin').write_bytes(bytes([22]) + b'public checkpoint')
     db = startup_index(archive / 'publisher-index.sqlite')
     db.close()
 
@@ -80,12 +80,34 @@ class UncommittedState(unittest.TestCase):
             (config / 'l2-config-pending/glass_coins_l2.toml').touch()
             self.check(config, node, False)
 
+    def test_a_checkpoint_of_either_known_format_is_reconstructible(self):
+        # A first install interrupted under format 21 left its checkpoint
+        # behind; the ledger files beside it are bounded as under format 22.
+        for known in (21, 22):
+            with tempfile.TemporaryDirectory() as tmp:
+                config, node = self.fixture(Path(tmp))
+                initialize_startup(node)
+                state = node / 'archive/state.bin'
+                state.write_bytes(bytes([known]) + b'public checkpoint')
+                self.check(config, node, True)
+                (node / 'archive/state.bin.tmp').write_bytes(bytes([known]))
+                self.check(config, node, True)
+                # History beyond genesis still pins the identity.
+                (node / 'archive/history/mmr_leaves').write_bytes(bytes(64))
+                self.check(config, node, False)
+        for unknown in (0, 20, 23):
+            with tempfile.TemporaryDirectory() as tmp:
+                config, node = self.fixture(Path(tmp))
+                initialize_startup(node)
+                (node / 'archive/state.bin').write_bytes(bytes([unknown]) + b'public checkpoint')
+                self.check(config, node, False)
+
     def test_a_log_is_reconstructible_only_while_it_is_just_its_version_line(self):
         signed = VERSION_LINE + b'{"event":"sequenced","block":"00"}\n'
         for contents, expected in [(VERSION_LINE, True), (b'{"event":"version","consensus":7}\n', True),
                                    (signed, False), (VERSION_LINE * 2, False), (VERSION_LINE[:-1], False),
                                    (b'{"event":"version"}\n', False), (b'{"event":"sequenced","block":"00"}\n', False),
-                                   (b'{"event":"version","consensus":12}\r\n', False),
+                                   (b'{"event":"version","consensus":14}\r\n', False),
                                    (VERSION_LINE + bytes(300), False), (b'', False)]:
             with self.subTest(contents=contents[:60]), tempfile.TemporaryDirectory() as tmp:
                 config, node = self.fixture(Path(tmp))

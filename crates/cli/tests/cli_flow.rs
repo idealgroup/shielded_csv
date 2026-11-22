@@ -28,6 +28,57 @@ use tokio::sync::Mutex;
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
+/// The genesis root of the network the `glass wallet` binary is on in these
+/// tests: it is given the window and derives its identity with an empty DA marker. The
+/// in-process nodes run the same network ([`on_the_binarys_network`]), and
+/// wallets made here bind its genesis root.
+fn genesis() -> glass_core::ledger::StateRoot {
+    glass_core::ledger::StateRoot::genesis_of(
+        &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+    )
+}
+
+/// What tells the binary which network a wallet is on, with no service to
+/// reach: the settings the network identity derives from. A keyfile is
+/// opened only under the network it was made on, so even an offline command
+/// is given these.
+fn offline_flags() -> Vec<String> {
+    vec![
+        "--publisher-key".into(),
+        hex::encode(
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                .public()
+                .to_bytes(),
+        ),
+        "--uniqueness-window".into(),
+        WINDOW.to_string(),
+    ]
+}
+
+/// A fresh wallet as the binary would make one offline: bound to the genesis
+/// root of the binary's network and recorded as made on it, so the binary
+/// opens its keyfile.
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+    let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
+    Wallet::generate_at(rng, genesis()).on_network(network)
+}
+
+/// Configure the binary's network with its pinned publisher, consensus
+/// window and default DA marker.
+fn on_the_binarys_network(
+    config: glass_core::ledger::LedgerConfig,
+) -> glass_core::ledger::LedgerConfig {
+    glass_core::ledger::LedgerConfig {
+        consensus: glass_core::parameters::Consensus::new(
+            glass_core::parameters::MAX_ANCHOR_AGE,
+            WINDOW,
+        ),
+        unbound_for_testing: false,
+        publisher: Some(PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public()),
+        ..config
+    }
+}
+
 /// A publisher, a vRPC and a validator over one in-memory DA, each served on
 /// an ephemeral port. The handles let the test flush and scan between CLI calls.
 struct Nodes {
@@ -49,23 +100,37 @@ impl Nodes {
         let da = MemoryDa::default();
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let validator_hex = hex::encode(validator.public().serialize());
-        let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-            uniqueness_window: WINDOW,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-            retention: 2 * WINDOW,
-        })));
+        let vrpc = Arc::new(Mutex::new({
+            let config = VrpcConfig {
+                uniqueness_window: WINDOW,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                retention: 2 * WINDOW,
+            };
+            FullVrpc::with_ledger(
+                config,
+                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                    FullVrpc::ledger_config(config),
+                ))),
+            )
+        }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
         let validator_url = serve(validator_server::router(validator, ledger)).await;
-        let publisher = Arc::new(Mutex::new(Publisher::new(
-            da.clone(),
-            PublisherConfig {
+        let publisher = Arc::new(Mutex::new({
+            let config = PublisherConfig {
                 max_bundle_size: 4,
                 max_queue: 10_000,
                 uniqueness_window: WINDOW,
                 max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-            },
-            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
-        )));
+            };
+            Publisher::with_ledger(
+                da.clone(),
+                config,
+                PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
+                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                    Publisher::<MemoryDa, glass_core::ledger::Pruned>::validator_config(config),
+                ))),
+            )
+        }));
         let index = PublicationIndex::default();
         let vrpc_url = serve(vrpc_server::router(
             vrpc.clone(),
@@ -124,12 +189,9 @@ impl Nodes {
         bytes[31] = 1;
         let sigil = glass_core::resource::id::IDSeed(bytes)
             .genesis_privkey(&[0u8; 32])
-            .sign_account_state(
-                &AccountStateCommitment([i; 32]),
-                glass_core::ledger::StateRoot::genesis().digest(),
-            );
+            .sign_account_state(&AccountStateCommitment([i; 32]), genesis().digest());
         let bundle = encode_bundle(
-            &PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap()).sign(vec![sigil]),
+            &PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(vec![sigil]),
         );
         self.da.publish(&bundle).await.unwrap();
         self.flush_and_scan().await;
@@ -237,7 +299,7 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let dir = scratch("end-to-end");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
     std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
@@ -249,7 +311,7 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
-        &[],
+        &offline_flags(),
         &["create-coin", "--to", &bob_address, "--amount", "3"],
     )
     .await;
@@ -259,14 +321,20 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
-        &[],
+        &offline_flags(),
         &["create-coin", "--to", &bob_address, "--amount", "2"],
     )
     .await;
     assert!(ok, "{err}");
     let code_b = code_from(&out);
     assert_eq!(load(&alice_key).balance(), Value(5));
-    let (ok, _, err) = glass(&dir, &alice_key, &[], &["deliver", &code_a, "-"]).await;
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &offline_flags(),
+        &["deliver", &code_a, "-"],
+    )
+    .await;
     assert!(!ok);
     assert!(err.contains("not yet ratcheted on"), "{err}");
 
@@ -325,7 +393,7 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let (ok, _, err) = glass(
         &dir,
         &alice_key,
-        &[],
+        &offline_flags(),
         &["create-coin", "--to", &bob_address, "--amount", "1"],
     )
     .await;
@@ -358,9 +426,21 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
 
     // Both coins are finalised by the latest ratchet, so both proofs come
     // from the keyfile alone.
-    let (ok, proof_a, err) = glass(&dir, &alice_key, &[], &["deliver", &code_a, "-"]).await;
+    let (ok, proof_a, err) = glass(
+        &dir,
+        &alice_key,
+        &offline_flags(),
+        &["deliver", &code_a, "-"],
+    )
+    .await;
     assert!(ok, "{err}");
-    let (ok, proof_b, err) = glass(&dir, &alice_key, &[], &["deliver", &code_b, "-"]).await;
+    let (ok, proof_b, err) = glass(
+        &dir,
+        &alice_key,
+        &offline_flags(),
+        &["deliver", &code_b, "-"],
+    )
+    .await;
     assert!(ok, "{err}");
 
     // Bob credits both, and neither twice.
@@ -389,12 +469,12 @@ async fn pay_takes_a_group_per_recipient() {
     let dir = scratch("pay");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
     std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
     let bob_address = request_to(&bob);
-    let carol_address = request_to(&Wallet::generate(&mut rng));
+    let carol_address = request_to(&new_wallet(&mut rng));
     let flags = nodes.flags();
     let pay = |extra: &[&str]| {
         let mut args = vec!["pay", "--timeout", "0"];
@@ -544,7 +624,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     let dir = scratch("withdraw");
     let alice_key = dir.join("alice.bin");
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let mut alice = Wallet::generate(&mut rng);
+    let mut alice = new_wallet(&mut rng);
     alice.mint(Value(10_000)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
 

@@ -176,6 +176,8 @@ impl ValidatorNode {
                 .await,
             ),
             consensus: CONSENSUS,
+            marker: String::new(),
+            unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
@@ -430,7 +432,7 @@ async fn validator_sequencing_end_to_end() {
 
     // --- Posted in one batch; a scanning node rebuilds the ledger from it --
     assert_eq!(node.flush().await, 1, "one batch holds both blocks");
-    assert_eq!(node.flush().await, 0, "one batch in flight at a time");
+    assert_eq!(node.flush().await, 0, "both blocks already posted");
     let batch_height = da.tip_height().await.unwrap().unwrap();
     assert_eq!(batch_height, 1);
     let batch = da.payloads(batch_height).unwrap();
