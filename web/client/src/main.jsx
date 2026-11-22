@@ -2631,7 +2631,7 @@ const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 // from the height of a 667 px screen, whose payment list takes the rest,
 // Request's from a 568 px one, which has no list to take it.
 function Keypad({ onPress, onAdd, roomy }) {
-  const tall = roomy ? "h-[clamp(36px,calc(36px_+_(100dvh_-_568px)/3.5),64px)]!" : "h-[clamp(36px,calc(36px_+_(100dvh_-_667px)/6),64px)]!";
+  const tall = roomy ? "h-[clamp(36px,calc(36px_+_(100dvh_-_568px)/4.5),64px)]!" : "h-[clamp(36px,calc(36px_+_(100dvh_-_667px)/6),64px)]!";
   const pad = useRef(null);
   useKeypadKeyboard(pad, onPress);
   return (
@@ -3051,12 +3051,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              {/* The message is the pad's first row; the amount takes what
-                  height the keys leave, and the pad scrolls on short screens. */}
+              {/* The message is the pad's first row and takes the height the keys
+                  leave; the pad scrolls on short screens. */}
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
                 <div className="flex min-h-full flex-col">
-                  {!picked?.faucet && <div className="-mt-[12px] shrink-0"><MessageBox value={memo} onChange={setMemo} /></div>}
-                  <div className="flex flex-1 flex-col justify-center">
+                  {!picked?.faucet ? <div className="-mt-[12px] flex min-h-[80px] flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
+                  <div className="shrink-0 pt-2">
                     <AmountLine
                       amount={amount}
                       price={price}
@@ -3355,9 +3355,9 @@ function MessageBox({ value, onChange }) {
   const [focused, setFocused] = useState(false);
   const raised = focused || !!value;
   return (
-    <div className="w-full">
-      <div className="relative pt-[20px]">
-        <div className="relative h-[60px] rounded-[10px] border-2 border-black bg-white dark:border-white dark:bg-black">
+    <div className="flex w-full flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col pt-[20px]">
+        <div className="relative min-h-[60px] flex-1 rounded-[10px] border-2 border-black bg-white dark:border-white dark:bg-black">
           <textarea
             value={value}
             onChange={(event) => onChange(event.target.value.replace(/\n/g, " ").slice(0, 60))}
