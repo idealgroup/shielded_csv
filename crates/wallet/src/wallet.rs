@@ -225,6 +225,9 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// The sent coins that are withdrawals ([`Self::withdraw`]), with the
     /// openings the bridge pays against, oldest first.
     withdrawals: Vec<Withdrawal>,
+    /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
+    /// never reads it. Kept in the keyfile and the backup.
+    app_data: Vec<u8>,
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
@@ -249,6 +252,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 38 adds the opaque application data a front end keeps with the
+// wallet (bounded by `MAX_APP_DATA_BYTES`), in the keyfile and the backup.
 // Format 37 adds the outcomes of requests sent and listed, and the declines
 // owed to contacts.
 // Format 36 adds the payment a `pay` is making, kept until it has returned,
@@ -286,7 +291,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 37;
+/// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
+pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
+
+const KEYFILE_FORMAT: u32 = 38;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -533,6 +541,9 @@ struct AccountRecord<P: AccountProver> {
     sent_coins: Vec<Coin>,
     /// The withdrawals among the sent coins, with their openings.
     withdrawals: Vec<Withdrawal>,
+    /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
+    /// never reads it. Kept in the keyfile and the backup.
+    app_data: Vec<u8>,
 }
 
 impl Wallet {
@@ -735,6 +746,7 @@ impl<P: AccountProver> Wallet<P> {
                     received_coins: Vec::new(),
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
+                    app_data: Vec::new(),
                 },
             },
             prover,
@@ -798,6 +810,9 @@ impl<P: AccountProver> Wallet<P> {
             }
             next_window = end;
         }
+        if p.app_data.len() > MAX_APP_DATA_BYTES {
+            return Err(WalletError::BadKeyfile);
+        }
         let mut wallet = Self {
             seed,
             index: p.index,
@@ -820,6 +835,7 @@ impl<P: AccountProver> Wallet<P> {
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
             withdrawals: p.withdrawals,
+            app_data: p.app_data,
             revision: p.revision,
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
@@ -2455,7 +2471,23 @@ impl<P: AccountProver> Wallet<P> {
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
             withdrawals: self.withdrawals.clone(),
+            app_data: self.app_data.clone(),
         }
+    }
+
+    /// The opaque application data kept with the wallet.
+    pub fn app_data(&self) -> &[u8] {
+        &self.app_data
+    }
+
+    /// Replace the application data, which the keyfile and the backup carry
+    /// but the wallet never reads.
+    pub fn set_app_data(&mut self, data: Vec<u8>) -> Result<(), WalletError> {
+        if data.len() > MAX_APP_DATA_BYTES {
+            return Err(WalletError::AppDataTooLarge);
+        }
+        self.app_data = data;
+        Ok(())
     }
 
     /// Serialise for keyfile storage.
@@ -2887,6 +2919,8 @@ pub enum WalletError {
     /// [`Wallet::withdrawal_claim`] for a payment that is no withdrawal.
     NotAWithdrawal,
     WithdrawalScriptTooLong,
+    /// [`Wallet::set_app_data`] with more than [`MAX_APP_DATA_BYTES`].
+    AppDataTooLarge,
 }
 
 impl std::fmt::Display for WalletError {
@@ -2897,6 +2931,11 @@ impl std::fmt::Display for WalletError {
                 "pending incoming queue is full; retry after candidates complete or expire"
             ),
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
+            WalletError::AppDataTooLarge => write!(
+                f,
+                "the app data is larger than {} KiB",
+                MAX_APP_DATA_BYTES / 1024
+            ),
             WalletError::BadBackup => write!(
                 f,
                 "the backup does not open under these words, or is not a valid wallet"
@@ -3367,6 +3406,7 @@ mod tests {
                     received_coins: Vec::new(),
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
+                    app_data: Vec::new(),
                 },
             },
             Mock { uniqueness_window },
@@ -3475,8 +3515,17 @@ mod tests {
             w.identity()
         );
 
+        w.set_app_data(b"{\"v\":1}".to_vec()).unwrap();
         let backup = w.seal_backup(&mut rng);
         assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
+        assert_eq!(
+            Wallet::from_backup(&words, &backup).unwrap().app_data(),
+            b"{\"v\":1}"
+        );
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()).unwrap().app_data(),
+            b"{\"v\":1}"
+        );
         // A restore collects two addresses beyond the backup's, and owes
         // every contact an update.
         let mut restored = w.clone();
@@ -3499,6 +3548,25 @@ mod tests {
         assert_eq!(
             Wallet::from_backup(&words, &backup[..10]),
             Err(WalletError::BadBackup)
+        );
+    }
+
+    /// App data is bounded: a larger blob is refused, and so is a keyfile
+    /// that carries one.
+    #[test]
+    fn app_data_is_bounded() {
+        let mut w = wallet(1);
+        assert_eq!(
+            w.set_app_data(vec![0; MAX_APP_DATA_BYTES + 1]),
+            Err(WalletError::AppDataTooLarge)
+        );
+        assert!(w.app_data().is_empty());
+        w.set_app_data(vec![7; MAX_APP_DATA_BYTES]).unwrap();
+        assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
+        w.app_data.push(0);
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()),
+            Err(WalletError::BadKeyfile)
         );
     }
 
@@ -4721,8 +4789,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1787,
-                "0dc6cef5f24013e9eb256ccae710abe6638a4a757b25525f6e589d4ad6d2fb01".to_string()
+                1788,
+                "97de411d3590339cb5129cb8aa3e8982cb027541b59b8462f03f8f8856a04dc0".to_string()
             )
         );
     }
