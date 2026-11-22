@@ -72,6 +72,9 @@ export function useSlideToConfirm({
   confirm.current = onConfirm;
 
   const fill = useTransform(() => x.get() - travel.get());
+  // Nothing of the fill shows around the knob at rest: it comes in as the
+  // knob leaves.
+  const fillShown = useTransform(() => Math.min(1, x.get() / 12));
   const hint = useTransform(
     () => 1 - Math.min(1, x.get() / Math.max(1, travel.get() * FADE_BY)),
   );
@@ -167,7 +170,7 @@ export function useSlideToConfirm({
     style: { x, width: KNOB, touchAction: "none" as const },
   };
 
-  return { trackRef, knobProps, fill, hint, confirmed, reset };
+  return { trackRef, knobProps, fill, fillShown, hint, confirmed, reset };
 }
 
 function ArrowIcon() {
@@ -225,7 +228,7 @@ export function SlideToConfirm({
   disabled = false,
   className = "",
 }: SlideToConfirmProps) {
-  const { trackRef, knobProps, fill, hint, confirmed } = useSlideToConfirm({
+  const { trackRef, knobProps, fill, fillShown, hint, confirmed } = useSlideToConfirm({
     onConfirm,
     label,
     threshold,
@@ -251,7 +254,7 @@ export function SlideToConfirm({
     >
       <motion.div
         aria-hidden
-        style={{ x: fill }}
+        style={{ x: fill, opacity: fillShown }}
         className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
       />
 

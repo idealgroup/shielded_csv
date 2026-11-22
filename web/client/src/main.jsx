@@ -2125,7 +2125,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           </motion.div>
         ))}
       </AnimatePresence>
-      <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>
+      {mode === "pad" && <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>}
     </div>
   );
 
