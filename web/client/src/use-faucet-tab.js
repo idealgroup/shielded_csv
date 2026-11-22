@@ -37,5 +37,5 @@ export function useFaucetTab({ scope, onAsk, onDestination, onReturn, ...state }
     return () => { tab.controller.dispose(); tab.controller = null; };
   }, [tab]);
   useEffect(() => { tab?.controller?.publish(); });
-  return { open: () => { setError(null); tab?.controller?.open(); }, error: error?.message ?? null, title: error?.title ?? null, dismiss: () => setError(null) };
+  return { open: () => { setError(null); return tab?.controller?.open() ?? false; }, error: error?.message ?? null, title: error?.title ?? null, dismiss: () => setError(null) };
 }

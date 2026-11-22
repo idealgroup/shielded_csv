@@ -140,13 +140,14 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
   host.addEventListener("message", receive);
   return {
     open() {
-      if (child && !child.closed) { child.focus(); publish(); return; }
+      if (child && !child.closed) { child.focus(); publish(); return true; }
       session = host.crypto.randomUUID();
       login = null; returned = null; adoptable = false;
       save();
       page.hash = new URLSearchParams({ session, wallet: host.location.origin }).toString();
       child = host.open(page.href, "_blank");
       if (!child) onError?.(new Error("Allow a new tab to open Faucet, then try again."), "open");
+      return !!child;
     },
     publish,
     // Retiring this wallet scope also forgets its record, so another
