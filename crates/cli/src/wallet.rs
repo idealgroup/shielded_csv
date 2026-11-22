@@ -1109,12 +1109,7 @@ async fn withdrawals(
 
 fn print_delivered(id: u64, delivered: &Delivered) {
     match delivered {
-        Delivered::Courier { new: true } => {
-            eprintln!("payment {id}: handed over to the courier")
-        }
-        Delivered::Courier { new: false } => {
-            eprintln!("payment {id}: the courier already holds it")
-        }
+        Delivered::Courier => eprintln!("payment {id}: handed over to the courier"),
         Delivered::File(path) => {
             eprintln!("payment {id}: written to {}", path.display())
         }

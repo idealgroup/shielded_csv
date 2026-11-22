@@ -311,6 +311,23 @@ async fn within_deadline(
 }
 
 impl Transport for TimeoutTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.request(
+            method,
+            url,
+            authorization,
+            body,
+            max_body,
+        )))
+    }
+
     fn get<'a>(
         &'a self,
         url: &'a str,
@@ -648,7 +665,7 @@ struct DeliveredView {
 impl DeliveredView {
     fn new(id: u64, delivered: Result<Delivered, glass_wallet::service::Error>) -> Self {
         let (delivered, proof, error) = match delivered {
-            Ok(Delivered::Courier { .. }) => (Some("courier"), None, None),
+            Ok(Delivered::Courier) => (Some("courier"), None, None),
             Ok(Delivered::Download(proof)) => (Some("download"), Some(proof.to_string()), None),
             Err(e) => (None, None, Some(e.to_string())),
         };

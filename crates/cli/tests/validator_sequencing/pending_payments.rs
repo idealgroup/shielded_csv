@@ -32,11 +32,13 @@ impl Payments {
             Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
         let refuse_delivery = Arc::new(AtomicBool::new(false));
         let refusal = refuse_delivery.clone();
-        let router = glass_node::courier::router(courier.clone()).layer(axum::middleware::from_fn(
+        let (listener, router, url) = glass_node::testing::courier_router(courier.clone()).await;
+        let router = router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let refusal = refusal.clone();
                 async move {
                     if request.method() == axum::http::Method::POST
+                        && request.uri().path() != "/list"
                         && refusal.load(Ordering::SeqCst)
                     {
                         return axum::response::IntoResponse::into_response(
@@ -47,8 +49,9 @@ impl Payments {
                 }
             },
         ));
-        let (url, server) = serve(router).await;
-        node.servers.push(server);
+        node.servers.push(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap()
+        }));
         node.network.courier = Some(url);
         assert_eq!(node.network.consensus.sequencing, Sequencing::Validator);
         assert!(node.network.publisher_key.is_none());
@@ -210,6 +213,16 @@ impl ProofFault {
 }
 
 impl Transport for ProofFault {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        cap: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.inner.request(method, url, authorization, body, cap)
+    }
     fn get<'a>(
         &'a self,
         url: &'a str,
@@ -226,6 +239,7 @@ impl Transport for ProofFault {
                     return Ok(Response {
                         status: 404,
                         body: Vec::new(),
+                        date: None,
                     });
                 }
                 let mut proof: AttestedResponse<RangeNonInclusionResponse> =
@@ -289,6 +303,25 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     ));
     alice.deliver_pending().await;
     assert_eq!(alice.history()[0].status, Status::Delivered);
+    // A pull deletes what it consumes, so the entries are kept to be posted
+    // again for a fresh session below.
+    let mailbox = bob.address();
+    let envelopes = || -> Vec<Vec<u8>> {
+        fixture
+            .courier
+            .list(&mailbox, 0)
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                fixture
+                    .courier
+                    .fetch(&mailbox, &entry.id, 0)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    };
+    let mut held = envelopes();
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
     let saved = bob.wallet().to_keyfile();
     fixture.advance(CONSENSUS.max_anchor_age).await;
@@ -297,7 +330,8 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     assert_eq!(old.nullifier(), replacement.nullifier());
     assert_ne!(old.prepared.sigil, replacement.prepared.sigil);
     alice.deliver_pending().await;
-    assert_eq!(fixture.courier.list(&bob.address(), 0).unwrap().len(), 2);
+    assert_eq!(fixture.courier.list(&bob.address(), 0).unwrap().len(), 1);
+    held.extend(envelopes());
     let before_landing = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(before_landing.rejected, 1);
     assert_eq!(before_landing.pending, 1);
@@ -311,6 +345,16 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
         1
     );
     assert_eq!(bob.balance(), Value(3));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (age, envelope) in held.iter().enumerate() {
+        fixture
+            .courier
+            .post(&bob.address(), envelope, now - (held.len() - age) as u64)
+            .unwrap();
+    }
     let mut reopened = fixture.open(&saved, ReqwestTransport::shared()).await;
     let received = reopened.receive(Origin::Courier).await.unwrap();
     assert_eq!(received.rejected, 1);
@@ -530,7 +574,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     let mut manual = fixture.open(&saved, ReqwestTransport::shared()).await;
     assert_eq!(
         manual
-            .receive(Origin::Handoff(Handoff::Pending(handoff)))
+            .receive(Origin::Handoff(Handoff::Pending(handoff.clone())))
             .await
             .unwrap()
             .received
@@ -539,6 +583,27 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     );
     assert_eq!(manual.incoming().count(), glass_wallet::INCOMING_KEPT);
     assert!(alice.ratchet_pending());
+    // The pulls above deleted the pending handoff: it is posted again.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fixture
+        .courier
+        .post(
+            &bob.address(),
+            &glass_wallet::message::seal_message(
+                "rscsv",
+                &bob.opening(),
+                None,
+                &glass_wallet::message::CourierMessage::Handoff {
+                    handoff: glass_core::relations::coin::CoinHandoff::Pending(handoff),
+                },
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
 
     // Both pending handoffs and whole proofs remain retryable while the
     // receiver's own signed state is frozen; later mailbox requests proceed.
@@ -551,12 +616,20 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .await
         .unwrap();
     let mut busy = fixture.open(&saved, ReqwestTransport::shared()).await;
-    let other = busy.new_request(None, None).await.unwrap().address();
+    let other = busy.new_request(None, None).await.unwrap();
     fixture
         .courier
         .post(
-            &other,
-            fixture.request(&alice).encode().unwrap().as_bytes(),
+            &other.address(),
+            &glass_wallet::message::seal_message(
+                "rscsv",
+                &other.opening,
+                None,
+                &glass_wallet::message::CourierMessage::Request {
+                    request: fixture.request(&alice),
+                },
+            )
+            .unwrap(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

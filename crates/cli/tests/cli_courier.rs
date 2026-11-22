@@ -73,7 +73,7 @@ impl Nodes {
         let courier_dir = scratch("courier-store");
         let courier =
             Arc::new(CourierStore::open(courier_dir.clone(), CourierLimits::default()).unwrap());
-        let courier_url = serve(glass_node::courier::router(courier.clone())).await;
+        let courier_url = glass_node::testing::spawn_courier(courier.clone()).await;
         Self {
             courier,
             courier_url,
@@ -249,7 +249,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(ok, "{err}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("the courier already holds it"), "{err}");
+    assert!(err.contains("handed over to the courier"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
@@ -263,9 +263,15 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .courier
         .post(
             &bob.address(),
-            &glass_core::wire::encode(&glass_core::relations::coin::CoinHandoff::Proof(Box::new(
-                forged,
-            ))),
+            &glass_wallet::message::seal_message(
+                "rscsv",
+                &bob.opening_at(0),
+                None,
+                &glass_wallet::message::CourierMessage::Handoff {
+                    handoff: glass_core::relations::coin::CoinHandoff::Proof(Box::new(forged)),
+                },
+            )
+            .unwrap(),
             first - 1,
         )
         .unwrap();
@@ -278,7 +284,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(out.contains("nothing new at the courier"), "{out}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("already holds"), "{err}");
+    assert!(err.contains("handed over to the courier"), "{err}");
     // A bare address names no courier: the proof is the sender's to hand
     // over.
     let carol_hex = request_to(&carol);

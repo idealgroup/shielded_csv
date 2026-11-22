@@ -194,7 +194,7 @@ struct ValidatorSettings {
 
 struct CourierSettings {
     addr: String,
-    url: courier::PublicUrl,
+    url: glass_core::courier::PublicUrl,
     data_dir: PathBuf,
     limits: CourierLimits,
 }
@@ -385,7 +385,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         };
         let defaults = CourierLimits::default();
         let addr = file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into());
-        let url = courier::PublicUrl::parse(
+        let url = glass_core::courier::PublicUrl::parse(
             &file.courier.url.unwrap_or_else(|| format!("http://{addr}")),
         )
         .map_err(anyhow::Error::msg)?;

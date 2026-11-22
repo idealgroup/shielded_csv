@@ -277,7 +277,9 @@ this best-effort pass; `pay`, the CLI ratchet command, and the browser cycle
 arrange post-ratchet delivery. The ratchet itself performs no courier uploads,
 so deferred faucet callers retain control of delivery timing. Manual file or
 download handoffs can be repeated with `deliver` after ratcheting. Both handoffs
-may coexist at the courier; identifier-based replay checks credit only once.
+may coexist at the courier, and so may repeats of one: each post is sealed
+afresh, so the courier cannot tell it holds a copy. Identifier-based replay
+checks credit only once.
 Sweep success follows the persisted completed-proof delivery state, so an earlier
 failed pending upload cannot override a later successful proof upload.
 `handoff_delivered` remembers the first successful handoff even if a later proof
@@ -288,12 +290,22 @@ A failed pending delivery remains eligible for every `deliver_pending` call,
 including after reopening, without waiting for the payer's ratchet.
 Without a receipt (a sigil found already in the ledger) the coins wait for the
 ratchet and go over as proofs. On the receiving side a courier pull, or a
-handoff by hand, checks a pending coin — the prepared sigil verifies, the coin
-opens under the sent coins it exposes, the coin is addressed here, and the
-receipt verifies under the receipt key (`Network::receipt_key`: the pinned
+handoff by hand, checks a pending coin, the cheapest check first: the receipt
+verifies under the receipt key (`Network::receipt_key`: the pinned
 `publisher_key` under L1 sequencing, the validator under validator
-sequencing) — and authenticates the prepared endpoint under the pinned validator before
-keeping it in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
+sequencing), the coin is addressed to an issued address (the mailbox's own, from
+a courier) and is new, it opens under the sent coins its prepared sigil exposes,
+and the prepared sigil's proof verifies, last. The service remembers, for the
+session, the `R` and `N` of each proof that verified by its sigil, so a later
+handoff on that sigil is checked by membership under them alone and one naming
+others is refused; and the hash of each proof that failed (the newest 256 of
+each are kept), so an identical copy is refused without proof work. A failed
+proof is never held against its sigil, which anyone holding the receipt can
+attach to junk: the genuine handoff on it still credits. A coin proof handed
+over whole has no receipt, so its recipient, newness and authenticated
+publication root are checked before it is verified. A pending coin that passes
+is kept, once the validator has authenticated its prepared endpoint,
+in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
 preconfirmed and not in the balance. An unknown endpoint is deferred without
 being persisted or marked seen, so a lagging validator can catch up.
 Pending candidates are identified by coin identifier and prepared statement,
@@ -466,10 +478,18 @@ lands; the faucet's separate delivery worker retries its finalised proofs)
 or hands it over by hand. The payee
 pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
-every issued address, since a request carries no expiry and a payment may
-arrive on an old one. An entry that fails for a reason of its own (a coin
+every issued address in one signed batch request (256 mailboxes at most per
+request), since a request carries no expiry and a payment may arrive on an old
+one. The courier answers each listing sealed to that address's key, and
+every entry is an HPKE envelope the wallet opens in anonymous mode under that
+address's key into a [courier message](spec.md#courier-messages)
+(`CourierMessage`): a handoff is acted on, a request listed, and any other
+kind or an envelope that does not open is refused. A pull credits, keeps or
+refuses an entry, then deletes it from the courier once the wallet is saved.
+Deferred entries stay, and so do requests, which the session keeps only in
+memory. An entry that fails for a reason of its own (a coin
 that overflows the balance, an invalid sender coin proof, or junk) is counted
-rejected and skipped, so one bad entry never blocks the entries after it.
+rejected and deleted, so one bad entry never blocks the entries after it.
 These entry-specific failures are classified explicitly. A failure of the
 wallet's own services, storage or configuration ends the pull without consuming
 the entry. This includes invalid history consistency proofs from a vRPC or
@@ -620,7 +640,11 @@ that carries the account's secret.
   then, with no share sheet or a dismissed one, the link copied to paste.
   Making the wallet there is still allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
-  then cannot be swept at all, and the coin is gone. Until then only whoever
+  then cannot be swept at all, and the coin is gone. The gift link holds the
+  throwaway seed, so it derives the address key that signs the mailbox reads
+  and opens the sealed entries; a pull deletes the entry once the coin is
+  saved, so a second copy of the account can no longer pull it and is handed the
+  coin by hand (the giver's `handoff_for`) to race the first. Until then only whoever
   holds the link, the giver included, can take it back, by sweeping it into
   their own wallet: a giver who loses the link loses the coin.
 
@@ -630,7 +654,7 @@ can lose the race; and anyone who reads the link (a messenger's server, a
 shared screen) can sweep first, since the secret is the only thing that
 authorises the account. The first sweep to land wins, and nothing in the
 protocol shows who held the secret. The courier sees the gift account's
-address and its proof in plaintext, like any payee's. Send only small amounts
+address and the size of its sealed proof, like any payee's. Send only small amounts
 this way, and by a channel you trust.
 
 ## Requests from contacts
@@ -640,9 +664,12 @@ contact card: `WalletService::request_at` on an issued address, with no
 amount), which names an address and its courier: enough both to pay them and
 to ask them to pay. `WalletService::send_request` posts a request of the
 wallet's own to the courier a contact's request names, in the mailbox of its
-address, as its bech32m text; every request is signed by the key of the
+address, as a `Request` [courier message](spec.md#courier-messages) sealed to
+that address's key; every request is signed by the key of the
 address it pays ([signed requests](protocol.md#payment-requests)), checked
-when read. The payer's pull
+when read. Which key a message is sealed under is one choice of the service
+(`WalletService::sender_key`): it sends every message anonymously (HPKE base
+mode) until contacts give a wallet cards to send authenticated messages from. The payer's pull
 lists every issued address, the contact card's included, and keeps each
 request for this wallet's network it finds there
 (`WalletService::requests`, the newest 50 kept for the session, listed
@@ -656,14 +683,31 @@ a request can never borrow a contact's name for another address. A name is the
 user's own note on an address and decides nothing else; a request's
 signature names no sender. A request a contact sends on a fresh address is
 therefore listed by that address, like any other. Anyone who has one of the
-wallet's addresses can post a request, and the courier holds every request in
-plaintext, so it sees who asks whom for what and can withhold a request; it
-cannot alter one, as the signature covers every field. A signed request can be
-posted again by anyone who has it. Spam and unencrypted requests are accepted
+wallet's addresses can post a request, and a request sent anonymously names no
+sender. The courier sees only the sealed envelope's size and the mailbox it is
+posted to, and can withhold it. A signed request can be posted again by anyone
+who has it. Spam and unencrypted requests are accepted
 for now; a request is only ever paid by the user. Listing a request changes
 no account state, so new requests are listed while a finalisation awaits its
 ratchet, while the same pull defers its credits.
 
+
+## Courier client
+
+`courier::CourierClient` is one courier as the wallet uses it: built from the
+courier's URL, which is parsed into the origin and path prefix its signatures
+cover (`glass_core::courier::PublicUrl`, the node's own implementation), and
+the network's request prefix, which envelopes are bound to. Listing, reading and
+deleting a mailbox entry, and reading a backup, carry `Authorization: Mailbox …`,
+a signature by the address's key (the backup key, for a backup) over the
+method, the target with its prefix, and the time `t`
+([API](../API.md#courier)). A post carries the address's opening and no signature.
+The time is the wallet's clock plus the courier's lead over it, which is kept
+across requests and learnt from the `Date` header of a `401`, after which the
+request is sent once more; a wallet with no clock starts at zero and learns the
+courier's time that way. One lead serves every courier of a service, since it
+is the local clock's error. The courier's list responses are sealed to the
+address, so a replayed signature shows a replayer no mailbox.
 
 ## Backup and restore
 
@@ -715,11 +759,13 @@ Its revision preserves ordering when a later account or link change is backed up
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
-the hash of the backup it replaces (all zero for the first), a BIP340
-signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
-the backup. The courier replaces only the backup the upload names, so an
-older signed upload (the backups are public) cannot be replayed over a newer
-one. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
+the digest of the backup it replaces (all zero for the first), a BIP340
+signature by the backup key over `H_bak(origin ‖ previous ‖ digest(backup))`
+with the origin the client's `PublicUrl` gives, and the backup. The courier
+replaces only the backup the upload names, so an older signed upload cannot be
+replayed over a newer one, nor at another courier. Reading it (`GET
+/backup/{key}`) is signed by the backup key too, which restore derives from the
+words. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
 command, the web app after each background cycle (but not for the wallet its
 login screen makes ahead, until Create takes it), and a failed upload is tried
 again on the next call. It runs inside a payment at one point only:
@@ -1647,8 +1693,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 24 follow the address-key preimage (old
-addresses no longer open); format 23 adds typed Lightning withdrawal openings and
+Wallet keyfile and backup format 25 keeps with each sent payment the opening of
+the address it paid, which a post to its courier carries; format 24 follows the
+address-key preimage (old addresses no longer open); format 23 adds typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
 withdrawal, without the DA height and confirmations the bridge no longer
 tells; format 21 added the withdrawal token an

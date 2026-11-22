@@ -249,10 +249,18 @@ impl PendingCoin {
     /// which no relation holds.
     pub fn verify(&self) -> bool {
         self.prepared.verify()
-            && !self.coin.is_finalised()
-            && self.index < self.prepared.sent_count
+            && self.opens_under(&self.prepared.sent_root, self.prepared.sent_count)
+    }
+
+    /// Whether the coin opens under the sent-coin root `root` of length
+    /// `count`, at an index below it: the part of [`Self::verify`] that needs
+    /// no proof, so a payee holding the `R` and `N` of a prepared sigil it
+    /// verified can check another handoff on that sigil against them.
+    pub fn opens_under(&self, root: &CoinAccumulatorRoot, count: u64) -> bool {
+        !self.coin.is_finalised()
+            && self.index < count
             && MmrAccumulator::verify_inclusion_at(
-                &self.prepared.sent_root.digest(),
+                &root.digest(),
                 &self.coin.outgoing_leaf(),
                 self.index,
                 &self.opening,

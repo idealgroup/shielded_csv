@@ -30,7 +30,7 @@ use axum::{
 use glass_core::backup::{backup_digest, verify_backup};
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{
-    Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
+    PublicUrl, Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
 };
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::resource::id::{Address, AddressOpening, PublicKey};
@@ -486,51 +486,6 @@ struct ListResponse {
 #[derive(Serialize)]
 struct ListsResponse {
     lists: Vec<String>,
-}
-
-/// Where wallets reach the courier: the public base URL, split into what
-/// signatures cover. Configured, never taken from a request's `Host`, which a
-/// relaying courier could choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicUrl {
-    /// The origin in RFC 6454 ASCII form: `scheme://host[:port]`, lowercase,
-    /// the port only if not the scheme's default.
-    pub origin: String,
-    /// The path a proxy serves the courier under, without a trailing slash;
-    /// empty if none. A wallet signs the targets it sends, prefix included,
-    /// while the courier receives them with the prefix stripped.
-    pub prefix: String,
-}
-
-impl PublicUrl {
-    /// Split `url`, which must be lowercase ASCII `http(s)://host[:port]` and
-    /// an optional path, with no userinfo, query or fragment.
-    pub fn parse(url: &str) -> Result<Self, String> {
-        let invalid = || {
-            format!(
-                "[courier] url must be a lowercase `http(s)://host[:port][/path]` with no \
-                 userinfo, query or fragment, and no default port: {url}"
-            )
-        };
-        let (scheme, rest) = url
-            .split_once("://")
-            .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
-            .ok_or_else(invalid)?;
-        let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
-        let default_port = if scheme == "http" { ":80" } else { ":443" };
-        if authority.is_empty()
-            || authority.ends_with(default_port)
-            || url != url.to_ascii_lowercase()
-            || !url.is_ascii()
-            || url.contains(['?', '#', '@', ' '])
-        {
-            return Err(invalid());
-        }
-        Ok(Self {
-            origin: format!("{scheme}://{authority}"),
-            prefix: path.trim_end_matches('/').to_string(),
-        })
-    }
 }
 
 /// What every handler needs: the store, and the public URL and network prefix
@@ -1791,36 +1746,6 @@ mod tests {
                 .await,
             400
         );
-    }
-
-    #[test]
-    fn the_public_url_splits_into_origin_and_prefix() {
-        let parse = |url| PublicUrl::parse(url).unwrap();
-        let url = parse("https://c.example/courier/");
-        assert_eq!(
-            (url.origin.as_str(), url.prefix.as_str()),
-            ("https://c.example", "/courier")
-        );
-        let url = parse("http://127.0.0.1:8110");
-        assert_eq!(
-            (url.origin.as_str(), url.prefix.as_str()),
-            ("http://127.0.0.1:8110", "")
-        );
-        assert_eq!(parse("https://c.example/a/b").prefix, "/a/b");
-        for bad in [
-            "ftp://c.example",
-            "c.example",
-            "https://",
-            "https://C.example",
-            "https://c.example/Courier",
-            "https://c.example:443",
-            "http://c.example:80/x",
-            "https://u@c.example",
-            "https://c.example/x?q=1",
-            "https://c.example/x#f",
-        ] {
-            assert!(PublicUrl::parse(bad).is_err(), "{bad}");
-        }
     }
 
     /// Behind a proxy that strips `/courier`, the courier receives bare

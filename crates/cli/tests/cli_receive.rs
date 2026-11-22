@@ -494,14 +494,22 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     courier
         .post(
             &bob.address(),
-            &glass_core::wire::encode(&CoinHandoff::Proof(Box::new(proof))),
+            &glass_wallet::message::seal_message(
+                "rscsv",
+                &bob.opening_at(0),
+                None,
+                &glass_wallet::message::CourierMessage::Handoff {
+                    handoff: CoinHandoff::Proof(Box::new(proof)),
+                },
+            )
+            .unwrap(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
         )
         .unwrap();
-    let courier_url = serve(glass_node::courier::router(courier)).await;
+    let courier_url = glass_node::testing::spawn_courier(courier).await;
     save(&bob_key, &bob);
     let args = [
         "--courier",

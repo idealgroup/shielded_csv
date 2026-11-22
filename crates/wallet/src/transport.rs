@@ -26,11 +26,14 @@ impl<T: ?Sized> MaybeSendSync for T {}
 /// A request that could not be completed (no response at all).
 pub type TransportError = Box<dyn std::error::Error + Send + Sync>;
 
-/// An HTTP response: status and raw body.
+/// An HTTP response: status, raw body, and the server's clock.
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The server's time from the `Date` header, in Unix seconds, if it
+    /// sent a readable one.
+    pub date: Option<u64>,
 }
 
 impl Response {
@@ -39,10 +42,23 @@ impl Response {
     }
 }
 
-/// HTTP as the wallet uses it: `GET` a URL, `POST` or `PUT` a body to one. A response
+/// HTTP as the wallet uses it: `GET` a URL, `POST` or `PUT` a body to one, or
+/// send any method with an `Authorization` header. A response
 /// body longer than `max_body` bytes fails the request instead of being
 /// buffered, so a misbehaving service cannot exhaust the wallet's memory.
 pub trait Transport: MaybeSendSync {
+    /// `method` (uppercase) on `url` with `authorization` as the
+    /// `Authorization` header, if any, and `body`, sent as octet-stream when
+    /// not empty: what a courier's signed requests use.
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>>;
+
     fn get<'a>(
         &'a self,
         url: &'a str,
@@ -115,6 +131,11 @@ impl ReqwestTransport {
     ) -> Result<Response, TransportError> {
         let res = builder.send().await?;
         let status = res.status().as_u16();
+        let date = res
+            .headers()
+            .get("date")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date);
         let mut chunks = std::pin::pin!(res.bytes_stream());
         let mut body = Vec::new();
         while let Some(chunk) = chunks.next().await {
@@ -124,11 +145,65 @@ impl ReqwestTransport {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(Response { status, body })
+        Ok(Response { status, body, date })
     }
 }
 
+/// Unix seconds of an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the form
+/// servers send in `Date`.
+fn parse_http_date(date: &str) -> Option<u64> {
+    let mut parts = date.split(' ');
+    let (_weekday, day, month, year, time, zone) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    if zone != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let month = 1 + [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month)? as i64;
+    let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let mut clock = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // Days since 1970-01-01 of a proleptic Gregorian date.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + m * 60 + s).ok()
+}
+
 impl Transport for ReqwestTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).expect("an HTTP method");
+        let mut builder = self.http.request(method, url);
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization);
+        }
+        if !body.is_empty() {
+            builder = builder
+                .header("content-type", "application/octet-stream")
+                .body(body);
+        }
+        Box::pin(Self::complete(builder, max_body))
+    }
+
     fn get<'a>(
         &'a self,
         url: &'a str,
@@ -187,6 +262,27 @@ mod tests {
             let _ = stream.write_all(&vec![0; len]);
         });
         url
+    }
+
+    #[test]
+    fn a_date_header_is_read_as_unix_seconds() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Tue, 29 Feb 2028 12:00:00 GMT"),
+            Some(1_835_438_400)
+        );
+        for bad in [
+            "",
+            "yesterday",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
     }
 
     #[tokio::test]

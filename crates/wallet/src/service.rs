@@ -29,15 +29,18 @@
 //! Every method returns what happened as a value; the frontends (CLI, web,
 //! iOS) render it. Nothing here prints.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 use std::time::Duration;
 
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
-use crate::courier::{self, CourierClient, Mail, origin_of};
+use crate::courier::{self, CourierClient, Mailbox, SharedClock};
+use crate::message::{CourierMessage, open_message};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -53,12 +56,13 @@ use crate::{
 };
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
+use glass_core::claim::coin::CoinAccumulatorRoot;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::claim::withdrawal::{
     L1Network, PolicyError, WithdrawalOpening, parse_amountless_invoice, validate_lightning_amount,
     verify_acknowledgement,
 };
-use glass_core::hash::{Digest, ZERO_DIGEST};
+use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
     StateRoot,
     mmr::{MmrAccumulator, MmrConsistencyProof},
@@ -66,7 +70,7 @@ use glass_core::ledger::{
 use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::resource::{
-    id::{Address, AddressOpening, PublicKey},
+    id::{Address, AddressOpening, PrivateKey, PublicKey},
     value::Value,
 };
 use glass_core::validator::AttestedResponse;
@@ -76,7 +80,16 @@ use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 /// proofs survive failures so subsequent account changes cannot change retries.
 #[derive(Clone, Default)]
 pub struct DeliveryBatch {
-    pending: HashMap<u64, Option<(CoinProof, String)>>,
+    pending: HashMap<u64, Option<PreparedDelivery>>,
+}
+
+/// A payment's completed proof, and where and how to post it.
+#[derive(Clone)]
+struct PreparedDelivery {
+    proof: CoinProof,
+    client: CourierClient,
+    opening: AddressOpening,
+    sender: Option<PrivateKey>,
 }
 
 impl DeliveryBatch {
@@ -269,8 +282,8 @@ pub enum Destination {
 /// publication, which the payee completes.
 #[derive(Debug, Clone)]
 pub enum Delivered {
-    /// The courier holds it; `new` is false when it already did.
-    Courier { new: bool },
+    /// The courier holds it.
+    Courier,
     /// Written to this file.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
@@ -609,6 +622,9 @@ pub enum Error {
     NoDestination,
     /// A contact's request names no courier to send a request through.
     NoCourier,
+    /// The payment made no request, so the opening of the address it paid,
+    /// which a post to a courier carries, is not known.
+    NoOpening(u64),
     /// A courier other than the one the payee's request names.
     CourierMismatch {
         requested: String,
@@ -753,6 +769,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the payee names no courier: give a courier or a file for its proof"
             ),
+            Error::NoOpening(id) => write!(
+                f,
+                "payment {id} was not made to a payment request, so only a file can hand it over"
+            ),
             Error::NoCourier => write!(
                 f,
                 "the contact's request names no courier to send a request through"
@@ -863,7 +883,12 @@ pub struct WalletService {
     network: Network,
     transport: SharedTransport,
     storage: Box<dyn Storage>,
-    clock: Option<Clock>,
+    clock: Option<SharedClock>,
+    /// How far the couriers' clocks are ahead of this wallet's own, which
+    /// courier clients keep up to date ([`CourierClient::with_clock`]).
+    courier_skew: Arc<AtomicI64>,
+    /// What receiving remembers of the proofs it has checked.
+    proofs_seen: ProofsSeen,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
     /// Payment requests posted to this wallet's mailboxes.
@@ -916,6 +941,71 @@ pub struct Requested {
 /// How many payment requests [`WalletService::requests`] keeps, the newest,
 /// so that requests posted to a mailbox cannot grow the list without end.
 pub const REQUESTS_KEPT: usize = 50;
+
+/// How many verified prepared sigils, and how many failed proofs,
+/// [`ProofsSeen`] keeps each: the newest, so that junk posted to a mailbox
+/// cannot grow them without end.
+const PROOFS_REMEMBERED: usize = 256;
+
+/// What receiving remembers of the proofs it checked, for the session: the
+/// sent-coin root `R` and length `N` of each prepared-sigil proof that
+/// verified, by sigil, so a later handoff on that sigil needs no proof work,
+/// and the hash of each proof that failed, so an identical copy is refused at
+/// once. A failed proof says nothing of its sigil: anyone holding a sigil's
+/// receipt can attach it to junk, so nothing is ever recorded against a sigil.
+#[derive(Default)]
+struct ProofsSeen {
+    verified: HashMap<Digest, (CoinAccumulatorRoot, u64)>,
+    verified_order: VecDeque<Digest>,
+    failed: HashSet<Digest>,
+    failed_order: VecDeque<Digest>,
+}
+
+impl ProofsSeen {
+    fn sigil(sigil: &glass_core::claim::sigil::Sigil) -> Digest {
+        hash_bytes(&glass_core::wire::encode(sigil))
+    }
+
+    /// `R` and `N` of the verified proof for `sigil`.
+    fn verified(
+        &self,
+        sigil: &glass_core::claim::sigil::Sigil,
+    ) -> Option<(CoinAccumulatorRoot, u64)> {
+        self.verified.get(&Self::sigil(sigil)).copied()
+    }
+
+    fn verify_succeeded(
+        &mut self,
+        sigil: &glass_core::claim::sigil::Sigil,
+        root: CoinAccumulatorRoot,
+        count: u64,
+    ) {
+        let key = Self::sigil(sigil);
+        if self.verified.insert(key, (root, count)).is_none() {
+            self.verified_order.push_back(key);
+            if self.verified_order.len() > PROOFS_REMEMBERED
+                && let Some(oldest) = self.verified_order.pop_front()
+            {
+                self.verified.remove(&oldest);
+            }
+        }
+    }
+
+    fn failed(&self, hash: &Digest) -> bool {
+        self.failed.contains(hash)
+    }
+
+    fn verify_failed(&mut self, hash: Digest) {
+        if self.failed.insert(hash) {
+            self.failed_order.push_back(hash);
+            if self.failed_order.len() > PROOFS_REMEMBERED
+                && let Some(oldest) = self.failed_order.pop_front()
+            {
+                self.failed.remove(&oldest);
+            }
+        }
+    }
+}
 
 /// How long [`WalletService::pay`] waits between asks for its sigil under L1
 /// sequencing, where a block takes a DA block.
@@ -1129,7 +1219,8 @@ impl WalletService {
         let url = network.backup.clone().ok_or(Error::MissingConfig(
             "a backup courier is required to restore a wallet from its words",
         ))?;
-        let backup = CourierClient::with_transport(&url, transport.clone())
+        let backup = CourierClient::with_transport(&url, transport.clone(), network.chain.hrp())?
+            .with_clock(default_clock(), Arc::default())
             .backup(&Wallet::backup_key_for(mnemonic)?)
             .await?
             .ok_or(Error::NoBackup)?;
@@ -1153,6 +1244,8 @@ impl WalletService {
             transport,
             storage,
             clock: default_clock(),
+            courier_skew: Arc::default(),
+            proofs_seen: ProofsSeen::default(),
             listeners: Vec::new(),
             seen: HashSet::new(),
             requests: Vec::new(),
@@ -1168,7 +1261,7 @@ impl WalletService {
     /// Supply the clock transfers are timestamped with (unix seconds).
     /// Native builds default to the system clock; wasm has none.
     pub fn set_clock(&mut self, clock: Clock) {
-        self.clock = Some(clock);
+        self.clock = Some(Arc::from(clock));
     }
 
     /// Be told what changes: balance, confirmations, received coins, anchor
@@ -1187,6 +1280,32 @@ impl WalletService {
         if let LedgerStateAdvance::Advanced { .. } = advance {
             self.emit(Event::LedgerStateUpdated(advance));
         }
+    }
+
+    /// A client for the courier at `url` on this wallet's network, signing
+    /// at this wallet's clock corrected by the couriers' lead over it.
+    fn courier_client(&self, url: &str) -> Result<CourierClient, Error> {
+        Ok(
+            CourierClient::with_transport(url, self.transport.clone(), self.network.chain.hrp())?
+                .with_clock(self.clock.clone(), self.courier_skew.clone()),
+        )
+    }
+
+    /// The mailbox of each address this wallet has issued, which it pulls.
+    fn mailboxes(&self) -> Vec<Mailbox> {
+        (0..self.wallet.addresses_issued())
+            .map(|index| Mailbox {
+                opening: self.wallet.opening_at(index),
+                key: self.wallet.address_key(index),
+            })
+            .collect()
+    }
+
+    /// The card key to authenticate a message to `recipient` under; `None`
+    /// sends it anonymously. Every message is anonymous until contacts give
+    /// a wallet cards of its own to send under.
+    fn sender_key(&self, _recipient: &AddressOpening) -> Option<PrivateKey> {
+        None
     }
 
     fn now(&self) -> Option<u64> {
@@ -1568,31 +1687,45 @@ impl WalletService {
         gift: &Gift,
     ) -> Result<GiftStatus, Error> {
         let proofs = Self::proofs_for(network, &transport)?;
-        if let Some(proofs) = &proofs {
-            let first = Gift::wallet(&gift.secret)?.next_nullifier();
-            if Self::attested_inclusion(proofs, &first).await? {
-                return Ok(GiftStatus::Claimed);
-            }
+        let account = Gift::wallet(&gift.secret)?;
+        if let Some(proofs) = &proofs
+            && Self::attested_inclusion(proofs, &account.next_nullifier()).await?
+        {
+            return Ok(GiftStatus::Claimed);
         }
         let url = network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to look for a gift's coin proof",
         ))?;
-        let client = CourierClient::with_transport(&url, transport);
-        for entry in client.list(&gift.address).await? {
-            // Courier mailboxes accept opaque posts. One malformed entry
-            // must not hide a readable gift proof later in the mailbox.
-            let mail = match client.fetch(&gift.address, &entry.id).await {
-                Ok(mail) => mail,
-                Err(courier::ClientError::Malformed) => continue,
-                Err(e) => return Err(e.into()),
+        let client = CourierClient::with_transport(&url, transport, network.chain.hrp())?
+            .with_clock(default_clock(), Arc::default());
+        let mailbox = Mailbox {
+            opening: account.opening_at(0),
+            key: account.address_key(0),
+        };
+        let entries = client.list(std::slice::from_ref(&mailbox)).await?.remove(0);
+        for entry in entries {
+            // Courier mailboxes accept opaque posts. One entry that does not
+            // open must not hide a readable gift later in the mailbox.
+            let Some(envelope) = client.fetch(&mailbox, &entry.id).await? else {
+                continue;
             };
-            match mail {
-                Some(Mail::Proof(proof)) if proof.coin.recipient == gift.address => {
+            let message = open_message(
+                network.chain.hrp(),
+                &mailbox.opening,
+                &mailbox.key,
+                None,
+                &envelope,
+            );
+            let Some(CourierMessage::Handoff { handoff }) = message else {
+                continue;
+            };
+            match handoff {
+                CoinHandoff::Proof(proof) if proof.coin.recipient == gift.address => {
                     return Ok(GiftStatus::Ready {
                         amount: proof.coin.amount,
                     });
                 }
-                Some(Mail::Pending(pending)) if pending.coin.recipient == gift.address => {
+                CoinHandoff::Pending(pending) if pending.coin.recipient == gift.address => {
                     if let Some(proofs) = &proofs
                         && Self::attested_inclusion(proofs, &pending.nullifier()).await?
                     {
@@ -1633,8 +1766,7 @@ impl WalletService {
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
-        let code =
-            self.create_coin(to.address(), amount, to.courier.clone(), to.courier.clone())?;
+        let code = self.create_coin(to.opening, amount, to.courier.clone(), to.courier.clone())?;
         self.persist_or_restore(before).await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
@@ -1648,15 +1780,15 @@ impl WalletService {
     /// is the courier its payment request named.
     fn create_coin(
         &mut self,
-        to: Address,
+        to: AddressOpening,
         amount: Value,
         courier: Option<String>,
         requested: Option<String>,
     ) -> Result<CoinCode, Error> {
-        let coin = self.wallet.send(to, amount)?;
+        let coin = self.wallet.send(to.address(), amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(courier, requested);
+        self.wallet.route_last_transfer(courier, requested, to);
         Ok(CoinCode::new(&coin))
     }
 
@@ -1819,7 +1951,7 @@ impl WalletService {
                 _ => None,
             };
             if let Err(e) = self.create_coin(
-                recipient.to.address(),
+                recipient.to.opening,
                 *amount,
                 courier,
                 recipient.to.courier.clone(),
@@ -2747,8 +2879,14 @@ impl WalletService {
         request: &PaymentRequest,
     ) -> Result<(), Error> {
         let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
-        CourierClient::with_transport(courier, self.transport.clone())
-            .ask(&to.address(), &request.encode()?)
+        self.courier_client(courier)?
+            .send(
+                &to.opening,
+                self.sender_key(&to.opening).as_ref(),
+                &CourierMessage::Request {
+                    request: request.clone(),
+                },
+            )
             .await?;
         Ok(())
     }
@@ -2780,16 +2918,15 @@ impl WalletService {
         if !self.backup_due {
             return Ok(());
         }
-        let origin =
-            origin_of(&url).ok_or(Error::MissingConfig("backup courier is not an http(s) URL"))?;
-        let client = CourierClient::with_transport(&url, self.transport.clone());
+        let client = self.courier_client(&url)?;
         let key = self.wallet.backup_key();
+        let signing_key = self.wallet.backup_signing_key();
         let backup = self.wallet.seal_backup(&mut rand::make_rng());
         let mut known = self.backed_up;
         for _ in 0..2 {
             let previous = match known {
                 Some(previous) => previous,
-                None => match client.backup(&key).await? {
+                None => match client.backup(&signing_key).await? {
                     None => ZERO_DIGEST,
                     Some(held) => match self.wallet.open_backup(&held) {
                         Ok(theirs) if theirs == self.wallet || theirs.precedes(&self.wallet) => {
@@ -2800,7 +2937,7 @@ impl WalletService {
                     },
                 },
             };
-            let signature = self.wallet.sign_backup(&origin, &previous, &backup);
+            let signature = self.wallet.sign_backup(client.origin(), &previous, &backup);
             match client
                 .put_backup(&key, &previous, &signature, &backup)
                 .await
@@ -3150,11 +3287,21 @@ impl WalletService {
         )?;
         let delivered = match destination {
             Destination::Courier(url) => {
-                let posted = CourierClient::with_transport(&url, self.transport.clone())
-                    .deliver(&handoff)
+                let opening = transfer
+                    .recipient_opening
+                    .ok_or(Error::NoOpening(payment))?;
+                let posted = self
+                    .courier_client(&url)?
+                    .send(
+                        &opening,
+                        self.sender_key(&opening).as_ref(),
+                        &CourierMessage::Handoff {
+                            handoff: handoff.clone(),
+                        },
+                    )
                     .await;
                 match posted {
-                    Ok(posted) => Delivered::Courier { new: posted.new },
+                    Ok(_) => Delivered::Courier,
                     Err(e) => {
                         self.record_delivery(payment, false).await?;
                         return Err(e.into());
@@ -3274,45 +3421,54 @@ impl WalletService {
         U: FnMut(),
     {
         let mut failures = Vec::new();
-        let mut transport = None;
         let ids: Vec<_> = batch.pending.keys().copied().collect();
         for id in ids {
             if !may_upload() {
                 break;
             }
-            if transport.is_none() || batch.pending[&id].is_none() {
+            if batch.pending[&id].is_none() {
                 let wallet = lock().await;
-                transport = Some(wallet.transport.clone());
-                if batch.pending[&id].is_none() {
-                    let prepared = (|| {
-                        let courier = wallet
-                            .transfer(id)
-                            .and_then(|t| t.courier)
-                            .ok_or(Error::NoCourier)?;
-                        Ok::<_, Error>((wallet.delivery_proof(id)?, courier))
-                    })();
-                    match prepared {
-                        Ok(proof) => {
-                            batch.pending.insert(id, Some(proof));
-                        }
-                        Err(e) => {
-                            failures.push((id, e));
-                            continue;
-                        }
+                let prepared = (|| {
+                    let transfer = wallet.transfer(id);
+                    let courier = transfer
+                        .as_ref()
+                        .and_then(|t| t.courier.clone())
+                        .ok_or(Error::NoCourier)?;
+                    let opening = transfer
+                        .and_then(|t| t.recipient_opening)
+                        .ok_or(Error::NoOpening(id))?;
+                    Ok::<_, Error>(PreparedDelivery {
+                        proof: wallet.delivery_proof(id)?,
+                        client: wallet.courier_client(&courier)?,
+                        sender: wallet.sender_key(&opening),
+                        opening,
+                    })
+                })();
+                match prepared {
+                    Ok(prepared) => {
+                        batch.pending.insert(id, Some(prepared));
+                    }
+                    Err(e) => {
+                        failures.push((id, e));
+                        continue;
                     }
                 }
             }
             if !may_upload() {
                 break;
             }
-            let (proof, courier) = batch.pending[&id].as_ref().expect("prepared");
+            let prepared = batch.pending[&id].as_ref().expect("prepared");
             on_upload();
-            let result = CourierClient::with_transport(
-                courier,
-                transport.as_ref().expect("prepared transport").clone(),
-            )
-            .deliver(&CoinHandoff::Proof(Box::new(proof.clone())))
-            .await;
+            let result = prepared
+                .client
+                .send(
+                    &prepared.opening,
+                    prepared.sender.as_ref(),
+                    &CourierMessage::Handoff {
+                        handoff: CoinHandoff::Proof(Box::new(prepared.proof.clone())),
+                    },
+                )
+                .await;
             let recorded = lock().await.record_delivery(id, result.is_ok()).await;
             match (result, recorded) {
                 (_, Err(e)) => failures.push((id, e)),
@@ -3325,64 +3481,56 @@ impl WalletService {
         failures
     }
 
-    /// Pull every issued address's mailbox from this wallet's courier and
-    /// credit what verifies: a coin proof at once, a pending coin once its
-    /// sigil has landed ([`Self::complete_incoming`], run at the end), and
-    /// kept meanwhile ([`Self::incoming`]). Payment requests found there are
-    /// listed ([`Self::requests`]). An entry that fails for a reason of its
-    /// own is counted rejected and not fetched again this session; one whose
-    /// anchor or time no proof service can chain yet is counted deferred. A
-    /// credit blocked by this wallet's own pending ratchet is deferred without
-    /// marking the entry seen; other mail is still processed. A courier that
-    /// cannot list a mailbox, or a failure of the wallet's own services or
-    /// storage, ends the pull.
+    /// Pull every issued address's mailbox from this wallet's courier, in one
+    /// batch listing, open each entry in anonymous mode under that address's
+    /// key and act on it: a coin proof is credited at once, a pending coin
+    /// once its sigil has landed ([`Self::complete_incoming`], run at the
+    /// end) and kept meanwhile ([`Self::incoming`]). Payment requests found
+    /// there are listed ([`Self::requests`]) and left in the mailbox, since
+    /// the list is not kept; any other message, and an entry that does not
+    /// open, is refused. An entry that fails for a reason of its own is
+    /// counted rejected, one whose anchor or time no proof service can chain
+    /// yet is counted deferred and tried again. An entry credited, kept or
+    /// rejected is deleted from the courier once the wallet is saved, and not
+    /// fetched again this session. A credit blocked by this wallet's own
+    /// pending ratchet is deferred; other mail is still processed. A courier
+    /// that cannot list or serve a mailbox, or a failure of the wallet's own
+    /// services or storage, ends the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
         let url = self.network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to pull coin proofs",
         ))?;
         let mut receipts = Receipts::default();
-        let client = CourierClient::with_transport(&url, self.transport.clone());
-        for index in 0..self.wallet.addresses_issued() {
-            let address = self.wallet.address_at(index);
-            for entry in client.list(&address).await? {
+        let client = self.courier_client(&url)?;
+        let mailboxes = self.mailboxes();
+        let lists = client.list(&mailboxes).await?;
+        for (mailbox, entries) in mailboxes.iter().zip(lists) {
+            for entry in entries {
                 if self.seen.contains(&entry.id) {
                     continue;
                 }
-                let outcome = match client.fetch(&address, &entry.id).await {
-                    Ok(None) => continue,
-                    Ok(Some(Mail::Pending(pending)))
-                        if self.wallet.has_received(&pending.coin.identifier) =>
-                    {
-                        self.seen.insert(entry.id);
-                        continue;
+                let Some(envelope) = client.fetch(mailbox, &entry.id).await? else {
+                    continue;
+                };
+                let message = open_message(
+                    self.network.chain.hrp(),
+                    &mailbox.opening,
+                    &mailbox.key,
+                    None,
+                    &envelope,
+                );
+                let outcome = match message {
+                    Some(CourierMessage::Handoff { handoff }) => {
+                        self.take_handoff(handoff, mailbox.address(), entry.posted_at)
+                            .await
                     }
-                    Ok(Some(Mail::Pending(pending))) => {
-                        match self.keep_pending(*pending, Some(entry.posted_at)).await {
-                            Ok(Some(received)) => {
-                                self.seen.insert(entry.id);
-                                receipts.received.push(received);
-                                continue;
-                            }
-                            Ok(None) => {
-                                self.seen.insert(entry.id);
-                                continue;
-                            }
-                            Err(Error::Unattested | Error::Wallet(WalletError::IncomingFull)) => {
-                                // A lagging validator or a full queue is retryable;
-                                // never mark an unretained handoff as seen.
-                                receipts.deferred += 1;
-                                continue;
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Ok(Some(Mail::Request(request))) => {
+                    Some(CourierMessage::Request { request }) => {
                         self.seen.insert(entry.id);
                         if request.chain == self.network.chain
-                            && !self.requests.iter().any(|r| r.request == *request)
+                            && !self.requests.iter().any(|r| r.request == request)
                         {
                             self.requests.push(Requested {
-                                request: *request,
+                                request,
                                 posted_at: entry.posted_at,
                             });
                             if self.requests.len() > REQUESTS_KEPT {
@@ -3391,26 +3539,17 @@ impl WalletService {
                         }
                         continue;
                     }
-                    Ok(Some(Mail::Proof(proof)))
-                        if self.wallet.has_received(&proof.coin.identifier) =>
-                    {
-                        self.seen.insert(entry.id);
-                        continue;
-                    }
-                    Ok(Some(Mail::Proof(proof))) => {
-                        self.receive_handoff(Handoff::Proof(proof)).await
-                    }
-                    Err(e) => Err(Error::Courier(e)),
+                    _ => Err(Error::Courier(courier::ClientError::Malformed)),
                 };
                 match outcome {
                     Ok(received) => {
-                        receipts.received.push(received);
-                        self.seen.insert(entry.id);
+                        receipts.received.extend(received);
+                        self.consume(&client, mailbox, &entry.id).await;
                     }
                     Err(
                         Error::Pruned(_)
                         | Error::Unattested
-                        | Error::Wallet(WalletError::PublicationPending),
+                        | Error::Wallet(WalletError::PublicationPending | WalletError::IncomingFull),
                     ) => receipts.deferred += 1,
                     // Only failures intrinsic to the entry consume it. In
                     // particular, a failed node-supplied history proof must
@@ -3434,7 +3573,7 @@ impl WalletService {
                             | BalanceError::Overflow,
                         ),
                     ) => {
-                        self.seen.insert(entry.id);
+                        self.consume(&client, mailbox, &entry.id).await;
                         receipts.rejected += 1;
                     }
                     // Service, storage and proof-verification failures say
@@ -3452,10 +3591,49 @@ impl WalletService {
         Ok(receipts)
     }
 
-    /// Keep a pending coin handed to this wallet, once checked: the receipt
-    /// verifies under the key this network's admitting party signs with
-    /// ([`Network::receipt_key`]) over the prepared sigil, and the wallet
-    /// takes it ([`Wallet::receive_pending`]). The validator must attest the
+    /// Done with entry `id` of `mailbox`: skip it for the rest of the
+    /// session and delete it from the courier. Callers have saved the wallet
+    /// first. A failed deletion is not an error: the entry stays seen, and
+    /// held again by a later session it is refused as a copy of a coin
+    /// already credited or kept.
+    async fn consume(&mut self, client: &CourierClient, mailbox: &Mailbox, id: &Digest) {
+        self.seen.insert(*id);
+        let _ = client.delete(mailbox, id).await;
+    }
+
+    /// Act on a coin handed to the mailbox of `mailbox`: credit a coin proof,
+    /// keep a pending coin and credit it if its sigil has landed. A coin
+    /// already received is dropped without work, as a copy.
+    async fn take_handoff(
+        &mut self,
+        handoff: CoinHandoff,
+        mailbox: Address,
+        posted_at: u64,
+    ) -> Result<Option<Received>, Error> {
+        if self.wallet.has_received(&handoff.coin().identifier) {
+            return Ok(None);
+        }
+        match handoff {
+            CoinHandoff::Pending(pending) => {
+                self.keep_pending(*pending, Some(posted_at), Some(mailbox))
+                    .await
+            }
+            CoinHandoff::Proof(proof) => self
+                .receive_handoff(Handoff::Proof(proof), Some(mailbox))
+                .await
+                .map(Some),
+        }
+    }
+
+    /// Keep a pending coin handed to this wallet, once checked, cheapest
+    /// check first: the receipt verifies under the key this network's
+    /// admitting party signs with ([`Network::receipt_key`]) over the
+    /// prepared sigil, the coin pays an address this wallet issued (the one
+    /// of `mailbox`, if it came through a mailbox) and is new, and it opens
+    /// under the sent coins its prepared sigil exposes. The prepared sigil's
+    /// proof is verified last, and only if none was verified for its sigil
+    /// already ([`ProofsSeen`]); the wallet then takes the coin
+    /// ([`Wallet::receive_pending`]). The validator must attest the
     /// exclusion endpoint before it is persisted. If the queue is full, an
     /// already-landed handoff is completed directly and returned without a
     /// queue slot. Unlanded overflow and unknown endpoints remain retryable.
@@ -3463,6 +3641,7 @@ impl WalletService {
         &mut self,
         pending: PendingCoin,
         posted_at: Option<u64>,
+        mailbox: Option<Address>,
     ) -> Result<Option<Received>, Error> {
         let key = self.network.receipt_key().ok_or(Error::MissingConfig(
             "the key that signs receipts is required to take a pending coin: publisher_key \
@@ -3471,9 +3650,11 @@ impl WalletService {
         if !verify_receipt(&PublicKey(key), &pending.prepared.sigil, &pending.receipt) {
             return Err(Error::PendingReceiptRejected);
         }
-        if !pending.verify() {
-            return Err(WalletError::CoinProofRejected.into());
+        self.check_payee(pending.coin.recipient, mailbox)?;
+        if self.wallet.has_received(&pending.coin.identifier) {
+            return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
+        self.check_prepared(&pending)?;
         // A receipt promises inclusion, but authenticates no exclusion endpoint.
         // Do not persist roots that the proof services can never locate.
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
@@ -3505,12 +3686,56 @@ impl WalletService {
                     self.network.consensus.uniqueness_window,
                 )
                 .await?;
-                self.receive_handoff(Handoff::Proof(Box::new(proof)))
+                self.receive_handoff(Handoff::Proof(Box::new(proof)), None)
                     .await
                     .map(Some)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Whether a coin paying `recipient` is for this wallet: an address it
+    /// issued, and, when it arrived in a mailbox, that mailbox's.
+    fn check_payee(&self, recipient: Address, mailbox: Option<Address>) -> Result<(), Error> {
+        if mailbox.is_some_and(|mailbox| mailbox != recipient)
+            || self.wallet.index_of(recipient).is_none()
+        {
+            return Err(WalletError::Balance(BalanceError::WrongRecipient).into());
+        }
+        Ok(())
+    }
+
+    /// Check `pending`'s membership and the proof of its prepared sigil with
+    /// the least work. A sigil whose proof verified before is not verified
+    /// again: the coin must open under that proof's `R` and `N`, and a
+    /// handoff naming others is refused. Otherwise the coin must open under
+    /// its own, then the proof is verified, unless this exact proof failed
+    /// before. A failure is recorded against the proof's hash alone: the
+    /// receipt that got a handoff this far is no one's alone.
+    fn check_prepared(&mut self, pending: &PendingCoin) -> Result<(), Error> {
+        let prepared = &pending.prepared;
+        if let Some((root, count)) = self.proofs_seen.verified(&prepared.sigil) {
+            if prepared.sent_root != root
+                || prepared.sent_count != count
+                || !pending.opens_under(&root, count)
+            {
+                return Err(WalletError::CoinProofRejected.into());
+            }
+            return Ok(());
+        }
+        let proof = hash_bytes(&glass_core::wire::encode(prepared));
+        if self.proofs_seen.failed(&proof)
+            || !pending.opens_under(&prepared.sent_root, prepared.sent_count)
+        {
+            return Err(WalletError::CoinProofRejected.into());
+        }
+        if !prepared.verify() {
+            self.proofs_seen.verify_failed(proof);
+            return Err(WalletError::CoinProofRejected.into());
+        }
+        self.proofs_seen
+            .verify_succeeded(&prepared.sigil, prepared.sent_root, prepared.sent_count);
+        Ok(())
     }
 
     /// Both queued completion and overflow use the same publication/history
@@ -3678,7 +3903,10 @@ impl WalletService {
                     }
                     Err(e) => return Err(e),
                 };
-                match self.receive_handoff(Handoff::Proof(Box::new(proof))).await {
+                match self
+                    .receive_handoff(Handoff::Proof(Box::new(proof)), None)
+                    .await
+                {
                     Ok(received) => receipts.received.push(received),
                     Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
                     Err(
@@ -3945,20 +4173,24 @@ impl WalletService {
                 .map_err(|_| Error::BadHandoff)?,
         };
         if let Handoff::Pending(pending) = handoff {
-            let received = self.keep_pending(*pending, None).await?;
+            let received = self.keep_pending(*pending, None, None).await?;
             let mut receipts = self.complete_incoming().await?;
             receipts.received.extend(received);
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
-        let received = self.receive_handoff(handoff).await?;
+        let received = self.receive_handoff(handoff, None).await?;
         Ok(Receipts {
             received: vec![received],
             ..Receipts::default()
         })
     }
 
-    async fn receive_handoff(&mut self, handoff: Handoff) -> Result<Received, Error> {
+    async fn receive_handoff(
+        &mut self,
+        handoff: Handoff,
+        mailbox: Option<Address>,
+    ) -> Result<Received, Error> {
         let proof = match handoff {
             Handoff::Proof(proof) => *proof,
             Handoff::Pending(_) => {
@@ -3967,14 +4199,21 @@ impl WalletService {
             Handoff::Code(_) => return Err(Error::NeedsProof),
         };
         let snapshot = self.wallet.clone();
-        let result = self.receive_proof(proof).await;
+        let result = self.receive_proof(proof, mailbox).await;
         if result.is_err() {
             self.wallet = snapshot;
         }
         result
     }
 
-    async fn receive_proof(&mut self, proof: CoinProof) -> Result<Received, Error> {
+    /// Credit a coin proof, checking its recipient, that the coin is new and
+    /// that its publication root is authenticated before verifying it, as a
+    /// proof with no receipt gets no cheaper check.
+    async fn receive_proof(
+        &mut self,
+        proof: CoinProof,
+        mailbox: Option<Address>,
+    ) -> Result<Received, Error> {
         if self.network.validator.is_none() {
             return Err(Error::MissingConfig(
                 "validator is required: a coin is credited only against a proof",
@@ -3983,10 +4222,19 @@ impl WalletService {
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
-        if !proof.verify() {
+        self.check_payee(proof.coin.recipient, mailbox)?;
+        if self.wallet.has_received(&proof.coin.identifier) {
+            return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
+        }
+        let hash = hash_bytes(&glass_core::wire::encode(&proof));
+        if self.proofs_seen.failed(&hash) {
             return Err(WalletError::CoinProofRejected.into());
         }
         let ledger_state = self.attest_anchor(&proof).await?;
+        if !proof.verify() {
+            self.proofs_seen.verify_failed(hash);
+            return Err(WalletError::CoinProofRejected.into());
+        }
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         // Drops any pending coin kept for the same identifier.
@@ -4171,8 +4419,8 @@ fn is_txid(txid: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn default_clock() -> Option<Clock> {
-    Some(Box::new(|| {
+fn default_clock() -> Option<SharedClock> {
+    Some(Arc::new(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -4181,7 +4429,7 @@ fn default_clock() -> Option<Clock> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn default_clock() -> Option<Clock> {
+fn default_clock() -> Option<SharedClock> {
     None
 }
 
@@ -4201,5 +4449,124 @@ fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
         bridge::ClaimState::Rejected { reason } => {
             Some(WithdrawalOutcome::Rejected(reason.clone()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::Chain;
+    use crate::storage::MemoryStorage;
+    use crate::transport::ReqwestTransport;
+    use glass_core::claim::coin::Coin;
+    use glass_core::claim::sigil::Sigil;
+    use glass_core::ledger::accumulator::Accumulator;
+    use glass_core::relations::prepare_sigil::{PrepareSigilProof, PreparedSigil};
+    use rand::rngs::StdRng;
+
+    fn service() -> WalletService {
+        let network = Network {
+            publisher: String::new(),
+            vrpc: None,
+            archive: None,
+            courier: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(2, 1),
+            explorer: None,
+            bridge: None,
+            bridge_key: None,
+        };
+        let wallet = Wallet::generate(&mut rand::make_rng::<StdRng>());
+        WalletService::new(
+            wallet,
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+    }
+
+    /// A pending coin to `service`'s first address under `sigil`, whose
+    /// prepared sigil proves iff `end` is the root the sigil is anchored at.
+    fn pending(service: &WalletService, sigil: Sigil, end: StateRoot, id: u8) -> PendingCoin {
+        let coin = Coin {
+            identifier: [id; 32],
+            recipient: service.wallet.address_at(0),
+            amount: Value(1),
+            anchor: StateRoot::empty(),
+        };
+        let mut mmr = MmrAccumulator::new();
+        mmr.append(coin.outgoing_leaf());
+        PendingCoin {
+            prepared: PreparedSigil {
+                sigil,
+                end,
+                end_ordinal: 0,
+                sent_root: CoinAccumulatorRoot(mmr.get_root()),
+                sent_count: 1,
+                proof: PrepareSigilProof,
+            },
+            index: 0,
+            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
+            receipt: glass_core::testing::test_publisher().receipt(&sigil),
+            coin,
+        }
+    }
+
+    #[test]
+    fn what_receiving_remembers_is_bounded_to_the_newest() {
+        let mut seen = ProofsSeen::default();
+        for i in 0..=PROOFS_REMEMBERED as u128 {
+            let sigil = glass_core::testing::sigil(i);
+            seen.verify_succeeded(&sigil, CoinAccumulatorRoot([1; 32]), 1);
+            seen.verify_failed(hash_bytes(&i.to_le_bytes()));
+        }
+        assert_eq!(seen.verified(&glass_core::testing::sigil(0)), None);
+        assert!(!seen.failed(&hash_bytes(&0u128.to_le_bytes())));
+        let newest = PROOFS_REMEMBERED as u128;
+        assert!(seen.verified(&glass_core::testing::sigil(newest)).is_some());
+        assert!(seen.failed(&hash_bytes(&newest.to_le_bytes())));
+        assert_eq!(seen.verified.len(), PROOFS_REMEMBERED);
+        assert_eq!(seen.failed.len(), PROOFS_REMEMBERED);
+    }
+
+    /// A sigil's proof is verified once: later handoffs on it are checked
+    /// against its `R` and `N`, and one that names others is refused. A proof
+    /// that fails condemns that proof alone, never the sigil.
+    #[test]
+    fn a_verified_sigil_is_checked_by_membership_alone_and_a_failure_blocks_no_sigil() {
+        let mut service = service();
+        let sigil = glass_core::testing::sigil(1);
+        let end = StateRoot::genesis();
+        let genuine = pending(&service, sigil, end, 1);
+        assert!(service.check_prepared(&genuine).is_ok());
+
+        // Another handoff on the sigil whose own proof would fail is accepted
+        // on the cached `R` and `N`: no proof is verified for it.
+        let mut cheap = pending(&service, sigil, StateRoot([9; 32]), 1);
+        assert!(!cheap.prepared.verify());
+        assert!(service.check_prepared(&cheap).is_ok());
+        // One naming another `R`, here of another coin, is refused.
+        cheap = pending(&service, sigil, end, 2);
+        assert!(service.check_prepared(&cheap).is_err());
+
+        // A sigil's first handoff with a bad proof is refused and remembered
+        // by hash, and the genuine handoff on that sigil is still taken.
+        let sigil = glass_core::testing::sigil(2);
+        let junk = pending(&service, sigil, StateRoot([9; 32]), 3);
+        assert!(service.check_prepared(&junk).is_err());
+        assert!(
+            service
+                .proofs_seen
+                .failed(&hash_bytes(&glass_core::wire::encode(&junk.prepared)))
+        );
+        assert!(service.proofs_seen.verified(&sigil).is_none());
+        assert!(service.check_prepared(&junk).is_err());
+        let genuine = pending(&service, sigil, end, 3);
+        assert!(service.check_prepared(&genuine).is_ok());
+        assert!(service.proofs_seen.verified(&sigil).is_some());
     }
 }

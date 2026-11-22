@@ -231,7 +231,9 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 24 follows the address-key preimage: old addresses no longer open.
+// Format 25 keeps the opening of the address each sent payment paid, which a
+// post to its courier carries. Format 24 follows the address-key preimage: old
+// addresses no longer open.
 // Format 23 adds typed Lightning withdrawal openings and pending payout state.
 // Format 22 drops the DA height and confirmations from a paid withdrawal's
 // outcome: the bridge no longer tells them. Format 21 adds the withdrawal
@@ -240,7 +242,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 24;
+const KEYFILE_FORMAT: u32 = 25;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -934,6 +936,7 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            recipient_opening: None,
         });
         Ok(())
     }
@@ -1048,11 +1051,17 @@ impl Wallet {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination).
-    pub fn route_last_transfer(&mut self, courier: Option<String>, requested: Option<String>) {
+    /// chose another destination), and the opening of the address it pays.
+    pub fn route_last_transfer(
+        &mut self,
+        courier: Option<String>,
+        requested: Option<String>,
+        recipient: AddressOpening,
+    ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
+            last.recipient_opening = Some(recipient);
         }
     }
 
@@ -1241,11 +1250,14 @@ impl Wallet {
     }
 
     /// Keep a coin handed over before its sigil landed, to be credited once
-    /// it has ([`Self::incoming`]): the pending coin verifies
-    /// ([`PendingCoin::verify`]), is addressed to one of this wallet's
-    /// addresses, and is not already received or kept. That its receipt is
-    /// the network's admitting party's is the caller's check, since the key
-    /// is the network's. True when newly kept; false when it was kept
+    /// it has ([`Self::incoming`]): the coin opens under the sent coins its
+    /// prepared sigil exposes ([`PendingCoin::opens_under`]), is addressed to
+    /// one of this wallet's addresses, and is not already received or kept.
+    /// That its receipt is the network's admitting party's, and that the
+    /// prepared sigil's proof verifies ([`PreparedSigil::verify`]), are the
+    /// caller's checks: the first since the key is the network's, the second
+    /// so that a proof already verified for the sigil is not verified again.
+    /// True when newly kept; false when it was kept
     /// already. Needs no transition, so a pending ratchet does not refuse
     /// it.
     pub fn receive_pending(
@@ -1253,7 +1265,7 @@ impl Wallet {
         pending: PendingCoin,
         posted_at: Option<u64>,
     ) -> Result<bool, WalletError> {
-        if !pending.verify() {
+        if !pending.opens_under(&pending.prepared.sent_root, pending.prepared.sent_count) {
             return Err(WalletError::CoinProofRejected);
         }
         if self.index_of(pending.coin.recipient).is_none() {
@@ -1455,6 +1467,7 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            recipient_opening: None,
         });
         Ok(coin)
     }
@@ -2077,11 +2090,16 @@ impl Wallet {
         IDSeed(self.seed).faucet_token_key()
     }
 
-    /// The key that names the backup of the wallet `mnemonic` derives.
-    pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PublicKey, WalletError> {
-        Ok(IDSeed(seed_of(entropy_of(mnemonic)?))
-            .backup_key()
-            .derive_pubkey())
+    /// The secret behind [`Self::backup_key`]: it signs backup reads and
+    /// uploads. Not to be logged or shown.
+    pub fn backup_signing_key(&self) -> PrivateKey {
+        IDSeed(self.seed).backup_key()
+    }
+
+    /// The secret key that names and reads the backup of the wallet
+    /// `mnemonic` derives.
+    pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PrivateKey, WalletError> {
+        Ok(IDSeed(seed_of(entropy_of(mnemonic)?)).backup_key())
     }
 
     fn backup_plaintext(&self) -> Vec<u8> {
@@ -2114,7 +2132,7 @@ impl Wallet {
     /// Sign `backup` as the replacement of the backup hashing to `previous`
     /// ([`glass_core::backup`]).
     pub fn sign_backup(&self, origin: &str, previous: &Digest, backup: &[u8]) -> Signature {
-        glass_core::backup::sign_backup(&IDSeed(self.seed).backup_key(), origin, previous, backup)
+        glass_core::backup::sign_backup(&self.backup_signing_key(), origin, previous, backup)
     }
 
     /// Restore the wallet `mnemonic` backed up in `backup`: the account the
