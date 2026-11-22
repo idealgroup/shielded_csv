@@ -15,7 +15,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
-import * as rendezvous from "./rendezvous.js";
+import { contactAddresses, contactOfRequest } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
 import { useKeypadKeyboard } from "./use-keypad-keyboard.js";
@@ -56,16 +56,11 @@ const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
-// Requests sent to this wallet, newest first:
-// `[{ request, address, signer, amount, memo, created, paid }]`.
-const REQUESTED_KEY = "glass_requested";
-// Requests sent to this wallet that the user dismissed (their `request`),
-// newest first.
-const DISMISSED_KEY = "glass_dismissed";
-// Names for addresses: `{ [address hex]: { name?, request? } }`.
-const CONTACTS_KEY = "glass_contacts";
-// This wallet's contact card: `{ request, name }`.
-const CARD_KEY = "glass_contact_card";
+// Who this wallet paid, for Activity's rows once the request it paid is
+// gone: `{ [address hex]: contact id, or "faucet" }`, the newest 200. The
+// contacts themselves are the wallet's.
+const PAYEES_KEY = "glass_payees";
+const PAYEES_KEPT = 200;
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 // Each giver gift and its status have independent storage entries, so no
@@ -142,33 +137,20 @@ function isCrypticPaymentString(value) {
   return text.length > 80 || text.startsWith("lnbc") || text.startsWith("lntb") || text.startsWith("lno1") || text.startsWith("spark");
 }
 
-// Contacts: names for the addresses this wallet pays and is paid on, kept in
-// this browser only. Counterparties keep sharing one long-lived address, so
-// an address stands for a person. A payee's request is remembered when it is
-// paid, so a named payee can be paid again; naming one of this wallet's own
-// addresses names whoever it was given to. A patch of null forgets the address.
-function useContacts() {
-  const [contacts, setContacts] = useState(() => readJson(CONTACTS_KEY, {}));
-  const update = useCallback(
-    (address, patch) =>
-      setContacts((all) => {
-        const { [address]: old, ...rest } = all;
-        const next = patch === null ? rest : { ...all, [address]: { ...old, ...patch } };
-        writeJson(CONTACTS_KEY, next);
-        return next;
-      }),
-    [],
-  );
-  useStoredBy(CONTACTS_KEY, setContacts, {});
-  const retainFaucetContacts = useCallback((addresses, current) => setContacts((all) => {
-    if (!current()) return all;
-    const next = Object.fromEntries(Object.entries(all).filter(([address, contact]) =>
-      !contact.faucet || contact.name !== "Faucet" || contact.request || addresses.has(address)));
-    if (Object.keys(next).length === Object.keys(all).length) return all;
-    writeJson(CONTACTS_KEY, next);
-    return next;
-  }), []);
-  return [contacts, update, retainFaucetContacts];
+// The payees remembered (`PAYEES_KEY`), and `remember` to add some.
+function usePayees() {
+  const [payees, setPayees] = useState(() => readJson(PAYEES_KEY, {}));
+  const remember = useCallback((entries) => {
+    if (!metadata.identity || !Object.keys(entries).length) return;
+    metadata.bind().transact((view) => {
+      const saved = JSON.parse(view.getItem(PAYEES_KEY) ?? "{}");
+      const next = Object.fromEntries(Object.entries({ ...saved, ...entries }).slice(-PAYEES_KEPT));
+      if (JSON.stringify(next) !== JSON.stringify(saved)) view.setItem(PAYEES_KEY, JSON.stringify(next));
+      setPayees(next);
+    }).catch(() => {});
+  }, []);
+  useStoredBy(PAYEES_KEY, setPayees, {});
+  return [payees, remember];
 }
 
 // Keep state kept in `localStorage` under `key` up to date with what the
@@ -200,16 +182,8 @@ async function updateWalletList(set, key, change, failed) {
   };
   const publish = (list) => set((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list);
   try {
-    // Background refreshes can hydrate unchanged data without joining the
-    // network queue. User intents still run in order: a queued removal may
-    // depend on an addition that has not reached storage yet.
-    if (key === REQUESTED_KEY) {
-      const list = read(storage);
-      if (JSON.stringify(change(list)) === JSON.stringify(list)) {
-        publish(list);
-        return true;
-      }
-    }
+    // User intents run in order: a queued removal may depend on an addition
+    // that has not reached storage yet.
     await storage.transact((view) => {
       const list = read(view);
       const next = change(list);
@@ -228,10 +202,10 @@ async function updateWalletList(set, key, change, failed) {
 function normalizeScannedPayment(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
-  // A payment or contact link, from this site or another serving the app.
+  // A payment link, from this site or another serving the app.
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const pay = linkParam(new URL(raw), "pay") ?? contactFromLink(raw)?.request;
+      const pay = linkParam(new URL(raw), "pay");
       if (pay) return normalizeScannedPayment(pay);
     } catch {}
   }
@@ -252,7 +226,6 @@ function linkParam(url, key) {
 }
 
 function protocolPayload() {
-  if (payLinkRoom(location.href)) return location.href;
   const payload = linkParam(new URL(location.href), "pay");
   if (!payload) return null;
   try {
@@ -268,37 +241,16 @@ function payUrl(request) {
   return `${location.origin}${location.pathname}#pay=${request}`;
 }
 
-// A contact link, /#contact=<request>,<name>: a name and a payment request
-// of theirs for any amount, which names an address and its courier, enough
-// to pay them and to send them requests. `{ request, name }`, or null.
-function contactFromLink(value) {
-  try {
-    const card = linkParam(new URL(String(value || "").trim()), "contact");
-    if (!card) return null;
-    const [request, ...name] = card.split(",");
-    return { request, name: name.join(",").trim().slice(0, 40) };
-  } catch {
-    return null;
-  }
-}
-
-// The link a contact card hands out: it opens this app, which offers to
-// save the contact, in any browser and from a phone's camera.
-function contactUrl(request, name) {
-  return `${location.origin}${location.pathname}#contact=${request},${encodeURIComponent(name.trim())}`;
-}
-
 // Take a link's payload out of the address bar, and so out of the history,
-// once it has been read: a gift's or payment link's secret, a request or
-// a contact card.
+// once it has been read: a gift's secret or a request.
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  const keys = ["pay", "pay-link", "contact", "gift"];
+  const keys = ["pay", "gift"];
   const fragment = new URLSearchParams(url.hash.slice(1));
   const inFragment = keys.some((key) => fragment.has(key));
   if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
-  // A gift's or payment link's fragment is its secret.
-  if (inFragment || url.searchParams.has("pay-link")) url.hash = "";
+  // A gift's or request's fragment is its payload.
+  if (inFragment) url.hash = "";
   for (const key of keys) url.searchParams.delete(key);
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
@@ -331,11 +283,11 @@ function historyDescription(tx) {
   return "";
 }
 
-function historyLabel(tx, contacts) {
+function historyLabel(tx, nameOf) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
-  const recipient = contacts?.[tx.counterparty]?.name;
+  const recipient = nameOf?.(tx.counterparty);
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -411,74 +363,17 @@ function inAppBrowser() {
   return /iPhone|iPad|iPod/.test(ua) && /Mobile\//.test(ua) && !/Safari\//.test(ua);
 }
 
-// Payment links, /?pay-link#<secret>: a wallet that cannot issue a request
-// yet (a first visit whose wasm is still loading) shows one at once, and
-// posts its request through the courier as soon as it has one. Whoever opens
-// the link chooses the amount meanwhile; a payment confirmed before the
-// request has arrived goes out when it does.
-
-function payLinkRoom(value) {
-  try {
-    const url = new URL(String(value || "").trim());
-    const secret = decodeURIComponent(url.hash.slice(1));
-    return url.origin === location.origin && url.searchParams.has("pay-link") && secret ? { secret } : null;
-  } catch {
-    return null;
-  }
-}
-
-function offerPaymentLink() {
-  const secret = randomToken(18);
-  (async () => {
-    await opened;
-    const invoice = wallet.takeIssuedRequest() ?? (await wallet.createLightningInvoice()).encoded_invoice;
-    await rendezvous.post(secret, "payer", { type: "request", request: invoice });
-  })().catch(() => {});
-  return `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
-}
-
-// The request behind a payment link, once its payee has posted it. Its
-// `stop()` ends the watch, for a link given up on: that one never settles.
-const PAY_LINK_WAIT_MS = 10 * 60 * 1000;
-function awaitPaymentLink({ secret }) {
-  const stop = new AbortController();
-  let timer;
-  const arriving = new Promise((resolve, reject) => {
-    timer = setTimeout(() => {
-      stop.abort();
-      reject(new Error("The payee has not answered this payment link"));
-    }, PAY_LINK_WAIT_MS);
-    rendezvous.watch(
-      secret,
-      "payer",
-      (msg) => {
-        if (msg.type !== "request") return;
-        clearTimeout(timer);
-        stop.abort();
-        resolve(msg.request);
-      },
-      stop.signal,
-    );
-  });
-  arriving.stop = () => {
-    clearTimeout(timer);
-    stop.abort();
-  };
-  return arriving;
-}
-
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
 const giftLink = getGiftLink();
 let pendingProtocolPayment = protocolPayload();
-let pendingContact = contactFromLink(location.href);
 // Kept here until a wallet is open to take them.
 clearProtocolPayload();
 // A link to this page that differs only in its fragment (`#pay=…`,
-// `#contact=…`, `#gift=…`) does not load it again by itself: it is read as it loads.
+// `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
-  if (protocolPayload() || contactFromLink(location.href) || giftFromLink(location.href)) location.reload();
+  if (protocolPayload() || giftFromLink(location.href)) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
@@ -971,77 +866,67 @@ function Scanner({ onBack, onResult, onCancel }) {
   );
 }
 
-// The named contacts, by name, each with the address it is kept under.
-function namedContacts(contacts) {
-  return Object.entries(contacts)
-    .filter(([, c]) => c.name)
-    .map(([address, c]) => ({ ...c, address }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+// The wallet's contacts (docs/wallet.md, Contacts and authenticated
+// messages) are kept in its keyfile and backup, not in this browser. A
+// contact is added from its public card, and is pending until it accepts;
+// requests are sent to, and cancelled from, the contact itself.
+
+// Whether another contact than `except` has `name`.
+function nameTaken(contacts, name, except) {
+  const given = name.trim().toLowerCase();
+  return contacts.some((c) => c.id !== except && c.name.trim().toLowerCase() === given);
 }
 
-// An earlier wallet's Faucet contact is kept as a label for Activity, not as
-// a contact of this wallet: only the Faucet contact at `faucetAddress` stays,
-// with any whose address is in `shown`.
-function withoutRetiredFaucets(contacts, faucetAddress, shown) {
-  return Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
-    !contact.faucet || address === faucetAddress || !!shown?.has(address)));
-}
-
-// The contacts whose names are taken, in Send and Activity. A retired Faucet
-// label reserves its name only where it is on screen (`shown`, the addresses
-// Activity lists), so no two addresses there read alike. Every stored name
-// is kept until the current faucet address loads.
-function contactsForNaming(contacts, faucetAddress, shown) {
-  if (wallet.FAUCET && !faucetAddress) return contacts;
-  return withoutRetiredFaucets(contacts, faucetAddress, shown);
-}
-
-// A contact's name and the payment request it is paid by, read as Send
-// reads one; the request decides the address the contact is kept under,
-// which must not be another contact's, nor may the name (a link could
-// otherwise bring in a second "Alice" paying someone else).
-function ContactForm({ contact, contacts, nameContacts = contacts, nameField, onSave, onDelete, onBack }) {
-  const [name, setName] = useState(contact.name ?? "");
-  const [request, setRequest] = useState(contact.request ?? "");
+// Add a contact from its public card, scanned or pasted, under a name; or,
+// with `introduction`, accept the one who introduced themselves under a name,
+// or dismiss them.
+function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onBack }) {
+  const [name, setName] = useState("");
+  const [card, setCard] = useState(initialCard);
   const [nameError, setNameError] = useState("");
-  const [requestError, setRequestError] = useState("");
+  const [cardError, setCardError] = useState("");
   const [busy, setBusy] = useState(false);
-  // A contact link brings its name too, unless one is typed already.
+  const [scanning, setScanning] = useState(false);
   const take = (value) => {
-    const card = contactFromLink(value);
-    if (card?.name && !name.trim()) setName(card.name);
-    setRequest(card ? card.request : value);
-    setRequestError("");
+    setCard(normalizeScannedPayment(value));
+    setCardError("");
   };
-  // Whether another contact than the one at `address` has this name.
-  const taken = (address) =>
-    Object.entries(nameContacts).some(
-      ([other, c]) => other !== address && other !== contact.address && c.name?.trim().toLowerCase() === name.trim().toLowerCase(),
-    );
   const save = async () => {
-    const text = normalizeScannedPayment(request);
     if (!name.trim()) return setNameError("Give the contact a name");
-    const clash = () => setNameError(`Another contact is called ${name.trim()}`);
-    // A contact kept with no request: one of this wallet's own addresses,
-    // named in Activity, or a payee whose request was cleared.
-    if (!text && contact.address) {
-      if (taken(contact.address)) return clash();
-      return onSave(contact.address, { name: name.trim(), request: undefined });
-    }
+    if (nameTaken(contacts, name)) return setNameError(`Another contact is called ${name.trim()}`);
     setBusy(true);
-    let parsed;
     try {
-      parsed = await wallet.parseRequest(text);
-    } catch {
-      setRequestError("Not a payment request");
+      if (introduction) await onAccept(name.trim());
+      else {
+        try {
+          await wallet.parseRequest(card);
+        } catch {
+          setCardError("Not a contact card");
+          return;
+        }
+        await onAdd(name.trim(), card);
+      }
+    } catch (e) {
+      (introduction ? setNameError : setCardError)(uiError(e, introduction ? "Could not accept" : "Could not add the contact"));
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
-    if (!parsed) return;
-    const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
-    if (other) return setRequestError(`This is ${other}'s request`);
-    if (taken(parsed.address)) return clash();
-    onSave(parsed.address, { name: name.trim(), request: text });
   };
+  if (scanning) {
+    return (
+      <Scanner
+        onBack={() => setScanning(false)}
+        onResult={(value) => {
+          take(value);
+          setScanning(false);
+        }}
+        onCancel={(message) => {
+          setScanning(false);
+          if (message) setCardError(message);
+        }}
+      />
+    );
+  }
   return (
     <form
       onSubmit={(event) => {
@@ -1050,6 +935,7 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
       }}
       className="flex flex-col gap-1"
     >
+      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.address)} asked to be your contact. Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1063,33 +949,37 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
         hint={nameError}
         invalid={!!nameError}
       />
-      <FloatingLabelInput
-        label="Contact link or payment request"
-        value={request}
-        onChange={take}
-        autoComplete="off"
-        autoCapitalize="off"
-        autoCorrect="off"
-        spellCheck={false}
-        hint={requestError}
-        invalid={!!requestError}
-        trailing={
-          request ? (
-            <PressDepth depth={2} aria-label="Clear payment request" onClick={() => setRequest("")} className="h-6! w-6! px-0!">
-              <Icon path={CLOSE_ICON} className="size-[12px]" />
-            </PressDepth>
-          ) : (
-            navigator.clipboard?.readText && (
-              <PasteButton onPaste={(text) => take(contactFromLink(text) ? text : normalizeScannedPayment(text))} />
+      {!introduction && (
+        <FloatingLabelInput
+          label="Their contact card"
+          value={card}
+          onChange={take}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          hint={cardError}
+          invalid={!!cardError}
+          trailing={
+            card ? (
+              <PressDepth depth={2} aria-label="Clear contact card" onClick={() => take("")} className="h-6! w-6! px-0!">
+                <Icon path={CLOSE_ICON} className="size-[12px]" />
+              </PressDepth>
+            ) : (
+              navigator.clipboard?.readText && <PasteButton label="Paste contact card" onPaste={(text) => take(text)} />
             )
-          )
-        }
-      />
+          }
+        />
+      )}
       <div className="flex gap-2 pt-1">
         <PressDepth type="submit" disabled={busy}>
-          Save
+          {introduction ? "Accept" : "Add"}
         </PressDepth>
-        {contact.address && <PressDepth onClick={onDelete}>Delete</PressDepth>}
+        {introduction ? (
+          <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+        ) : (
+          <PressDepth onClick={() => setScanning(true)} aria-label="Scan a contact card">Scan</PressDepth>
+        )}
         <PressDepth onClick={onBack} wrapperClassName="ml-auto">
           Back
         </PressDepth>
@@ -1098,133 +988,194 @@ function ContactForm({ contact, contacts, nameContacts = contacts, nameField, on
   );
 }
 
-// This wallet's contact card as a link to this app, for any messenger, and
-// its QR: the name given here and a request for any amount, on an address
-// of its own that this wallet keeps pulling. The card is kept in this
-// browser (`CARD_KEY`), so a link forwarded on keeps reaching this wallet.
-function MyContact({ onBack }) {
-  const initialOwner = useRef(metadata.identity).current;
-  const storage = useRef(null);
-  const card = useRef(null);
-  const issued = useRef(null);
-  const [name, setName] = useState("");
-  const currentName = useRef("");
-  const editedName = useRef(false);
-  const mounted = useRef(true);
-  const [attempt, setAttempt] = useState(0);
+// A contact: its name, the courier this wallet's cards for it name, and the
+// requests sent it, each to take back.
+function ContactDetail({ contact, contacts, courier, nameField, actions, onBack }) {
+  const [name, setName] = useState(contact.name);
+  const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  // The card as handed out, with its courier and contact key.
-  const [shared, setShared] = useState("");
-  const link = shared && contactUrl(shared, name);
-  const { copy, status } = useCopyToClipboard();
-  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  useEffect(() => {
-    let live = true;
+  const run = async (action, fallback) => {
     setBusy(true);
-    setError(null);
-    (async () => {
-      await opened;
-      // Retry activation under the SDK lock too, so a recovered browser
-      // store does not depend on a background refresh to become usable.
-      if (attempt) await wallet.cleanupMetadata();
-      if (!live) return;
-      const owner = initialOwner ?? metadata.identity;
-      if (!metadata.isCurrent(owner)) return;
-      const bound = metadata.bind(owner);
-      // Initial loading is not a wallet replacement. Read its actual saved
-      // card before issuing an address, including when mounted before WASM.
-      let saved = JSON.parse(bound.getItem(CARD_KEY) ?? "null");
-      if (!saved) {
-        // Retain an issued address if its first save fails, so retrying the
-        // card does not consume another address.
-        issued.current ??= { request: await wallet.createRequest(0, "") };
-        if (!live) return;
-      }
-      // Recheck and install under the wallet lock: another tab may have
-      // saved a card while issuance waited. An unreadable card is never
-      // treated as a missing card, either here or on an explicit retry.
-      saved = await bound.transact((view) => {
-        const existing = JSON.parse(view.getItem(CARD_KEY) ?? "null");
-        const next = existing ?? issued.current;
-        if (!next) throw new Error("Your contact card changed; please retry");
-        const updated = editedName.current ? { ...next, name: currentName.current.trim() } : next;
-        if (!existing || JSON.stringify(updated) !== JSON.stringify(existing)) view.setItem(CARD_KEY, JSON.stringify(updated));
-        return updated;
-      });
-      if (!live) return;
-      storage.current = bound;
-      card.current = saved;
-      issued.current = null;
-      if (!editedName.current) {
-        currentName.current = saved.name ?? "";
-        setName(currentName.current);
-      }
-      const request = await wallet.contactRequest(saved.request);
-      bound.getItem(CARD_KEY); // A replaced wallet invalidates this binding.
-      if (live) setShared(request);
-    })().catch((failure) => {
-      if (live) setError({ stage: "load", message: uiError(failure, "Your contact card could not be loaded") });
-    }).finally(() => { if (live) setBusy(false); });
-    return () => void (live = false);
-  }, [attempt]);
-  const changeName = (value) => {
-    editedName.current = true;
-    currentName.current = value;
-    setName(value);
-    if (!card.current) return;
-    const request = card.current.request;
-    storage.current.transact((view) => {
-      const saved = JSON.parse(view.getItem(CARD_KEY) ?? "null");
-      if (saved?.request !== request) throw new Error("Your contact card changed; please retry");
-      view.setItem(CARD_KEY, JSON.stringify({ ...saved, name: currentName.current.trim() }));
-    }).then(() => {
-      if (mounted.current) setError((previous) => previous?.stage === "save" ? null : previous);
-    }).catch((failure) => {
-      if (mounted.current) setError({ stage: "save", message: uiError(failure, "Your name could not be saved") });
-    });
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(uiError(e, fallback));
+    }
+    setBusy(false);
+  };
+  const rename = () => {
+    if (!name.trim()) return setError("Give the contact a name");
+    if (nameTaken(contacts, name, contact.id)) return setError(`Another contact is called ${name.trim()}`);
+    if (name.trim() === contact.name) return onBack();
+    run(async () => {
+      await actions.rename(contact.id, name.trim());
+      onBack();
+    }, "Could not rename the contact");
+  };
+  const choices = [courier.standard, ...courier.known].filter((c, i, all) => c && all.indexOf(c) === i);
+  const Choice = ({ value, title }) => {
+    const on = (contact.courier ?? undefined) === value;
+    return (
+      <PressDepth depth={on ? 2 : 1} onClick={() => !on && run(() => actions.setContactCourier(contact.id, value), "Could not change the courier")} disabled={busy} aria-pressed={on} className="h-8! gap-1! px-2! text-[11.5px]!">
+        {on && <Icon path={CHECK_ICON} className="size-[12px]" />}
+        {title}
+      </PressDepth>
+    );
   };
   return (
     <div className="flex flex-col gap-2">
-      <FloatingLabelInput
-        label="Your name"
-        value={name}
-        onChange={changeName}
-        maxLength={40}
-        autoComplete="off"
-      />
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          rename();
+        }}
+        className="flex flex-col gap-1"
+      >
+        <FloatingLabelInput label="Name" value={name} inputRef={nameField} onChange={(value) => { setName(value); setError(""); }} maxLength={40} autoComplete="off" />
+        <p className="text-[12px] leading-snug">
+          {contact.pending ? "Waiting for them to accept. Requests can be sent once they have." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
+        </p>
+        <div className="flex gap-2 pt-1">
+          <PressDepth type="submit" disabled={busy}>Save</PressDepth>
+          <PressDepth onClick={onBack} wrapperClassName="ml-auto">Back</PressDepth>
+        </div>
+      </form>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-[12px] font-semibold">Courier for this contact</span>
+        <div className="flex flex-wrap gap-1.5">
+          <Choice value={undefined} title="Same as mine" />
+          {choices.map((c) => <Choice key={c} value={c} title={hostOf(c)} />)}
+        </div>
+      </div>
+      {contact.requests.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-semibold">Requests sent</span>
+          {contact.requests.map((r) => (
+            <div key={r.hash} className="flex items-center justify-between gap-2 text-[12.5px]">
+              <span className="min-w-0 truncate">
+                {r.amount ? formatBtc(r.amount) : "Any amount"}
+                {r.memo ? ` · ${r.memo}` : ""}
+              </span>
+              <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[11.5px]!">
+                Cancel
+              </PressDepth>
+            </div>
+          ))}
+        </div>
+      )}
+      {error && <p role="alert" className="text-[12.5px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+// This wallet's public card, for anyone to add it as a contact: its QR, and
+// Copy (Share where there is a share sheet). A new card takes over from the
+// one handed out, which then takes no more introductions.
+function MyCard({ actions, onBack }) {
+  const [card, setCard] = useState("");
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [replacing, setReplacing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const { copy, status } = useCopyToClipboard();
+  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  useEffect(() => {
+    let live = true;
+    setError("");
+    actions.publicCard().then(
+      (value) => live && setCard(value),
+      (e) => live && setError(uiError(e, "Your contact card could not be loaded")),
+    );
+    return () => void (live = false);
+  }, [attempt]);
+  const replace = async () => {
+    if (!replacing) return setReplacing(true);
+    setBusy(true);
+    setError("");
+    try {
+      setCard(await actions.rotatePublicCard());
+      setReplacing(false);
+    } catch (e) {
+      setError(uiError(e, "Could not make a new card"));
+    }
+    setBusy(false);
+  };
+  return (
+    <div className="flex flex-col gap-2">
       {error && (
         <div role="alert" className="flex flex-col gap-2 text-[12.5px] leading-snug">
-          <p>{error.stage === "save" ? "Contact name not saved." : "Contact card unavailable."} {error.message}</p>
-          <PressDepth onClick={() => setAttempt((value) => value + 1)} disabled={busy}>Retry contact card</PressDepth>
+          <p>{error}</p>
+          <PressDepth onClick={() => setAttempt((value) => value + 1)}>Retry contact card</PressDepth>
         </div>
       )}
       <div className="flex flex-col items-center gap-2.5 pt-1">
-        <QrCanvas text={link} onClick={() => link && copy(link)} label="Copy contact link" size={200} />
-        <div className="flex items-center whitespace-nowrap text-[12.5px]">
+        <QrCanvas text={card} onClick={() => card && copy(card)} label="Copy contact card" size={200} />
+        <div className="flex items-center gap-3 whitespace-nowrap text-[12.5px]">
           {canShare ? (
-            <TextAction
-              icon={SHARE_ICON}
-              disabled={!link}
-              onClick={() => navigator.share({ url: link }).catch(() => {})}
-            >
+            <TextAction icon={SHARE_ICON} disabled={!card} onClick={() => navigator.share({ text: card }).catch(() => {})}>
               Share
             </TextAction>
           ) : (
-            <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => link && copy(link)} disabled={!link}>
+            <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => card && copy(card)} disabled={!card}>
               {status === "copied" ? "Copied" : "Copy"}
             </TextAction>
           )}
+          <TextAction icon={RESEND_ICON} onClick={replace} disabled={!card || busy}>
+            {replacing ? "Tap again to replace" : "New card"}
+          </TextAction>
         </div>
+        {replacing && <p className="text-center text-[11.5px] leading-snug">A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected.</p>}
       </div>
       <PressDepth onClick={onBack} wrapperClassName="self-end">
         Back
       </PressDepth>
     </div>
+  );
+}
+
+// The contact modals: `modal` is `{ card: true }`, `{ add: true, card? }`,
+// `{ contact }` or `{ introduction }`, or null; the last one shown stays
+// through the modal's exit animation, so it fades out whole.
+function ContactModal({ modal, book, nameField, actions, onClose }) {
+  const last = useRef(null);
+  if (modal) last.current = modal;
+  const shown = modal ?? last.current;
+  const title = shown?.card ? "My contact card" : shown?.introduction ? "Introduction" : shown?.contact ? "Contact" : "Add contact";
+  return (
+    <Modal open={!!modal} onClose={onClose} title={title}>
+      {shown?.card ? (
+        <MyCard actions={actions} onBack={onClose} />
+      ) : shown?.contact ? (
+        <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
+      ) : shown?.introduction ? (
+        <AddContact
+          introduction={shown.introduction}
+          contacts={book.contacts}
+          nameField={nameField}
+          onAccept={async (name) => {
+            await actions.acceptIntroduction(shown.introduction.address, name);
+            onClose();
+          }}
+          onDismiss={async () => {
+            await actions.dismissIntroduction(shown.introduction.address);
+            onClose();
+          }}
+          onBack={onClose}
+        />
+      ) : shown?.add ? (
+        <AddContact
+          contacts={book.contacts}
+          initialCard={shown.card}
+          nameField={nameField}
+          onAdd={async (name, card) => {
+            await actions.addContact(name, card);
+            onClose();
+          }}
+          onBack={onClose}
+        />
+      ) : null}
+    </Modal>
   );
 }
 
@@ -1266,7 +1217,7 @@ function filterSendDraft(saved, keep) {
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, faucetAddress, onContact, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameOf, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
@@ -1278,7 +1229,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // Navigation abandons the read that belonged to the previous view.
   const cancelRead = () => {
     reads.current += 1;
-    dropPending();
     setReading(false);
   };
   const go = (next) => {
@@ -1299,38 +1249,24 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
   const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
-  // Payment links retain `link` after their request arrives; `waiting`
-  // means confirmation must hand the in-flight request to the sender.
+  // The payee read, with its contact when it is one; `tell` opts in to
+  // telling that contact the payment was this wallet's.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
-  // A contact link opened, scanned or pasted, offered to the contacts to save.
-  const [offer, setOffer] = useState(start.contact ?? null);
-  const [contactOpen, setContactOpen] = useState(false);
-  // The contact being edited, {} for a new one, or null for the card.
-  const [editing, setEditing] = useState(null);
+  const [tell, setTell] = useState(false);
+  // The contact modals (`ContactModal`).
+  const [modal, setModal] = useState(null);
   const nameField = useRef(null);
-  // Older wallet addresses retain their Activity labels, but only this
-  // wallet's Faucet belongs among its contacts.
-  const listedContacts = withoutRetiredFaucets(contacts, faucetAddress);
-  const named = namedContacts(listedContacts);
-  const contactView = editing ? (editing.address ? "edit" : "add") : "card";
+  const contacts = book.contacts;
   // A request typed where the clipboard cannot be read.
   const [typing, setTyping] = useState(false);
   const [typed, setTyped] = useState("");
-  // A payment link's request, while it is on its way; one given up on, or
-  // left behind when Send closes, stops being watched for.
-  const pending = useRef(null);
   const attempt = useRef(null);
-  const dropPending = () => {
-    pending.current?.stop();
-    pending.current = null;
-  };
   const reads = useRef(0);
   const [reading, setReading] = useState(false);
   useEffect(() => () => {
     if (attempt.current) attempt.current.closed = true;
     reads.current += 1;
-    dropPending();
   }, []);
   // The pad's spacer, and the payments list over the top section down to it.
   const room = useRef(null);
@@ -1364,8 +1300,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   }, [present]);
 
   // Accepting the handoff starts the short transition to Activity. The
-  // wallet operation and a payment link's wait continue in App, rather
-  // than holding this pad until the network answers.
+  // wallet operation continues in App, rather than holding this pad until
+  // the network answers.
   useEffect(() => {
     if (!submitting || !present) return;
     const current = attempt.current;
@@ -1382,20 +1318,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   const { sats, shake } = amount;
 
   // A terminal read failure gives recipient selection back its controls.
-  // Clearing the wait invalidates every local callback attached to it. A
-  // payment link that expired or read badly is unusable (`clear`), so its
-  // address and amount go; any other payee keeps them, since the same read
-  // may succeed next time (a bridge that could not be reached).
-  const failRead = (message, read, { clear = false } = {}) => {
+  // The payee keeps its address and amount, since the same read may succeed
+  // next time (a bridge that could not be reached).
+  const failRead = (message, read) => {
     if (read !== reads.current) return false;
-    dropPending();
     setReading(false);
     setRecipient(null);
     setRequested(null);
-    if (clear) {
-      setAddress("");
-      amount.set(0);
-    }
     setStatus("");
     setSendError("");
     setRecipientError(message);
@@ -1403,40 +1332,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     return false;
   };
 
-  // The view owns a link only before handoff, or after an established
-  // no-payment rejection returns it for retry. Reattaching to the same
-  // promise also handles a request that arrived during that handoff.
-  const watchLink = (arriving, read, fail, linkSource) => {
-    pending.current = arriving;
-    arriving.then(async (invoice) => {
-      if (read !== reads.current || pending.current !== arriving) return;
-      try {
-        const request = await wallet.parseRequest(invoice);
-        if (read !== reads.current || pending.current !== arriving) return;
-        setAddress(invoice);
-        setRecipient({ ...request, link: true, linkSource });
-        if (request.amount) {
-          setRequested(Number(request.amount));
-          amount.set(Number(request.amount));
-          // The request has set the amount under a slide that may already
-          // be under way. A fresh control ends a key hold, and `confirm`
-          // refuses a drag released on the old one, so nothing is sent
-          // except by a slide begun on the amount now shown.
-          setConfirmation((value) => value + 1);
-        }
-      } catch {
-        fail("Not a payment request");
-      }
-    }, (e) => {
-      if (read === reads.current && pending.current === arriving) fail(uiError(e, "This payment link has expired"));
-    });
-  };
-
-  // Read what was typed, pasted or scanned: a payment link or a request.
-  // One that reads moves on to the pad (true); one that does not stays on
-  // the first step with the reason (false).
-  const resolve = async (value, { preserve = false, singleLink = false, linkSource, read = ++reads.current } = {}) => {
-    dropPending();
+  // Read what was typed, pasted or scanned: a payment request, a contact's
+  // card or a gift link. One that reads moves on to the pad (true); one that
+  // does not stays on the first step with the reason (false).
+  const resolve = async (value, { preserve = false, read = ++reads.current } = {}) => {
     setReading(true);
     setRecipientError("");
     setRequested(null);
@@ -1457,19 +1356,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       onDone();
       return true;
     }
-    const link = payLinkRoom(value);
-    if (link) {
-      const source = String(value).trim();
-      setAddress(source);
-      setRecipient({ link: true, waiting: true, linkSource: source });
-      setReading(false);
-      move("pad");
-      const arriving = awaitPaymentLink(link);
-      watchLink(arriving, read, (message) => failRead(message, read, { clear: true }), source);
-      return true;
-    }
-    const card = contactFromLink(value);
-    if (card) setOffer(card);
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
@@ -1540,7 +1426,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         amount.set(fixed);
       }
       setRecipientError("");
-      setRecipient(singleLink ? { ...request, link: true, linkSource } : request);
+      // A contact's card, or a request one sent: the payment can say who paid.
+      const contact = contactOfRequest(contacts, incoming, normalized);
+      setRecipient(contact ? { ...request, contact } : request);
+      if (!preserve) setTell(false);
       setReading(false);
       move("pad");
       return true;
@@ -1568,7 +1457,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   };
 
   useEffect(() => {
-    if (start.address) resolve(start.address, { preserve: true, singleLink: !!start.link, linkSource: start.link ?? undefined });
+    if (start.address) resolve(start.address, { preserve: true });
     else if (restored) show(restored.at, restored.list);
     // Opened to unlock a waiting withdrawal: the post step at once, for the
     // wallet that answers.
@@ -1576,13 +1465,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       loadUnlock();
     }
   }, []);
-
-  useEffect(() => {
-    if (!offer) return;
-    setEditing(offer);
-    setContactOpen(true);
-    setOffer(null);
-  }, [offer]);
 
   useEffect(() => {
     onFoot(mode === "to" && !start.withdraw);
@@ -1606,12 +1488,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 
   // The form's name field focused in the tap that opens it, keyboard and
   // all: iOS raises the keyboard only for a focus within the tap.
-  const edit = (contact) => {
+  const edit = (next) => {
     cancelRead();
-    flushSync(() => {
-      setEditing(contact);
-      setContactOpen(true);
-    });
+    flushSync(() => setModal(next));
     nameField.current?.focus({ preventScroll: true });
   };
 
@@ -1627,7 +1506,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 
   const paste = async () => {
     const read = ++reads.current;
-    dropPending();
     setReading(true);
     let text;
     try {
@@ -1645,11 +1523,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   // cannot be paid (`together`: with others on one sigil).
   const ready = (together = many) => {
     if (reading) {
-      shake();
-      return false;
-    }
-    if (recipient?.link && together) {
-      setStatus("A payment link is paid on its own");
       shake();
       return false;
     }
@@ -1691,7 +1564,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
   };
 
   // The payments with the pad's own taken in.
-  const withPad = (kept = false) => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient, kept } : p));
+  const withPad = (kept = false) => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient, tell, kept } : p));
 
   // What Send leaves behind for next time: the payments as they stand,
   // unless they were sent or none has a payee yet. Kept current after every
@@ -1715,16 +1588,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     setPayments(list);
     setAt(i);
     reads.current += 1;
-    dropPending();
     setRecipientError("");
     setStatus("");
     setSendError("");
     setRequested(null);
     setRecipient(null);
+    setTell(!!list[i].tell);
     setAddress(list[i].address);
     amount.set(list[i].amount);
     move(list[i].address ? "pad" : "to");
-    if (list[i].address) resolve(list[i].address, { preserve: true, singleLink: !!list[i].recipient?.link, linkSource: list[i].recipient?.linkSource });
+    if (list[i].address) resolve(list[i].address, { preserve: true });
     else setReading(false);
   };
 
@@ -1802,13 +1675,14 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
     if (next.id !== previous.list[at].id) {
       setAddress(next.address);
       setRecipient(next.recipient);
+      setTell(!!next.tell);
       setRequested(next.recipient?.amount ? Number(next.recipient.amount) : null);
       amount.set(next.amount);
     }
     move(next.address ? "pad" : "to");
   };
 
-  const dispatch = (payment, handoff = null) => {
+  const dispatch = (payment) => {
     const current = { closed: false };
     attempt.current = current;
     setSendError("");
@@ -1817,13 +1691,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       current.closed = true;
       const { reason, removedQueued } = typeof failure === "string" ? { reason: failure } : failure ?? {};
       removeQueuedPayments(removedQueued);
-      if (handoff && removedQueued?.includes(payment.queued)) {
-        // This wait belonged to the retired row, not its fresh replacement.
-        handoff.stop();
-      } else if (handoff) {
-        const read = ++reads.current;
-        watchLink(handoff, read, (message) => failRead(message, read, { clear: true }), recipient.linkSource);
-      }
       setSubmitting(false);
       setSendError(reason || "Could not send payment");
       setConfirmation((value) => value + 1);
@@ -1834,12 +1701,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
       return false;
     }
     if (current.closed) return false;
-    if (handoff) {
-      // App owns this wait now. Invalidate its local callbacks without
-      // stopping the promise that the background sender is awaiting.
-      reads.current += 1;
-      pending.current = null;
-    }
     setSubmitting(true);
     return true;
   };
@@ -1859,12 +1720,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         }
         return dispatch({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner } });
       }
-      // The send waits for a link's request itself, so Send closing no longer stops it.
-      const to = recipient.waiting ? pending.current : address;
-      return dispatch({ address: to, retryAddress: recipient.linkSource || address, amount: sats, queued: payments[at].queued, intent: payments[at].intent }, recipient.waiting ? pending.current : null);
+      return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, contact: recipient.contact ?? null, tell: !!recipient.contact && tell });
     }
     const batch = withPad(true);
-    if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.link || p.recipient.withdraw)) {
+    if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.withdraw)) {
       setStatus("Check each payment before sending");
       shake();
       return false;
@@ -1874,17 +1733,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
 
   // A listed payment's name: its contact's, or the address it pays.
   const label = (p) => {
-    if (p.recipient?.link) return "Payment link";
     if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
-    return (to && contacts[to]?.name) || shortAddress(to || p.address);
+    return p.recipient?.contact?.name || (to && nameOf(to)) || shortAddress(to || p.address);
   };
 
   // What its request is: the address it pays (its start and end), then the
   // courier its proof goes to and the payee's message.
   const details = (p) => {
     const request = p.recipient;
-    if (request?.link && !request.address) return "Waiting for the request";
     // A withdrawal is made on its own, so the bridge is the pad's.
     if (request?.withdraw) {
       return bridge
@@ -1981,17 +1838,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
           <AnimatePresence initial={false} mode="popLayout">
             {mode === "to" && (
               <motion.span key="contacts" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
-                <TextAction
-                  icon={SHARE_ICON}
-                  onClick={() => {
-                    cancelRead();
-                    setEditing(null);
-                    setContactOpen(true);
-                  }}
-                >
-                  Share my contact
+                <TextAction icon={SHARE_ICON} onClick={() => edit({ card: true })}>
+                  My card
                 </TextAction>
-                <TextAction icon={ADD_ICON} onClick={() => edit({})}>
+                <TextAction icon={ADD_ICON} onClick={() => edit({ add: true })}>
                   Add contact
                 </TextAction>
               </motion.span>
@@ -2034,7 +1884,14 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {!start.withdraw && (
               <div className="flex min-h-0 flex-1 flex-col pt-3">
-                <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
+                <ContactRows
+                  contacts={contacts}
+                  introductions={book.introductions}
+                  verb="Pay"
+                  onPick={(c) => resolve(c.card)}
+                  onEdit={(c) => edit({ contact: c })}
+                  onIntroduction={(intro) => edit({ introduction: intro })}
+                />
               </div>
             )}
           </Slide>
@@ -2088,6 +1945,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
             {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
             <div inert={submitting || undefined}>
+              {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
+                <div className="flex pb-2">
+                  <TextAction icon={tell ? CHECK_ICON : PERSON_ICON} onClick={() => setTell(!tell)} label={`Tell ${recipient.contact.name} it was me`} pressed={tell}>
+                    Tell {recipient.contact.name} it was me
+                  </TextAction>
+                </div>
+              )}
               {mode === "pad" && recipient?.lightning && <p className="pb-2 text-[11px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
               <AmountLine
                 amount={amount}
@@ -2122,28 +1986,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts
         )}
       </AnimatePresence>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal open={contactOpen} onClose={() => setContactOpen(false)} title={{ edit: "Edit contact", add: "Add contact", card: "Share my contact" }[contactView]}>
-        {editing ? (
-          <ContactForm
-            contact={editing}
-            contacts={contacts}
-            nameContacts={contactsForNaming(contacts, faucetAddress)}
-            nameField={nameField}
-            onSave={(address, contact) => {
-              if (editing.address && editing.address !== address) onContact(editing.address, null);
-              onContact(address, contact);
-              setContactOpen(false);
-            }}
-            onDelete={() => {
-              onContact(editing.address, null);
-              setContactOpen(false);
-            }}
-            onBack={() => setContactOpen(false)}
-          />
-        ) : (
-          <MyContact onBack={() => setContactOpen(false)} />
-        )}
-      </Modal>
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
       <Modal open={typing} onClose={() => setTyping(false)} title={start.withdraw ? "Bitcoin address or Lightning invoice" : "Payment request"}>
         <form
           onSubmit={(event) => {
@@ -2392,6 +2235,8 @@ function requestState(entry) {
 // Copy, Share and the code give a link that opens Send with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
 const REQUEST_MODE_KEY = "glass_request_mode";
+// A contact card as text: a request, bech32m, for any network.
+const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 // The card's padding, and its notch: the two buttons (PressDepth's own
 // size, as beside Send's field: 48 px wide, a 36 px face on a depth of 4,
 // as tall together as a field's box) and the gap between them, with that
@@ -2400,7 +2245,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, link, shown, contacts, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, onContact, onAsk, faucet }) {
+export function RequestPanel({ request, shown, book, price, header, foot, initialMode, onFoot, onCreate, onShow, onCourier, actions, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2418,8 +2263,6 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
   // The contact picked in contacts mode, on the pad.
   const [picked, setPicked] = useState(null);
   const [filter, setFilter] = useState("");
-  // A contact link pasted into the field, offered to the contacts to save.
-  const [offer, setOffer] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
@@ -2467,7 +2310,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     const timer = setTimeout(() => onAsk(null), 450);
     return () => clearTimeout(timer);
   }, [asked, present]);
-  const uri = taking ? "" : current ? payUrl(current) : link;
+  const uri = taking ? "" : current ? payUrl(current) : "";
   const askedAmount = taking?.amount ?? shown?.amount ?? 0;
   const askedMemo = taking?.memo ?? shown?.memo ?? "";
 
@@ -2526,37 +2369,29 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
     setView("settings");
   };
 
-  // Contact book views, in a modal: adding (`{}` or a link's card), editing
-  // a contact, or this wallet's own card.
+  // Contact book views, in a modal (`ContactModal`): this wallet's card,
+  // adding a contact, a contact's page or an introduction's.
   const [modal, setModal] = useState(null);
-  // Preserve the descriptor while Modal animates out after open becomes false.
-  const lastModal = useRef(null);
-  if (modal) lastModal.current = modal;
-  const modalContent = modal ?? lastModal.current;
+  const [courierModal, setCourierModal] = useState(false);
   const nameField = useRef(null);
-  useEffect(() => {
-    if (!offer) return;
-    setModal({ edit: offer });
-    setOffer(null);
-  }, [offer]);
-  const edit = (contact) => {
-    flushSync(() => setModal({ edit: contact }));
+  const edit = (next) => {
+    flushSync(() => setModal(next));
     nameField.current?.focus({ preventScroll: true });
   };
+  // The field filters the contacts; a contact card pasted into it opens
+  // Add contact with the card in place.
   const takeField = (value) => {
-    const card = contactFromLink(value);
-    if (card) {
+    const text = normalizeScannedPayment(value);
+    if (CONTACT_CARD.test(text)) {
       setFilter("");
-      setOffer(card);
+      edit({ add: true, card: text });
       return;
     }
     setFilter(value);
   };
   // Where the network has a faucet it is a row of its own, not the contact
   // kept for the address it pays: first while it has something to pay.
-  const nameContacts = Object.fromEntries(Object.entries(contacts).filter(([address, contact]) =>
-    !faucet?.address || !contact.faucet || address === faucet.address));
-  const named = namedContacts(contacts).filter((contact) => !(faucet && contact.faucet));
+  const named = book.contacts;
   const matches = (name) => !filter.trim() || name.toLowerCase().includes(filter.trim().toLowerCase());
   const listed = named.filter((c) => matches(c.name));
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
@@ -2579,17 +2414,17 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
       </div>
     ) : view === "show" ? (
       <>
-        <TextAction icon={SHARE_ICON} onClick={() => setModal({ card: true })}>
-          Share my contact
+        <TextAction icon={SHARE_ICON} onClick={() => edit({ card: true })}>
+          My card
         </TextAction>
-        <TextAction icon={ADD_ICON} onClick={() => edit({})}>
+        <TextAction icon={ADD_ICON} onClick={() => edit({ add: true })}>
           Add contact
         </TextAction>
       </>
     ) : view === "courier" ? (
       <>
         <span />
-        <TextAction icon={ADD_ICON} onClick={() => setModal({ courier: true })}>
+        <TextAction icon={ADD_ICON} onClick={() => setCourierModal(true)}>
           Add a courier
         </TextAction>
       </>
@@ -2661,7 +2496,7 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
               <Icon path={CLOSE_ICON} className="size-[12px]" />
             </PressDepth>
           ) : (
-            navigator.clipboard?.readText && <PasteButton compact label="Paste a contact link" onPaste={(text) => takeField(text.trim())} />
+            navigator.clipboard?.readText && <PasteButton compact label="Paste a contact card" onPaste={(text) => takeField(text.trim())} />
           )
         }
         className="min-w-0 flex-1"
@@ -2784,11 +2619,13 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
             <Slide key="list" dir={turn} className="flex min-h-0 flex-1 flex-col">
               <ContactRows
                 contacts={listed}
+                introductions={filter.trim() ? [] : book.introductions}
                 empty={named.length === 0}
                 faucet={faucetRow}
                 onPick={(c) => openPad(c)}
                 onPickFaucet={() => faucet.onOpen()}
-                onEdit={edit}
+                onEdit={(c) => edit({ contact: c })}
+                onIntroduction={(intro) => edit({ introduction: intro })}
               />
             </Slide>
           ) : (
@@ -2798,44 +2635,19 @@ export function RequestPanel({ request, link, shown, contacts, price, header, fo
           )}
         </AnimatePresence>
       </div>
-      {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal
-        open={!!modal}
-        onClose={() => setModal(null)}
-        title={modalContent?.card ? "Share my contact" : modalContent?.courier ? "Add a courier" : modalContent?.edit?.address ? "Edit contact" : "Add contact"}
-      >
-        {modalContent?.card ? (
-          <MyContact onBack={() => setModal(null)} />
-        ) : modalContent?.courier ? (
-          <AddCourier
-            onAdd={async (url) => {
-              await wallet.checkCourier(url);
-              const rewritten = wallet.setCourier(url);
-              setCourierState(wallet.courier());
-              showOnly(null);
-              rewritten.then(onCourier, () => {});
-              setModal(null);
-            }}
-          />
-        ) : modalContent?.edit ? (
-          <ContactForm
-            contact={modalContent.edit}
-            contacts={contacts}
-            nameContacts={nameContacts}
-            nameField={nameField}
-            onSave={(address, contact) => {
-              if (modalContent.edit.address && modalContent.edit.address !== address) onContact(modalContent.edit.address, null);
-              onContact(address, contact);
-              setModal(null);
-            }}
-            onDelete={() => {
-              onContact(modalContent.edit.address, null);
-              setModal(null);
-            }}
-            onBack={() => setModal(null)}
-          />
-        ) : null}
+      <Modal open={courierModal} onClose={() => setCourierModal(false)} title="Add a courier">
+        <AddCourier
+          onAdd={async (url) => {
+            await wallet.checkCourier(url);
+            const rewritten = wallet.setCourier(url);
+            setCourierState(wallet.courier());
+            showOnly(null);
+            rewritten.then(onCourier, () => {});
+            setCourierModal(false);
+          }}
+        />
       </Modal>
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
     </>
   );
 }
@@ -3013,9 +2825,9 @@ function notchedPath(w, h, nw, nh, r, inset) {
 }
 
 // An action as text with its icon.
-function TextAction({ icon, onClick, disabled, children, label }) {
+function TextAction({ icon, onClick, disabled, children, label, pressed }) {
   return (
-    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} wrapperClassName="shrink-0" className={TEXT_ACTION}>
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} aria-pressed={pressed} wrapperClassName="shrink-0" className={TEXT_ACTION}>
       <Swap id={icon}>
         <Icon path={icon} className="size-[14px]" />
       </Swap>
@@ -3077,10 +2889,12 @@ function MessageBox({ value, onChange }) {
 }
 
 // The contacts as rows in Activity's frame, for Request and Send: a tap
-// picks one to ask or pay (`verb`; only one with a request can be), its pen
-// edits it; one kept without a request is dimmed. `faucet`: the faucet's row, `{ first, line }`,
-// first while it has something to pay and last otherwise, with no pen.
-function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit }) {
+// picks one to ask or pay (`verb`; one still pending cannot be, and opens its
+// page instead), its pen opens its page. `introductions` come first, each
+// opening its own page to accept or dismiss. `faucet`: the faucet's row,
+// `{ first, line }`, first while it has something to pay and last otherwise,
+// with no pen.
+function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit, onIntroduction }) {
   const faucetRow = faucet && (
     <div key="faucet" className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
       <PressDepth
@@ -3097,18 +2911,34 @@ function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFauc
   );
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
-      {faucet?.first && faucetRow}
-      {contacts.map((c) => (
-        <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+      {introductions.map((intro) => (
+        <div key={intro.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
           <PressDepth
             depth={0}
-            onClick={() => (c.request ? onPick(c) : onEdit(c))}
-            aria-label={c.request ? `${verb} ${c.name}` : `Edit ${c.name}`}
+            onClick={() => onIntroduction(intro)}
+            aria-label={`Review the introduction from ${shortAddress(intro.address)}`}
             wrapperClassName="min-w-0 flex-1"
-            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
+            className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+          >
+            <span className="w-full truncate text-[14px] font-semibold">Wants to be your contact</span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.address)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+          </PressDepth>
+        </div>
+      ))}
+      {faucet?.first && faucetRow}
+      {contacts.map((c) => (
+        <div key={c.id} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+          <PressDepth
+            depth={0}
+            onClick={() => (c.pending ? onEdit(c) : onPick(c))}
+            aria-label={c.pending ? `Edit ${c.name}` : `${verb} ${c.name}`}
+            wrapperClassName="min-w-0 flex-1"
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending ? "opacity-50" : ""}`}
           >
             <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-            <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
+            <span className="w-full truncate text-[11.5px]">
+              {c.pending ? "Waiting for them to accept" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
+            </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
             <Icon path={EDIT_ICON} className="size-[16px]" />
@@ -3116,9 +2946,9 @@ function ContactRows({ contacts, empty, verb = "Ask", faucet, onPick, onPickFauc
         </div>
       ))}
       {faucet && !faucet.first && faucetRow}
-      {empty ? (
-        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
-      ) : contacts.length === 0 && !faucet ? (
+      {empty && !introductions.length ? (
+        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact card, or share yours so they can add you.</p>
+      ) : contacts.length === 0 && !introductions.length && !faucet ? (
         <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
       ) : null}
     </div>
@@ -3550,35 +3380,19 @@ function GiftButton({ secret, received, onRemove }) {
   );
 }
 
-// A row's label, which names its counterparty: tapping it gives the address
-// a name, and a payee whose request is remembered can be paid again from here.
-function ContactLabel({ tx, contacts, nameContacts, onName, onPay }) {
-  const contact = contacts[tx.counterparty] ?? {};
+// A row's label, which names its counterparty when it is a contact (or the
+// Faucet): tapping a payment sent opens its sigil in the explorer and, for a
+// contact, pays them again.
+function PayeeLabel({ tx, nameOf, contact, onPay }) {
   const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [error, setError] = useState("");
-  const label = historyLabel(tx, contacts);
-  const save = () => {
-    const given = name.trim().toLowerCase();
-    // A name another address has would put that contact's name on this one;
-    // the name this address already has is kept as it is.
-    const taken = given && given !== contact.name?.trim().toLowerCase() &&
-      Object.entries(nameContacts).some(([address, c]) => address !== tx.counterparty && c.name?.trim().toLowerCase() === given);
-    if (taken) return setError(`Another contact is called ${name.trim()}`);
-    onName(tx.counterparty, { name: name.trim() || undefined });
-    setOpen(false);
-  };
+  const label = historyLabel(tx, nameOf);
+  const again = tx.direction === "OUTGOING" && contact && !contact.pending;
+  if (tx.direction !== "OUTGOING" || !(tx.nullifier || again)) return <Swap id={label}>{label}</Swap>;
   return (
     <Popover
-      label={tx.direction === "INCOMING" ? "Name who you gave this address" : "Name this payee"}
+      label="This payment"
       open={open}
-      onOpenChange={(next) => {
-        if (next) {
-          setName(contact.name ?? "");
-          setError("");
-        }
-        setOpen(next);
-      }}
+      onOpenChange={setOpen}
       side="bottom"
       align="start"
       // Below the row's other lines (its description and time), not over them.
@@ -3590,58 +3404,30 @@ function ContactLabel({ tx, contacts, nameContacts, onName, onPay }) {
         </PressDepth>
       }
     >
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          save();
-        }}
-        className="flex flex-col gap-2"
-      >
-        <FloatingLabelInput
-          label={tx.direction === "INCOMING" ? "Who you gave this address" : "Name"}
-          value={name}
-          onChange={(value) => {
-            setName(value);
-            setError("");
-          }}
-          maxLength={40}
-          autoComplete="off"
-          // One line, whatever the font: a label that wraps runs into the field. The count sits by Save.
-          className="[&_label]:whitespace-nowrap"
-          hint={error}
-          invalid={!!error}
-          hintRow={!!error}
-        />
-        <div className="flex flex-wrap items-center gap-2">
-          <PressDepth type="submit">Save</PressDepth>
-          {tx.direction === "OUTGOING" && tx.nullifier && (
-            <PressDepth onClick={() => location.assign(`/explorer#${tx.nullifier}`)} aria-label="This payment's sigil in the explorer">
-              Sigil
-            </PressDepth>
-          )}
-          {tx.direction === "OUTGOING" && contact.request && (
-            <PressDepth
-              onClick={() => {
-                setOpen(false);
-                onPay(contact.request);
-              }}
-              className="whitespace-nowrap"
-            >
-              Pay again
-            </PressDepth>
-          )}
-          <span aria-hidden className="ml-auto font-mono text-[10.5px] tabular-nums">
-            {name.length} / 40
-          </span>
-        </div>
-      </form>
+      <div className="flex flex-wrap items-center gap-2">
+        {tx.nullifier && (
+          <PressDepth onClick={() => location.assign(`/explorer#${tx.nullifier}`)} aria-label="This payment's sigil in the explorer">
+            Sigil
+          </PressDepth>
+        )}
+        {again && (
+          <PressDepth
+            onClick={() => {
+              setOpen(false);
+              onPay(contact.card);
+            }}
+            className="whitespace-nowrap"
+          >
+            Pay again
+          </PressDepth>
+        )}
+      </div>
     </Popover>
   );
 }
 
-// A request asked, among the history (Asked Alice, when it was sent to a
-// contact): tapping it shows its QR on Request, and the bin takes it off
-// the list (a payment to it still arrives).
+// A request asked, among the history: tapping it shows its QR on Request,
+// and the bin takes it off the list (a payment to it still arrives).
 function RequestRow({ entry, onShow, onRemove }) {
   const state = requestState(entry);
   return (
@@ -3653,10 +3439,8 @@ function RequestRow({ entry, onShow, onRemove }) {
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
-        <span className="text-[14px] font-medium">{entry.to ? `${entry.delivery === "sending" || entry.delivery === "unconfirmed" ? "Request to" : "Asked"} ${entry.to}` : "Request"}</span>
+        <span className="text-[14px] font-medium">Request</span>
         {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
-        {(entry.delivery === "sending" || entry.delivery === "unconfirmed") && <span className="text-[12px]">Delivery unconfirmed</span>}
-        {entry.delivery === "unconfirmed" && entry.lastDeliveryError && <span className="w-full break-words text-[12px]">{entry.lastDeliveryError}</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </PressDepth>
       <div className="flex shrink-0 items-center gap-3">
@@ -3722,12 +3506,12 @@ function FaucetRow({ entry, busy, welcomeAvailable, coordinationAvailable, onRet
   );
 }
 
-// A request sent to this wallet, among the history: the address it pays,
-// by the name saved for that address if any, and what it asks, with its
-// message. A tap, or Pay, opens Send with it; Paid once this wallet has paid
-// it; the bin dismisses it.
-function RequestedRow({ entry, contacts, onPay, onDismiss }) {
-  const who = contacts[entry.address]?.name ?? shortAddress(entry.address);
+// A request a contact sent this wallet, among the history: the contact's
+// name (or the address it pays, should the contact be gone), and what it
+// asks, with its message. A tap, or Pay, opens Send with it; Paid once this
+// wallet has paid its address; the bin dismisses it.
+function RequestedRow({ entry, onPay, onDismiss }) {
+  const who = entry.fromName ?? shortAddress(entry.address);
   const lines = (
     <>
       <span className="w-full truncate text-[14px] font-medium">
@@ -3773,7 +3557,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, contacts, nameContacts, faucetBusy, welcomeAvailable, coordinationAvailable, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
+function History({ transfers, queued, gifts, requests, requested, price, nameOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -3797,7 +3581,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
       id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
       created: entry.created, asked: entry,
     })),
-    ...requested.map((entry) => ({ id: `from-${entry.request}`, created: entry.created, requested: entry })),
+    ...requested.map((entry) => ({ id: `from-${entry.hash}`, created: entry.created, requested: entry })),
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
@@ -3825,13 +3609,13 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
                 ) : tx.asked ? (
                   <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
                 ) : tx.requested ? (
-                  <RequestedRow entry={tx.requested} contacts={contacts} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
+                  <RequestedRow entry={tx.requested} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
                 ) : (
                   <>
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
                         {tx.counterparty && !tx.withdrawal ? (
-                          <ContactLabel tx={tx} contacts={contacts} nameContacts={nameContacts} onName={onName} onPay={onPay} />
+                          <PayeeLabel tx={tx} nameOf={nameOf} contact={contactOf(tx.counterparty)} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
                         )}
@@ -3913,8 +3697,6 @@ export function App() {
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
-  const [contactHistory, setContactHistory] = useState(null);
-  const prunedContactHistory = useRef(null);
   const [price, setPrice] = useState(cache.price ?? 0);
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
@@ -3953,7 +3735,6 @@ export function App() {
   const [request, setRequest] = useState("");
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
-  const [requestLink, setRequestLink] = useState("");
   // Activity opens a code for this visit without changing the preferred mode.
   const [requestInitialMode, setRequestInitialMode] = useState(null);
   // The top section above the tab bar: Send puts the balance or the payments there.
@@ -3981,7 +3762,6 @@ export function App() {
         if (!current()) return all;
         return { ...all, [id]: {
           key: id,
-          dismissed: key === REQUESTED_KEY && all[id]?.dismissed,
           title: "Could not save wallet data",
           detail: uiError(error, "Browser storage is unavailable"),
           action: () => {
@@ -4000,12 +3780,23 @@ export function App() {
       });
       return saved;
     };
-    return key === REQUESTED_KEY ? save() : changeLocally(key, operation, change, save, key === QUEUED_KEY && operation.startsWith("add:"));
+    return changeLocally(key, operation, change, save, key === QUEUED_KEY && operation.startsWith("add:"));
   };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
-  const [contacts, updateContact, retainFaucetContacts] = useContacts();
+  const [payees, rememberPayees] = usePayees();
+  // The wallet's contacts and introductions, the requests contacts sent it,
+  // and the addresses of its cards and requests for each contact, as the last
+  // refresh read them. They are the wallet's, not this browser's.
+  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], addresses: {} });
+  const payeeOf = (address) => book.addresses[address] ?? payees[address];
+  const nameOf = (address) => {
+    const who = payeeOf(address);
+    return who === "faucet" ? "Faucet" : book.contacts.find((c) => c.id === who)?.name;
+  };
+  const contactOf = (address) => book.contacts.find((c) => c.id === payeeOf(address));
+  const shownRequested = book.requested;
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
@@ -4020,19 +3811,6 @@ export function App() {
     changed: (list) => setRequests((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list),
     welcomeChanged: setSavedWelcome,
   }), [metadataIdentity, metadataRevision]);
-  // Requests sent to this wallet: kept here as the wallet lists them, which
-  // it does only from the session's courier pulls (its newest 50, fewer
-  // than kept here), and their dismissals kept apart, so that one a later
-  // pull brings back stays dismissed.
-  const [requested, setRequested] = useState(() => readJson(REQUESTED_KEY, []));
-  useStoredBy(REQUESTED_KEY, setRequested, []);
-  const updateRequested = (change) => updateSavedList(setRequested, REQUESTED_KEY, "refresh", change);
-  const [dismissed, setDismissed] = useState(() => readJson(DISMISSED_KEY, []));
-  useStoredBy(DISMISSED_KEY, setDismissed, []);
-  const dismissRequested = (request) => updateSavedList(setDismissed, DISMISSED_KEY, request, (list) =>
-    list.includes(request) ? list : [request, ...list].slice(0, 100));
-  const shownDismissed = shownList(DISMISSED_KEY, dismissed);
-  const shownRequested = requested.filter((entry) => !shownDismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
   // The request asked that Request shows (its `request`), or null for the
   // any-amount one; picked there or from its row in Activity.
@@ -4046,7 +3824,7 @@ export function App() {
   // Storage failures while matching payments leave the wallet open and
   // expose a retry, while asks still require persistence before sending.
   const { error: requestHistoryError, retry: retryRequestHistory, flush: reconcileRequestPayments } = useRequestPayments(requestHistory, transfers, JSON.stringify([metadataIdentity, walletGeneration.current]));
-  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory, beforeAsk: reconcileRequestPayments });
+  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory });
   const readyRequestContext = useRef(null);
   const requestContextWaiters = useRef(new Set());
   useLayoutEffect(() => {
@@ -4071,10 +3849,28 @@ export function App() {
     const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
     return actions.create(...args);
   };
-  const askContactRequest = async (...args) => {
-    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
-    return actions.ask(...args);
-  };
+  // The contact calls, each followed by a refresh so the screen shows them.
+  const contactActions = useMemo(() => {
+    const contactBook = wallet.contactBook;
+    const act = (call) => async (...args) => {
+      await opened;
+      const result = await call(...args);
+      await refreshRef.current?.();
+      return result;
+    };
+    return {
+      publicCard: async () => { await opened; return contactBook.publicCard(); },
+      rotatePublicCard: async () => { await opened; return contactBook.rotatePublicCard(); },
+      addContact: act(contactBook.add),
+      rename: act(contactBook.rename),
+      acceptIntroduction: act(contactBook.acceptIntroduction),
+      dismissIntroduction: act(contactBook.dismissIntroduction),
+      sendRequest: act(contactBook.sendRequest),
+      cancelRequest: act(contactBook.cancelRequest),
+      dismissRequest: act(contactBook.dismissRequest),
+      setContactCourier: act(contactBook.setCourier),
+    };
+  }, []);
   const seen = useRef(null);
   // The balance shown from the cache is replaced by the wallet's first
   // reading without rolling to it: a change while the page was closed is
@@ -4164,24 +3960,18 @@ export function App() {
       await opened;
       const owner = metadata.identity;
       const generation = walletGeneration.current;
-      const savedAsks = wallet.FAUCET ? readJson(REQUESTS_KEY, []) : [];
-      const pendingFaucets = Array.isArray(savedAsks) ? savedAsks.filter((entry) => entry?.faucet).map((entry) => entry.address) : [];
       const { available } = await wallet.getBalance();
-      const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
+      const { transfers: history, requested: asking, contacts: listed, introductions, publicationFailure: publication } = await wallet.getHistory(20);
+      const known = await contactAddresses(listed, asking, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
-      // New requests first; one this wallet has paid stays paid.
-      updateRequested((list) => {
-        const fresh = asking.filter((r) => !list.some((e) => e.request === r.request)).reverse();
-        const paid = list.map((e) => e.paid || asking.some((r) => r.request === e.request && r.paid));
-        if (!fresh.length && paid.every((p, i) => p === list[i].paid)) return list;
-        return [...fresh, ...list.map((e, i) => ({ ...e, paid: paid[i] }))].slice(0, 100);
-      });
+      // The wallet lists a contact's request once, newest last; Activity shows the newest first.
+      const next = { contacts: listed, introductions, requested: [...asking].reverse(), addresses: known };
+      setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
       setBalance(available);
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
-      if (wallet.FAUCET) setContactHistory({ owner: JSON.stringify([owner, generation]), transfers: history, pendingFaucets });
       writeCache({ balance: available, transfers: history });
       setBackupFailure(wallet.backupError());
       checkGifts();
@@ -4295,26 +4085,24 @@ export function App() {
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
-  // `amount` and `queued` (its id) when a queued payment is sent again;
-  // `contact`, a contact link's, to offer to save.
+  // `amount` and `queued` (its id) when a queued payment is sent again.
   // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
   // `unlock`: straight to the post that unlocks withdrawals, for a claim
   // waiting on a token.
-  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null, withdraw = false, unlock = false, link = null) => {
+  const openSend = useCallback((address = "", amount = 0, queued = null, withdraw = false, unlock = false) => {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
-    setSendStart((prev) => ({ address, amount, queued, contact, withdraw, unlock, link, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, withdraw, unlock, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
   useEffect(() => {
-    if (screen !== "wallet" || !(pendingProtocolPayment || pendingContact)) return;
-    const payment = pendingContact ? "" : normalizeScannedPayment(pendingProtocolPayment);
-    const contact = pendingContact;
-    pendingProtocolPayment = pendingContact = null;
-    if (payment || contact) openSend(payment, 0, null, contact);
+    if (screen !== "wallet" || !pendingProtocolPayment) return;
+    const payment = normalizeScannedPayment(pendingProtocolPayment);
+    pendingProtocolPayment = null;
+    if (payment) openSend(payment);
   }, [screen, openSend]);
 
   const openRequest = (initialMode = null) => {
@@ -4324,20 +4112,25 @@ export function App() {
     if (request && !requestUsed.current) return showTab("request");
     requestUsed.current = false;
     // The request issued ahead shows in the first frame; without one (the
-    // wallet cannot issue one yet) a payment link shows instead.
+    // wallet cannot issue one yet) the code is made as soon as it can.
     const issued = wallet.takeIssuedRequest();
     setRequest(issued || "");
-    setRequestLink(issued ? "" : offerPaymentLink());
+    if (!issued) {
+      const generation = walletGeneration.current;
+      opened.then(() => wallet.createRequest()).then((made) => {
+        if (generation === walletGeneration.current) setRequest((shown) => shown || made);
+      }, () => {});
+    }
     showTab("request");
   };
 
   // Ask `contact` to pay: a request for `amount` (any, with 0) and `memo`,
-  // recorded as asked of them, and sent to the courier their request names
-  // (`sendRequest`), signed by the key on this wallet's contact card. With
-  // no contact, the ask is over: Activity shows its row.
+  // signed on a fresh address and sent to them authenticated. They show it
+  // under the contact until paid or cancelled there. With no contact, the
+  // ask is over: back to Activity.
   const askContact = async (contact, amount, memo) => {
     if (!contact) return showTab("activity");
-    await askContactRequest(contact, amount || null, memo);
+    await contactActions.sendRequest(contact.id, amount || null, memo);
   };
 
   // The faucet's ask stays on record until an actual payment answers it;
@@ -4353,32 +4146,23 @@ export function App() {
     coordinationAvailable: canCoordinateFaucet, claims: faucetClaims, notice: faucetNotice,
   });
 
-  // The canonical address identifies the welcome and Send's Faucet contact.
-  // Keep generated labels only for the current welcome, open asks and visible
-  // Activity. Edited contacts remain under the user's control.
+  // The canonical address identifies the welcome and the Faucet's label in
+  // Activity. Every address asked for the faucet is labelled, as are the ones
+  // it paid before.
   useEffect(() => {
     if (screen !== "wallet" || !wallet.FAUCET || !faucetContactAddress || !faucetContext.current()) return;
-    const kept = readJson(CONTACTS_KEY, {});
-    const addresses = new Set([faucetContactAddress, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean));
-    for (const address of addresses) if (!kept[address]) updateContact(address, { name: "Faucet", faucet: true });
-    if (contactHistory?.owner === JSON.stringify([metadataIdentity, renderedGeneration]) && prunedContactHistory.current !== contactHistory) {
-      // Prune once per successful read, never merely because an ask settled:
-      // Activity may still be waiting for its delayed receipt refresh. Keep
-      // asks present when this read began as well, in case they settled during it.
-      for (const address of contactHistory.pendingFaucets) addresses.add(address);
-      for (const transfer of contactHistory.transfers) if (transfer.direction === "INCOMING") addresses.add(transfer.counterparty);
-      prunedContactHistory.current = contactHistory;
-      retainFaucetContacts(addresses, faucetContext.current);
-    }
-  }, [screen, faucetContext, faucetContactAddress, requests, contacts, contactHistory, metadataIdentity, renderedGeneration, updateContact, retainFaucetContacts]);
+    const addresses = [faucetContactAddress, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean);
+    const missing = addresses.filter((address) => payees[address] !== "faucet");
+    if (missing.length) rememberPayees(Object.fromEntries(missing.map((address) => [address, "faucet"])));
+  }, [screen, faucetContext, faucetContactAddress, requests, payees, rememberPayees]);
 
-  // Remembered so the payee, once named, can be paid again. A request saved
-  // for the address stays: anyone can post a request that pays it, with a
-  // courier and amount of their own.
-  const remember = (request) =>
-    wallet.parseRequest(request).then((parsed) => {
-      if (!readJson(CONTACTS_KEY, {})[parsed.address]?.request) updateContact(parsed.address, { request });
-    }, () => {});
+  // Remembered, so the payment keeps its contact's name in Activity after the
+  // request it paid is gone.
+  const remember = (payment) => {
+    const contact = payment.contact ?? payment.recipient?.contact;
+    if (!contact) return;
+    wallet.parseRequest(payment.address).then((parsed) => rememberPayees({ [parsed.address]: contact.id }), () => {});
+  };
 
   // A synchronous acknowledgement accepts only the handoff. App owns the
   // background operation; one report path supplies both the banner and pad.
@@ -4516,16 +4300,16 @@ export function App() {
     const title = batch ? `Sending ${formatBtc(total)} to ${items.length} payees` : `Sending ${formatBtc(total)}`;
     const complete = () => items.forEach((p) => {
       completeQueued(p.queued);
-      remember(p.address);
+      remember(p);
     });
     try {
-      items = await Promise.all(scheduled.map(async (p) => ({ ...p, address: await p.address })));
       await opened;
       if (!current()) return;
       beforePay();
       attempted = true;
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount })), { beforePay });
-      else await wallet.pay(items[0].address, items[0].amount, { beforePay });
+      // Only a contact can be told who paid (the opt-in on the pad).
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell });
       if (!current()) return;
       complete();
       refresh().then(() => current() && wallet.deliverPending());
@@ -4557,14 +4341,7 @@ export function App() {
             if (!current()) return;
             setFailure(null);
             const payment = items[0];
-            // A rejected link wait is still a promise here: retry the
-            // original link rather than sending it to the string parser.
-            // A link whose request arrived is retried from that request,
-            // still as a link (`link`), without waiting on the courier
-            // for an answer already in hand.
-            const source = typeof payment.retryAddress === "string" ? payment.retryAddress : "";
-            const arrived = typeof payment.address === "string";
-            openSend(arrived ? payment.address : source, payment.amount, payment.queued, null, false, false, arrived && source !== payment.address ? source : null);
+            openSend(payment.address, payment.amount, payment.queued);
           },
         }, outcome);
       }
@@ -4890,7 +4667,7 @@ export function App() {
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, null, true)} /> : null} />
+                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
@@ -4932,15 +4709,14 @@ export function App() {
                               {transfers.length || shownQueued.length || gifts.length || requests.length || shownRequested.length ? (
                                 <History
                                   transfers={shownTransfers}
-                                  onUnlockWithdrawals={() => openSend("", 0, null, null, true, true)}
+                                  onUnlockWithdrawals={() => openSend("", 0, null, true, true)}
                                   queued={shownQueued}
                                   gifts={gifts}
                                   requests={requests}
                                   requested={shownRequested}
                                   price={price}
-                                  contacts={contacts}
-                                  nameContacts={contactsForNaming(contacts, faucetContactAddress, new Set([...shownTransfers.map((tx) => tx.counterparty), ...shownRequested.map((entry) => entry.address)]))}
-                                  onName={updateContact}
+                                  nameOf={nameOf}
+                                  contactOf={contactOf}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
@@ -4951,7 +4727,10 @@ export function App() {
                                   }}
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={removeRequest}
-                                  onDismissRequested={(entry) => dismissRequested(entry.request)}
+                                  onDismissRequested={(entry) => {
+                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash) }));
+                                    contactActions.dismissRequest(entry.hash).catch(() => refreshRef.current?.());
+                                  }}
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}
@@ -4968,9 +4747,8 @@ export function App() {
                     {tab === "request" && (
                       <RequestPanel
                         request={request}
-                        link={requestLink}
                         shown={requests.find((entry) => entry.request === shownRequest) ?? null}
-                        contacts={contacts}
+                        book={book}
                         price={price}
                         initialMode={requestInitialMode}
                         header={requestTop}
@@ -4978,8 +4756,13 @@ export function App() {
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
                         onShow={showRequest}
-                        onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
-                        onContact={updateContact}
+                        onCourier={async () => {
+                          const shown = request;
+                          if (!shown) return;
+                          const renamed = await wallet.nameCourier(shown);
+                          setRequest((now) => (now === shown ? renamed : now));
+                        }}
+                        actions={contactActions}
                         onAsk={askContact}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
@@ -4991,9 +4774,10 @@ export function App() {
                         header={sendTop}
                         foot={sendFoot}
                         onFoot={setSendHasFoot}
-                        contacts={contacts}
-                        faucetAddress={faucetContactAddress}
-                        onContact={updateContact}
+                        book={book}
+                        requested={shownRequested}
+                        nameOf={nameOf}
+                        actions={contactActions}
                         balance={balance}
                         price={price}
                         onSend={send}

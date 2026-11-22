@@ -33,7 +33,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let registryReadsBlocked = false;
   let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null;
   const locks = [];
-  const courierCalls = [];
+  const courierCalls = [], contactCouriers = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
   if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map() });
   const fixture = fixtureWalletStates.get(values);
@@ -73,6 +73,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return value;
     },
     addresses: () => [...requestOwners].filter(([, owner]) => owner === identity).map(([request]) => request),
+    with_courier: (value, courier) => { courierCalls.push({ value, courier }); return value; },
+    with_terms: (value) => value,
+    set_contacts_courier: async (id, courier) => { contactCouriers.push({ id, courier }); },
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => instance(current),
@@ -84,8 +87,6 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     create: async () => { storage.setItem(KEYFILE, "fixture-created-keyfile"); return { wallet: instance(current), mnemonic: "fixture words" }; },
     clear_keyfile: () => storage.removeItem(KEYFILE),
     import_keyfile() { current = ownerB; storage.setItem(KEYFILE, "fixture-restored-keyfile"); },
-    with_courier: (network, value, courier) => { courierCalls.push({ value, courier }); return value; },
-    with_terms: (network, value) => value,
     parse_request: (network, value) => ({ address: value }),
   };
   const context = {
@@ -118,7 +119,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   vm.runInNewContext(code, context);
   return {
-    adapter: context.module.exports, observed, storage, values, locks, courierCalls, requestOwners, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, storage, values, locks, courierCalls, contactCouriers, requestOwners, metadataWrites, runLocked,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
     blockClaimReads(blocked) { claimReadsBlocked = blocked; },
@@ -155,7 +156,7 @@ test("client adapter activates the new wallet's metadata before issuing requests
   const { adapter } = harness({ stored: false });
   await adapter.createWallet({ mint: false });
   assert.equal(adapter.metadata.identity, ownerA);
-  assert.equal(adapter.metadata.getItem("glass_contact_card"), null);
+  assert.equal(adapter.metadata.getItem("glass_payees"), null);
 });
 
 test("provider retries reuse one unfinished receiver while providers and the welcome stay separate", async () => {
@@ -330,7 +331,7 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   assert.ok(failed.failures.some(error => error.name === "QuotaExceededError"));
   // Another tab reopened A while no retirement marker could be saved.
   const fresh = createWalletMetadata({ storage: app.storage, scope }); fresh.activate(ownerA);
-  fresh.setItem("glass_requests", '["fresh-a"]'); fresh.setItem("glass_contact_card", "fresh-card");
+  fresh.setItem("glass_requests", '["fresh-a"]'); fresh.setItem("glass_payees", "fresh-card");
   app.replaceInAnotherTab(ownerA);
   app.blockRegistryWrites(false);
   const locksBefore = app.locks.length;
@@ -340,7 +341,7 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   assert.equal(app.locks.at(-1), "glass-wallet");
   assert.equal(adapter.metadata.identity, ownerA);
   assert.equal(adapter.metadata.getItem("glass_requests"), '["fresh-a"]');
-  assert.equal(adapter.metadata.getItem("glass_contact_card"), "fresh-card");
+  assert.equal(adapter.metadata.getItem("glass_payees"), "fresh-card");
   assert.equal((await adapter.cleanupMetadata()).failures.length, 0);
   assert.equal(fresh.getItem("glass_requests"), '["fresh-a"]');
 });
@@ -349,7 +350,7 @@ test("cleanup survives a page reload when recording the replacement failed", asy
   const first = harness();
   await first.adapter.unlockStored();
   await first.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["old-a"]'));
-  await first.adapter.metadata.bind().transact(view => view.setItem("glass_contact_card", '"old-card"'));
+  await first.adapter.metadata.bind().transact(view => view.setItem("glass_payees", '"old-card"'));
   const oldKeys = [...first.values.keys()].filter(key => key.includes(ownerA) && !key.includes(":registry:"));
   first.blockRegistryWrites(true);
   first.replaceInAnotherTab(ownerB);
@@ -385,7 +386,7 @@ test("ordinary SDK calls adopt a restored identity's new generation even when it
   await adapter.getBalance();
   assert.ok(adapter.metadata.revision > before, "the new metadata generation must still be adopted");
   assert.equal(adapter.metadata.getItem("glass_requests"), '["restored-a"]');
-  await adapter.metadata.bind().transact(view => view.setItem("glass_dismissed", '["new-dismissal"]'));
+  await adapter.metadata.bind().transact(view => view.setItem("glass_payees", "{}"));
   assert.throws(() => staleView.setItem("glass_requests", '["stale-a"]'), /changed/i);
 });
 
@@ -454,3 +455,17 @@ for (const restored of [false, true]) {
     if (!restored) assert.ok([...app.values.keys()].every(key => !key.includes(ownerA)));
   });
 }
+
+test("choosing a courier tells every contact, rewrites the requests issued ahead and keeps the contact calls in the wallet's queue", async () => {
+  const app = harness({ courier: "https://network-courier.test" });
+  await app.adapter.unlockStored();
+  const ahead = app.adapter.takeIssuedRequest();
+  assert.ok(ahead, "requests are issued ahead as the wallet opens");
+  await app.adapter.setCourier("https://chosen-courier.test/");
+  assert.equal(JSON.stringify(app.contactCouriers), '[{"courier":"https://chosen-courier.test"}]', "all contacts at once, as the wallet's own");
+  assert.equal(app.courierCalls.at(-1).courier, "https://chosen-courier.test", "the requests issued ahead name it too");
+  await app.adapter.contactBook.setCourier(7, "https://contact-courier.test/");
+  assert.equal(JSON.stringify(app.contactCouriers.at(-1)), '{"id":7,"courier":"https://contact-courier.test"}', "one contact alone");
+  await app.adapter.setCourier(null);
+  assert.equal(app.contactCouriers.at(-1).courier, undefined, "no courier names none");
+});

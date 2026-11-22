@@ -2,8 +2,13 @@
 // older builds have no reliable owner and are never read into a namespace.
 export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
 export const WALLET_METADATA_KEYS = Object.freeze([
-  "glass_queued", "glass_requests", "glass_requested", "glass_dismissed",
-  "glass_contact_card", "glass_shown_request", FAUCET_WELCOME_KEY,
+  "glass_queued", "glass_requests", "glass_payees", "glass_shown_request", FAUCET_WELCOME_KEY,
+]);
+// Contacts, their requests and this wallet's card now live in the wallet
+// (keyfile and backup). What older builds kept for them here is dropped,
+// flat or in any wallet's namespace, and never read.
+export const RETIRED_METADATA_KEYS = Object.freeze([
+  "glass_requested", "glass_dismissed", "glass_contact_card", "glass_contacts",
 ]);
 const owned = new Set(WALLET_METADATA_KEYS);
 const PREFIX = "glass_wallet_metadata:v1:";
@@ -17,7 +22,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
   let identity = null;
   let generation = null;
   let revision = 0;
-  const legacy = new Set(WALLET_METADATA_KEYS);
+  const legacy = new Set([...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS]);
   const listeners = new Set();
   const notify = () => {
     for (const listener of listeners) {
@@ -62,7 +67,7 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     const pending = [];
     for (const owner of registry.retired) {
       let failed = false;
-      for (const key of WALLET_METADATA_KEYS) {
+      for (const key of [...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS]) {
         try { storage.removeItem(physicalKey(owner, key)); }
         catch (error) { failed = true; failures.push(error); }
       }
@@ -88,6 +93,10 @@ export function createWalletMetadata({ storage, scope, transact = null }) {
     if (identity !== null) {
       try { failures.push(...clearRetired(reconcile()).failures); }
       catch (error) { failures.push(error); }
+      for (const key of RETIRED_METADATA_KEYS) {
+        try { storage.removeItem(physicalKey(identity, key)); }
+        catch (error) { failures.push(error); }
+      }
     }
     // A successful read can recover UI hydration even when it required no
     // write. Revision changes only for an actual owner/generation transition.

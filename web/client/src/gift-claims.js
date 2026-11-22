@@ -66,7 +66,7 @@ export function createGiftClaims({
     if (!defaultCourier) throw new Error("This network has no courier to receive a gift through");
     rememberGift(secret);
     const issued = takeRequest() ?? (await createInvoice()).encoded_invoice;
-    const request = glassWallet.with_courier(network, issued, defaultCourier);
+    const request = await serialized(() => requireWallet().with_courier(issued, defaultCourier));
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.
     const lockName = `glass-gift-${glassWallet.gift_address(secret)}`;

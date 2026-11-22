@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequestHistory } from "./request-history.js";
 import { createFaucetHistory } from "./faucet-history.js";
-import { createWalletMetadata, removeSavedRequest, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
+import { createWalletMetadata, removeSavedRequest, RETIRED_METADATA_KEYS, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
 
 const scope = ["local", "publisher", "validator"];
 const REQUESTS = "glass_requests";
-const CARD = "glass_contact_card";
+const CARD = "glass_payees";
 const prefix = "glass_wallet_metadata:v1:";
 const registryKey = prefix + "registry:" + JSON.stringify(scope);
 const physicalKey = (owner, key) => prefix + JSON.stringify([scope, owner, key]);
@@ -170,11 +170,23 @@ test("storage events are scoped to the current payloads and their registry", () 
 });
 
 test("legacy cleanup keeps attempting the remaining deletions", () => {
-  const f = fixture(); for (const key of WALLET_METADATA_KEYS) f.saved.set(key, "legacy");
+  const dropped = [...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS];
+  const f = fixture(); for (const key of dropped) f.saved.set(key, "legacy");
   const store = f.manager(); store.activate("a"); f.state.removals = true;
-  const cleanup = store.cleanup(); assert.equal(cleanup.failures.length, WALLET_METADATA_KEYS.length);
+  // Every flat key, and the retired keys of the owner's own namespace.
+  const cleanup = store.cleanup(); assert.equal(cleanup.failures.length, dropped.length + RETIRED_METADATA_KEYS.length);
   f.state.removals = false; assert.deepEqual(cleanup.retry().failures, []);
-  for (const key of WALLET_METADATA_KEYS) assert.equal(f.saved.has(key), false);
+  for (const key of dropped) assert.equal(f.saved.has(key), false);
+});
+
+test("what older builds kept for contacts is dropped in every wallet's namespace and never read", () => {
+  const f = fixture(); const store = f.manager(); store.activate("a");
+  for (const key of RETIRED_METADATA_KEYS) { f.seed("a", key, "old"); f.seed("b", key, "old"); }
+  assert.throws(() => store.getItem("glass_contact_card"), /Not a wallet metadata key/);
+  assert.deepEqual(store.cleanup().failures, []);
+  for (const key of RETIRED_METADATA_KEYS) assert.equal(f.saved.has(physicalKey("a", key)), false);
+  store.activate("b"); store.cleanup();
+  for (const key of RETIRED_METADATA_KEYS) assert.equal(f.saved.has(physicalKey("b", key)), false);
 });
 
 test("failed request removal reports its error and leaves the saved row for retry", async () => {

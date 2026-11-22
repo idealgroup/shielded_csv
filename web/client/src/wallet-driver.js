@@ -208,7 +208,7 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats, { beforePay } = {}) {
+  async function pay(request, sats, { beforePay, tellSender = false } = {}) {
     let owner, items;
     try {
       owner = acting();
@@ -217,7 +217,7 @@ export function createWalletDriver({
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
       const to = String(request).trim();
       const parsed = await parseRequest(to);
-      items = [{ to, amount, download: !parsed.courier }];
+      items = [{ to, amount, download: !parsed.courier, tell_sender: tellSender }];
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
@@ -230,9 +230,9 @@ export function createWalletDriver({
     try {
       owner = acting();
       items = await Promise.all(
-        recipients.map(async ({ to, amount }) => {
+        recipients.map(async ({ to, amount, tellSender = false }) => {
           const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
+          return { to: String(to).trim(), amount: Number(amount), download: !request.courier, tell_sender: tellSender };
         }),
       );
     } catch (error) {
@@ -283,7 +283,10 @@ export function createWalletDriver({
   async function getHistory(limit = 20) {
     const snapshot = await serialized(() => {
       const w = requireWallet();
-      return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(), publicationFailure: publicationRetries.failure(w) };
+      return {
+        history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
+        contacts: w.contacts(), introductions: w.introductions(), publicationFailure: publicationRetries.failure(w),
+      };
     });
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
   }

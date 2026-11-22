@@ -25,15 +25,17 @@ test("WASM marks only typed service verdicts as terminal gift errors", async () 
   };
   let rejectCourier = false;
   globalThis.fetch = async (request) => {
-    const response = rejectCourier ? new Response("already received; holds no coin", { status: 503 }) : Response.json({ entries: [] });
+    const response = rejectCourier ? new Response("already received; holds no coin", { status: 503 }) : Response.json({ lists: [] });
     Object.defineProperty(response, "url", { value: request.url });
     return response;
   };
   await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", uniqueness_window: 200, max_anchor_age: 100 };
+  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", uniqueness_window: 200, max_anchor_age: 100 };
   const made = await GlassWallet.create(network);
   const request = await made.wallet.new_request();
-  await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), request, 0), (e) => e.giftCode === "NothingToSweep");
+  // The courier's lists are sealed to each mailbox's key, which a test
+  // cannot make: a reply that does not open is a plain failure, not a verdict.
+  await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), request, 0), (e) => e.giftCode === undefined && e.message.includes("malformed"));
   rejectCourier = true;
   await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), request, 0), (e) => e.giftCode === undefined && e.message.includes("already received"));
   made.wallet.free();
