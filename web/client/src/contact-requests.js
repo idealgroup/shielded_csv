@@ -11,16 +11,15 @@ const isoTime = (seconds) => {
 const SETTLED = new Set(["declined", "cancelled", "dismissed"]);
 
 // What a row says of its request's state: the short `label` beside the amount,
-// the phrase that opens the meta line for a request that ended unpaid, and
+// what the meta line says of a request that ended unpaid (never the state itself, which the label already says), and
 // whether the row is greyed out.
 function outcome(row) {
-  const who = row.name;
-  if (row.kind === "sent") {
-    if (row.state === "declined") return { label: "Declined", phrase: `Declined by ${who} · never paid`, muted: true };
-    if (row.state === "cancelled") return { label: "Cancelled", phrase: "Cancelled · never paid", muted: true };
+    if (row.kind === "sent") {
+    if (row.state === "declined") return { label: "Declined", phrase: "Never paid", muted: true };
+    if (row.state === "cancelled") return { label: "Cancelled", phrase: "Never paid", muted: true };
   } else {
-    if (row.state === "dismissed") return { label: "Declined", phrase: "Declined · never paid", muted: true };
-    if (row.state === "cancelled") return { label: "Cancelled", phrase: `${who} cancelled · never paid`, muted: true };
+    if (row.state === "dismissed") return { label: "Declined", phrase: "Never paid", muted: true };
+    if (row.state === "cancelled") return { label: "Cancelled", phrase: "Never paid", muted: true };
   }
   return { label: row.state === "paid" ? "Paid" : "Open", phrase: "", muted: false };
 }

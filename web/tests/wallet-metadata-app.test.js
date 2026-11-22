@@ -2561,7 +2561,7 @@ test("real App: a request a contact sent shows the contact's name, and is dismis
     await app.click("Decline this request");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissRequest").args), '["asked-hash"]');
     assert.match(app.host.textContent, /Alice requests/, "a declined request stays in history");
-    assert.match(app.host.textContent, /Declined · never paid/);
+    assert.match(app.host.textContent, /Never paid/);
     assert.doesNotMatch(app.host.textContent, /Pay this request/);
   } finally { await app.close(); }
 });
@@ -2573,7 +2573,7 @@ test("real App: a request alice declined stays in history, greyed, until it is r
   try {
     await app.activate("wallet-a");
     assert.match(app.host.textContent, /You asked Alice/);
-    assert.match(app.host.textContent, /Declined by Alice · never paid · dinner/);
+    assert.match(app.host.textContent, /Never paid · dinner/);
     await app.expand("You asked Alice");
     await app.click("Remove from history");
     assert.doesNotMatch(app.host.textContent, /You asked Alice/);

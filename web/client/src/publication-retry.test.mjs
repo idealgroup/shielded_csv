@@ -130,6 +130,14 @@ test("an introduction arriving alone is announced as mail", async () => {
   assert.equal(b.events.filter((e) => e.type === "mail_arrived").length, 1);
 });
 
+test("a request's outcome changing is announced as mail within the cycle", async () => {
+  const b = browser({ w: wasmWallet({ pending: false, reject: null }) });
+  b.w.sent_requests = () => (b.w.declined ? [{ hash: "h", state: "declined" }] : [{ hash: "h", state: "open" }]);
+  b.w.receive = async () => { b.w.declined = true; };
+  await b.context.cycle();
+  assert.equal(b.events.filter((e) => e.type === "mail_arrived").length, 1);
+});
+
 // Imported CLI publications can finalize a mint or received coin without
 // creating any sent-history row. The pending sigil remains signed and saved.
 for (const historyRows of [[], [{ id: 0, direction: "received", status: "confirmed", amount: 2, coin: "received-coin" }]]) {

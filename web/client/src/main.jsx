@@ -1192,7 +1192,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
             const ended = r.state === "declined" || r.state === "cancelled";
             return (
               <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
-                <span className={`min-w-0 truncate ${ended ? "opacity-50" : ""}`}>
+                <span className={`min-w-0 truncate ${ended ? "opacity-70" : ""}`}>
                   <span className={ended ? "line-through" : ""}>{amount}</span>
                   {r.memo ? ` · ${r.memo}` : ""}
                   {r.state !== "open" && ` · ${r.state === "paid" ? "Paid" : r.state === "declined" ? "Declined" : "Cancelled"}`}
@@ -3945,11 +3945,11 @@ function HistoryRow({ ref, title, meta, right, label, muted, open, onToggle, not
   const expandable = Boolean(actions);
   const content = (
     <>
-      <div className={`min-w-0 flex-1 transition-opacity ${muted ? "opacity-50" : ""}`}>
-        <div className="truncate text-[14px] font-medium">{title}</div>
-        <div className="truncate text-[12px]">{meta || " "}</div>
+      <div className="min-w-0 flex-1">
+        <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
+        <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
       </div>
-      <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-50" : ""}`}>{right}</div>
+      <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>
     </>
   );
   const reveal = () => {
