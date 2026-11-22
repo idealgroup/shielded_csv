@@ -323,7 +323,10 @@ function historyDescription(tx) {
   // Until the withdrawal's own payment is published there is nothing for
   // the bridge to act on: the row says that, not that a payout is asked for.
   if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
-  if (tx.withdrawal) return withdrawalMemo(tx.withdrawal);
+  if (tx.withdrawal) {
+    const to = tx.withdrawal.address ?? tx.withdrawal.invoice;
+    return [to && `to ${shortAddress(to)}`, withdrawalMemo(tx.withdrawal)].filter(Boolean).join(" · ");
+  }
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.ownRequest?.memo ? `${tx.ownRequest.memo} · ${tx.memo}` : tx.memo;
   return tx.ownRequest?.memo ?? "";
 }
@@ -3984,11 +3987,11 @@ function HistoryRow({ ref, title, meta, right, label, open, onToggle, notes, act
   return (
     <motion.li
       ref={setRef}
-      layout="position"
-      initial={{ opacity: 0, y: -6 }}
-      animate={{ opacity: 1, y: 0, transition: IN }}
-      exit={FADE.exit}
-      transition={SPRING}
+      // A row's height opens as it fades in and closes as it fades out, so
+      // the rows below follow it down and up instead of sliding under it.
+      initial={{ opacity: 0, height: 0, overflow: "hidden" }}
+      animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
+      exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
       className="border-b border-black last:border-b-0 dark:border-white"
     >
       {expandable ? (
@@ -4151,6 +4154,9 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 function History({ transfers: paying, queued, gifts, requests, requested, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
+  // The unclaimed gift whose Remove was tapped once: its row is the only
+  // copy of the secret, so a second tap removes it.
+  const [confirming, setConfirming] = useState(null);
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -4192,6 +4198,7 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
       created: entry.created, asked: entry,
     })),
     ...requested.map((entry) => ({ id: `from-${entry.hash}`, created: entry.created, requested: entry })),
+    ...given,
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
@@ -4199,13 +4206,14 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
   const landing = paying.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   const toggle = (id) => () => {
     setNaming(null);
+    setConfirming(null);
     setOpenId((now) => (now === id ? null : id));
   };
   return (
     <section>
       <ul className="relative">
-        <AnimatePresence initial={false} mode="popLayout">
-          {[...waiting, ...given, ...rows].map((tx) => {
+        <AnimatePresence initial={false}>
+          {[...waiting, ...rows].map((tx) => {
             const common = { open: openId === tx.id, onToggle: toggle(tx.id) };
             if (tx.asked?.faucet) {
               const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked), onRemove: () => onRemoveRequest(tx.asked) };
@@ -4231,7 +4239,14 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
               actions = (
                 <>
                   {!received && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified} />}
-                  {!(unverified && !received) && <BarAction icon={DELETE_ICON} label="Remove" onClick={() => onRemoveGift(tx.gift)} />}
+                  {!(unverified && !received) && (
+                    <BarAction
+                      icon={DELETE_ICON}
+                      label={confirming === tx.id ? "Remove anyway" : "Remove"}
+                      primary={confirming === tx.id}
+                      onClick={() => (received || confirming === tx.id ? onRemoveGift(tx.gift) : setConfirming(tx.id))}
+                    />
+                  )}
                 </>
               );
             } else {
@@ -4272,7 +4287,11 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
                 title={<Swap id={label}>{label}</Swap>}
                 meta={[tx.created && timeAgo(tx.created), desc].filter(Boolean).join(" · ")}
                 right={right}
-                notes={tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p> : null}
+                notes={
+                  tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
+                    : confirming === tx.id ? <p role="alert" className="text-[12px] leading-snug">Removing deletes the only copy of the link: the {formatBtc(tx.amount)} can't be claimed after.</p>
+                    : null
+                }
                 actions={actions}
                 form={naming === tx.id && <NameForm current={labelOf(tx)} onSave={(text) => onName(tx, text)} onDone={() => setNaming(null)} />}
               />

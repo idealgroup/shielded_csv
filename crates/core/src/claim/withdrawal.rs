@@ -249,6 +249,14 @@ pub fn script_of_address(
     Ok(checked.script_pubkey().into_bytes())
 }
 
+/// The address `script` pays on `network`, for showing a withdrawal's
+/// destination; `None` for a script no standard address spells.
+pub fn address_of_script(script: &[u8], network: L1Network) -> Option<String> {
+    bitcoin::Address::from_script(bitcoin::Script::from_bytes(script), network)
+        .ok()
+        .map(|address| address.to_string())
+}
+
 /// The destination of a withdrawal and the random salt that hides it.
 /// Lightning invoices must use the canonical encoding returned by
 /// [`parse_lightning_invoice`], and name no amount or exactly the coin's
