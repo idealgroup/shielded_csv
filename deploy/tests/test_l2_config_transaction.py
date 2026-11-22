@@ -134,7 +134,7 @@ PYINIT
         self.assertIn(['systemctl', 'stop', 'glasscoins-node-l2'], self.calls())
 
     def test_failed_first_public_key_can_be_corrected(self):
-        (self.stage / 'glass_coins_l2.toml').write_text(CONFIG.replace('L2_PUBLISHER_PUBKEY', 'mistyped public key'))
+        (self.stage / 'glass_coins_l2.toml').write_text(CONFIG.replace('L2_VALIDATOR_PUBKEY', 'mistyped public key'))
         self.assertNotEqual(self.run_install().returncode, 0)
         (self.stage / 'glass_coins_l2.toml').write_text(CONFIG)
         retry = self.run_install(READY='1')
@@ -229,7 +229,10 @@ PYINIT
     def test_damaged_current_config_cannot_authorize_an_identity_change(self):
         pending = self.seed_established_pending(candidate=CONFIG)
         for changed in [CONFIG.replace('scan_start_height = 0', 'scan_start_height = 1'),
-                        CONFIG.replace('L2_PUBLISHER_PUBKEY', 'replacement publisher')]:
+                        # Under validator sequencing the validator is the
+                        # publisher: a separate publisher key is refused.
+                        CONFIG.replace('# No pubkey: under validator sequencing the validator is '
+                                       'the publisher.', 'pubkey = "replacement publisher"')]:
             with self.subTest(changed=changed):
                 (self.stage / 'glass_coins_l2.toml').write_text(changed)
                 refused = self.run_install(READY='1')

@@ -17,10 +17,8 @@ const PREFIX = "glass_wallet_metadata:v1:";
 // Every setting of `network` an earlier build could have kept this network's
 // metadata under: those builds scoped it by the raw network.json fields,
 // which can spell one network several ways. Under L1 sequencing `sequencing`
-// may be left out or say "l1". Under validator sequencing `publisher_key`
-// is also looked for left out and naming the validator, the spellings of a
-// network whose validator is its publisher; a network that never used them
-// holds nothing there.
+// may be left out or say "l1". Under validator sequencing the validator is
+// the publisher, so `publisher_key` may be left out or name the validator.
 // The spelling `network` itself uses comes first: where two spellings hold
 // a value for one key, `createWalletMetadata` keeps the first's. Only the
 // keys served now can be named, so entries saved under an L1 validator key

@@ -49,13 +49,17 @@ pub trait PublicationLedger {
     fn ordinal(&self, _root: &StateRoot) -> Option<u64> {
         None
     }
-    /// The one publisher whose bundles count, if the ledger pins one.
+    /// The one publisher whose sigils count, if the ledger pins one: the
+    /// pinned publisher under L1 sequencing, the pinned validator under
+    /// validator sequencing, where the validator is the publisher.
     fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
         None
     }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot>;
+    /// Whether ingest takes blocks from `batch` ([`Ledger::batch_verifies`]).
+    fn batch_verifies(&self, batch: &Batch) -> bool;
 }
 
 impl<I: SigilStore> PublicationLedger for Ledger<I> {
@@ -69,7 +73,7 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
     }
 
     fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
-        self.config().publisher
+        self.config().pinned_publisher()
     }
 
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
@@ -82,6 +86,10 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
 
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot> {
         Ledger::carried_block_root(self, block)
+    }
+
+    fn batch_verifies(&self, batch: &Batch) -> bool {
+        Ledger::batch_verifies(self, batch)
     }
 }
 
@@ -153,14 +161,28 @@ impl PublishedBlock {
                     };
                     // A root signature alone does not authenticate an arbitrary
                     // supplied body. Check its full canonical contents first.
-                    batch
+                    let held: Vec<_> = batch
                         .blocks
                         .iter()
                         .filter_map(|block| Some((block, ledger.carried_block_root(block)?)))
+                        .collect();
+                    // Ingest takes nothing from a batch that does not verify
+                    // whole, so such a payload carries none of its blocks.
+                    // The same check decides here, and only for a batch that
+                    // holds a block of this ledger.
+                    if held.is_empty() || !ledger.batch_verifies(&batch) {
+                        continue;
+                    }
+                    // A block the ledger holds was signed by its pinned
+                    // validator, which is the publisher its sigils are
+                    // attributed to.
+                    let Some(publisher) = ledger.publisher() else {
+                        continue;
+                    };
+                    held.into_iter()
                         .flat_map(|(block, root)| {
-                            let bundle = &block.bundle;
-                            bundle.sigils.iter().map(move |sigil| {
-                                (SigilRecord::published(sigil, bundle.publisher), Some(root))
+                            block.sigils.iter().map(move |sigil| {
+                                (SigilRecord::published(sigil, publisher), Some(root))
                             })
                         })
                         .collect()
@@ -715,6 +737,10 @@ mod tests {
                 == records
         }
 
+        fn batch_verifies(&self, batch: &Batch) -> bool {
+            batch.verify_accounts()
+        }
+
         fn carried_block_root(&self, _: &CarriedBlock) -> Option<StateRoot> {
             None
         }
@@ -1156,15 +1182,12 @@ mod tests {
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
             .sequence_block(
-                &test_publisher(),
                 &[sigil(1), sigil(2)],
                 &glass_core::testing::test_validator(),
             )
             .unwrap();
-        let partial = Batch::encode_blocks(&[glass_core::testing::rebundled(
-            &block,
-            vec![block.sigils[0]],
-        )]);
+        let partial =
+            Batch::encode_blocks(&[glass_core::testing::rebodied(&block, vec![block.sigils[0]])]);
         assert!(
             PublishedBlock::scanned(
                 10,
@@ -1187,6 +1210,20 @@ mod tests {
         );
 
         let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+        // The canonical block under a bad aggregate: ingest takes nothing
+        // from that batch, so it is no carrier of the block.
+        let mut bad = Batch::decode(&payload).unwrap();
+        bad.response[0] ^= 1;
+        assert_eq!(
+            ledger.carried_block_root(&bad.blocks[0]),
+            Some(block.root),
+            "the block itself matches; only the aggregate is wrong"
+        );
+        let bad = bad.encode();
+        assert!(
+            PublishedBlock::scanned(10, [10; 32], [("bad".into(), bad.as_slice())], &ledger)
+                .is_empty()
+        );
         let index = PublicationIndex::default();
         for indexed in PublishedBlock::scanned(
             11,
@@ -1244,11 +1281,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
-            .sequence_block(
-                &test_publisher(),
-                &[sigil(1)],
-                &glass_core::testing::test_validator(),
-            )
+            .sequence_block(&[sigil(1)], &glass_core::testing::test_validator())
             .unwrap();
         let payload = Batch::encode_blocks(std::slice::from_ref(&block));
         let index = PublicationIndex::open(&dir).unwrap();
@@ -1384,7 +1417,6 @@ mod tests {
         use glass_core::testing::{sigil_anchored, test_validator};
         let config = LedgerConfig {
             consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
-            publisher: Some(test_publisher().public()),
             validator: Some(test_validator().public()),
             ..LedgerConfig::new(2)
         };
@@ -1392,11 +1424,7 @@ mod tests {
         let mut blocks = Vec::new();
         for i in 1..=8 {
             let sigil = sigil_anchored(i, source.root());
-            blocks.push(
-                source
-                    .sequence_block(&test_publisher(), &[sigil], &test_validator())
-                    .unwrap(),
-            );
+            blocks.push(source.sequence_block(&[sigil], &test_validator()).unwrap());
         }
         let payload = Batch::encode_blocks(&blocks);
         let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
@@ -1418,7 +1446,7 @@ mod tests {
                 );
                 assert!(index.publications_at(&block.root).is_some());
             }
-            let forged = glass_core::testing::rebundled(&blocks[0], vec![sigil(999)]);
+            let forged = glass_core::testing::rebodied(&blocks[0], vec![sigil(999)]);
             assert_eq!(ledger.carried_block_root(&(&forged).into()), None);
             drop(ledger);
             ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();

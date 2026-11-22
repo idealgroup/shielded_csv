@@ -47,6 +47,29 @@ ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
 background worker after releasing the wallet lock.
 
+## Rotating the validator key
+
+Under L1 sequencing the validator orders nothing: the network identity names
+the publisher key but not the validator key
+([consensus](consensus.md#network-identity)), so a new validator key leaves
+the network identity, its genesis root and every account made on it as they
+were. Rotating it is an explicit trust update for every wallet. The browser
+wallet takes the new key in a new `network.json`, which the deploy writes from
+the node config it installs (`deploy/network-identity.py`); a CLI operator
+edits `[validator] pubkey` in the config file (or passes `--validator`). Until
+then a wallet refuses the roots the new key attests, and afterwards it
+refuses the old key's: a root counts only under the one key a wallet pins
+(`SignedRoot::checked_root`). Nothing a wallet fetches from a service changes
+which key it pins. The browser wallet's saved requests and other UI metadata
+survive the rotation, since they are kept under the network identity
+([web app storage](../web/README.md#storage)).
+
+Under validator sequencing the validator is the sequencer and the publisher,
+and the network identity covers its key, so a validator key change is a new
+network: another genesis root, on which accounts of the old network are
+refused (`Error::OtherNetwork`) and the old key's signatures count for
+nothing.
+
 ## Client root-update
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which
@@ -207,11 +230,16 @@ including a retry after a failed save
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
 same sigil again. Accepting answers with a **receipt**: the publisher's
 signature over the sigil (`receipt_message`), promising it will be ingested,
-or under validator sequencing the validator's. `publish` requires the pinned
-key that signs receipts on the network's mode: the publisher key
-(`Network::publisher_key`, `[publisher] pubkey`, `--publisher-key`) under L1
-sequencing, the validator key (`Network::validator`) under validator
-sequencing (`Network::consensus`, `sequencing`, `--sequencing`). It verifies the receipt against it and
+or under validator sequencing the validator's, the validator being the
+publisher there. `publish` requires the network's one publisher key, which
+the wallet resolves from its trusted configuration once
+(`Network::pinned_publisher`): the publisher key (`Network::publisher_key`,
+`[publisher] pubkey`, `--publisher-key`) under L1 sequencing, the validator
+key (`Network::validator`) under validator sequencing (`Network::consensus`,
+`sequencing`, `--sequencing`), where a `publisher_key` may be left unset and,
+if set, must equal the validator key (`Network::require_identity` refuses
+any other). The same key derives the network identity and checks every
+receipt, so nothing else in the wallet tells the modes apart for keys. It verifies the receipt against it and
 the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
 but it is not yet in the ledger, and the account makes no other transition until it lands
@@ -291,8 +319,8 @@ including after reopening, without waiting for the payer's ratchet.
 Without a receipt (a sigil found already in the ledger) the coins wait for the
 ratchet and go over as proofs. On the receiving side a courier pull, or a
 handoff by hand, checks a pending coin, the cheapest check first: the receipt
-verifies under the receipt key (`Network::receipt_key`: the pinned
-`publisher_key` under L1 sequencing, the validator under validator
+verifies under the network's publisher key (`Network::pinned_publisher`: the
+pinned `publisher_key` under L1 sequencing, the validator under validator
 sequencing), the coin is addressed to an issued address (the mailbox's own, from
 a courier) and is new, it opens under the sent coins its prepared sigil exposes,
 and the prepared sigil's proof verifies, last. The service remembers, for the
@@ -342,7 +370,7 @@ candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
 with a diagnostic naming `publisher_key` for L1 sequencing and `validator` for
-validator sequencing. Courier pulls count this intrinsic refusal as rejected
+validator sequencing, where the validator is the publisher. Courier pulls count this intrinsic refusal as rejected
 and mark it seen, while node-supplied proof failures remain retryable.
 
 These are local resource limits, not proof of a pending payment's validity. Authenticated but unavailable history still

@@ -432,7 +432,9 @@ struct NetworkConfig {
     chain: String,
     validator: Option<String>,
     validator_url: Option<String>,
-    /// The publisher's x-only key, whose receipts `publish` checks.
+    /// The publisher's x-only key, whose receipts `publish` checks. Required
+    /// under L1 sequencing; under validator sequencing the validator is the
+    /// publisher, so it is left out or equals `validator`.
     publisher_key: Option<String>,
     uniqueness_window: u32,
     max_anchor_age: u32,
@@ -953,7 +955,9 @@ impl GlassWallet {
     /// and wallets derive from the consensus, the DA marker and the pinned
     /// keys. Two settings that spell one network give the same value (a
     /// rotated validator key under L1 sequencing, which the identity does
-    /// not cover), and two networks never do. The app keeps its per-network browser data under it. An
+    /// not cover; a `publisher_key` left out or naming the validator under
+    /// validator sequencing, where the validator is the publisher), and two
+    /// networks never do. The app keeps its per-network browser data under it. An
     /// unparseable or incomplete `network` is an error.
     pub fn network_id(network: JsValue) -> Result<String, JsValue> {
         let network = parse_network(network)?;

@@ -12,11 +12,12 @@
 # address, under /publisher, /vrpc, /archive, /validator, /courier and
 # /explorer-api (deploy/Caddyfile), the paths the second app's network.json
 # names. .github/workflows/deploy-l2.yml renders this file once
-# (deploy/render-l2-node-config.sh), putting the keys in place of the
-# public-key placeholders from L2_VALIDATOR_PUBKEY and L2_PUBLISHER_PUBKEY,
-# and builds the app's network.json from the file it installs.
-# All three secrets are installed in node-l2.env; the node reads signing
-# keys from GLASS_VALIDATOR_SECRET and GLASS_PUBLISHER_SECRET. Never put a
+# (deploy/render-l2-node-config.sh), putting the validator's key in place of
+# the L2_VALIDATOR_PUBKEY placeholder, and builds the app's network.json from
+# the file it installs. Under validator sequencing the validator is the
+# publisher, so there is no publisher key of its own: [publisher] names none,
+# and the node signs receipts and blocks with GLASS_VALIDATOR_SECRET. Both
+# secrets (that one and the DA key) are installed in node-l2.env. Never put a
 # real secret in this file.
 
 da = "mutinynet"
@@ -42,8 +43,7 @@ marker = "5c06"
 [publisher]
 enable = true
 addr = "127.0.0.2:9280"
-# This network's own publisher identity, not the public demo key.
-pubkey = "L2_PUBLISHER_PUBKEY"
+# No pubkey: under validator sequencing the validator is the publisher.
 # Check every five seconds; a fresh batch waits until the previous one is scanned.
 interval = 5
 data_dir = "/var/lib/glasscoins/node-l2/publisher"
@@ -64,7 +64,8 @@ persist_snapshots = true
 enable = true
 addr = "127.0.0.2:9320"
 # This network's own root-signing key, which signs its blocks and receipts
-# and which the second app's network.json pins.
+# and which the second app's network.json pins. It is also the network's
+# publisher identity, which its ledger leaves attribute sigils to.
 pubkey = "L2_VALIDATOR_PUBKEY"
 # The minimum time between ledger blocks, T_L2.
 block_time_ms = 2000

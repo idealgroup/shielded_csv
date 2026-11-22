@@ -51,10 +51,14 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
     assert.equal(GlassWallet.network_id({ ...before, validator }), id, "a rotated L1 validator keeps the network");
     assert.equal(GlassWallet.network_id({ ...before, sequencing: "l1" }), id);
     assert.notEqual(GlassWallet.network_id({ ...before, publisher_key: validator }), id);
-    // Under validator sequencing the validator is part of the identity.
-    const sequenced = { ...before, validator, sequencing: "validator" };
+    // Under validator sequencing the validator is part of the identity and
+    // is the publisher: leaving `publisher_key` out and naming the validator
+    // spell one network, and any other publisher key is refused.
+    const sequenced = { ...before, publisher_key: undefined, validator, sequencing: "validator" };
     assert.notEqual(GlassWallet.network_id(sequenced), id);
+    assert.equal(GlassWallet.network_id({ ...sequenced, publisher_key: validator }), GlassWallet.network_id(sequenced));
     assert.notEqual(GlassWallet.network_id({ ...sequenced, validator: before.publisher_key }), GlassWallet.network_id(sequenced));
+    assert.throws(() => GlassWallet.network_id({ ...sequenced, publisher_key: before.publisher_key }));
     assert.throws(() => GlassWallet.network_id({ ...before, publisher_key: undefined }));
 
     assert.equal(GlassWallet.stored_on_other_network(after), false, "no wallet stored");

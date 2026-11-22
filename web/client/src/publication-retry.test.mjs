@@ -105,6 +105,14 @@ for (const method of ["pay", "payMany", "giveGift"]) {
     const saved = JSON.stringify([...b.map]);
     assert.ok(!saved.includes(SECRET_BYTES));
     assert.ok(!saved.includes("peer-controlled"));
+    // The same network spelled another way: under validator sequencing the
+    // validator is the publisher, whether `publisher_key` names it or is left out.
+    for (const publisher_key of [undefined, NETWORK.validator]) {
+      const respelled = browser({ w: b.w, map: b.map, network: { ...NETWORK, publisher_key } });
+      await respelled.context.cycle();
+      assert.equal(b.w.calls.publish, 1, "the pause holds under another spelling of the network");
+      assert.equal((await respelled.context.getHistory()).publicationFailure, failed);
+    }
   });
 }
 
@@ -255,10 +263,19 @@ test("suppression belongs only to the same wallet, network and pending nullifier
   assert.equal(b.publicationRetries.failure(wasmWallet({ identity: "wallet-b" })), null);
   const another = wasmWallet(); another.state.nullifier = "55".repeat(32);
   assert.equal(b.publicationRetries.failure(another), null);
-  for (const change of [{ publisher: "https://other.example" }, { chain: "test" }, { validator: "66".repeat(32) }, { publisher_key: "77".repeat(32) }, { sequencing: "l1" }]) {
+  for (const change of [{ publisher: "https://other.example" }, { chain: "test" }, { validator: "66".repeat(32) }, { sequencing: "l1" }]) {
     const retries = createPublicationRetries({ storage: storage(b.map), network: { ...NETWORK, ...change } });
     assert.equal(retries.failure(b.w), null);
   }
+  // Under L1 sequencing the publisher key tells networks apart and the
+  // validator key does not.
+  const l1 = { ...NETWORK, sequencing: undefined };
+  const onL1 = browser({ network: l1 });
+  onL1.publicationRetries.record(onL1.w, persistenceError());
+  const under = (change) => createPublicationRetries({ storage: storage(onL1.map), network: { ...l1, ...change } });
+  assert.equal(under({ publisher_key: "77".repeat(32) }).failure(onL1.w), null);
+  assert.ok(under({ validator: "66".repeat(32) }).failure(onL1.w), "a rotated L1 validator keeps the pause");
+  assert.ok(under({ sequencing: "l1" }).failure(onL1.w));
   assert.equal(b.publicationRetries.failure(b.w), null, "a later pending key removes the obsolete pause");
   assert.equal(b.map.size, 0);
 });

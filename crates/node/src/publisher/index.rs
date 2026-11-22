@@ -160,9 +160,10 @@ impl Index {
                 let bytes =
                     hex::decode(block).map_err(|_| io::Error::other("bad logged block hex"))?;
                 let block = L2Block::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
-                // The ledger replays a block by its aggregate, which other
-                // responses with the same weighted sum satisfy as well. The
-                // record serves each signature, so each is checked here.
+                // Followers check a block only by the aggregate of the
+                // batch posting it, which other responses with the same
+                // weighted sum satisfy as well. The record serves each
+                // signature, so each is checked here.
                 if !block.sigils.iter().all(|sigil| sigil.verify(&sigil.sig)) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -195,7 +196,14 @@ impl Index {
                 if self.1 == Sequencing::Validator {
                     let batch =
                         Batch::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
-                    for block in batch.blocks {
+                    let conflicting = || {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "batch missing or conflicting sequenced record",
+                        )
+                    };
+                    let mut logged = Vec::with_capacity(batch.blocks.len());
+                    for block in &batch.blocks {
                         let held: Option<Vec<u8>> = io(tx
                             .query_row(
                                 "SELECT body FROM blocks WHERE ordinal=?",
@@ -203,13 +211,21 @@ impl Index {
                                 |r| r.get(0),
                             )
                             .optional())?;
-                        let held = held.as_deref().and_then(L2Block::decode);
-                        if held.as_ref().map(CarriedBlock::from) != Some(block.clone()) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "batch missing or conflicting sequenced record",
-                            ));
+                        let held = held
+                            .as_deref()
+                            .and_then(L2Block::decode)
+                            .ok_or_else(conflicting)?;
+                        if &CarriedBlock::from(&held) != block {
+                            return Err(conflicting());
                         }
+                        logged.push(held);
+                    }
+                    // The batch's one aggregate is over the logged blocks'
+                    // signatures, each checked when its block was logged.
+                    if Batch::from_blocks(&logged).response != batch.response {
+                        return Err(conflicting());
+                    }
+                    for block in &batch.blocks {
                         io(tx.execute(
                             "UPDATE blocks SET batch=? WHERE ordinal=?",
                             params![bid, block.ordinal],

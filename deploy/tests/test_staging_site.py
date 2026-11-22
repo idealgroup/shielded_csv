@@ -45,11 +45,14 @@ class StagingSite(unittest.TestCase):
         marker = re.search(r'(?m)^marker = "([0-9a-f]*)"$', top).group(1)
         self.assertEqual(network['marker'], marker)
         self.assertNotEqual(marker, json.loads((ROOT / 'web/client/network.json').read_text())['marker'])
-        # Each pinned key is the one its section of the config sets.
-        for key, section in [('validator', 'validator'), ('publisher_key', 'publisher'), ('bridge_key', 'bridge')]:
+        # Each pinned key is the one its section of the config sets. Under
+        # validator sequencing the validator is the publisher, so there is
+        # no publisher key of its own.
+        for key, section in [('validator', 'validator'), ('bridge_key', 'bridge')]:
             body = config.split(f'\n[{section}]\n', 1)[1].split('\n[', 1)[0]
             self.assertIn(f'pubkey = "{network[key]}"', body)
-        self.assertEqual(len({network['validator'], network['publisher_key'], network['bridge_key']}), 3)
+        self.assertNotIn('publisher_key', network)
+        self.assertEqual(len({network['validator'], network['bridge_key']}), 2)
         # No address of the checked-in local file survives.
         self.assertNotIn('127.0.0.1', json.dumps(network))
 
@@ -76,7 +79,7 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         _, plain = self.build()
         self.assertEqual(network['marker'], marker)
-        for key in ['sequencing', 'validator', 'publisher_key', 'bridge_key', 'faucet', 'faucet_page']:
+        for key in ['sequencing', 'validator', 'bridge_key', 'faucet', 'faucet_page']:
             self.assertEqual(network[key], plain[key], key)
         # A setting that is there but cannot be read stops the build, for
         # the defaulted identity settings and the required ones alike.

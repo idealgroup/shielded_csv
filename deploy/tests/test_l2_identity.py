@@ -8,6 +8,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = ROOT / 'deploy/verify-l2-network.py'
 SOURCE = (ROOT / 'deploy/glass_coins_l2.toml').read_text()
+NO_PUBLISHER_KEY = '# No pubkey: under validator sequencing the validator is the publisher.'
+assert NO_PUBLISHER_KEY in SOURCE
+# The template as it was when the network named a publisher key of its own.
+SEPARATE = SOURCE.replace(NO_PUBLISHER_KEY, 'pubkey = "L2_PUBLISHER_PUBKEY"')
+# An L1-sequenced config, where the publisher has a key of its own.
+L1 = SEPARATE.replace('sequencing = "validator"\n', '')
 
 
 class NetworkIdentity(unittest.TestCase):
@@ -42,10 +48,10 @@ class NetworkIdentity(unittest.TestCase):
                            ("'publisher'", "'pubkey'"),
                            (r'"pub\u006cisher"', r'"pub\u006bey"')]:
             with self.subTest(table=table, key=key):
-                old = SOURCE.replace('[publisher]', f'[ {table} ]').replace(
+                old = L1.replace('[publisher]', f'[ {table} ]').replace(
                     'pubkey = "L2_PUBLISHER_PUBKEY"', f'{key} = "L2_PUBLISHER_PUBKEY"')
-                self.compare(old, SOURCE)
-                self.compare(old, SOURCE.replace('"L2_PUBLISHER_PUBKEY"', '"another publisher"'),
+                self.compare(old, L1)
+                self.compare(old, L1.replace('"L2_PUBLISHER_PUBKEY"', '"another publisher"'),
                              1, 'refusing automatic network identity change')
         old = SOURCE.replace('[validator]', '["validator"]').replace(
             'pubkey = "L2_VALIDATOR_PUBKEY"', "'pubkey' = \"L2_VALIDATOR_PUBKEY\"")
@@ -56,14 +62,51 @@ class NetworkIdentity(unittest.TestCase):
     def test_dotted_public_keys_are_compared_in_the_same_namespace(self):
         old = '''scan_start_height = 0
 uniqueness_window = 200
-sequencing = "validator"
 marker = "5c06"
 publisher."pubkey" = "L2_PUBLISHER_PUBKEY"
 'validator'.pubkey = "L2_VALIDATOR_PUBKEY"
 '''
-        self.compare(old, SOURCE)
-        self.compare(old, SOURCE.replace('"L2_PUBLISHER_PUBKEY"', '"another publisher"'),
+        self.compare(old, L1)
+        self.compare(old, L1.replace('"L2_PUBLISHER_PUBKEY"', '"another publisher"'),
                      1, 'refusing automatic network identity change')
+        # Under validator sequencing the publisher is the validator.
+        old = old.replace('marker = "5c06"', 'sequencing = "validator"\nmarker = "5c06"').replace(
+            '"L2_PUBLISHER_PUBKEY"', '"L2_VALIDATOR_PUBKEY"')
+        self.compare(old, SOURCE)
+        self.compare(old, SOURCE.replace('"L2_VALIDATOR_PUBKEY"', '"another validator"'),
+                     1, 'refusing automatic network identity change')
+
+    def test_under_validator_sequencing_the_publisher_is_the_validator(self):
+        # Naming no publisher key and naming the validator's are the same
+        # identity, in either direction.
+        as_validator = SOURCE.replace(NO_PUBLISHER_KEY, 'pubkey = "L2_VALIDATOR_PUBKEY"')
+        for flags in [{}, {'require_complete': True}, {'require_origin': True}]:
+            with self.subTest(flags=flags):
+                self.compare(SOURCE, SOURCE, **flags)
+                self.compare(SOURCE, as_validator, **flags)
+                self.compare(as_validator, SOURCE, **flags)
+                self.compare(as_validator, as_validator, **flags)
+                # An installed network whose publisher was a key of its own
+                # is another network than one whose publisher is its
+                # validator: a deploy must not replace it.
+                for new in [SOURCE, as_validator]:
+                    self.compare(SEPARATE, new, 1,
+                                 "refusing automatic network identity change: ('publisher', 'pubkey')",
+                                 **flags)
+                # A separate publisher key in the new config is refused,
+                # the old one included.
+                for other in [SEPARATE, SOURCE.replace(NO_PUBLISHER_KEY, 'pubkey = "another publisher"')]:
+                    self.compare(SOURCE, other, 1, 'other than its [validator] pubkey', **flags)
+                    self.compare(SEPARATE, other, 1, 'other than its [validator] pubkey', **flags)
+                # Marker, origin and validator key changes are still refused.
+                for old, new in [('marker = "5c06"', 'marker = "5c07"'),
+                                 ('scan_start_height = 0', 'scan_start_height = 1'),
+                                 ('"L2_VALIDATOR_PUBKEY"', '"another validator"')]:
+                    self.compare(SOURCE, SOURCE.replace(old, new), 1,
+                                 'refusing automatic network identity change', **flags)
+        # Under L1 sequencing the publisher key must not change, nor go.
+        self.compare(L1, L1.replace('pubkey = "L2_PUBLISHER_PUBKEY"', ''), 1,
+                     "('publisher', 'pubkey')")
 
     def test_only_a_truly_missing_legacy_origin_is_adopted(self):
         legacy = SOURCE.replace('scan_start_height = 0', '')
@@ -142,10 +185,15 @@ publisher."pubkey" = "L2_PUBLISHER_PUBKEY"
         quoted = SOURCE.replace('scan_start_height = 0', '"scan_start_height" = 0')
         self.compare(quoted, SOURCE, require_complete=True)
         self.compare(None, SOURCE, 1, 'original config is missing', require_complete=True)
+        # Under validator sequencing the publisher is the validator, so the
+        # identity is complete without a publisher key; under L1 it is not.
+        as_validator = SOURCE.replace(NO_PUBLISHER_KEY, 'pubkey = "L2_VALIDATOR_PUBKEY"')
+        self.compare(as_validator, SOURCE, require_complete=True)
+        self.compare(L1, L1, require_complete=True)
         for incomplete in ['scan_start_height = 0\n',
                            SOURCE.replace('scan_start_height = 0', ''),
                            SOURCE.replace('marker = "5c06"', ''),
-                           SOURCE.replace('pubkey = "L2_PUBLISHER_PUBKEY"', ''),
+                           L1.replace('pubkey = "L2_PUBLISHER_PUBKEY"', ''),
                            SOURCE.replace('pubkey = "L2_VALIDATOR_PUBKEY"', '')]:
             with self.subTest(incomplete=incomplete):
                 self.compare(incomplete, incomplete, 1, 'missing a complete explicit network identity',
@@ -189,21 +237,28 @@ publisher."pubkey" = "L2_PUBLISHER_PUBKEY"
                              ('uniqueness_window = 200', ''),
                              ('sequencing = "validator"', '')]:
                 with self.subTest(flags=flags, old=old, new=new):
-                    self.compare(SOURCE, SOURCE.replace(old, new), 1,
+                    changed = SOURCE.replace(old, new)
+                    if old.startswith('sequencing'):
+                        # Under L1 sequencing the publisher has a key of its
+                        # own, which a complete identity names.
+                        changed = changed.replace(NO_PUBLISHER_KEY, 'pubkey = "L2_PUBLISHER_PUBKEY"')
+                    self.compare(SOURCE, changed, 1,
                                  'refusing automatic network identity change', **flags)
                     if new:
-                        self.compare(SOURCE.replace(old, new), SOURCE, 1,
+                        self.compare(changed, SOURCE, 1,
                                      'refusing automatic network identity change', **flags)
         # Omitted sequencing is L1, which a validator-sequenced config is not.
-        l1 = SOURCE.replace('sequencing = "validator"', '')
+        # Its publisher key is the validator's here, so only the mode differs.
+        l1 = SOURCE.replace('sequencing = "validator"', '').replace(
+            NO_PUBLISHER_KEY, 'pubkey = "L2_VALIDATOR_PUBKEY"')
         self.compare(l1, SOURCE, 1, "(None, 'sequencing')")
         self.compare(SOURCE, l1, 1, "(None, 'sequencing')")
 
     def test_a_default_stated_or_omitted_is_no_change(self):
         # The node reads an omitted window or sequencing mode as its default:
         # stating that default explicitly, or dropping it, keeps the identity.
-        omitted = SOURCE.replace('uniqueness_window = 200\n', '').replace(
-            'max_anchor_age = 100\n', '').replace('sequencing = "validator"\n', '')
+        omitted = L1.replace('uniqueness_window = 200\n', '').replace(
+            'max_anchor_age = 100\n', '')
         stated = omitted.replace('marker = "5c06"', 'marker = "5c06"\nuniqueness_window = 10000\n'
                                  'max_anchor_age = 100\nsequencing = "l1"')
         self.assertNotIn('uniqueness_window', omitted)

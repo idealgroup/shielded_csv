@@ -21,7 +21,7 @@
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
-use crate::claim::sigil::{Bundle, Sigil, Signature, bundle_signing_message, receipt_message};
+use crate::claim::sigil::{PublishedSigil, Sigil, Signature, block_body_digest, receipt_message};
 use crate::hash::hash_bytes;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::{Consensus, NetworkId};
@@ -50,19 +50,24 @@ fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
 /// validator sequencing: the tagged hash
 ///
 /// ```text
-/// H(0x13 ‖ network ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 32 + 8 + 32 + 32 = 105 bytes
+/// H(0x13 ‖ network ‖ ordinal_le64 ‖ body_digest ‖ root)   // 1 + 32 + 8 + 32 + 32 = 105 bytes
 /// ```
 ///
 /// under [`tag::BLOCK_MESSAGE`], where `network` is the identity of the
-/// validator's network ([`NetworkId`]), `bundle_message` is the digest the
-/// block's publisher signed its bundle over ([`bundle_signing_message`])
-/// and `root` is the ledger root right after the block. **Protocol
-/// format.**
+/// validator's network ([`NetworkId`]), `body_digest` is the digest of the
+/// block's sigils as their anchor groups
+/// ([`block_body_digest`]: no account aggregate, which only the batch
+/// carrying the block holds) and `root` is the ledger root right after the
+/// block. **Protocol format.**
 ///
-/// It is the validator's whole statement about the block: its network, its
-/// place in the history, its sigils and their publisher, and the root they
-/// lead to. A validator may reuse its signing key across networks. Its
-/// block signatures verify only under the network identity it signed, which
+/// It is the validator's whole statement about the block, and the only
+/// signature over it: its network, its place in the history, its sigils,
+/// and the root they lead to. Under validator sequencing the validator is
+/// also the block's publisher, the key the ledger leaves attribute its
+/// sigils to; the network identity binds that key
+/// ([`NetworkId::derive`]), so the message needs no publisher field of its
+/// own. A validator may reuse its signing key across networks. Its block
+/// signatures verify only under the network identity it signed, which
 /// includes the consensus version.
 /// Everything in it travels with the block in a batch, so a node checks the
 /// signature as it reads the block, before it has the blocks ahead of it.
@@ -73,33 +78,36 @@ fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
 /// root, the `hash_bytes` of 41 bytes, and a receipt over the `hash_bytes`
 /// of 193; this message hashes 105 under a tag of its own, so none passes
 /// for another short of a hash collision.
-fn block_message(network: &NetworkId, ordinal: u64, bundle: &Bundle, root: &StateRoot) -> Message {
+fn block_message(
+    network: &NetworkId,
+    ordinal: u64,
+    sigils: &[PublishedSigil],
+    root: &StateRoot,
+) -> Message {
     let mut preimage = [0u8; 105];
     preimage[0] = tag::BLOCK_MESSAGE;
     preimage[1..33].copy_from_slice(&network.0);
     preimage[33..41].copy_from_slice(&ordinal.to_le_bytes());
-    preimage[41..73].copy_from_slice(
-        bundle_signing_message(&bundle.publisher, &bundle.sigils, &bundle.response).as_ref(),
-    );
+    preimage[41..73].copy_from_slice(&block_body_digest(sigils));
     preimage[73..].copy_from_slice(&root.digest());
     Message::from_digest(hash_bytes(&preimage))
 }
 
 /// Whether `signature` is `validator`'s over the block at `ordinal` holding
-/// `bundle` and reaching `root`, on the network `network`
+/// `sigils` and reaching `root`, on the network `network`
 /// ([`ValidatorKey::sign_block`]).
 pub fn verify_block(
     validator: &XOnlyPublicKey,
     network: &NetworkId,
     ordinal: u64,
-    bundle: &Bundle,
+    sigils: &[PublishedSigil],
     root: &StateRoot,
     signature: &schnorr::Signature,
 ) -> bool {
     SECP256K1
         .verify_schnorr(
             signature,
-            &block_message(network, ordinal, bundle, root),
+            &block_message(network, ordinal, sigils, root),
             validator,
         )
         .is_ok()
@@ -152,18 +160,18 @@ impl ValidatorKey {
         Signature(SECP256K1.sign_schnorr_no_aux_rand(&receipt_message(&validator, sigil), &self.0))
     }
 
-    /// Sign the block at `ordinal`, holding `bundle` and reaching `root`,
-    /// on the network `network`.
+    /// Sign the block at `ordinal`, holding `sigils` (in publication order)
+    /// and reaching `root`, on the network `network`.
     /// The caller is the ledger that just sequenced it
     /// ([`Ledger::sequence_block`]); tests sign blocks no ledger made.
     pub(crate) fn sign_block(
         &self,
         network: &NetworkId,
         ordinal: u64,
-        bundle: &Bundle,
+        sigils: &[PublishedSigil],
         root: &StateRoot,
     ) -> schnorr::Signature {
-        SECP256K1.sign_schnorr_no_aux_rand(&block_message(network, ordinal, bundle, root), &self.0)
+        SECP256K1.sign_schnorr_no_aux_rand(&block_message(network, ordinal, sigils, root), &self.0)
     }
 
     /// Sign `root` as a root of `network`'s ledger, producing a
@@ -326,20 +334,24 @@ mod tests {
     }
 
     /// The block message is protocol format, so it is pinned. A block
-    /// signature verifies for one network, ordinal, bundle and root under
-    /// one key, and is not a root signature.
+    /// signature verifies for one network, ordinal, body and root under one
+    /// key, and is not a root signature.
     #[test]
-    fn a_block_signature_binds_ordinal_bundle_and_root() {
-        use crate::testing::{publisher_key, test_publisher};
+    fn a_block_signature_binds_ordinal_body_and_root() {
         let key = validator_key(5);
-        let bundle = test_publisher().sign(vec![sigil(1), sigil(2)]);
+        let published = |sigils: &[Sigil]| {
+            let mut sigils = sigils.to_vec();
+            sigils.sort_by_key(crate::claim::sigil::publication_order);
+            sigils.iter().map(Sigil::published).collect::<Vec<_>>()
+        };
+        let body = published(&[sigil(1), sigil(2)]);
         let root = StateRoot([2; 32]);
         let network = NetworkId([1; 32]);
-        let signature = key.sign_block(&network, 7, &bundle, &root);
-        let verifies = |ordinal, bundle: &Bundle, root: &StateRoot| {
-            verify_block(&key.public(), &network, ordinal, bundle, root, &signature)
+        let signature = key.sign_block(&network, 7, &body, &root);
+        let verifies = |ordinal, body: &[PublishedSigil], root: &StateRoot| {
+            verify_block(&key.public(), &network, ordinal, body, root, &signature)
         };
-        assert!(verifies(7, &bundle, &root));
+        assert!(verifies(7, &body, &root));
         // Another network's block: the same one under another identity,
         // as another consensus version or DA marker gives.
         let consensus = Consensus::new(100, 200);
@@ -348,35 +360,30 @@ mod tests {
             ..consensus
         };
         let ours = NetworkId::derive(&consensus, "5c06", None, None);
-        let own = key.sign_block(&ours, 7, &bundle, &root);
-        assert!(verify_block(&key.public(), &ours, 7, &bundle, &root, &own));
+        let own = key.sign_block(&ours, 7, &body, &root);
+        assert!(verify_block(&key.public(), &ours, 7, &body, &root, &own));
         for other in [
             NetworkId::derive(&newer, "5c06", None, None),
             NetworkId::derive(&consensus, "5c07", None, None),
             NetworkId::unbound(),
             network,
         ] {
-            assert!(!verify_block(
-                &key.public(),
-                &other,
-                7,
-                &bundle,
-                &root,
-                &own
-            ));
+            assert!(!verify_block(&key.public(), &other, 7, &body, &root, &own));
         }
-        assert!(!verifies(8, &bundle, &root));
-        assert!(!verifies(u64::from(u32::MAX) - 1, &bundle, &root));
-        assert!(!verifies(7, &bundle, &StateRoot([4; 32])));
-        let fewer = test_publisher().sign(vec![sigil(1)]);
-        assert!(!verifies(7, &fewer, &root));
-        let other_publisher = publisher_key(9).sign(vec![sigil(1), sigil(2)]);
-        assert!(!verifies(7, &other_publisher, &root));
+        assert!(!verifies(8, &body, &root));
+        assert!(!verifies(u64::from(u32::MAX) - 1, &body, &root));
+        assert!(!verifies(7, &body, &StateRoot([4; 32])));
+        // A sigil dropped, swapped in or reordered.
+        assert!(!verifies(7, &published(&[sigil(1)]), &root));
+        assert!(!verifies(7, &published(&[sigil(1), sigil(3)]), &root));
+        let mut reordered = body.clone();
+        reordered.reverse();
+        assert!(!verifies(7, &reordered, &root));
         assert!(!verify_block(
             &validator_key(6).public(),
             &network,
             7,
-            &bundle,
+            &body,
             &root,
             &signature
         ));
@@ -387,18 +394,36 @@ mod tests {
         };
         assert!(!as_root.verify(&network));
 
+        // The block body's digest, rebuilt byte by byte: its tag and the
+        // sigils' anchor groups (both test sigils share the genesis anchor,
+        // so one group of two), with no publisher and no response.
+        let [a, b] = body[..] else {
+            panic!("two sigils")
+        };
+        assert_eq!(a.anchor, b.anchor);
+        let mut body_preimage = vec![tag::BLOCK_BODY];
+        body_preimage.extend_from_slice(&a.anchor);
+        body_preimage.push(2);
+        for sigil in [a, b] {
+            body_preimage.extend_from_slice(&sigil.nullifier().0);
+            body_preimage.extend_from_slice(&sigil.msg.0);
+            body_preimage.extend_from_slice(&sigil.nonce);
+        }
+        assert_eq!(body_preimage.len(), 1 + 33 + 2 * 96);
+        let body_digest = hash_bytes(&body_preimage);
+        assert_eq!(block_body_digest(&body), body_digest);
+
         let mut preimage = vec![tag::BLOCK_MESSAGE];
         preimage.extend_from_slice(&[1; 32]);
         preimage.extend_from_slice(&7u64.to_le_bytes());
-        preimage.extend_from_slice(
-            bundle_signing_message(&bundle.publisher, &bundle.sigils, &bundle.response).as_ref(),
-        );
+        preimage.extend_from_slice(&body_digest);
         preimage.extend_from_slice(&[2; 32]);
-        let message = block_message(&network, 7, &bundle, &root);
+        assert_eq!(preimage.len(), 105);
+        let message = block_message(&network, 7, &body, &root);
         assert_eq!(message.as_ref(), &hash_bytes(&preimage));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "0662a347f9bfde71865a5ba57d94f28db8727502aec5b0f1f885fb1fb96d00d5"
+            "aa14042d4cd407d556be66ab4e32a3dbcc968f024191f67ff30366da907f385d"
         );
     }
 
@@ -575,5 +600,63 @@ mod tests {
         assert_eq!(genesis(unbound), StateRoot::genesis());
         // Unbound fixtures share a genesis root across consensus settings.
         assert_eq!(genesis(LedgerConfig::new(9)), StateRoot::genesis());
+    }
+
+    /// Rotating the validator key, both sides of the rule. Under L1
+    /// sequencing the validator orders nothing, so a new key leaves the
+    /// network identity and its genesis root as they were: the rotation is
+    /// a trust update, and a verifier still pinned to the old key refuses a
+    /// root the new key attests (and the reverse) until it is updated.
+    /// Under validator sequencing the validator is the sequencer and the
+    /// publisher, so the same change is a new network, on which the old
+    /// key's attestations count for nothing.
+    #[test]
+    fn rotating_the_validator_key_is_a_trust_update_under_l1_and_a_new_network_under_validator_sequencing()
+     {
+        use crate::parameters::Sequencing;
+        let (old, new) = (validator_key(5), validator_key(6));
+        let l1 = |key: &ValidatorKey| LedgerConfig {
+            marker: "5c07",
+            unbound_for_testing: false,
+            publisher: Some(crate::testing::test_publisher().public()),
+            validator: Some(key.public()),
+            ..LedgerConfig::new(4)
+        };
+        assert_eq!(l1(&old).network(), l1(&new).network());
+        let before = Ledger::<Pruned>::new_for_testing(l1(&old));
+        let after = Ledger::<Pruned>::new_for_testing(l1(&new));
+        assert_eq!(before.root(), after.root(), "the genesis root is kept");
+        let network = after.network();
+        let by_new = new.attest(&after, &after.root()).unwrap();
+        assert!(by_new.attested(&new.public(), &network).is_some());
+        assert!(
+            by_new.attested(&old.public(), &network).is_none(),
+            "a verifier pinned to the old key took the new key's root"
+        );
+        let by_old = old.attest(&before, &before.root()).unwrap();
+        assert!(by_old.attested(&new.public(), &network).is_none());
+
+        let l2 = |key: &ValidatorKey| LedgerConfig {
+            consensus: l1(key).consensus.with_sequencing(Sequencing::Validator),
+            publisher: None,
+            ..l1(key)
+        };
+        assert_ne!(l2(&old).network(), l2(&new).network());
+        let before = Ledger::<Pruned>::new_for_testing(l2(&old));
+        let after = Ledger::<Pruned>::new_for_testing(l2(&new));
+        assert_ne!(before.root(), after.root(), "a new genesis root");
+        let by_old = old.attest(&before, &before.root()).unwrap();
+        assert!(by_old.attested(&old.public(), &after.network()).is_none());
+        // The validator is the publisher there: the configured L1
+        // publisher key plays no part.
+        assert_eq!(
+            LedgerConfig {
+                publisher: Some(crate::testing::test_publisher().public()),
+                ..l2(&old)
+            }
+            .network(),
+            l2(&old).network()
+        );
+        assert_eq!(l2(&old).pinned_publisher(), Some(PublicKey(old.public())));
     }
 }

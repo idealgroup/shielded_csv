@@ -15,14 +15,19 @@ rotates keys.
 
 ## What a client posts
 
-The unit written to DA is a **bundle**: `Bundle { publisher, sigils, response, sig }`
+Under L1 sequencing the unit written to DA is a **bundle**: `Bundle { publisher, sigils, response, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
-(`bundle_signing_message`, protocol format, below).
+(`bundle_signing_message`, protocol format, below). Under validator
+sequencing the unit is a [batch](#batches) of blocks, each carrying only its
+sigils' anchor groups (no publisher key, signature or response, since the
+validator is the publisher and signs each block itself), and the batch holds
+one aggregate for all of them.
 
 Wallets submit ordinary 64-byte BIP340 signatures. The publisher checks each
 submission, sorts by anchor and then nullifier, and half-aggregates the sigil
-signatures across the entire bundle. Each ordered BIP 458 input consists of
+signatures across the entire bundle (under validator sequencing, across the
+entire batch). Each ordered BIP 458 input consists of
 the x-only nullifier key, the 32-byte sigil signing digest, and the original
 signature. Each entry retains its public nonce. One shared scalar replaces the
 individual response scalars. Receipts still cover the original signed sigil.
@@ -39,12 +44,16 @@ publisher signing digest = H(0x26 ‖ publisher32 ‖ body)
 Ingest verifies the publisher signature and the aggregate for the complete
 ordered set. An invalid aggregate rejects the entire bundle. With a valid
 aggregate, L1 sequencing still applies freshness and uniqueness per sigil.
-Validator sequencing requires every entry to be admissible and the resulting
-root to match the signed block. In the permissioned iteration ingest also
-**pins the publisher**: every node is configured with the one publisher key whose
+Validator sequencing verifies one aggregate per batch, rejects the entire
+batch if it fails, and then requires every entry of each block to be
+admissible and the resulting root to match the signed block. In the permissioned iteration ingest also
+**pins the publisher**: under L1 sequencing every node is configured with the one publisher key whose
 bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`; the spec's
 publisher key, a [consensus parameter](spec.md#parameters)), and a validly
-signed bundle under any other key is rejected whole. The DA layer is open, so
+signed bundle under any other key is rejected whole. Under validator
+sequencing the publisher is the validator (`LedgerConfig::pinned_publisher`):
+only blocks the pinned validator signed count, and `[publisher] pubkey`, if
+set, must be the validator's key. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
 inclusion. That protection holds only while the pinned key is private. A publishing
@@ -67,7 +76,9 @@ encoding — entries strictly increasing by (anchor, nullifier), groups of 1 to
 publisher's order is also the block tree's leaf order and the order the
 aggregate is verified in. For `n` sigils and `g` groups the bundle takes
 `128 + 33g + 96n` bytes, saving `32(n−1)` bytes versus the full-signature
-bundle.
+bundle. A single sigil's aggregate is its own response (the first BIP 458
+coefficient is one), so a bundle of one sigil is checked as the ordinary
+BIP340 signature `nonce ‖ response`.
 
 Two things keep publications of different versions apart. A node scans only
 transactions whose txid starts with its **marker prefix**, so a network that
@@ -334,25 +345,36 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ root 32 ‖ validator_sig 64)+
+batch = first_ordinal u64 ‖ response 32 ‖ (len u32 ‖ group+ ‖ root 32 ‖ validator_sig 64)+
 ```
 
-Integers are little-endian. Each block is carried as a bundle in its
-[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher
-exactly as under L1 sequencing, with `len` its byte length. Block `i` has
-ordinal `first_ordinal + i`, which is also its height under this mode. `root`
-is the ledger root right after the block, and `validator_sig` is the
-validator's signature over the block as a whole:
+Integers are little-endian. A block's body is only its sigils, in the
+[anchor groups](#what-a-client-posts) of an L1 bundle (`group+`), under the
+same uniqueness rules and limits, with `len` its byte length. It carries no
+publisher key, no publisher signature and no aggregate response. Under
+validator sequencing the publisher is the validator: there is no second
+signer, so a block holds no key or signature of its own beside the
+validator's. Block `i` has ordinal `first_ordinal + i`, which is also its
+height under this mode. `root` is the ledger root right after the block, and
+`validator_sig` is the validator's signature over the block as a whole, the
+only signature over it:
 
 ```
-H(0x13 ‖ network ‖ ordinal_le64 ‖ bundle_message ‖ root)   // 1 + 32 + 8 + 32 + 32 bytes
+H(0x13 ‖ network ‖ ordinal_le64 ‖ body_digest ‖ root)   // 1 + 32 + 8 + 32 + 32 bytes
+body_digest = H(0x2e ‖ group+)
 ```
 
-(`crates/core/src/validator.rs`; **protocol format**, pinned in its tests),
-where `network` is the [network identity](consensus.md#network-identity) and
-`bundle_message` is the digest the publisher signed the bundle over. The
-signature verifies only under the network identity the validator signed, even
-when the same key signs for multiple networks.
+(`block_body_digest` in `claim::sigil` and `crates/core/src/validator.rs`;
+**protocol format**, both pinned in their tests), where `network` is the
+[network identity](consensus.md#network-identity) and `body_digest` hashes the
+block's anchor groups exactly as the batch carries them. The message needs no
+publisher field: under validator sequencing the network identity covers the
+validator key, in both its publisher and its sequencer slot, so a signature
+made for one network names its publisher too. The signature verifies only
+under the network identity the validator signed, even when the same key signs
+for multiple networks. The body digest's tag `0x2e` keeps it apart from an L1
+bundle's signing message (`0x26`), which hashes the same groups after a
+publisher key and a response.
 Everything signed is in the batch, so a node verifies the signature as it
 reads a block, before it has the blocks ahead of it, and a copy of a block
 under another ordinal fails there
@@ -360,9 +382,69 @@ under another ordinal fails there
 block produces is checked when the block is applied. The root costs 32 bytes
 a block. Without it the signature could not be checked until then, and the
 ordinal would be unauthenticated for exactly the blocks that have to wait.
-A block's sigils are in publication order (anchor, then nullifier), since a
-bundle requires it. The encoding is unique: at least one block, each bundle in its
-unique form, nothing trailing.
+A block's sigils are in publication order (anchor, then nullifier), since
+the group encoding requires it. The encoding is unique: at least one block,
+each body in its unique form, nothing trailing.
+
+The ledger leaves, the stored sigil records and the inclusion proofs of a
+validator-sequenced network keep their formats: their publisher field holds
+the validator's x-only key, which the ledger attributes every sigil to.
+
+`response` is the one BIP 458 aggregate of every sigil's signature in the
+batch, taken over the blocks in order and each block's sigils in publication
+order; that sequence is the order the randomizers run in. A batch of exactly
+one sigil is checked as that sigil's BIP340 signature `nonce ‖ response`.
+Blocks are sequenced and signed about every two seconds and usually hold one
+to three sigils, long before the validator gathers the unposted blocks into a
+batch when it flushes. No signature made at sequencing time can cover an
+aggregate formed at flush time, which is why a block's body has no response
+and the batch has its own. Aggregating per batch rather than per block saves
+32 bytes for every sigil after the first in the batch, rather than in each
+block. The costs:
+
+- A block's account signatures can be checked only together with every other
+  sigil of its batch. Ingest verifies the aggregate once per batch, before it
+  applies or defers any of its blocks. It is the costly check, two point
+  multiplications a sigil, and anyone can post a batch, so every block's
+  header is checked first (`Ledger::batch_verifies`): the aggregate is then
+  computed only over sigils the pinned validator put in a block. A batch of
+  blocks the ledger already holds is not checked, and nothing is taken from
+  it. Verification needs nothing but the batch and the pinned keys, so a
+  block deferred to wait for its predecessor is checked again when the replay
+  re-reads its payload.
+- A batch is authenticated whole or not at all. One invalid response, or one
+  block the pinned validator did not sign, fails the batch: none of its
+  sigils count and none of its blocks is applied or deferred, even blocks
+  that are valid in themselves. Ingest and the publication index apply the
+  same rule. A copy of valid blocks in a batch that fails carries nothing,
+  and leaves the batch that carries them correctly unaffected.
+- Only authentication is all-or-nothing. Once a batch passes it, its blocks
+  are applied one at a time, in order, each as it would be alone: a block
+  the ledger already holds is skipped, one ahead of the ledger is deferred,
+  and the next one is applied if the rules accept its sigils and it produces
+  the root the validator signed. A block that fails there is rejected by
+  itself. The blocks before it in the batch stay applied; nothing is rolled
+  back.
+- The aggregate does not tie blocks to one batch. BIP 458 lets an aggregate
+  be extended with further full signatures, and a new one be formed from
+  full signatures alone. A batch of exactly one sigil shows that sigil's
+  full signature (`nonce ‖ response`), so the DA layer by itself is enough to
+  append such a batch's block to the batch before it, or to join a run of
+  them. Beyond that, the validator's node serves every block with its full
+  signatures at `/block/{ordinal}`, from which anyone can form a valid batch
+  of any consecutive run of the validator's blocks. None of this gains
+  anything over reposting a batch verbatim: each block's validator signature
+  still binds its sigils, its ordinal and its root, whichever batch carries
+  it.
+
+The validator's log keeps each block with its full signatures
+(`L2Block`, node-local); a node recovering from that log checks every
+signature individually before applying a block (`Ledger::apply_block`), since
+no batch aggregate vouches for a logged block.
+
+For a batch of `k` blocks holding `n` sigils in `g` anchor groups in all, the
+payload takes `40 + 100k + 33g + 96n` bytes (`BATCH_OVERHEAD`,
+`CARRIED_BLOCK_OVERHEAD`): per block its length, root and validator signature.
 
 ## Payment requests
 
@@ -559,6 +641,7 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x2b` | leaf_count_le32 ‖ tree_root | a block's sigil root (`ledger/block_tree.rs`) |
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
+  | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these

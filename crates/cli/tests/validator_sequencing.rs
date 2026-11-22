@@ -96,7 +96,7 @@ impl ValidatorNode {
                 max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
                 max_queue: 10_000,
             },
-            publisher_key(),
+            None,
             ledger.clone(),
         )
         .sequencing_with(validator_key());

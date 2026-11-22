@@ -311,10 +311,7 @@ impl Bundle {
     /// Whether both the publisher and the ordered account aggregate verify. A tampered
     /// sigil, a swapped publisher byte, or a forged signature all fail here.
     pub fn verify(&self) -> bool {
-        !self.sigils.is_empty()
-            && self.sigils.windows(2).all(|pair| {
-                (pair[0].anchor, pair[0].nullifier()) < (pair[1].anchor, pair[1].nullifier())
-            })
+        strictly_ordered(&self.sigils)
             && SECP256K1
                 .verify_schnorr(
                     &self.sig.0,
@@ -322,28 +319,29 @@ impl Bundle {
                     &self.publisher.0,
                 )
                 .is_ok()
-            && self.verify_accounts()
-    }
-    fn verify_accounts(&self) -> bool {
-        if let [sigil] = self.sigils.as_slice() {
-            let mut sig = [0; 64];
-            sig[..32].copy_from_slice(&sigil.nonce);
-            sig[32..].copy_from_slice(&self.response);
-            let signature = schnorr::Signature::from_slice(&sig).expect("64 bytes");
-            return SECP256K1
-                .verify_schnorr(
-                    &signature,
-                    &signing_message(&sigil.msg, sigil.anchor),
-                    &sigil.pubkey.0,
-                )
-                .is_ok();
-        }
-        halfagg::verify(self.sigils.iter().map(PublishedSigil::input), self.response)
+            && verify_aggregate(&self.sigils, &self.response)
     }
 }
 
-pub(crate) fn aggregate_response(sigils: &[Sigil]) -> Option<Digest> {
-    halfagg::aggregate(sigils.iter().map(|sigil| {
+/// Whether `sigils` is non-empty and strictly increasing by (anchor,
+/// nullifier): the publication order, with no sigil repeated.
+pub(crate) fn strictly_ordered(sigils: &[PublishedSigil]) -> bool {
+    !sigils.is_empty()
+        && sigils.windows(2).all(|pair| {
+            (pair[0].anchor, pair[0].nullifier()) < (pair[1].anchor, pair[1].nullifier())
+        })
+}
+
+/// The BIP 458 aggregate response of `sigils`' full signatures, in the order
+/// given, which is the order the randomizers run in. An L1 [`Bundle`]
+/// aggregates its own sigils; a validator-sequenced
+/// [`Batch`](crate::ledger::batch::Batch) aggregates every sigil of every
+/// block it carries. `None` if a response is not a canonical scalar. For a
+/// single sigil the aggregate is that sigil's own response.
+pub(crate) fn aggregate_response<'a>(
+    sigils: impl IntoIterator<Item = &'a Sigil>,
+) -> Option<Digest> {
+    halfagg::aggregate(sigils.into_iter().map(|sigil| {
         (
             sigil.published().input(),
             sigil.sig.0.serialize()[32..]
@@ -351,6 +349,36 @@ pub(crate) fn aggregate_response(sigils: &[Sigil]) -> Option<Digest> {
                 .expect("32-byte response"),
         )
     }))
+}
+
+/// Whether `response` is the BIP 458 aggregate of valid BIP340 signatures by
+/// `sigils`, in the order given (see [`aggregate_response`]). Exactly one
+/// sigil is checked as the ordinary BIP340 signature `nonce ‖ response`,
+/// which is what its aggregate is; no sigils never verify.
+pub(crate) fn verify_aggregate<'a, I>(sigils: I, response: &Digest) -> bool
+where
+    I: IntoIterator<Item = &'a PublishedSigil>,
+    I::IntoIter: Clone,
+{
+    let sigils = sigils.into_iter();
+    let mut probe = sigils.clone();
+    match (probe.next(), probe.next()) {
+        (None, _) => false,
+        (Some(sigil), None) => {
+            let mut sig = [0; 64];
+            sig[..32].copy_from_slice(&sigil.nonce);
+            sig[32..].copy_from_slice(response);
+            let signature = schnorr::Signature::from_slice(&sig).expect("64 bytes");
+            SECP256K1
+                .verify_schnorr(
+                    &signature,
+                    &signing_message(&sigil.msg, sigil.anchor),
+                    &sigil.pubkey.0,
+                )
+                .is_ok()
+        }
+        _ => halfagg::verify(sigils.map(PublishedSigil::input), *response),
+    }
 }
 
 /// The order a bundle's sigils are signed and published in.
@@ -373,14 +401,20 @@ pub fn anchor_groups(sigils: &[PublishedSigil]) -> impl Iterator<Item = &[Publis
         .flat_map(|run| run.chunks(GROUP_MAX))
 }
 
-/// The length of [`encode_bundle`] for a bundle of `sigils`, in publication
-/// order.
-pub fn encoded_bundle_len(sigils: &[Sigil]) -> usize {
+/// The bytes the anchor groups of `sigils`, in publication order, take in
+/// [`encode_bundle`] or [`encode_block_body`].
+fn groups_len(sigils: &[Sigil]) -> usize {
     let groups: usize = sigils
         .chunk_by(|a, b| a.anchor == b.anchor)
         .map(|run| run.len().div_ceil(GROUP_MAX))
         .sum();
-    128 + groups * 33 + sigils.len() * ENTRY_BYTES
+    groups * 33 + sigils.len() * ENTRY_BYTES
+}
+
+/// The length of [`encode_bundle`] for a bundle of `sigils`, in publication
+/// order.
+pub fn encoded_bundle_len(sigils: &[Sigil]) -> usize {
+    128 + groups_len(sigils)
 }
 
 /// Serialise a bundle for publication on the DA layer, each anchor written
@@ -407,6 +441,12 @@ pub fn encode_bundle(bundle: &Bundle) -> Vec<u8> {
 
 fn encode_body(bytes: &mut Vec<u8>, sigils: &[PublishedSigil], response: &Digest) {
     bytes.extend_from_slice(response);
+    encode_groups(bytes, sigils);
+}
+
+/// The anchor groups (`group+`) of [`encode_bundle`], shared with
+/// [`encode_block_body`].
+fn encode_groups(bytes: &mut Vec<u8>, sigils: &[PublishedSigil]) {
     for group in anchor_groups(sigils) {
         bytes.extend_from_slice(&group[0].anchor);
         bytes.push(group.len() as u8);
@@ -418,13 +458,11 @@ fn encode_body(bytes: &mut Vec<u8>, sigils: &[PublishedSigil], response: &Digest
     }
 }
 
-/// Deserialise a DA-layer payload back into a bundle; `None` unless `bytes` is
-/// exactly one bundle in its unique [`encode_bundle`] form. **Does not check
-/// the signature** — see [`Bundle::verify`], which ingest applies.
-pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
-    let (publisher, rest) = bytes.split_first_chunk::<32>()?;
-    let (sig, rest) = rest.split_first_chunk::<64>()?;
-    let (response, mut rest) = rest.split_first_chunk::<32>()?;
+/// Read `bytes` as exactly `group+` in its unique form (see
+/// [`encode_bundle`]): at least one sigil, strictly increasing by anchor and
+/// then nullifier, every group of 1 to 255, an anchor repeated only after a
+/// full group, and nothing after the last group.
+fn decode_groups(mut rest: &[u8]) -> Option<Vec<PublishedSigil>> {
     let mut sigils = Vec::new();
     let mut previous: Option<(&Digest, usize)> = None;
     while !rest.is_empty() {
@@ -454,15 +492,66 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
         previous = Some((anchor, count));
         rest = tail;
     }
-    if sigils.is_empty() {
-        return None;
-    }
+    (!sigils.is_empty()).then_some(sigils)
+}
+
+/// Deserialise a DA-layer payload back into a bundle; `None` unless `bytes` is
+/// exactly one bundle in its unique [`encode_bundle`] form. **Does not check
+/// the signature** — see [`Bundle::verify`], which ingest applies.
+pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
+    let (publisher, rest) = bytes.split_first_chunk::<32>()?;
+    let (sig, rest) = rest.split_first_chunk::<64>()?;
+    let (response, rest) = rest.split_first_chunk::<32>()?;
     Some(Bundle {
         response: *response,
         publisher: PublicKey::from_bytes(*publisher).ok()?,
-        sigils,
+        sigils: decode_groups(rest)?,
         sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
     })
+}
+
+/// The digest of a **validator-sequenced block's body**, the block's sigils
+/// as their anchor groups:
+///
+/// ```text
+/// H(0x2e ‖ group+)
+/// ```
+///
+/// under the tag [`tag::BLOCK_BODY`], with `group+` exactly as
+/// [`encode_bundle`] writes it. **Protocol format.** It is what the
+/// validator's block signature binds the sigils by
+/// ([`verify_block`](crate::validator::verify_block)), and the validator's
+/// signature is the only signature over a block: under validator sequencing
+/// the publisher is the validator, so there is no second signer. Nor does a
+/// block hold an account aggregate. One BIP 458 response covers every sigil
+/// of the [`Batch`](crate::ledger::batch::Batch) that posts the block, which
+/// the validator forms only when it posts, seconds after it signed the block
+/// ([`Batch::verify_accounts`](crate::ledger::batch::Batch::verify_accounts)).
+/// The group encoding is unique, so the block's sigils cannot be re-split or
+/// re-grouped under the same digest.
+pub fn block_body_digest(sigils: &[PublishedSigil]) -> Digest {
+    let mut preimage = vec![tag::BLOCK_BODY];
+    encode_groups(&mut preimage, sigils);
+    hash_bytes(&preimage)
+}
+
+/// Write a validator-sequenced block's body, `group+` as in
+/// [`encode_bundle`], for `sigils` in publication order. **Protocol
+/// format**: what a [`Batch`](crate::ledger::batch::Batch) carries for each
+/// block, unique as [`decode_block_body`] enforces.
+pub(crate) fn encode_block_body(bytes: &mut Vec<u8>, sigils: &[PublishedSigil]) {
+    encode_groups(bytes, sigils);
+}
+
+/// Exactly one block body in its unique [`encode_block_body`] form, under
+/// the same rules as a bundle's groups.
+pub(crate) fn decode_block_body(bytes: &[u8]) -> Option<Vec<PublishedSigil>> {
+    decode_groups(bytes)
+}
+
+/// The length of [`encode_block_body`] for `sigils`, in publication order.
+pub fn encoded_block_body_len(sigils: &[Sigil]) -> usize {
+    groups_len(sigils)
 }
 
 impl Claim for Sigil {
@@ -514,10 +603,12 @@ impl PrivateKey {
 /// sigil will be ingested; the key inside the preimage keeps it from being
 /// lifted onto another publisher. **Protocol format.**
 ///
-/// The publisher signs bundles with the same key, so a receipt must never
-/// pass for a signed bundle: the two messages open with different tags
-/// ([`tag::RECEIPT_MESSAGE`], [`tag::BUNDLE_MESSAGE`]), so they can only
-/// coincide through a hash collision.
+/// Under L1 sequencing the publisher signs bundles with the same key, so a
+/// receipt must never pass for a bundle's signature: the two messages open
+/// with different tags ([`tag::RECEIPT_MESSAGE`], [`tag::BUNDLE_MESSAGE`]),
+/// so they can only coincide through a hash collision. Under validator
+/// sequencing the publisher is the validator, which signs receipts with its
+/// one key ([`ValidatorKey::receipt`](crate::ledger::ValidatorKey::receipt)).
 pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
     let mut preimage = [0u8; 1 + 32 + SIGIL_BYTES];
     preimage[0] = tag::RECEIPT_MESSAGE;
@@ -533,13 +624,16 @@ pub fn verify_receipt(publisher: &PublicKey, sigil: &Sigil, receipt: &Signature)
         .is_ok()
 }
 
-/// A publisher's **protocol identity**: the BIP340 key it signs published
-/// bundles with (see [`Bundle`]).
+/// A publisher's **protocol identity** under L1 sequencing: the BIP340 key
+/// it signs published bundles (see [`Bundle`]) and receipts with.
 ///
 /// Distinct from both of the other keys in play — the DA layer's *funding* key
 /// (which signs the Bitcoin transaction and is pure plumbing) and the
 /// [`ValidatorKey`](crate::ledger::ValidatorKey) (which signs state roots for
-/// clients). A node may hold all three.
+/// clients). A node may hold all three. Under validator sequencing there is
+/// no separate publisher key: the validator is the publisher, its key the
+/// one the ledger leaves attribute sigils to and the one that signs
+/// receipts and blocks.
 #[derive(Clone)]
 pub struct PublisherKey(Keypair);
 
@@ -729,6 +823,64 @@ mod tests {
         let other = publisher_key(9).sign(vec![sigil(1), sigil(2)]);
         assert!(other.verify());
         assert_ne!(other.publisher, bundle.publisher);
+    }
+
+    /// A block body is a bundle's anchor groups alone: no publisher, no
+    /// signature, no response. Its encoding is unique under the same rules,
+    /// and its digest is over a tag of its own.
+    #[test]
+    fn block_bodies_round_trip_and_their_digest_binds_their_sigils() {
+        let sigils = vec![anchored(1, 2), anchored(2, 1), anchored(3, 2)];
+        let mut sorted = sigils.clone();
+        sorted.sort_by_key(publication_order);
+        let published: Vec<_> = sorted.iter().map(Sigil::published).collect();
+        let [a, b, c] = published[..] else {
+            panic!("three sigils")
+        };
+        let expected = [
+            &[1; 32][..],
+            &[1],
+            &entry(&a),
+            &[2; 32],
+            &[2],
+            &entry(&b),
+            &entry(&c),
+        ]
+        .concat();
+        let mut bytes = Vec::new();
+        encode_block_body(&mut bytes, &published);
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.len(), encoded_block_body_len(&sorted));
+        assert_eq!(decode_block_body(&bytes), Some(published.clone()));
+        assert!(decode_block_body(&[&bytes[..], &[0]].concat()).is_none());
+        assert!(decode_block_body(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_block_body(&[]).is_none());
+
+        // The digest is the tagged hash of exactly those bytes.
+        let digest = block_body_digest(&published);
+        assert_eq!(
+            digest,
+            hash_bytes(&[&[tag::BLOCK_BODY][..], &expected].concat())
+        );
+        // The bundle of the same sigils signs another message: its tag,
+        // publisher and response come first.
+        let bundle = test_publisher().sign(sigils);
+        assert_eq!(bundle.sigils, published);
+        assert_ne!(
+            bundle_signing_message(&bundle.publisher, &bundle.sigils, &bundle.response).as_ref(),
+            &digest
+        );
+
+        // A dropped, swapped or reordered sigil moves the digest.
+        let mut tampered = published.clone();
+        tampered.pop();
+        assert_ne!(block_body_digest(&tampered), digest);
+        let mut tampered = published.clone();
+        tampered[0] = anchored(4, 1).published();
+        assert_ne!(block_body_digest(&tampered), digest);
+        let mut tampered = published.clone();
+        tampered.reverse();
+        assert_ne!(block_body_digest(&tampered), digest);
     }
 
     fn anchored(i: u128, anchor: u8) -> Sigil {

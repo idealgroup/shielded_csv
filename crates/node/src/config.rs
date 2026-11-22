@@ -565,10 +565,11 @@ mod tests {
     /// The shipped example carries reasonable defaults *active*, with only
     /// The second demo node's config, the validator-sequenced network
     /// (`deploy/glass_coins_l2.toml`): it parses, runs the mode with its own
-    /// marker and ports beside the first node's, and carries placeholders,
-    /// never keys, where the deploy puts this network's own.
+    /// marker and ports beside the first node's, and carries a placeholder,
+    /// never a key, where the deploy puts this network's validator key, which
+    /// is also its publisher's.
     #[test]
-    fn the_deployed_l2_config_runs_validator_sequencing_with_placeholder_keys() {
+    fn the_deployed_l2_config_runs_validator_sequencing_with_a_placeholder_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins_l2.toml");
         let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(config.da.as_deref(), Some("mutinynet"));
@@ -630,14 +631,10 @@ mod tests {
             config.validator.pubkey.as_deref(),
             Some("L2_VALIDATOR_PUBKEY")
         );
-        assert!(
-            config.publisher.secret.is_none(),
-            "signing secrets come from the environment"
-        );
-        assert_eq!(
-            config.publisher.pubkey.as_deref(),
-            Some("L2_PUBLISHER_PUBKEY")
-        );
+        // Under validator sequencing the validator is the publisher: no
+        // publisher key or secret of its own.
+        assert!(config.publisher.secret.is_none());
+        assert!(config.publisher.pubkey.is_none());
         assert!(config.faucet.addr.is_none(), "no faucet on this network");
     }
 

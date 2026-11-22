@@ -56,7 +56,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Publisher** (`crates/node/src/publisher`) — under validator sequencing it also sequences
   its queue into ledger blocks the validator signs and posts them in batches
-  (see [sequencing modes](consensus.md#sequencing-modes)); the paragraph below
+  (see [sequencing modes](consensus.md#sequencing-modes)); the validator is
+  then the publisher, and the publisher holds no key of its own. The paragraph below
   is the default L1 sequencing. Accepts client transactions, enforces uniqueness
   and anchor freshness (a sigil no block would take is refused at submit),
   bundles sigils to DA, and commits scanned blocks into its ledger view. A sigil

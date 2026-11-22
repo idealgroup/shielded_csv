@@ -24,8 +24,7 @@ LOCAL = json.loads((ROOT / 'web/client/network.json').read_text())
 IDENTITY = ROOT / 'deploy/network-identity.py'
 STAGING = ROOT / 'deploy/staging/network-json.py'
 RENDER = ROOT / 'deploy/render-l2-node-config.sh'
-L2_KEYS = {'L2_PUBLISHER_PUBKEY': 'aa' * 32, 'L2_VALIDATOR_PUBKEY': 'b0' * 32,
-           'DEPLOY_HOST': 'l2.example'}
+L2_KEYS = {'L2_VALIDATOR_PUBKEY': 'b0' * 32, 'DEPLOY_HOST': 'l2.example'}
 
 # (section, key, a plain value line's right-hand side) for every setting of
 # the network identity, and the validator key the wallet pins.
@@ -268,6 +267,12 @@ class Generators(unittest.TestCase):
         for name, config in GENERATORS.items():
             for value, expected in [(None, None), ('"l1"', None), ('"validator"', 'validator')]:
                 edited = without(config, '', 'sequencing')
+                # Under L1 sequencing the publisher has a key of its own;
+                # under validator sequencing the validator is the publisher.
+                if expected is None and node_config.setting(edited, 'publisher', 'pubkey') is None:
+                    edited = in_section(edited, 'publisher', f'pubkey = "{LOCAL["publisher_key"]}"')
+                elif expected == 'validator':
+                    edited = without(edited, 'publisher', 'pubkey')
                 if value:
                     edited = in_section(edited, '', f'sequencing = {value}')
                 with self.subTest(generator=name, sequencing=value):
@@ -332,11 +337,33 @@ class Generators(unittest.TestCase):
                     self.assertIn('pubkey', result.stderr)
                     self.assertEqual(network['chain'], 'local')
 
+    def test_under_validator_sequencing_the_validator_is_the_publisher(self):
+        # The app pins no separate publisher key there: network.json loses
+        # the local file's. A [publisher] pubkey equal to the validator's
+        # changes nothing; any other stops the build, as the node refuses to
+        # start with it.
+        for name in ['l2', 'staging']:
+            config = GENERATORS[name]
+            with self.subTest(generator=name):
+                result, network = run_generator(name, config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('publisher_key', network)
+                same = in_section(config, 'publisher', 'pubkey = "L2_VALIDATOR_PUBKEY"' if name == 'l2'
+                                  else f'pubkey = "{node_config.setting(config, "validator", "pubkey")}"')
+                result, named = run_generator(name, same)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(named, network)
+                other = in_section(config, 'publisher', f'pubkey = "{LOCAL["publisher_key"]}"')
+                result, unchanged = run_generator(name, other)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('[publisher] pubkey', result.stderr)
+                self.assertEqual(unchanged['chain'], 'local')
+
     def test_l2_keys_are_the_rendered_configs(self):
         result, network = run_generator('l2', GENERATORS['l2'])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((network['publisher_key'], network['validator']),
-                         (L2_KEYS['L2_PUBLISHER_PUBKEY'], L2_KEYS['L2_VALIDATOR_PUBKEY']))
+        self.assertEqual(network['validator'], L2_KEYS['L2_VALIDATOR_PUBKEY'])
+        self.assertNotIn('publisher_key', network)
         # The unrendered template names no key, and the script takes no
         # option that would keep one from network.json instead.
         with tempfile.TemporaryDirectory() as temporary:

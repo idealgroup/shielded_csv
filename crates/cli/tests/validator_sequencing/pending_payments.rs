@@ -55,7 +55,10 @@ impl Payments {
         node.network.courier = Some(url);
         assert_eq!(node.network.consensus.sequencing, Sequencing::Validator);
         assert!(node.network.publisher_key.is_none());
-        assert_eq!(node.network.receipt_key(), Some(validator_key().public()));
+        assert_eq!(
+            node.network.pinned_publisher(),
+            Some(validator_key().public())
+        );
         Self {
             node,
             da,

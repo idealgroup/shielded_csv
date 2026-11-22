@@ -38,9 +38,13 @@
 //!   signature, response, groups: [{ anchor, count, sigils: [{ nullifier,
 //!   commitment, anchor, nonce }] }], bytes }`, `response` the bundle's one
 //!   BIP 458 aggregate and `nonce` each sigil's public nonce; a batch:
-//!   `{ kind: "batch", carrier, framing, count, blocks: [<block>], bytes }`,
-//!   each block `{ ordinal, publisher, bundle_signature, response, groups,
-//!   root, signature }`. Hex throughout. `carrier` is `annex` or `witness`; `framing` the parts
+//!   `{ kind: "batch", carrier, framing, count, response, blocks: [<block>],
+//!   bytes }`, `response` the batch's one BIP 458 aggregate over every sigil
+//!   of every block, each block `{ ordinal, groups, root, signature }`: its
+//!   body (its sigils' anchor groups, with no response), the root after it
+//!   and the validator's signature, the only one over a block, since under
+//!   validator sequencing the validator is the publisher. Hex
+//!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
 //!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
 //!   the chain, so `404` for a transaction without our marker or
@@ -51,8 +55,9 @@
 //!   the in-memory chain and shown as an annex.
 //! - `GET /block/{ordinal}` — under validator sequencing, one ledger block
 //!   as the validator signed it, whether or not a batch carries it yet:
-//!   `{ kind: "block", state, ordinal, publisher, count, sigils, root,
-//!   signature, txids, bytes }`, `bytes` its encoded length inside a batch.
+//!   `{ kind: "block", state, ordinal, count, sigils, root, signature,
+//!   txids, bytes }`, `signature` the validator's and `bytes` its encoded
+//!   length inside a batch.
 //!   `404` for an ordinal the validator has not sequenced, or under L1
 //!   sequencing.
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
@@ -748,11 +753,11 @@ struct BundleView {
     bytes: usize,
 }
 
-/// A sequenced block, with the root its signature is over.
+/// A sequenced block, with the root the validator's signature is over.
+/// No publisher field: the validator is the publisher.
 #[derive(Serialize)]
 struct BlockView {
     ordinal: u64,
-    publisher: String,
     count: usize,
     sigils: Vec<SigilView>,
     root: String,
@@ -763,7 +768,6 @@ impl From<&L2Block> for BlockView {
     fn from(block: &L2Block) -> Self {
         Self {
             ordinal: block.ordinal,
-            publisher: hex::encode(block.publisher.to_bytes()),
             count: block.sigils.len(),
             sigils: block.sigils.iter().map(SigilView::from).collect(),
             root: hex::encode(block.root.0),
@@ -772,14 +776,12 @@ impl From<&L2Block> for BlockView {
     }
 }
 
-/// One block inside a batch, laid out as it is encoded there: a bundle,
-/// the root after the block, and the validator's signature over the block.
+/// One block inside a batch, laid out as it is encoded there: its body
+/// (its anchor groups, no response: the batch holds the one aggregate), the
+/// root after the block, and the validator's signature over the block.
 #[derive(Serialize)]
 struct CarriedBlockView {
     ordinal: u64,
-    publisher: String,
-    bundle_signature: String,
-    response: String,
     groups: Vec<GroupView>,
     root: String,
     signature: String,
@@ -789,10 +791,7 @@ impl From<&CarriedBlock> for CarriedBlockView {
     fn from(block: &CarriedBlock) -> Self {
         Self {
             ordinal: block.ordinal,
-            publisher: hex::encode(block.bundle.publisher.to_bytes()),
-            bundle_signature: hex::encode(block.bundle.sig.0.serialize()),
-            response: hex::encode(block.bundle.response),
-            groups: group_views(&block.bundle.sigils),
+            groups: group_views(&block.sigils),
             root: hex::encode(block.root.0),
             signature: hex::encode(block.signature.serialize()),
         }
@@ -824,6 +823,8 @@ struct BatchView {
     carrier: Carrier,
     framing: Vec<FramingPart>,
     count: usize,
+    /// The batch's BIP 458 aggregate response over all its sigils.
+    response: String,
     blocks: Vec<CarriedBlockView>,
     bytes: usize,
 }
@@ -874,6 +875,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
             carrier: carried.carrier,
             framing: carried.framing,
             count: batch.blocks.len(),
+            response: hex::encode(batch.response),
             blocks: batch.blocks.iter().map(CarriedBlockView::from).collect(),
             bytes: carried.bytes,
         })
@@ -1301,20 +1303,15 @@ mod tests {
         use glass_core::testing::{sigil_anchored, test_validator};
         let cfg = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            publisher: Some(test_publisher().public()),
             validator: Some(test_validator().public()),
             ..LedgerConfig::new(8)
         };
         let mut ledger = Ledger::<Pruned>::new(cfg);
         let first = ledger
-            .sequence_block(&test_publisher(), &[sigil(1)], &test_validator())
+            .sequence_block(&[sigil(1)], &test_validator())
             .unwrap();
         let second = ledger
-            .sequence_block(
-                &test_publisher(),
-                &[sigil_anchored(2, ledger.root())],
-                &test_validator(),
-            )
+            .sequence_block(&[sigil_anchored(2, ledger.root())], &test_validator())
             .unwrap();
         let dir = std::env::temp_dir().join(format!("glass-follower-pages-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1404,17 +1401,16 @@ mod tests {
         use glass_core::testing::test_validator;
         let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            publisher: Some(test_publisher().public()),
             validator: Some(test_validator().public()),
             ..LedgerConfig::new(8)
         });
         let mut block = ledger
-            .sequence_block(&test_publisher(), &[sigil(1)], &test_validator())
+            .sequence_block(&[sigil(1)], &test_validator())
             .unwrap();
         // A genuine signature over another block's root: the route does not
         // check it.
         block.signature = ledger
-            .sequence_block(&test_publisher(), &[sigil(2)], &test_validator())
+            .sequence_block(&[sigil(2)], &test_validator())
             .unwrap()
             .signature;
         let payload = Batch::encode_blocks(&[block]);
@@ -1457,6 +1453,16 @@ mod tests {
             assert_eq!(value["kind"], kind.unwrap());
             assert_eq!(value["verification"], "not_checked");
             assert!(value.get("state").is_none());
+            // The aggregate is the bundle's under L1 sequencing and the
+            // batch's under validator sequencing, never a carried block's.
+            assert_eq!(value["response"].as_str().map(str::len), Some(64));
+            if kind == Some("batch") {
+                assert!(value["blocks"][0].get("response").is_none());
+                // The validator's signature is the only one over a block.
+                assert!(value["blocks"][0]["signature"].is_string());
+                assert!(value["blocks"][0].get("publisher").is_none());
+                assert!(value["blocks"][0].get("bundle_signature").is_none());
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 # Deploy only the validator-sequenced demo, beside the main network.
 # The l2-demo Environment supplies separate signing/funding keys and a verified
-# L2_SCAN_START_HEIGHT. Existing network identities cannot be replaced by a deploy.
+# L2_SCAN_START_HEIGHT. Under validator sequencing the validator is the
+# publisher, so the validator key is the network's only signing key.
+# Existing network identities cannot be replaced by a deploy.
 # Services bind 127.0.0.2:9280-9330 and the app uses 127.0.0.2:3001/HTTPS 8443.
 # Main provides the glasscoins user, certificate and a reload-capable Caddy
 # with a private Unix admin socket. L2 reloads Caddy without a restart and
@@ -33,21 +35,17 @@ jobs:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
           DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
           L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
-          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
           L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           GLASS_L2_VALIDATOR_SECRET: ${{ secrets.GLASS_L2_VALIDATOR_SECRET }}
-          GLASS_L2_PUBLISHER_SECRET: ${{ secrets.GLASS_L2_PUBLISHER_SECRET }}
           GLASS_L2_DA_SECRET: ${{ secrets.GLASS_L2_DA_SECRET }}
         run: |
           missing=
-          for name in DEPLOY_HOST DEPLOY_HOST_KEY L2_VALIDATOR_PUBKEY L2_PUBLISHER_PUBKEY L2_SCAN_START_HEIGHT DEPLOY_SSH_KEY GLASS_L2_VALIDATOR_SECRET GLASS_L2_PUBLISHER_SECRET GLASS_L2_DA_SECRET; do
+          for name in DEPLOY_HOST DEPLOY_HOST_KEY L2_VALIDATOR_PUBKEY L2_SCAN_START_HEIGHT DEPLOY_SSH_KEY GLASS_L2_VALIDATOR_SECRET GLASS_L2_DA_SECRET; do
             [ -n "${!name}" ] || missing="$missing $name"
           done
           [ -z "$missing" ] || { echo "::error::the l2-demo Environment lacks:$missing"; exit 1; }
-          for name in L2_VALIDATOR_PUBKEY L2_PUBLISHER_PUBKEY; do
-            [[ "${!name}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::invalid $name"; exit 1; }
-          done
+          [[ "$L2_VALIDATOR_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::invalid L2_VALIDATOR_PUBKEY"; exit 1; }
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
@@ -75,7 +73,6 @@ jobs:
       # stays private in the runner and is removed at the end of the job.
       - name: Render the node config
         env:
-          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
           L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
           L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
@@ -87,8 +84,9 @@ jobs:
       # The app for this network alone: its network.json names the network's
       # services under the 8443 origin. No faucet. Its network settings are
       # the node's: network-identity.py copies the DA marker,
-      # consensus windows, sequencing mode and validator and publisher keys
-      # from the rendered config the node is installed with, so the app
+      # consensus windows, sequencing mode and validator key (which is the
+      # publisher's under validator sequencing) from the rendered config the
+      # node is installed with, so the app
       # cannot be built for another network than the node it is deployed with.
       - name: Build the web app for the validator-sequenced network
         working-directory: web
@@ -142,7 +140,6 @@ jobs:
       - name: Copy the binary, config, units, app and keys
         env:
           GLASS_DA_SECRET: ${{ secrets.GLASS_L2_DA_SECRET }}
-          GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_L2_PUBLISHER_SECRET }}
           GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_L2_VALIDATOR_SECRET }}
         run: |
           config="$RUNNER_TEMP/l2-config/glass_coins_l2.toml"
@@ -154,7 +151,6 @@ jobs:
           echo "L2_STAGE=$stage" >> "$GITHUB_ENV"
           (
             printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
-            printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
             printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
           ) > "$local_stage/node-l2.env"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \

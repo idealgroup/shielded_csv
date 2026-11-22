@@ -19,7 +19,9 @@ unsafe impl GlobalAlloc for Count {
 static ALLOC: Count = Count;
 #[test]
 fn malformed_batch_does_not_reserve_from_an_untrusted_length() {
+    // First ordinal, aggregate response, then the first block's length.
     let mut bytes = 1u64.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&[0; 32]);
     bytes.extend_from_slice(&u32::MAX.to_le_bytes());
     ACTIVE.store(true, Ordering::SeqCst);
     let result = Batch::decode(&bytes);
@@ -27,6 +29,6 @@ fn malformed_batch_does_not_reserve_from_an_untrusted_length() {
     assert!(result.is_none());
     assert!(
         LARGEST.load(Ordering::SeqCst) < 4096,
-        "twelve input bytes must not cause a multi-gigabyte allocation"
+        "forty-four input bytes must not cause a multi-gigabyte allocation"
     );
 }

@@ -22,7 +22,7 @@ class L2Staging(unittest.TestCase):
     def render(self, runner, **env):
         """Run the workflow's render step from the repository root, with
         `runner` as RUNNER_TEMP; returns the result and the rendered path."""
-        env = {**os.environ, "RUNNER_TEMP": str(runner), "L2_PUBLISHER_PUBKEY": "aa" * 32,
+        env = {**os.environ, "RUNNER_TEMP": str(runner),
                "L2_VALIDATOR_PUBKEY": "b0" * 32, "L2_SCAN_START_HEIGHT": "123456",
                "DEPLOY_HOST": "l2.example", **env}
         result = subprocess.run(["bash", "-e", "-c", step_script("Render the node config")],
@@ -83,7 +83,9 @@ class L2Staging(unittest.TestCase):
             self.assertNotEqual(source["marker"], marker)
             self.assertEqual(built["marker"], marker)
             self.assertEqual(built["sequencing"], "validator")
-            self.assertEqual((built["publisher_key"], built["validator"]), ("aa" * 32, "b0" * 32))
+            # The validator is the publisher: no publisher key of its own.
+            self.assertEqual(built["validator"], "b0" * 32)
+            self.assertNotIn("publisher_key", built)
             self.assertEqual((built["uniqueness_window"], built["max_anchor_age"]), (200, 100))
             self.assertEqual(built["chain"], "test")
             # Every network setting the app has is the rendered config's.
@@ -167,7 +169,9 @@ for source in sources:
     if path.name == 'node-l2.env':
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert path.parent.stat().st_mode & 0o077 == 0
-        assert path.read_text() == ''.join(f'{name}={os.environ[name]}\\n' for name in ['GLASS_DA_SECRET', 'GLASS_PUBLISHER_SECRET', 'GLASS_VALIDATOR_SECRET'])
+        # Under validator sequencing the validator is the publisher: no
+        # publisher secret is staged, even when the runner has one.
+        assert path.read_text() == ''.join(f'{name}={os.environ[name]}\\n' for name in ['GLASS_DA_SECRET', 'GLASS_VALIDATOR_SECRET'])
     if path.name == 'glass_coins_l2.toml':
         assert 'L2_VALIDATOR_PUBKEY' not in path.read_text()
         assert 'scan_start_height = 123456' in path.read_text()
@@ -255,7 +259,7 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
     def test_invalid_origin_or_key_fails_before_the_build(self):
         for name, value in [("L2_SCAN_START_HEIGHT", origin)
                             for origin in ["", "abc", "-1", "01", "4294967296", "99999999999999999999"]] + \
-                           [(key, bad) for key in ["L2_PUBLISHER_PUBKEY", "L2_VALIDATOR_PUBKEY"]
+                           [(key, bad) for key in ["L2_VALIDATOR_PUBKEY"]
                             for bad in ["", "aa" * 31, "zz" * 32, "aa" * 32 + "#"]]:
             with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as tmp:
                 result, rendered = self.render(Path(tmp), **{name: value})

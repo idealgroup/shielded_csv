@@ -192,28 +192,38 @@ const le = (n, bytes) => BigInt(n).toString(16).padStart(bytes * 2, "0").match(/
 
 // The payload's own parts, in order. Another account's sigil shows its first
 // bytes; matching wallet keys are shown field by field. A bundle (L1
-// sequencing) is the publisher's key and signature, then its anchor groups; a
-// batch (validator sequencing) is its first block's ordinal, then each block
+// sequencing) is the publisher's key, signature and aggregate response, then
+// its anchor groups; a batch (validator sequencing) is its first block's
+// ordinal and the one aggregate response over all its sigils, then each block
 // as `carriedBlockParts` lays it out; a block alone is the server's view of a
 // ledger block with no carrier framing. No response is authenticated here.
 export function bundleParts(payload, mine, formatDigits = (n) => Number(n).toLocaleString("en-US").replace(/,/g, "\u2009")) {
   if (payload.kind === "batch") {
     return [
       { key: "first", text: le(payload.blocks[0].ordinal, 8), title: `First block ${formatDigits(payload.blocks[0].ordinal)}`, meaning: "The ordinal of the batch's first block; the blocks after it are numbered in order." },
+      { key: "response", hex: payload.response, title: "Aggregate response", meaning: "One BIP 458 response for all sigils of every block in this batch, so they verify only as a whole batch." },
       ...payload.blocks.flatMap((block) => carriedBlockParts(block, mine, formatDigits)),
     ];
   }
   if (payload.kind === "block") return blockParts(payload, mine, formatDigits);
-  return bundleBody(payload.publisher, payload.signature, payload.response, payload.groups, mine, "");
+  return bundleBody(payload.publisher, payload.signature, payload.response, payload.groups, mine);
 }
 
-// A bundle's publisher key and signature, then its anchor groups.
-function bundleBody(publisher, signature, response, groups, mine, prefix) {
-  const parts = [
-    { key: `${prefix}publisher`, hex: publisher, title: "Publisher key", meaning: "The publisher key encoded in this payload; raw decoding does not verify ownership." },
-    { key: `${prefix}signature`, hex: signature, title: "Bundle signature", meaning: "Claimed publisher signature bytes; raw decoding does not verify them." },
-    { key: `${prefix}response`, hex: response, title: "Aggregate response", meaning: "One BIP 458 response for all sigils in this bundle." },
+// An L1 bundle's publisher key, signature and aggregate response, then its
+// anchor groups.
+function bundleBody(publisher, signature, response, groups, mine) {
+  return [
+    { key: "publisher", hex: publisher, title: "Publisher key", meaning: "The publisher key encoded in this payload; raw decoding does not verify ownership." },
+    { key: "signature", hex: signature, title: "Bundle signature", meaning: "Claimed publisher signature bytes; raw decoding does not verify them." },
+    { key: "response", hex: response, title: "Aggregate response", meaning: "One BIP 458 response for all sigils in this bundle." },
+    ...groupParts(groups, mine, ""),
   ];
+}
+
+// Anchor groups, as an L1 bundle and a validator-sequenced block's body
+// both encode them: each anchor, its sigil count, then its sigils.
+function groupParts(groups, mine, prefix) {
+  const parts = [];
   groups.forEach((group, g) => {
     parts.push({ key: `${prefix}anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
     parts.push({ key: `${prefix}count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
@@ -222,29 +232,29 @@ function bundleBody(publisher, signature, response, groups, mine, prefix) {
   return parts;
 }
 
-// A validator-sequenced block as a batch carries it: its bundle's length,
-// the bundle, the ledger root after the block, and the validator's
-// signature over the block (its network, ordinal, bundle and
-// root).
+// A validator-sequenced block as a batch carries it: its body's length, the
+// body (its anchor groups alone: no publisher key, signature or response),
+// the ledger root after the block, and the validator's signature over the
+// block (its network, ordinal, body and root). Under validator sequencing
+// the validator is the publisher, so that signature is the only one.
 function carriedBlockParts(block, mine, formatDigits) {
   const o = block.ordinal;
   const sigils = block.groups.reduce((n, group) => n + group.count, 0);
   return [
-    { key: `len-${o}`, text: le(128 + 33 * block.groups.length + 96 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's bundle. Raw DA decoding alone does not establish acceptance." },
-    ...bundleBody(block.publisher, block.bundle_signature, block.response, block.groups, mine, `${o}-`),
+    { key: `len-${o}`, text: le(33 * block.groups.length + 96 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's body. Raw DA decoding alone does not establish acceptance." },
+    ...groupParts(block.groups, mine, `${o}-`),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
-    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block: its network, its ordinal, its bundle and its root. This browser has not verified it." },
+    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block, the only signature over it: its network, its ordinal, its body and its root. This browser has not verified it." },
   ];
 }
 
-// A validator-sequenced block as the server reports it: ordinal, publisher,
-// sigil count, the sigils (each key, commitment, anchor and signature), the
-// root and the validator's signature over the block.
+// A validator-sequenced block as the server reports it: ordinal, sigil
+// count, the sigils (each key, commitment, anchor and signature), the root
+// and the validator's signature over the block.
 function blockParts(block, mine, formatDigits) {
   const o = block.ordinal;
   return [
     { key: `ord-${o}`, text: le(block.ordinal, 8), title: `Block ${formatDigits(block.ordinal)}`, meaning: "The ordinal encoded in the block. Raw DA decoding alone does not establish acceptance." },
-    { key: `pub-${o}`, hex: block.publisher, title: "Publisher key", meaning: "The publisher key encoded in this block; this browser has not authenticated it." },
     { key: `cnt-${o}`, text: le(block.count, 2), title: "Sigil count", meaning: "How many sigils this block holds." },
     ...block.sigils.flatMap((sigil) => sigilTokens(sigil, mine, true)),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },

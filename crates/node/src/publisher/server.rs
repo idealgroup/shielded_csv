@@ -211,12 +211,11 @@ mod tests {
         };
         let ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(MAX_ANCHOR_AGE, 200).with_sequencing(Sequencing::Validator),
-            publisher: Some(test_publisher().public()),
             validator: Some(test_validator().public()),
             ..LedgerConfig::new(200)
         });
         let mut publisher =
-            Publisher::with_ledger(MemoryDa::default(), config, test_publisher(), share(ledger))
+            Publisher::with_ledger(MemoryDa::default(), config, None, share(ledger))
                 .sequencing_with(test_validator());
         publisher.history_limit = crate::publisher::history_cost(1, 1);
         let shared = Arc::new(Mutex::new(publisher));
