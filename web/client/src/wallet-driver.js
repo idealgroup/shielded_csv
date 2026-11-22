@@ -284,7 +284,8 @@ export function createWalletDriver({
       const w = requireWallet();
       return {
         history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
-        contacts: w.contacts(), introductions: w.introductions(), publicationFailure: publicationRetries.failure(w),
+        contacts: w.contacts(), introductions: w.introductions(),
+        sentRequests: w.sent_requests(), receivedRequests: w.received_requests(), publicationFailure: publicationRetries.failure(w),
       };
     });
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };

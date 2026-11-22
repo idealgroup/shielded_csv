@@ -89,7 +89,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let issued = 0, faucetIssued = 0;
   const providerRequests = new Map();
   // The wallet's contacts, as its calls keep them.
-  const book = { contacts: [], introductions: [], requested: [] };
+  const book = { contacts: [], introductions: [], requested: [], sent: [], received: [] };
   const contactCalls = [];
   // Everything Copy has copied, in order.
   const copied = [];
@@ -150,7 +150,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     // No bridge on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
-    getHistory: async () => ({ transfers: [], requested: book.requested, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
+    getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
     pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
@@ -193,15 +193,17 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         contactCalls.push({ name: "sendRequest", args: [id, amount, memo] });
         const sent = { request: `sent-${id}-${amount}`, hash: `hash-${id}-${amount}`, amount: amount ? Number(amount) : null, memo: memo || null };
         book.contacts = book.contacts.map(c => c.id === id ? { ...c, requests: [...c.requests, sent] } : c);
+        book.sent = [...book.sent, { contact: id, contact_name: book.contacts.find(c => c.id === id)?.name ?? null, ...sent, address: sent.request, created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
         return sent;
       },
       cancelRequest: async (id, hash) => {
         contactCalls.push({ name: "cancelRequest", args: [id, hash] });
-        book.contacts = book.contacts.map(c => c.id === id ? { ...c, requests: c.requests.filter(r => r.hash !== hash) } : c);
+        book.sent = book.sent.map(r => r.hash === hash ? { ...r, state: "cancelled" } : r);
       },
       dismissRequest: async hash => {
         contactCalls.push({ name: "dismissRequest", args: [hash] });
         book.requested = book.requested.filter(r => r.hash !== hash);
+        book.received = book.received.map(r => r.hash === hash ? { ...r, state: "dismissed" } : r);
       },
       setCourier: async (id, courier) => {
         contactCalls.push({ name: "setCourier", args: [id, courier] });
@@ -226,6 +228,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./contact-requests.js") return require("../client/src/contact-requests.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
@@ -2006,7 +2009,7 @@ for (const fail of [false, true]) {
     const receiving = new Promise(resolve => { entered = resolve; });
     const w = {
       ratchet_pending: () => false, history: () => [], update_ledger_state: async () => {},
-      incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
+      incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
       receive: async () => { entered(); await gate; },
     };
     const driver = createWalletDriver({
@@ -2524,7 +2527,8 @@ test("real App: a request is sent to a contact and taken back", async () => {
     assert.match(app.host.textContent, /Requests sent/);
     await app.click("Cancel the request for ₿ 5");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "cancelRequest").args), '[1,"hash-1-5"]');
-    assert.doesNotMatch(app.host.textContent, /Requests sent/);
+    assert.doesNotMatch(app.host.textContent, /Cancel the request/, "a cancelled request cannot be cancelled again");
+    assert.match(app.host.textContent, /Cancelled/);
   } finally { await app.close(); }
 });
 
@@ -2548,14 +2552,33 @@ test("real App: a contact is renamed and given a courier of its own", async () =
 test("real App: a request a contact sent shows the contact's name, and is dismissed through the wallet", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice]; app.book.requested = [fromAlice];
+  app.book.received = [{ contact: 1, contact_name: "Alice", hash: "asked-hash", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
   try {
     await app.activate("wallet-a");
     assert.match(app.host.textContent, /Alice requests/);
     assert.match(app.host.textContent, /lunch/);
     await app.expand("Alice requests");
-    await app.click("Dismiss this request");
+    await app.click("Decline this request");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissRequest").args), '["asked-hash"]');
-    assert.doesNotMatch(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Alice requests/, "a declined request stays in history");
+    assert.match(app.host.textContent, /Declined · never paid/);
+    assert.doesNotMatch(app.host.textContent, /Pay this request/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request alice declined stays in history, greyed, until it is removed from view", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "declined-hash", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "declined", changed_at: 1_800_000_100 }];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /You asked Alice/);
+    assert.match(app.host.textContent, /Declined by Alice · never paid · dinner/);
+    await app.expand("You asked Alice");
+    await app.click("Remove from history");
+    assert.doesNotMatch(app.host.textContent, /You asked Alice/);
+    assert.equal(app.metadata.getItem("glass_hidden_requests"), '["declined-hash"]');
+    assert.equal(app.contactCalls.length, 0, "hiding never changes the wallet");
   } finally { await app.close(); }
 });
 
