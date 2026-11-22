@@ -26,7 +26,7 @@
         // first paint. A stored wallet still marked unused (made in the
         // background on a login screen) shows the login again.
         try {
-            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") === null) || /[#&]gift=[0-9a-f]{32}/i.test(location.hash) || sessionStorage.getItem("glass_gift_landing") !== null) {
+            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash) || sessionStorage.getItem("glass_gift_landing") !== null) {
                 document.documentElement.classList.add("returning");
             }
         } catch (e) {}
