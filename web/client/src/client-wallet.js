@@ -33,6 +33,8 @@ import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
+import { createAppData } from "./app-data.js";
+import { createGivenGiftStore } from "./given-gifts.js";
 import { removalGuard } from "./previous-network.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
@@ -52,6 +54,9 @@ const metadata = createWalletMetadata({
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
+const appData = createAppData({ metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage) });
+// The wallet whose app data this tab has put back (`syncAppData`).
+let appDataMerged = null;
 const DEMO_STARTING_BALANCE = startingBalance(network);
 // The faucet new users get coins from, if this network has one.
 const FAUCET = network.faucet ?? null;
@@ -667,6 +672,7 @@ function locked(fn) {
         attach(restored);
         priorWallet?.free();
         serialized(() => wallet === restored && issueAhead(restored)).catch(() => {});
+        syncAppData();
       } else {
         setLoaded(now);
         if (now !== null && (now !== before || (!latest && !sharedMissing))) {
@@ -801,7 +807,10 @@ function startBackground() {
 // Back the wallet up; why it failed is kept (`backupError`) until an upload
 // succeeds.
 async function backUp() {
-  const failure = await serialized(() => requireWallet().back_up()).then(
+  const failure = await serialized(async () => {
+    try { await syncAppDataLocked(); } catch {}
+    await requireWallet().back_up();
+  }).then(
     () => null,
     (e) => String(e?.message || e),
   );
@@ -809,6 +818,30 @@ async function backUp() {
     backupFailure = failure;
     emitWalletEvent({ type: "backup_changed" });
   }
+}
+
+// Keep the browser's wallet data and the wallet's app data level: what the
+// wallet holds and the browser lacks is put back once per wallet (a restore,
+// or a browser that never had it), then what the browser holds goes into the
+// wallet, which makes a backup due. Best effort: failing only leaves the
+// backup without it until the next cycle.
+async function syncAppData() {
+  try {
+    await serialized(() => syncAppDataLocked());
+  } catch {}
+}
+
+// The same, for a caller in the wallet's queue.
+async function syncAppDataLocked() {
+  const w = requireWallet();
+  const view = metadata.bind();
+  if (appDataMerged !== view.token) {
+    const changed = view.held((held) => appData.merge(w.app_data(), held));
+    appDataMerged = view.token;
+    if (changed) metadata.refresh();
+  }
+  const encoded = appData.encode();
+  if (encoded !== w.app_data()) await w.set_app_data(encoded);
 }
 
 // Why the wallet is not backed up, or null.

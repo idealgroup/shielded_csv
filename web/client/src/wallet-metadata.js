@@ -287,6 +287,12 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
       if (owner === null) throw new Error("Wallet metadata is still loading");
       if (transact && !writing) throw new Error("Wallet metadata writes require a transaction");
     };
+    const held = (change) => {
+      current();
+      writing = true;
+      try { return change(view); }
+      finally { writing = false; }
+    };
     const view = {
       token: JSON.stringify([scope, owner, boundGeneration]),
       getItem(key) { assertKey(key); current(); return owner === null ? null : storage.getItem(physicalKey(owner, key)); },
@@ -296,14 +302,10 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
       // acquires the shared lock and reloads the wallet. The synchronous
       // callback keeps validation, read/modify/write and cleanup indivisible.
       transact(change) {
-        const apply = () => {
-          current();
-          writing = true;
-          try { return change(view); }
-          finally { writing = false; }
-        };
-        return transact ? transact(apply) : Promise.resolve().then(apply);
+        return transact ? transact(() => held(change)) : Promise.resolve().then(() => held(change));
       },
+      // The same change for a caller that already holds the SDK lock.
+      held,
     };
     return view;
   };
@@ -329,6 +331,8 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
       try { ({ unblocked } = reconcile()); } catch {}
       if (revision !== before || unblocked || moved) { moved = false; notify(); }
     },
+    // Tell the listeners that values changed under them, as a merged restore does.
+    refresh: notify,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     handlesStorageEvent(event, key) {
       return owned.has(key) && identity !== null && (event.key === null || event.key === registryKey() || event.key === physicalKey(identity, key));

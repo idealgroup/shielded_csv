@@ -2416,6 +2416,14 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
         )
         .await
         .unwrap();
+    // The app data rides along: refused when too large, in the backup when not.
+    assert!(matches!(
+        alice
+            .set_app_data(vec![0; glass_wallet::MAX_APP_DATA_BYTES + 1])
+            .await,
+        Err(Error::Wallet(WalletError::AppDataTooLarge))
+    ));
+    alice.set_app_data(br#"{"v":1}"#.to_vec()).await.unwrap();
     alice.back_up().await.unwrap();
     let key = alice.wallet().backup_key();
     let held = || {
@@ -2440,6 +2448,7 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
         alice.wallet().pending_sigil()
     );
     assert_eq!(restored.balance(), Value(7));
+    assert_eq!(restored.app_data(), br#"{"v":1}"#);
     assert_eq!(restored.wallet().addresses_issued(), 4);
     assert_eq!(
         restored.address_at(1).unwrap(),

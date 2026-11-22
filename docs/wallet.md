@@ -1153,6 +1153,16 @@ plaintext is versioned by the keyfile format; a backup in an older format
 does not restore (`WalletError::OlderBackup`), and the next upload replaces
 it.
 
+**App data.** The keyfile and backup also carry an opaque blob of at most
+64 KiB (`MAX_APP_DATA_BYTES`; `WalletService::set_app_data` refuses more with
+`WalletError::AppDataTooLarge`, and a keyfile or backup holding more is
+refused). The wallet never reads it: the web app fills it with the data it keeps
+only in the browser (payee labels, its own requests, gifts), so a restore
+brings it back ([the web app](../web/README.md)). Setting it saves the wallet
+and makes a backup due, like any change. It is encrypted like the rest of the
+backup, and it holds gift secrets, so the backup key protects them: whoever
+holds the 12 words can read them.
+
 **Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`). Each
 payment adds about 200 bytes (its coin, its ratchet, its history row), so
 some 4,000 payments fill it. The history is not needed to resume, only the
@@ -2161,15 +2171,16 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 34 adds the outcomes of requests sent and
-listed and the declines owed to contacts. Format 33 holds version-19 ledger
-roots and signed requests that bind the deployment. Format 31 recorded the
-configured uniqueness window in account proof and handoff statements, with
-version-17 ledger roots. Opening or restoring a wallet through `WalletService`
-checks the proof window against the local network configuration. The wallet
-refuses earlier keyfiles and backups. Format 30 stored the complete
-account-state commitment and latest ledger root in the account validity proof.
-Format 29 introduced the compact publication proof and version-16 ledger roots.
+Wallet keyfile and backup format 35 adds the application data a front end keeps
+with the wallet. Format 34 adds the outcomes of requests sent and listed and
+the declines owed to contacts. Format 33 holds version-19 ledger roots and
+signed requests that bind the deployment. Format 31 recorded the configured
+uniqueness window in account proof and handoff statements, with version-17
+ledger roots. Opening or restoring a wallet through `WalletService` checks the
+proof window against the local network configuration. The wallet refuses
+earlier keyfiles and backups. Format 30 stored the complete account-state
+commitment and latest ledger root in the account validity proof. Format 29
+introduced the compact publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
@@ -2187,7 +2198,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 34.
+record and require format 35.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

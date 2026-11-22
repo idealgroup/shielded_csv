@@ -3559,6 +3559,26 @@ impl WalletService {
         deliveries
     }
 
+    /// The opaque application data a front end keeps with the wallet: it is
+    /// in the keyfile and the backup, and a restore brings it back. The wallet
+    /// never reads it.
+    pub fn app_data(&self) -> &[u8] {
+        self.wallet.app_data()
+    }
+
+    /// Replace the application data (at most [`crate::MAX_APP_DATA_BYTES`], else
+    /// [`WalletError::AppDataTooLarge`]) and save it, which makes a backup
+    /// due like any other change. The backup is encrypted under a key the
+    /// seed derives, as is everything in it.
+    pub async fn set_app_data(&mut self, data: Vec<u8>) -> Result<(), Error> {
+        if data == self.wallet.app_data() {
+            return Ok(());
+        }
+        let before = self.wallet.clone();
+        self.wallet.set_app_data(data)?;
+        self.persist_or_restore(before).await
+    }
+
     /// Upload the account's backup to the network's backup courier once a
     /// session, and again whenever the wallet has changed since the last
     /// upload: everything the keyfile holds but the seed, encrypted under a

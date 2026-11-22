@@ -1458,6 +1458,25 @@ impl GlassWallet {
             .map_err(error)
     }
 
+    /// The app data (UTF-8 JSON) the web app keeps with the wallet in its
+    /// keyfile and backup; empty if none.
+    pub fn app_data(&self) -> Result<String, JsValue> {
+        String::from_utf8(self.service()?.app_data().to_vec()).map_err(error)
+    }
+
+    /// Replace the app data with `data` (at most 64 KiB) and save it, which
+    /// makes a backup due.
+    pub async fn set_app_data(&self, data: String) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .set_app_data(data.into_bytes())
+            .await
+            .map_err(service_error)
+    }
+
     /// The contact card on the already-issued address at `index`: a signed
     /// request for any amount, naming this wallet's courier.
     pub fn contact_card(&self, index: u32) -> Result<String, JsValue> {

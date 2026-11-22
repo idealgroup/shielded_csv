@@ -288,6 +288,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
+      if (name === "./app-data.js") return require("../client/src/app-data.js");
+      if (name === "./given-gifts.js") return require("../client/src/given-gifts.js");
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
       if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
