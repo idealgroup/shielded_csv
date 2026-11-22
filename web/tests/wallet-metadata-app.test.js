@@ -2027,7 +2027,7 @@ for (const fail of [false, true]) {
       cycle = driver.cycle();
       await receiving;
       await app.click("Queued payment"); await app.click("Remove");
-      await app.expand("Request");
+      await app.expand("You requested");
       await app.click("Remove this request");
       const hidden = () => {
         assert.equal(app.button("Queued payment"), undefined);
@@ -2059,7 +2059,7 @@ for (const fail of [false, true]) {
       await act(async () => { release(); await cycle; await driver.serialized(() => {}); await tick(); });
       if (fail) {
         assert.ok(app.button("Queued payment"), "failed queue deletion returns its unpaid row");
-        await app.expand("Request");
+        await app.expand("You requested");
         assert.ok(app.button("Remove this request"), "failed request deletion returns its row");
         assert.match(app.host.textContent, /Could not save wallet data/);
         assert.match(app.host.textContent, /Could not remove request/);
