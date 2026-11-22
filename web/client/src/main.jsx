@@ -4174,8 +4174,9 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
   // the secret of a gift that may be this network's.
   const given = [...gifts].reverse().map((g) => {
     const here = wallet.givenHere(g);
+    const funding = paying.find((t) => t.direction === "OUTGOING" && t.counterparty === g.address);
     return {
-      id: `gift-${g.id}`,
+      id: funding?.id ?? `gift-${g.id}`,
       direction: "OUTGOING",
       amount: g.amount,
       status: "GIFT",
@@ -4244,7 +4245,7 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
                       icon={DELETE_ICON}
                       label={confirming === tx.id ? "Remove anyway" : "Remove"}
                       primary={confirming === tx.id}
-                      onClick={() => (received || confirming === tx.id ? onRemoveGift(tx.gift) : setConfirming(tx.id))}
+                      onClick={() => (received || confirming === tx.id ? (setOpenId(null), onRemoveGift(tx.gift)) : setConfirming(tx.id))}
                     />
                   )}
                 </>
