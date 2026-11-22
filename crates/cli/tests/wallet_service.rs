@@ -11703,8 +11703,10 @@ async fn rotation_reopen_confirms_applied_state_before_a_cancellation() {
 
     let revision = bob.wallet().revision();
     bob.cancel_contact_request(bob_id, hash).await.unwrap();
-    assert_eq!(bob.wallet().revision(), revision);
-    assert_eq!(storage.writes.load(Ordering::SeqCst), 2);
+    // Only the saved outcome of the cancelled request is new; the rotation
+    // was confirmed by the failed attempt.
+    assert_eq!(bob.wallet().revision(), revision + 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 3);
     assert_eq!(courier.list(&rotated, 0).unwrap().len(), posted + 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
