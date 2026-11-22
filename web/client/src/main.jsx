@@ -46,6 +46,7 @@ import { contactRequestRows, requestMeta, requestTitle } from "./contact-request
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { routeReceived } from "./received-notice.js";
 import { ActivityFoot, ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
@@ -79,6 +80,8 @@ function readGifts() {
 const GIFT_CHECK_MS = 20000;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
+// How long the notice of a payment received elsewhere than in Activity stays.
+const NOTICE_MS = 5000;
 const PRICE_POLL_MS = 60000;
 const MAX_SATS_DIGITS = 10;
 const MAX_USD_CENTS_DIGITS = 9;
@@ -373,20 +376,43 @@ function isReceiveCelebrationCandidate(tx) {
   return tx.direction === "INCOMING" && tx.status !== "PENDING" && Number(tx.amount) > 0;
 }
 
-// The first incoming transfer not seen before, if any; the first call only
-// learns what is there.
+// The incoming transfers not seen before; the first call only learns what is
+// there.
 function trackReceivedTransfers(transfers, seen) {
   const candidates = transfers.filter(isReceiveCelebrationCandidate);
   if (seen.current === null) {
     seen.current = new Set([...readJson(SEEN_INCOMING_TRANSFERS_KEY, []), ...candidates.map(receiveTransferId)]);
     writeJson(SEEN_INCOMING_TRANSFERS_KEY, [...seen.current].slice(-80));
-    return null;
+    return [];
   }
-  const fresh = candidates.find((tx) => !seen.current.has(receiveTransferId(tx)));
-  if (!fresh) return null;
+  const fresh = candidates.filter((tx) => !seen.current.has(receiveTransferId(tx)));
+  if (!fresh.length) return fresh;
   for (const tx of candidates) seen.current.add(receiveTransferId(tx));
   writeJson(SEEN_INCOMING_TRANSFERS_KEY, [...seen.current].slice(-80));
   return fresh;
+}
+
+// A payment that came in while Request or Send was open: it floats over the
+// bottom of the pane, takes the taps only on itself, and goes by itself.
+function ReceivedNotice({ text, onOpen, onDismiss }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 12 }}
+      transition={SPRING}
+      role="status"
+      className="absolute inset-x-0 bottom-2 z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black"
+    >
+      <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
+        <span className="min-w-0 flex-1 truncate">{text}</span>
+        <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
+      </button>
+      <button type="button" onClick={onDismiss} aria-label="Dismiss" className="grid size-[26px] shrink-0 place-items-center">
+        <Icon path={CLOSE_ICON} className="size-[12px]" />
+      </button>
+    </motion.div>
+  );
 }
 
 // Onboarding
@@ -510,6 +536,7 @@ const REDEEM_ICON = "M160-280v80h640v-80H160Zm0-440h88q-5-9-6.5-19t-1.5-21q0-50 
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
+const COIN_ICON = "M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480t31.5-156T197-763t127-85.5T480-880t156 31.5T763-763t85.5 127T880-480t-31.5 156T763-197t-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm-40-120v-40q-33-5-56-26t-26-54h62q6 17 21 25.5t38 8.5q27 0 41-11t14-27q0-17-12.5-27T466-430q-38-9-62-28.5T380-508q0-30 21-51.5t51-26.5v-34h56v34q30 6 49 23.5t23 42.5h-60q-4-12-16-19.5t-30-7.5q-22 0-34.5 10.5T408-508q0 16 13 26t53 18q40 9 62 29.5t22 53.5q0 32-23 55.5T480-290v10h-40Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
@@ -2741,7 +2768,7 @@ const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet, viewRef }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -2760,6 +2787,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   const [picked, setPicked] = useState(null);
   const [filter, setFilter] = useState("");
   const current = shown ? shown.request : request;
+  if (viewRef) viewRef.current = { view, mode };
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
     try {
@@ -4562,7 +4590,16 @@ export function App() {
   // not news. Later changes roll.
   const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
-  live.current = { tab };
+  // What Request shows: only its code ends when it is paid.
+  const requestView = useRef({ view: "show", mode: "qr" });
+  live.current = { tab, nameOf, requestView };
+  // A payment that came in while the user was elsewhere than Activity.
+  const [notice, setNotice] = useState(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     const sync = () => {
@@ -4679,13 +4716,19 @@ export function App() {
       checkWithdrawals();
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
-      // A payment to the request on screen: show it arriving in Activity.
+      // A payment to the request on screen ends it: show it arriving in
+      // Activity. Any other arrival leaves the tab and shows a notice.
       const fresh = trackReceivedTransfers(history, seen);
-      if (fresh) {
+      if (fresh.length) {
         setGiftNotice(null);
-        requestUsed.current = true;
+        const { tab: at, requestView, nameOf: nameNow } = live.current;
+        const shown = shownRequestNow.current ?? requestNow.current;
+        const address = at === "request" && shown ? (await wallet.parseRequest(shown).catch(() => null))?.address : null;
+        const { activity, notice: text } = routeReceived(fresh, { tab: at, ...requestView.current, address }, nameNow);
+        if (address && fresh.some((tx) => tx.counterparty === address)) requestUsed.current = true;
+        if (activity) showTab("activity");
+        if (text) setNotice({ text, key: Date.now() });
       }
-      if (fresh && live.current.tab === "request") showTab("activity");
     } catch {
     } finally {
       // A refresh follows every change another tab makes to the wallet, and
@@ -5568,6 +5611,11 @@ export function App() {
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                <AnimatePresence initial={false}>
+                  {notice && tab !== "activity" && (
+                    <ReceivedNotice key={notice.key} text={notice.text} onOpen={() => { setNotice(null); showTab("activity"); }} onDismiss={() => setNotice(null)} />
+                  )}
+                </AnimatePresence>
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
@@ -5677,6 +5725,7 @@ export function App() {
                         onCourier={changeCourier}
                         actions={contactActions}
                         onAsk={askContact}
+                        viewRef={requestView}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}
