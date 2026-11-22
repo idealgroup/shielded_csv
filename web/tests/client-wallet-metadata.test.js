@@ -43,7 +43,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let persistRequests = false;
   let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null, sessionFull = false;
   const locks = [];
-  const courierCalls = [], contactCouriers = [];
+  const courierCalls = [], contactCouriers = [], fetched = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
   if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map() });
   const fixture = fixtureWalletStates.get(values);
@@ -190,6 +190,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     parse_request: (network, value) => ({ address: value }),
   };
   const context = {
+    fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
     module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     document: { visibilityState: "hidden", createElement: () => ({ click() {} }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
@@ -298,7 +299,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   }
   vm.runInContext(code, context);
   return {
-    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, requestOwners, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked,
     isLocked: () => holding,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
@@ -680,8 +681,14 @@ test("choosing a courier tells every contact, rewrites the requests issued ahead
   assert.equal(JSON.stringify(app.contactCouriers.at(-1)), '{"id":7,"courier":"https://contact-courier.test"}', "one contact alone");
   const calls = app.contactCouriers.length;
   await app.adapter.setCourier(null);
-  assert.equal(app.contactCouriers.length, calls, "a wallet cannot name no courier to its contacts, so they are not told");
+  assert.equal(JSON.stringify(app.contactCouriers.slice(calls)), '[{}]', "none: the cards name no courier, and every contact is told");
   assert.equal(app.courierCalls.at(-1).courier, undefined, "the wallet's own courier is cleared");
+});
+
+test("a courier is checked by its health route, which needs no signature", async () => {
+  const app = harness({ courier: "https://network-courier.test" });
+  await app.adapter.checkCourier("https://chosen-courier.test/");
+  assert.deepEqual(app.fetched, ["https://chosen-courier.test/health"]);
 });
 
 test("a previous network's wallet is removed only at the revision the user saved or was warned about", async () => {

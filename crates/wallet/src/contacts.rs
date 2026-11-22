@@ -72,6 +72,10 @@ pub struct Contact {
     /// The courier this wallet's cards for the contact name, where it
     /// differs from the wallet's own.
     pub courier: Option<String>,
+    /// The courier named by the card this wallet last sent the contact (the
+    /// introduction's card, the acceptance's, or an update's), where it may
+    /// have posted since: collected at even after the courier changed.
+    pub told: Option<String>,
     /// The requests sent to the contact.
     pub requests: Vec<SentRequest>,
     /// When the last contact update applied was sent, in seconds.
@@ -183,6 +187,7 @@ impl Contacts {
         mine: u32,
         pending: bool,
         sent_at: u64,
+        told: Option<String>,
     ) -> ContactId {
         let id = self.next_id;
         self.next_id += 1;
@@ -194,6 +199,7 @@ impl Contacts {
             pending,
             mine: vec![mine],
             courier: None,
+            told,
             requests: Vec::new(),
             applied_at: 0,
             sent_at,
@@ -322,7 +328,7 @@ mod tests {
     #[test]
     fn updates_apply_once_in_time_order_and_keep_earlier_cards() {
         let mut contacts = Contacts::default();
-        let id = contacts.add("bob".into(), card(1), 3, true, 0);
+        let id = contacts.add("bob".into(), card(1), 3, true, 0, None);
         assert_eq!(contacts.role(3), Role::Contact(id));
         assert_eq!(contacts.role(4), Role::Other);
         assert!(contacts.apply_update(id, card(2), 10));
@@ -351,7 +357,7 @@ mod tests {
     #[test]
     fn update_times_are_strictly_increasing() {
         let mut contacts = Contacts::default();
-        let id = contacts.add("bob".into(), card(1), 3, false, 100);
+        let id = contacts.add("bob".into(), card(1), 3, false, 100, None);
         assert_eq!(contacts.update_time(id, 50), 101);
         assert_eq!(contacts.update_time(id, 500), 500);
     }
@@ -361,8 +367,8 @@ mod tests {
     #[test]
     fn accepting_an_introduction_makes_the_contact_due() {
         let mut contacts = Contacts::default();
-        let pending = contacts.add("bob".into(), card(1), 3, true, 0);
-        let other = contacts.add("eve".into(), card(5), 4, false, 0);
+        let pending = contacts.add("bob".into(), card(1), 3, true, 0, None);
+        let other = contacts.add("eve".into(), card(5), 4, false, 0, None);
         assert!(contacts.due().is_empty());
         assert!(contacts.apply_update(pending, card(2), 10));
         assert_eq!(contacts.due(), vec![pending]);
@@ -377,7 +383,7 @@ mod tests {
     #[test]
     fn cancellations_do_not_evict_other_tombstones() {
         let mut contacts = Contacts::default();
-        let id = contacts.add("bob".into(), card(1), 3, false, 0);
+        let id = contacts.add("bob".into(), card(1), 3, false, 0, None);
         contacts.tombstone(None, [9; 32]);
         for n in 0..=CANCELLED_KEPT as u32 * 2 {
             let mut hash = [0; 32];
@@ -415,8 +421,8 @@ mod tests {
     #[test]
     fn a_cancellation_binds_only_its_sender() {
         let mut contacts = Contacts::default();
-        contacts.add("a".into(), card(1), 3, false, 0);
-        contacts.add("b".into(), card(2), 4, false, 0);
+        contacts.add("a".into(), card(1), 3, false, 0, None);
+        contacts.add("b".into(), card(2), 4, false, 0, None);
         contacts.tombstone(Some(0), [1; 32]);
         assert!(contacts.is_tombstoned(&[1; 32], 0));
         assert!(!contacts.is_tombstoned(&[1; 32], 1));

@@ -1260,8 +1260,9 @@ impl GlassWallet {
     /// Name another courier as this wallet's (`undefined` for none): the
     /// courier new requests name and `receive` pulls from.
     pub fn set_courier(&self, courier: Option<String>) -> Result<(), JsValue> {
-        self.service_mut()?.set_courier(courier);
-        Ok(())
+        self.service_mut()?
+            .set_courier(courier)
+            .map_err(service_error)
     }
 
     /// A payment request (`tscsv1…`) on a fresh address, naming this
@@ -1397,8 +1398,9 @@ impl GlassWallet {
     /// `card` is the contact's current card, the `to` to `pay` it with;
     /// `pending` while it has not accepted the introduction (nothing but an
     /// introduction can be sent it); `courier` the one this wallet's cards
-    /// for it name if not the wallet's own; `applied_at` and `sent_at` the
-    /// times (unix seconds) of the last update from it and to it;
+    /// for it name if not the wallet's own; `card_courier` the one its card
+    /// names (`null`: it takes payments directly only and no messages);
+    /// `applied_at` and `sent_at` the times (unix seconds) of the last update from it and to it;
     /// `requests` those sent to it.
     pub fn contacts(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
@@ -1415,6 +1417,7 @@ impl GlassWallet {
             card: String,
             pending: bool,
             courier: Option<String>,
+            card_courier: Option<String>,
             applied_at: u64,
             sent_at: u64,
             requests: Vec<RequestView>,
@@ -1430,6 +1433,7 @@ impl GlassWallet {
                     card: c.card.0.encode().map_err(error)?,
                     pending: c.pending,
                     courier: c.courier.clone(),
+                    card_courier: c.card.0.courier.clone(),
                     applied_at: c.applied_at,
                     sent_at: c.sent_at,
                     requests: c
@@ -1575,7 +1579,8 @@ impl GlassWallet {
     /// Name `courier` (`undefined` for none) in this wallet's cards for
     /// contact `id`, or for every contact when `id` is `undefined`, which also
     /// sets the wallet's own courier. Each contact is told in a contact
-    /// update; one still pending is told when it accepts.
+    /// update; one still pending is told when it accepts. An update that
+    /// cannot be sent yet is no error: a later pull sends it.
     pub async fn set_contacts_courier(
         &self,
         id: Option<u32>,

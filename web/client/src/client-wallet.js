@@ -1599,10 +1599,11 @@ function courier() {
   return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
 
-// Whether `url` answers as a courier: it lists an empty mailbox.
+// Whether `url` answers as a courier: its health check says it is up (a
+// mailbox is listed with a signature only the wallet can make).
 async function checkCourier(url) {
-  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`, { signal: AbortSignal.timeout(5000) });
-  if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
+  const res = await fetch(`${url.replace(/\/+$/, "")}/health`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok || (await res.text()).trim() !== "OK") throw new Error("That address does not answer as a courier");
 }
 
 // `request` naming the current courier (or none), on the same address, signed
@@ -1620,9 +1621,9 @@ function nameCourier(request) {
 // none (`null`). The wallet takes it up in its queue, behind whatever the
 // background cycle is doing, tells each contact, and rewrites the requests
 // issued ahead to name it, on the same addresses; the returned promise waits
-// for all that, and the choice is remembered only once the wallet has it. A
-// wallet cannot name no courier to its contacts, so none leaves their cards
-// as they are.
+// for all that, and the choice is remembered only once the wallet has it. With
+// none, the cards name no courier: contacts are to pay directly and send
+// nothing. A contact the update cannot reach yet is told by a later pull.
 function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
   return ensureReady().then(() => serialized(async () => {
@@ -1636,8 +1637,7 @@ function setCourier(url) {
         const kept = keptRequests();
         if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
       } catch {}
-      if (chosen) await w.set_contacts_courier(undefined, chosen);
-      else w.set_courier(undefined);
+      await w.set_contacts_courier(undefined, chosen ?? undefined);
     } catch (e) {
       network.courier = previous;
       throw e;

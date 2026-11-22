@@ -1146,6 +1146,9 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
         <p className="text-[12px] leading-snug">
           {contact.pending ? "Waiting for them to accept. Requests can be sent once they have." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
         </p>
+        {!contact.pending && !contact.card_courier && (
+          <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
+        )}
         <div className="flex gap-2 pt-1">
           <PressDepth type="submit" disabled={busy}>Save</PressDepth>
           <PressDepth onClick={onBack} wrapperClassName="ml-auto">Back</PressDepth>
@@ -3339,12 +3342,13 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
             depth={0}
             onClick={() => (c.pending ? onEdit(c) : onPick(c))}
             aria-label={c.pending ? `Edit ${c.name}` : `${verb} ${c.name}`}
+            disabled={!c.pending && !c.card_courier && verb === "Ask"}
             wrapperClassName="min-w-0 flex-1"
-            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending ? "opacity-50" : ""}`}
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending || (!c.card_courier && verb === "Ask") ? "opacity-50" : ""}`}
           >
             <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
             <span className="w-full truncate text-[11.5px]">
-              {c.pending ? "Waiting for them to accept" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
+              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
             </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">

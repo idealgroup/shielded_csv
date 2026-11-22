@@ -723,8 +723,8 @@ and the request tombstones. A contact has a name, its current **card** and its
 earlier cards (the newest 16), the blind indices of this wallet's own cards for it
 (the last is the one it knows), the requests sent it, the times of the last
 update applied and of the last update sent, an optional courier for this wallet's
-cards for it, whether it is owed an update (`due`), the hashes of the requests it
-cancelled, and `pending` while it has not accepted. A card is a signed
+cards for it, the courier named by the card last sent it (`told`), whether it
+is owed an update (`due`), the hashes of the requests it cancelled, and `pending` while it has not accepted. A card is a signed
 any-amount request, persisted as its bech32m text, and names no amount or memo: a
 card that does is refused, in an introduction, an update or `add_contact`.
 
@@ -745,8 +745,14 @@ issues a card for the introducer and posts a `ContactUpdate` to the card the
 introduction carried, authenticated under the public card's key, with the current
 time; `dismiss_introduction` deletes the entry. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
-introduction or update must be for this network, name a courier, and be neither
-an address of the wallet's own nor another contact's.
+introduction or update must be for this network and be neither an address of the
+wallet's own nor another contact's. An introduction and an acceptance must also name
+a courier, since they are posted there: `add_contact` and `accept_introduction`
+refuse a card that names none (`Error::NoCourier`). A contact's card in an update may
+name none: it means "pay me directly only, send me nothing". Requests,
+cancellations and updates to such a contact fail with `Error::NoCourier` (the
+update stays due), and a payment to it is handed over directly, by file or
+download; a later update that names a courier restores messaging.
 
 **Opening entries.** A pull groups the issued addresses by the courier they are
 collected at, cards kept for contacts first, so that an update is applied before
@@ -755,8 +761,14 @@ post (the public card, the cards kept for contacts, and the addresses of request
 sent to them) are collected where the cards name: the contact's own courier if one
 was set for it, else the courier set for every contact
 (`contacts_courier`, which the web app adds to the couriers it collects at, so a
-restored browser finds it), else the wallet's; any other address is collected at
-the wallet's. An entry on the mailbox of a card kept for a contact, or of a request
+restored browser finds it), else the wallet's; and also at the courier named by the
+card last sent that contact (`told`: the introduction's card, the acceptance's, or
+the last update's or new card), if that differs, since the contact posts there until
+it applies a newer card. So an acceptance or payment posted to the courier an
+introduction named is still collected after the wallet changed courier. Any other
+address is collected at the wallet's. A courier whose list or fetch fails does not
+end the pull: the other couriers are pulled and the first error is returned at the
+end. An entry on the mailbox of a card kept for a contact, or of a request
 sent to one, is tried in authenticated mode under that contact's cards, current
 first and then the earlier ones, and then anonymously. Any other mailbox,
 the public card included, is tried anonymously only, and one contact's keys are
@@ -768,9 +780,11 @@ authenticated under the contact's current card (the acceptance of an introductio
 is an update under the public card, which is the pending contact's current card).
 Anonymous mode takes handoffs, and introductions on the public card. Any other
 message is refused like junk. An entry that does not open on a mailbox kept for a
-contact, or on the public card, is not deleted: it is skipped for the session and
-left at the courier to expire, since it may be sealed under a card key not yet
-learned or by a leaked one; on other addresses it is refused and deleted.
+contact is not deleted: it is left at the courier to expire and tried again by each
+later pull, since it may be sealed under a card key not yet learned (an update
+arriving later in the same mailbox) or by a leaked one. On the public card, which
+takes anonymous messages only, and on other addresses nothing legitimate is
+unopenable, so such an entry is refused and deleted.
 
 **Sending.** `send_contact_request`, `cancel_contact_request` and updates are
 always authenticated, under this wallet's current card for the contact, to the
@@ -807,8 +821,12 @@ is kept as an earlier card. `set_contacts_courier(contact, courier)` changes the
 courier this wallet's cards for one contact, or for all (also the wallet's own),
 name, and tells each in an update that keeps the card; cards given earlier at a
 courier the wallet left are no longer collected there. Setting none for all
-contacts is refused (`Error::NoCourier`), and no update is sent whose card names
-no courier. The courier set for all
+contacts (`None`, `None`) clears the contacts' courier and the wallet's own, and
+tells each that it takes payments directly only. A URL that is not a courier URL
+(`is_courier_url`: lowercase, no default port, https or loopback http) is refused,
+here and by `set_courier`. A failure to send an update is not an error: the
+contact stays due and is sent it by a later pull; only invalid input or a failure
+to save is returned. The courier set for all
 contacts is kept with them, so a card sent while the wallet collects at another
 courier (`set_courier`, as the web app does for each courier it uses) still
 names it, and so does a request sent to a contact. `new_contact_card(contact)`
@@ -822,7 +840,10 @@ meanwhile. A pull first sends the updates that are due
 flag, and a failure leaves only that contact due and does not stop the pull.
 
 **Restore.** The keyfile and backup hold the issued count and which addresses are
-the public card and each contact's cards. A restore counts two more addresses as
+the public card and each contact's cards. A backup older than a contact's last card
+cannot open that contact's later messages: they are sealed under a card key the
+restored wallet never had. Re-introduce the contact (a fresh introduction, accepted
+by them) to get a card whose key the wallet holds. A restore counts two more addresses as
 issued than the backup does, so it collects the mailboxes of indices `0` to
 `n + 1`, and marks every contact due an update. A card revealed beyond that
 before the next upload is not collected after a restore. The wallet has no deposit

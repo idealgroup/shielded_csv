@@ -39,7 +39,7 @@ const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
 
-const alice = { id: 1, name: "Alice", card: "alice", pending: false, courier: null, applied_at: 0, sent_at: 0, requests: [] };
+const alice = { id: 1, name: "Alice", card: "alice", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
 const defaultBook = { contacts: [alice], introductions: [] };
 
 async function harness({ book = defaultBook, requested = [], start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {

@@ -177,12 +177,42 @@ impl PublicUrl {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
             });
+        // So must the authority: a host of letters, digits, dots and hyphens
+        // or a bracketed IPv6 literal, and a port of digits with no leading
+        // zero.
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, _)) if !host.ends_with(']') && host.contains(':') => (authority, None),
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        let plain_host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(ipv6) => {
+                !ipv6.is_empty()
+                    && ipv6
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            }
+            None => {
+                !host.is_empty()
+                    && host.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+                    })
+            }
+        };
+        let plain_port = port.is_none_or(|port| {
+            !port.is_empty()
+                && !port.starts_with('0')
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit())
+        });
         if authority.is_empty()
             || authority.ends_with(default_port)
             || url != url.to_ascii_lowercase()
             || !url.is_ascii()
             || url.contains(['?', '#', '@', ' '])
             || !plain_path
+            || !plain_host
+            || !plain_port
         {
             return Err(invalid());
         }
@@ -341,6 +371,11 @@ mod tests {
             ("http://127.0.0.1:8110", "")
         );
         assert_eq!(parse("https://c.example/a/b").prefix, "/a/b");
+        assert_eq!(parse("http://[::1]:8110").origin, "http://[::1]:8110");
+        assert_eq!(
+            parse("https://c.example:8443").origin,
+            "https://c.example:8443"
+        );
         for bad in [
             "ftp://c.example",
             "c.example",
@@ -356,6 +391,12 @@ mod tests {
             "https://c.example/a/../b",
             "https://c.example/a%20b",
             "https://c.example/{x}",
+            "https://c.example:0443",
+            "https://c.example:",
+            "https://c.example\\x",
+            "https://c%2eexample",
+            "https://c.exa\tmple",
+            "https://[]",
         ] {
             assert!(PublicUrl::parse(bad).is_err(), "{bad}");
         }

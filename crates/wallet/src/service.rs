@@ -43,7 +43,7 @@ use crate::contacts::{ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
 use crate::message::{CourierMessage, open_message};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
-use crate::request::{Chain, PaymentRequest, RequestError};
+use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
 use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
@@ -1570,7 +1570,8 @@ impl WalletService {
 
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
-    /// wallet's own, or the one the cards and requests kept for contacts name. The
+    /// wallet's own, or the one the cards and requests kept for contacts name,
+    /// and for a contact also the one its last card told it. The
     /// cards kept for contacts come first, so that a contact update is
     /// applied before the messages sealed under the card it brings.
     fn mailboxes(&self, default: &str) -> Vec<(String, Vec<(u32, Mailbox)>)> {
@@ -1581,19 +1582,29 @@ impl WalletService {
         for index in indices {
             // Where the cards tell contacts to post: their own courier, else
             // the one for every contact, else the wallet's.
-            let courier = match contacts.role(index) {
-                Role::Contact(id) => contacts
-                    .get(id)
-                    .and_then(|c| c.courier.as_deref())
-                    .or(contacts.courier().map(String::as_str)),
-                Role::Public => contacts.courier().map(String::as_str),
-                Role::Other => None,
+            let shared = contacts.courier().map(String::as_str).unwrap_or(default);
+            let mut couriers = Vec::new();
+            match contacts.role(index) {
+                Role::Contact(id) => {
+                    if let Some(contact) = contacts.get(id) {
+                        // Where the contact was last told to post, and where
+                        // the cards name now if that has changed since.
+                        couriers.extend(contact.told.as_deref());
+                        let now = contact.courier.as_deref().unwrap_or(shared);
+                        if !couriers.contains(&now) {
+                            couriers.push(now);
+                        }
+                    }
+                }
+                Role::Public => couriers.push(shared),
+                Role::Other => couriers.push(default),
             }
-            .unwrap_or(default);
-            let mailbox = self.mailbox(index);
-            match groups.iter_mut().find(|(url, _)| url == courier) {
-                Some((_, mailboxes)) => mailboxes.push((index, mailbox)),
-                None => groups.push((courier.to_string(), vec![(index, mailbox)])),
+            for courier in couriers {
+                let mailbox = self.mailbox(index);
+                match groups.iter_mut().find(|(url, _)| url == courier) {
+                    Some((_, mailboxes)) => mailboxes.push((index, mailbox)),
+                    None => groups.push((courier.to_string(), vec![(index, mailbox)])),
+                }
             }
         }
         groups
@@ -1777,8 +1788,12 @@ impl WalletService {
     /// A request issued before keeps the courier it named, so a payment to
     /// it is delivered there. With none, a request names no courier and its
     /// payer hands the proof over itself.
-    pub fn set_courier(&mut self, courier: Option<String>) {
+    pub fn set_courier(&mut self, courier: Option<String>) -> Result<(), Error> {
+        if let Some(courier) = &courier {
+            check_courier_url(courier)?;
+        }
         self.network.courier = courier;
+        Ok(())
     }
 
     /// Read what a payer was given to pay: a request for this wallet's
@@ -3908,8 +3923,8 @@ impl WalletService {
     /// contact updates, the last three only under the contact's current
     /// card key, since an earlier one may have leaked. A message of any
     /// other kind is refused. An entry that does not open is refused too,
-    /// except on a mailbox kept for a contact, where it is skipped for the
-    /// session and left on the courier to expire. A coin proof is credited at once, a
+    /// except on a mailbox kept for a contact, where it is left on the
+    /// courier to expire and opened again by a later pull. A coin proof is credited at once, a
     /// pending coin once its sigil has landed ([`Self::complete_incoming`],
     /// run at the end) and kept meanwhile ([`Self::incoming`]). Requests
     /// and introductions are listed ([`Self::requests`],
@@ -3922,85 +3937,21 @@ impl WalletService {
     /// rejected is deleted from the courier once the wallet is saved, and not
     /// fetched again this session. A credit blocked by this wallet's own
     /// pending ratchet is deferred; other mail is still processed. A courier
-    /// that cannot list or serve a mailbox, or a failure of the wallet's own
-    /// services or storage, ends the pull.
+    /// that cannot list or serve a mailbox ends the pull of its mailboxes
+    /// only: the others are pulled and the first such error is returned at
+    /// the end. A failure of the wallet's own services or storage ends the
+    /// pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
         let default = self.network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to pull coin proofs",
         ))?;
         let mut receipts = Receipts::default();
+        // A courier that cannot be listed or fetched from does not stop the
+        // others: its error is returned once they were pulled.
+        let mut unreachable = None;
         for (url, group) in self.mailboxes(&default) {
-            let client = self.courier_client(&url)?;
-            let mailboxes: Vec<Mailbox> = group.iter().map(|(_, mailbox)| *mailbox).collect();
-            let lists = client.list(&mailboxes).await?;
-            for ((index, mailbox), entries) in group.iter().zip(lists) {
-                for entry in entries {
-                    if self.seen.contains(&entry.id) {
-                        continue;
-                    }
-                    let Some(envelope) = client.fetch(mailbox, &entry.id).await? else {
-                        continue;
-                    };
-                    let outcome = match self.open_entry(*index, mailbox, &envelope) {
-                        Some((sender, message)) => {
-                            self.take_message(*index, sender, message, &url, mailbox, &entry)
-                                .await
-                        }
-                        // On a mailbox kept for a contact, an entry that does
-                        // not open may be a message under a card key not yet
-                        // known, or one a leaked key sealed: it is left to
-                        // expire, not deleted, and not tried again this
-                        // session.
-                        None if self.wallet.contacts().role(*index) != Role::Other => {
-                            self.seen.insert(entry.id);
-                            continue;
-                        }
-                        None => Err(Error::Courier(courier::ClientError::Malformed)),
-                    };
-                    match outcome {
-                        Ok(Taken::Kept) => continue,
-                        Ok(Taken::Done(received)) => {
-                            receipts.received.extend(received.map(|r| *r));
-                            self.consume(&client, mailbox, &entry.id).await;
-                        }
-                        Err(
-                            Error::Pruned(_)
-                            | Error::Unattested
-                            | Error::Wallet(
-                                WalletError::PublicationPending | WalletError::IncomingFull,
-                            ),
-                        ) => receipts.deferred += 1,
-                        // Only failures intrinsic to the entry consume it. In
-                        // particular, a failed node-supplied history proof must
-                        // remain retryable even though it is a WalletError.
-                        Err(
-                            Error::PendingReceiptRejected
-                            | Error::Courier(courier::ClientError::Malformed)
-                            | Error::Wallet(
-                                WalletError::BadCoinProof
-                                | WalletError::CoinProofRejected
-                                | WalletError::Unfinalised
-                                | WalletError::Balance(
-                                    BalanceError::WrongRecipient
-                                    | BalanceError::AlreadyReceived
-                                    | BalanceError::Overflow,
-                                ),
-                            )
-                            | Error::Balance(
-                                BalanceError::WrongRecipient
-                                | BalanceError::AlreadyReceived
-                                | BalanceError::Overflow,
-                            ),
-                        ) => {
-                            self.consume(&client, mailbox, &entry.id).await;
-                            receipts.rejected += 1;
-                        }
-                        // Service, storage and proof-verification failures say
-                        // nothing about this entry. Keep it for a later pull.
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
+            self.pull_group(&url, &group, &mut receipts, &mut unreachable)
+                .await?;
         }
         // Pending coins whose sigil has landed since, this pull's included.
         let completed = self.complete_incoming().await?;
@@ -4008,7 +3959,104 @@ impl WalletService {
         receipts.received.extend(completed.received);
         receipts.rejected += completed.rejected;
         receipts.deferred += completed.deferred;
-        Ok(receipts)
+        unreachable.map_or(Ok(receipts), Err)
+    }
+
+    /// Pull the mailboxes of `group` at the courier `url`. A failure to
+    /// reach it ends only this group, and is kept in `unreachable` if it is
+    /// the first.
+    async fn pull_group(
+        &mut self,
+        url: &str,
+        group: &[(u32, Mailbox)],
+        receipts: &mut Receipts,
+        unreachable: &mut Option<Error>,
+    ) -> Result<(), Error> {
+        let client = match self.courier_client(url) {
+            Ok(client) => client,
+            Err(e) => {
+                unreachable.get_or_insert(e);
+                return Ok(());
+            }
+        };
+        let mailboxes: Vec<Mailbox> = group.iter().map(|(_, mailbox)| *mailbox).collect();
+        let lists = match client.list(&mailboxes).await {
+            Ok(lists) => lists,
+            Err(e) => {
+                unreachable.get_or_insert(e.into());
+                return Ok(());
+            }
+        };
+        for ((index, mailbox), entries) in group.iter().zip(lists) {
+            for entry in entries {
+                if self.seen.contains(&entry.id) {
+                    continue;
+                }
+                let envelope = match client.fetch(mailbox, &entry.id).await {
+                    Ok(Some(envelope)) => envelope,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        unreachable.get_or_insert(e.into());
+                        return Ok(());
+                    }
+                };
+                let outcome = match self.open_entry(*index, mailbox, &envelope) {
+                    Some((sender, message)) => {
+                        self.take_message(*index, sender, message, url, mailbox, &entry)
+                            .await
+                    }
+                    // On a mailbox kept for a contact, an entry that does not
+                    // open may be a message under a card key not yet known,
+                    // or one a leaked key sealed: it is left to expire, not
+                    // deleted, and tried again by a later pull.
+                    None if matches!(self.wallet.contacts().role(*index), Role::Contact(_)) => {
+                        continue;
+                    }
+                    None => Err(Error::Courier(courier::ClientError::Malformed)),
+                };
+                match outcome {
+                    Ok(Taken::Kept) => continue,
+                    Ok(Taken::Done(received)) => {
+                        receipts.received.extend(received.map(|r| *r));
+                        self.consume(&client, mailbox, &entry.id).await;
+                    }
+                    Err(
+                        Error::Pruned(_)
+                        | Error::Unattested
+                        | Error::Wallet(WalletError::PublicationPending | WalletError::IncomingFull),
+                    ) => receipts.deferred += 1,
+                    // Only failures intrinsic to the entry consume it. In
+                    // particular, a failed node-supplied history proof must
+                    // remain retryable even though it is a WalletError.
+                    Err(
+                        Error::PendingReceiptRejected
+                        | Error::Courier(courier::ClientError::Malformed)
+                        | Error::Wallet(
+                            WalletError::BadCoinProof
+                            | WalletError::CoinProofRejected
+                            | WalletError::Unfinalised
+                            | WalletError::Balance(
+                                BalanceError::WrongRecipient
+                                | BalanceError::AlreadyReceived
+                                | BalanceError::Overflow,
+                            ),
+                        )
+                        | Error::Balance(
+                            BalanceError::WrongRecipient
+                            | BalanceError::AlreadyReceived
+                            | BalanceError::Overflow,
+                        ),
+                    ) => {
+                        self.consume(&client, mailbox, &entry.id).await;
+                        receipts.rejected += 1;
+                    }
+                    // Service, storage and proof-verification failures say
+                    // nothing about this entry. Keep it for a later pull.
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The message `envelope` holds in the mailbox at blind index `index`,
@@ -4107,7 +4155,6 @@ impl WalletService {
             }
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {
                 if card.chain == self.network.chain
-                    && card.courier.is_some()
                     && card.amount.is_none()
                     && card.memo.is_none()
                     && self.wallet.index_of(card.address()).is_none()
@@ -4986,6 +5033,17 @@ impl WalletService {
 
 /// A DA transaction id as a node serves it: 32 bytes of hex. What a node
 /// serves is stored in the keyfile and its backup, so nothing else is kept.
+/// Refuse a courier URL that a request could not name.
+fn check_courier_url(url: &str) -> Result<(), Error> {
+    if is_courier_url(url) {
+        Ok(())
+    } else {
+        Err(Error::Request(RequestError::Malformed(
+            "courier is not a courier URL",
+        )))
+    }
+}
+
 fn is_txid(txid: &str) -> bool {
     txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
 }

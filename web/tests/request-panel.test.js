@@ -30,7 +30,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
-  const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, applied_at: 0, sent_at: 0, requests: [] };
+  const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
   const book = { contacts: [alice], introductions: [], requested: [], addresses: {} };
   const wallet = {
     subscribeEvents: () => () => {},

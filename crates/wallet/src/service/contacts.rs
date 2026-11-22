@@ -112,9 +112,6 @@ impl WalletService {
         if card.chain != self.network.chain {
             return Err(Error::WrongNetwork);
         }
-        if card.courier.is_none() {
-            return Err(Error::NoCourier);
-        }
         if card.amount.is_some() || card.memo.is_some() {
             return Err(Error::NotACard);
         }
@@ -137,10 +134,12 @@ impl WalletService {
         card: &PaymentRequest,
     ) -> Result<ContactId, Error> {
         self.check_card(card)?;
+        let courier = card.courier.as_ref().ok_or(Error::NoCourier)?;
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let mine = self.card_at(index, None)?;
-        self.courier_client(card.courier.as_ref().ok_or(Error::NoCourier)?)?
+        let told = mine.courier.clone();
+        self.courier_client(courier)?
             .send(
                 &card.opening,
                 None,
@@ -150,7 +149,7 @@ impl WalletService {
         let id = self
             .wallet
             .contacts_mut()
-            .add(name, card.clone(), index, true, 0);
+            .add(name, card.clone(), index, true, 0, told);
         self.persist().await?;
         Ok(id)
     }
@@ -171,6 +170,7 @@ impl WalletService {
             .ok_or(Error::NoSuchIntroduction)?
             .clone();
         self.check_card(&introduction.card)?;
+        let courier = introduction.card.courier.as_ref().ok_or(Error::NoCourier)?;
         let public = self
             .wallet
             .contacts()
@@ -179,21 +179,24 @@ impl WalletService {
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let time = self.now().unwrap_or(0).max(1);
-        let update = CourierMessage::ContactUpdate {
-            card: self.card_at(index, None)?,
-            time,
-        };
-        self.courier_client(introduction.card.courier.as_ref().ok_or(Error::NoCourier)?)?
+        let mine = self.card_at(index, None)?;
+        let told = mine.courier.clone();
+        let update = CourierMessage::ContactUpdate { card: mine, time };
+        self.courier_client(courier)?
             .send(
                 &introduction.card.opening,
                 Some(&self.wallet.address_key(public)),
                 &update,
             )
             .await?;
-        let id =
-            self.wallet
-                .contacts_mut()
-                .add(name, introduction.card.clone(), index, false, time);
+        let id = self.wallet.contacts_mut().add(
+            name,
+            introduction.card.clone(),
+            index,
+            false,
+            time,
+            told,
+        );
         self.persist().await?;
         self.introductions.retain(|i| i.card != introduction.card);
         self.delete_entry(
@@ -270,7 +273,11 @@ impl WalletService {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
-        let courier = self.confirmed(id)?.courier.clone();
+        let contact = self.confirmed(id)?;
+        if contact.card.0.courier.is_none() {
+            return Err(Error::NoCourier);
+        }
+        let courier = contact.courier.clone();
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let request = self.wallet.signed_request(
@@ -364,13 +371,12 @@ impl WalletService {
             .contacts()
             .update_time(id, self.now().unwrap_or(0));
         let card = self.card_at(contact.my_card(), contact.courier.as_ref())?;
-        if card.courier.is_none() {
-            return Err(Error::NoCourier);
-        }
+        let told = card.courier.clone();
         self.send_to_contact(id, &CourierMessage::ContactUpdate { card, time })
             .await?;
         let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
         contact.sent_at = time;
+        contact.told = told;
         contact.due = false;
         self.persist().await
     }
@@ -380,7 +386,8 @@ impl WalletService {
     /// courier changed ([`Self::set_contacts_courier`]), and when a contact
     /// accepts the introduction. A send clears its contact's due flag; the
     /// first failure is returned after the rest were tried, and only the
-    /// contacts it failed for stay due.
+    /// contacts it failed for stay due (a contact whose card names no courier
+    /// cannot be sent one: [`Error::NoCourier`]).
     pub async fn send_contact_updates(&mut self) -> Result<(), Error> {
         let mut failed = None;
         for id in self.wallet.contacts().due() {
@@ -395,13 +402,18 @@ impl WalletService {
     /// one, for every contact: the courier the wallet then collects those
     /// addresses at, and tells the contact in a contact update that keeps
     /// the card. Cards given before at another courier are no longer
-    /// collected there. Contacts that have not accepted yet are told when
-    /// they do.
+    /// collected there. With no courier, the cards name none: contacts are to
+    /// pay directly and send nothing. Contacts that have not accepted yet are
+    /// told when they do. A failure to send an update is not an error: the
+    /// contact stays due and is sent it by a later pull.
     pub async fn set_contacts_courier(
         &mut self,
         id: Option<ContactId>,
         courier: Option<String>,
     ) -> Result<(), Error> {
+        if let Some(courier) = &courier {
+            check_courier_url(courier)?;
+        }
         let contacts = self.wallet.contacts_mut();
         match id {
             Some(id) => {
@@ -412,14 +424,14 @@ impl WalletService {
                 contacts.set_due(id, true);
             }
             None => {
-                let courier = courier.ok_or(Error::NoCourier)?;
-                contacts.set_courier(Some(courier.clone()));
+                contacts.set_courier(courier.clone());
                 contacts.set_all_due();
-                self.network.courier = Some(courier);
+                self.network.courier = courier;
             }
         }
         self.persist().await?;
-        self.send_contact_updates().await
+        let _ = self.send_contact_updates().await;
+        Ok(())
     }
 
     /// Give contact `id` a fresh card, for instance after a key leak: a
@@ -435,14 +447,13 @@ impl WalletService {
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let card = self.card_at(index, courier.as_ref())?;
-        if card.courier.is_none() {
-            return Err(Error::NoCourier);
-        }
+        let told = card.courier.clone();
         self.send_to_contact(id, &CourierMessage::ContactUpdate { card, time })
             .await?;
         let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
         contact.mine.push(index);
         contact.sent_at = time;
+        contact.told = told;
         self.persist().await
     }
 }

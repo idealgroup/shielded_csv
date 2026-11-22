@@ -171,7 +171,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       add: async (name, card) => {
         contactCalls.push({ name: "add", args: [name, card] });
         const id = book.contacts.length + 1;
-        book.contacts = [...book.contacts, { id, name, card, pending: true, courier: null, applied_at: 0, sent_at: 0, requests: [] }];
+        book.contacts = [...book.contacts, { id, name, card, pending: true, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] }];
         return id;
       },
       rename: async (id, name) => {
@@ -182,7 +182,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         contactCalls.push({ name: "acceptIntroduction", args: [address, name] });
         const intro = book.introductions.find(i => i.address === address);
         book.introductions = book.introductions.filter(i => i !== intro);
-        book.contacts = [...book.contacts, { id: book.contacts.length + 1, name, card: intro.card, pending: false, courier: null, applied_at: 0, sent_at: 0, requests: [] }];
+        book.contacts = [...book.contacts, { id: book.contacts.length + 1, name, card: intro.card, pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] }];
       },
       dismissIntroduction: async address => {
         contactCalls.push({ name: "dismissIntroduction", args: [address] });
@@ -2381,7 +2381,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
   } finally { await app.close(); }
 });
 
-const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, applied_at: 0, sent_at: 0, requests: [] };
+const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
 const sentToAlice = { request: "sent-to-alice", hash: "sent-hash", amount: 5, memo: "dinner" };
 const fromAlice = { request: "alice-asks", hash: "asked-hash", from: 1, fromName: "Alice", address: "alice-asks", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false };
 
