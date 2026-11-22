@@ -26,7 +26,7 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, create } = {}) {
+async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet } = {}) {
   const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
@@ -73,6 +73,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
         React.createElement("h2", null, title), React.createElement("button", { "aria-label": "Close modal", onClick: onClose }), children) };
       if (name === "./motion.jsx") return { Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { ...shellActions(React), formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`) };
+      if (name === "./faucet.jsx") return { faucetLine: () => "Ask for coins", faucetPays: () => false, useFaucetOffers: () => ({}), useFaucetStalled: () => false };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
@@ -94,7 +95,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
-      header, foot, initialMode, onFoot() {}, actions: {}, onCourier() {}, onAsk: async () => {},
+      header, foot, initialMode, onFoot() {}, faucet, actions: {}, onCourier() {}, onAsk: async () => {},
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -225,3 +226,14 @@ for (const destination of ["Contacts", "Request settings"]) {
     } finally { await app.close(); }
   });
 }
+
+test("real RequestPanel: Get coins on the code opens the faucet, and only where the network has one", async () => {
+  const opened = [];
+  const none = await harness();
+  try { assert.equal(none.button("Get coins"), undefined); } finally { await none.close(); }
+  const app = await harness({ faucet: { onOpen: () => opened.push("faucet") } });
+  try {
+    await app.click("Get coins");
+    assert.deepEqual(opened, ["faucet"]);
+  } finally { await app.close(); }
+});
