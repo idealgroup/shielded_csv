@@ -24,10 +24,14 @@ function browser(owner = "a") {
   const metadata = createWalletMetadata({ storage: local, scope });
   metadata.activate(owner);
   const gifts = createGivenGiftStore(local);
-  const appData = createAppData({ metadata, storage: local, gifts });
+  const appData = createAppData({ metadata, storage: local, gifts, addressOf: (secret) => `addr-${secret}` });
   const restore = (raw) => metadata.bind().transact((view) => appData.merge(raw, view));
   return { local, metadata, gifts, appData, restore };
 }
+
+// What the wallet's history says is its own: it paid the gift's address and uses the courier.
+const mine = { funded: new Set([`addr-${SECRET}`]), couriers: new Set(["https://courier.example"]) };
+const nothing = { funded: new Set(), couriers: new Set() };
 
 const request = (name, extra = {}) => ({ request: name, address: name, created: "2026-11-20T10:00:00.000Z", paid: 0, ...extra });
 
@@ -76,7 +80,7 @@ test("a restore brings labels, own requests, gifts, hidden rows and couriers bac
   const gift = a.gifts.add({ secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100 });
   a.gifts.advance(gift.id, "ready");
   return Promise.resolve().then(() => {
-    const blob = a.appData.encode();
+    const blob = a.appData.encode(mine);
     assert.deepEqual(Object.keys(decodeAppData(blob)).sort(), ["glass_couriers", "glass_given_gifts", "glass_hidden_requests", "glass_payees", "glass_requests"]);
     assert.ok(!blob.includes("glass_queued") && !blob.includes("glass_shown_request") && !blob.includes("cache"));
 
@@ -97,7 +101,7 @@ test("a restore brings labels, own requests, gifts, hidden rows and couriers bac
       return b.restore(blob).then((again) => {
         assert.equal(again, false);
         assert.equal(b.gifts.list().length, 1);
-        assert.deepEqual(decodeAppData(b.appData.encode()), decodeAppData(blob));
+        assert.deepEqual(decodeAppData(b.appData.encode(mine)), decodeAppData(blob));
       });
     });
   });
@@ -106,7 +110,7 @@ test("a restore brings labels, own requests, gifts, hidden rows and couriers bac
 test("a restore does not overwrite newer local values or bring back faucet asks", async () => {
   const a = browser();
   await a.metadata.bind().transact((view) => view.setItem("glass_payees", JSON.stringify({ addr1: "old" })));
-  const blob = a.appData.encode();
+  const blob = a.appData.encode(mine);
   const b = browser();
   await b.metadata.bind().transact((view) => {
     view.setItem("glass_payees", JSON.stringify({ addr1: "newer" }));
@@ -117,13 +121,26 @@ test("a restore does not overwrite newer local values or bring back faucet asks"
   await b.restore(withFaucet);
   assert.deepEqual(JSON.parse(b.metadata.getItem("glass_payees")), { addr1: "newer" });
   assert.deepEqual(JSON.parse(b.metadata.getItem("glass_requests")).map((row) => row.request).sort(), ["faucet-ask", "kept"]);
-  assert.deepEqual(decodeAppData(b.appData.encode()).glass_requests.map((row) => row.request), ["kept"]);
+  assert.deepEqual(decodeAppData(b.appData.encode(mine)).glass_requests.map((row) => row.request), ["kept"]);
+});
+
+test("another wallet's gifts and couriers are not in the blob, this wallet's are", () => {
+  const a = browser();
+  const OTHER = "fedcba9876543210fedcba9876543210";
+  a.gifts.add({ secret: SECRET, created: "2026-11-20T10:00:00.000Z" });
+  // A record from before gifts carried an address is judged by the address its secret names.
+  a.gifts.add({ secret: OTHER, address: "addr-elsewhere", created: "2026-11-20T10:00:00.000Z" });
+  a.local.setItem("glass_couriers", JSON.stringify(["https://courier.example", "https://other-wallets.example"]));
+  const keys = decodeAppData(a.appData.encode(mine));
+  assert.deepEqual(keys.glass_given_gifts.map((gift) => gift.secret), [SECRET]);
+  assert.deepEqual(keys.glass_couriers, ["https://courier.example"]);
+  assert.equal(a.appData.encode(nothing), "");
 });
 
 test("another wallet's metadata is not read, and an unreadable blob changes nothing", async () => {
   const a = browser("a");
   await a.metadata.bind().transact((view) => view.setItem("glass_payees", JSON.stringify({ x: "1" })));
   a.metadata.activate("b");
-  assert.equal(a.appData.encode(), "");
+  assert.equal(a.appData.encode(mine), "");
   assert.equal(await a.restore("garbage"), false);
 });
