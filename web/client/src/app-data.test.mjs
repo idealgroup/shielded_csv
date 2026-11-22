@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { APP_DATA_BUDGET, createAppData, decodeAppData, encodeAppData, mergeKey } from "./app-data.js";
+import { APP_DATA_BUDGET, ownedBy, createAppData, decodeAppData, encodeAppData, mergeKey } from "./app-data.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
@@ -143,4 +143,23 @@ test("another wallet's metadata is not read, and an unreadable blob changes noth
   a.metadata.activate("b");
   assert.equal(a.appData.encode(mine), "");
   assert.equal(await a.restore("garbage"), false);
+});
+
+test("what the wallet owns is read from the raw wasm history, where a payment is \"sent\"", () => {
+  const entry = (direction, counterparty, courier = null) => ({
+    id: 1, direction, amount: 1, counterparty, coin: "00", nullifier: null, status: "confirmed",
+    confirmation: "confirmed", proof_delivered: false, handoff_delivered: false, timestamp: 1, courier, request_courier: courier,
+  });
+  const w = {
+    history: () => [entry("sent", `addr-${SECRET}`, "https://courier.example"), entry("received", "addr-received", "https://received.example")],
+    contacts_courier: () => "https://collect.example",
+    contacts: () => [{ courier: null, card_courier: "https://contact.example" }],
+  };
+  const owned = ownedBy(w);
+  assert.deepEqual([...owned.funded], [`addr-${SECRET}`]);
+  assert.ok(owned.couriers.has("https://collect.example") && owned.couriers.has("https://contact.example") && owned.couriers.has("https://courier.example"));
+  const a = browser();
+  a.gifts.add({ secret: SECRET, created: "2026-11-20T10:00:00.000Z" });
+  a.gifts.add({ secret: "fedcba9876543210fedcba9876543210", address: "addr-foreign", created: "2026-11-20T10:00:00.000Z" });
+  assert.deepEqual(decodeAppData(a.appData.encode(owned)).glass_given_gifts.map((gift) => gift.secret), [SECRET]);
 });

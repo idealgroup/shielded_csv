@@ -33,7 +33,7 @@ import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
-import { createAppData } from "./app-data.js";
+import { createAppData, ownedBy } from "./app-data.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { removalGuard } from "./previous-network.js";
 
@@ -840,12 +840,7 @@ async function syncAppDataLocked() {
     appDataMerged = view.token;
     if (changed) metadata.refresh();
   }
-  const history = w.history();
-  const owned = {
-    funded: new Set(history.filter((t) => t.direction === "sent").map((t) => t.counterparty)),
-    couriers: new Set([w.contacts_courier(), ...w.contacts().flatMap((c) => [c.courier, c.card_courier]), ...history.flatMap((t) => [t.courier, t.request_courier])].filter(Boolean)),
-  };
-  const encoded = appData.encode(owned);
+  const encoded = appData.encode(ownedBy(w));
   if (encoded !== w.app_data()) await w.set_app_data(encoded);
 }
 

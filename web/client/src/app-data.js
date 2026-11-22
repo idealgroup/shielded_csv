@@ -70,6 +70,16 @@ export function mergeKey(name, local, incoming) {
   return local;
 }
 
+// What the wasm wallet `w` says is its own, from its raw history (`direction`
+// is "sent" or "received"): the addresses it paid and the couriers it uses.
+export function ownedBy(w) {
+  const history = w.history();
+  return {
+    funded: new Set(history.filter((t) => t.direction === "sent").map((t) => t.counterparty)),
+    couriers: new Set([w.contacts_courier(), ...w.contacts().flatMap((c) => [c.courier, c.card_courier]), ...history.flatMap((t) => [t.courier, t.request_courier])].filter(Boolean)),
+  };
+}
+
 // The app data over the browser's stores: `metadata` is the wallet-scoped
 // store (`createWalletMetadata`), `storage` the plain one for the couriers,
 // `gifts` the given-gift store, and `addressOf(secret)` the address a gift
