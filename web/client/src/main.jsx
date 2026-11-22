@@ -1154,10 +1154,6 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
         {!contact.pending && !contact.card_courier && (
           <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
         )}
-        <div className="flex justify-end gap-2 pt-1">
-          <PressDepth onClick={onBack}>Back</PressDepth>
-          <PressDepth type="submit" disabled={busy}>Save</PressDepth>
-        </div>
       </form>
       <div className="flex flex-col gap-1.5">
         <span className="text-[12px] font-semibold">Courier for this contact</span>
@@ -1183,6 +1179,10 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
         </div>
       )}
       {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      <div className="flex justify-end gap-2 pt-1">
+        <PressDepth onClick={onBack}>Back</PressDepth>
+        <PressDepth onClick={rename} disabled={busy}>Save</PressDepth>
+      </div>
     </div>
   );
 }
@@ -2575,7 +2575,11 @@ const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
 // Digits and delete; `onAdd` puts a + key in the corner beside 0, styled
 // like delete: Send's next payment.
-function Keypad({ onPress, onAdd }) {
+// Its keys grow with the screen's height, from 36 px to 64 px: Send's pad
+// from the height of a 667 px screen, whose payment list takes the rest,
+// Request's from a 568 px one, which has no list to take it.
+function Keypad({ onPress, onAdd, roomy }) {
+  const tall = roomy ? "h-[clamp(36px,calc(36px_+_(100dvh_-_568px)/3.5),64px)]!" : "h-[clamp(36px,calc(36px_+_(100dvh_-_667px)/6),64px)]!";
   const pad = useRef(null);
   useKeypadKeyboard(pad, onPress);
   return (
@@ -2586,12 +2590,12 @@ function Keypad({ onPress, onAdd }) {
             key={key}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
-            className="h-9! w-full text-[20px]! font-normal"
+            wrapperClassName="h-full w-full" className={`${tall} w-full text-[20px]! font-normal`}
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
         ) : onAdd ? (
-          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full">
+          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className={`${tall} w-full`}>
             <Icon path={ADD_ICON} className="size-6" />
           </PressDepth>
         ) : (
@@ -2925,6 +2929,21 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         }
         className="min-w-0 flex-1"
       />
+    ) : view === "pad" ? (
+      // The request's tag, as the QR card has it, over the pad it is typed on.
+      <div className="flex min-h-10 min-w-0 flex-1 items-center self-start rounded-[6px] bg-black px-3 py-2 text-[14px] leading-[18px] text-white dark:bg-white dark:text-black" style={{ marginTop: 20 }}>
+        <span className="min-w-0 truncate">
+          <span className="mr-1.5 whitespace-nowrap text-[17px] font-semibold">{amount.sats ? formatBtc(amount.sats) : "₿ 0"}</span>
+          {memo ? (
+            <>
+              <Icon path={MESSAGE_ICON} className="mr-1 inline size-[13px] align-[-2px]" />
+              <span className="font-semibold">{memo}</span>
+            </>
+          ) : (
+            <span>{amount.sats ? formatUsd(amount.sats, price) || "" : "Any amount"}</span>
+          )}
+        </span>
+      </div>
     ) : (
       <span className="min-w-0 flex-1" />
     );
@@ -2951,16 +2970,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           {field}
           <div className="flex gap-1.5 pt-[20px]">{buttons}</div>
         </div>
-        {/* The pad's message, right under the field and the buttons: it
-            takes the rest of the top section and the head of the pane,
-            which the pad, at the pane's foot, leaves free. */}
-        <AnimatePresence initial={false}>
-          {view === "pad" && !picked?.faucet && (
-            <motion.div key="message" {...FADE} className="absolute inset-x-0 top-[66px]">
-              <MessageBox value={memo} onChange={setMemo} />
-            </motion.div>
-          )}
-        </AnimatePresence>
       </div>
     );
   return (
@@ -2989,12 +2998,13 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" ? (
-            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col pt-[58px]">
-              {/* The message extends 46 px into this pane. Keep its room,
-                  and scroll the pad beneath it on short screens. */}
+            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              {/* The message is the pad's first row; the amount takes what
+                  height the keys leave, and the pad scrolls on short screens. */}
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
-                <div className="flex min-h-full flex-col justify-end">
-                  <div className="shrink-0">
+                <div className="flex min-h-full flex-col">
+                  {!picked?.faucet && <div className="-mt-[12px] shrink-0"><MessageBox value={memo} onChange={setMemo} /></div>}
+                  <div className="flex flex-1 flex-col justify-center">
                     <AmountLine
                       amount={amount}
                       price={price}
@@ -3006,7 +3016,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                         </span>
                       }
                     />
-                    <Keypad onPress={amount.press} />
+                  </div>
+                  <div className="shrink-0">
+                    <Keypad onPress={amount.press} roomy />
                     <div className="mt-2">
                       {picked ? (
                         <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
