@@ -112,9 +112,13 @@ pub struct Contacts {
     public: Option<u32>,
     contacts: Vec<Contact>,
     next_id: ContactId,
-    /// Request hashes this wallet has paid, dismissed or seen cancelled,
-    /// oldest first.
-    tombstones: Vec<Digest>,
+    /// Request hashes to ignore, oldest first: with no contact, requests
+    /// this wallet paid or dismissed, whoever sends them; with one, requests
+    /// that contact cancelled, from that contact only.
+    tombstones: Vec<(Option<ContactId>, Digest)>,
+    /// The courier this wallet's cards name for contacts with no courier of
+    /// their own; with none, the wallet's courier at the time.
+    courier: Option<String>,
     /// Set by a restore from backup: the contacts are each sent a fresh
     /// update, since the backup may predate the last one.
     updates_due: bool,
@@ -224,20 +228,33 @@ impl Contacts {
         now.max(self.get(id).map_or(0, |c| c.sent_at + 1))
     }
 
-    pub fn is_tombstoned(&self, request_hash: &Digest) -> bool {
-        self.tombstones.contains(request_hash)
+    /// Whether a request with hash `request_hash` from contact `from` is to
+    /// be ignored: paid or dismissed, or cancelled by that contact.
+    pub fn is_tombstoned(&self, request_hash: &Digest, from: ContactId) -> bool {
+        self.tombstones
+            .iter()
+            .any(|(by, hash)| hash == request_hash && by.is_none_or(|by| by == from))
     }
 
-    pub(crate) fn tombstone(&mut self, request_hash: Digest) {
-        if !self.is_tombstoned(&request_hash) {
-            self.tombstones.push(request_hash);
+    /// Ignore requests with hash `request_hash`: from contact `by` only if
+    /// given (it cancelled them), else from anyone (paid or dismissed).
+    pub(crate) fn tombstone(&mut self, by: Option<ContactId>, request_hash: Digest) {
+        if !self.tombstones.contains(&(by, request_hash)) {
+            self.tombstones.push((by, request_hash));
             if self.tombstones.len() > TOMBSTONES_KEPT {
                 self.tombstones.remove(0);
             }
         }
     }
 
-    pub(crate) fn clear_couriers(&mut self) {
+    /// The courier cards name for contacts with no courier of their own.
+    pub fn courier(&self) -> Option<&String> {
+        self.courier.as_ref()
+    }
+
+    /// Name `courier` in every card: the default, and no contact's own.
+    pub(crate) fn set_courier(&mut self, courier: Option<String>) {
+        self.courier = courier;
         for contact in &mut self.contacts {
             contact.courier = None;
         }
@@ -312,13 +329,28 @@ mod tests {
         for n in 0..=TOMBSTONES_KEPT as u32 {
             let mut hash = [0; 32];
             hash[..4].copy_from_slice(&n.to_be_bytes());
-            contacts.tombstone(hash);
+            contacts.tombstone(None, hash);
         }
-        assert!(!contacts.is_tombstoned(&[0; 32]));
-        assert!(contacts.is_tombstoned(&{
-            let mut hash = [0; 32];
-            hash[..4].copy_from_slice(&1u32.to_be_bytes());
-            hash
-        }));
+        assert!(!contacts.is_tombstoned(&[0; 32], 0));
+        assert!(contacts.is_tombstoned(
+            &{
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&1u32.to_be_bytes());
+                hash
+            },
+            0
+        ));
+    }
+
+    /// A contact's cancellation covers only its own requests; a payment or
+    /// dismissal covers the request whoever sends it.
+    #[test]
+    fn a_cancellation_binds_only_its_sender() {
+        let mut contacts = Contacts::default();
+        contacts.tombstone(Some(1), [1; 32]);
+        assert!(contacts.is_tombstoned(&[1; 32], 1));
+        assert!(!contacts.is_tombstoned(&[1; 32], 2));
+        contacts.tombstone(None, [2; 32]);
+        assert!(contacts.is_tombstoned(&[2; 32], 1) && contacts.is_tombstoned(&[2; 32], 2));
     }
 }

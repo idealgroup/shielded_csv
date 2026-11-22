@@ -2125,7 +2125,7 @@ async fn a_rotated_public_card_goes_stale_and_a_courier_change_is_told() {
     let moved = bob.contact_card(bobs_id).unwrap();
     // The card is kept, its courier changed.
     assert_eq!(moved.address(), before.address());
-    assert_eq!(moved.courier, Some(url2));
+    assert_eq!(moved.courier, Some(url2.clone()));
     assert!(bob.contact(bobs_id).unwrap().earlier.is_empty());
     bob.send_contact_request(bobs_id, Some(Value(1)), None)
         .await
@@ -2133,6 +2133,21 @@ async fn a_rotated_public_card_goes_stale_and_a_courier_change_is_told() {
     assert_eq!(courier2.list(&moved.address(), 0).unwrap().len(), 1);
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.requests().len(), 1);
+
+    // Alice moves every card to the second courier, then collects at the
+    // first for a while, as a wallet using several couriers does: a card she
+    // sends meanwhile still names the courier set for her contacts.
+    alice
+        .set_contacts_courier(None, Some(url2.clone()))
+        .await
+        .unwrap();
+    alice.set_courier(network.courier.clone());
+    alice.new_contact_card(alices_id).await.unwrap();
+    alice.set_courier(Some(url2.clone()));
+    bob.receive(Origin::Courier).await.unwrap();
+    let fresh = bob.contact_card(bobs_id).unwrap();
+    assert_ne!(fresh.address(), moved.address());
+    assert_eq!(fresh.courier, Some(url2));
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(dir2).unwrap();
 }

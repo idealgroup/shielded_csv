@@ -721,7 +721,9 @@ keeps it with the contact: its address counts as one of the wallet's cards for
 the contact, so the contact's authenticated handoff to it opens. The recipient
 lists it with the contact whose key authenticated it (`requests`,
 `Requested::from`). Paying a request, `dismiss_request(hash)` and a cancellation
-from the contact each add its request hash to the tombstones (the newest 1000,
+from the contact each add its request hash to the tombstones (the newest 1000; a
+cancellation covers that contact's requests only, so no contact can cancel
+another's,
 saved with the payment, so an unmade payment unmakes its tombstone) and delete its
 entry from the courier. A tombstoned request that arrives again, in this or a later
 session, is deleted unlisted. A request with the same terms and a new nonce has
@@ -736,7 +738,10 @@ the current one only changes its courier; another becomes current and the old on
 is kept as an earlier card. `set_contacts_courier(contact, courier)` changes the
 courier this wallet's cards for one contact, or for all (also the wallet's own),
 name, and tells each in an update that keeps the card; cards given earlier at a
-courier the wallet left are no longer collected there. `new_contact_card(contact)`
+courier the wallet left are no longer collected there. The courier set for all
+contacts is kept with them, so a card sent while the wallet collects at another
+courier (`set_courier`, as the web app does for each courier it uses) still
+names it. `new_contact_card(contact)`
 issues a fresh address for it, sent in an update authenticated under the card it
 replaces, and only on the user's request. A pull first sends the updates that
 are due (`send_contact_updates`): after a restore, and after a courier change that

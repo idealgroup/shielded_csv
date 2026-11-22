@@ -3738,7 +3738,7 @@ impl WalletService {
             (Some(from), CourierMessage::Request { request }) => {
                 let hash = request.request_hash().map_err(Error::Request)?;
                 if request.chain != self.network.chain
-                    || self.wallet.contacts().is_tombstoned(&hash)
+                    || self.wallet.contacts().is_tombstoned(&hash, from)
                 {
                     return Ok(Taken::Done(None));
                 }
@@ -3758,8 +3758,10 @@ impl WalletService {
                 }
                 Ok(Taken::Kept)
             }
-            (Some(_), CourierMessage::Cancel { request_hash }) => {
-                self.wallet.contacts_mut().tombstone(request_hash);
+            (Some(from), CourierMessage::Cancel { request_hash }) => {
+                self.wallet
+                    .contacts_mut()
+                    .tombstone(Some(from), request_hash);
                 self.persist().await?;
                 self.forget_requests().await;
                 Ok(Taken::Done(None))

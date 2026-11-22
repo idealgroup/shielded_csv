@@ -57,13 +57,18 @@ impl WalletService {
         &self.introductions
     }
 
-    /// A signed card for the address at `index`, naming `courier` or else
-    /// this wallet's own.
+    /// A signed card for the address at `index`, naming `courier`, else the
+    /// courier set for every contact ([`Self::set_contacts_courier`]), else
+    /// this wallet's own. Not the wallet's courier of the moment alone: a
+    /// caller collecting at several couriers sets each in turn.
     fn card_at(&self, index: u32, courier: Option<&String>) -> Result<PaymentRequest, Error> {
         Ok(self.wallet.signed_request(
             self.network.chain,
             index,
-            courier.or(self.network.courier.as_ref()).cloned(),
+            courier
+                .or(self.wallet.contacts().courier())
+                .or(self.network.courier.as_ref())
+                .cloned(),
             None,
             None,
         )?)
@@ -308,7 +313,7 @@ impl WalletService {
     /// it is posted again: it is deleted from the courier. A request paid or
     /// seen cancelled is dealt with the same way.
     pub async fn dismiss_request(&mut self, request_hash: Digest) -> Result<(), Error> {
-        self.wallet.contacts_mut().tombstone(request_hash);
+        self.wallet.contacts_mut().tombstone(None, request_hash);
         self.persist().await?;
         self.forget_requests().await;
         Ok(())
@@ -320,7 +325,7 @@ impl WalletService {
         if request.signature.is_some()
             && let Ok(hash) = request.request_hash()
         {
-            self.wallet.contacts_mut().tombstone(hash);
+            self.wallet.contacts_mut().tombstone(None, hash);
         }
     }
 
@@ -329,7 +334,7 @@ impl WalletService {
     pub(super) async fn forget_requests(&mut self) {
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
             .into_iter()
-            .partition(|r| self.wallet.contacts().is_tombstoned(&r.hash()));
+            .partition(|r| self.wallet.contacts().is_tombstoned(&r.hash(), r.from));
         self.requests = kept;
         for request in gone {
             self.delete_entry(&request.courier, request.mailbox, &request.entry)
@@ -405,8 +410,8 @@ impl WalletService {
                     .courier = courier;
             }
             None => {
+                contacts.set_courier(courier.clone());
                 self.network.courier = courier;
-                contacts.clear_couriers();
             }
         }
         contacts.set_updates_due(true);
