@@ -283,7 +283,7 @@ enum Commands {
     /// coins can be made first and published together. Refused while a
     /// publication awaits its ratchet.
     CreateCoin {
-        /// The payee's payment request, or a bare address (64 hex chars).
+        /// The payee's payment request; a bare address is refused.
         #[arg(long)]
         to: String,
         /// Required unless the request names an amount.
