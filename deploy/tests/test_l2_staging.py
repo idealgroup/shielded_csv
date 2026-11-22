@@ -23,7 +23,8 @@ class L2Staging(unittest.TestCase):
         """Run the workflow's render step from the repository root, with
         `runner` as RUNNER_TEMP; returns the result and the rendered path."""
         env = {**os.environ, "RUNNER_TEMP": str(runner), "L2_PUBLISHER_PUBKEY": "aa" * 32,
-               "L2_VALIDATOR_PUBKEY": "b0" * 32, "L2_SCAN_START_HEIGHT": "123456", **env}
+               "L2_VALIDATOR_PUBKEY": "b0" * 32, "L2_SCAN_START_HEIGHT": "123456",
+               "DEPLOY_HOST": "l2.example", **env}
         result = subprocess.run(["bash", "-e", "-c", step_script("Render the node config")],
                                 cwd=ROOT, env=env, capture_output=True, text=True)
         return result, runner / "l2-config/glass_coins_l2.toml"
@@ -190,6 +191,7 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
                     "L2_PUBLISHER_PUBKEY": "12" * 32,
                     "L2_VALIDATOR_PUBKEY": "22" * 32,
                     "L2_SCAN_START_HEIGHT": "123456",
+                    "DEPLOY_HOST": "l2.example",
                 }
                 # The copy step stages the config the render step wrote,
                 # and nothing without it.
@@ -273,7 +275,7 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
             (base / "template.toml").write_text((ROOT / "deploy/glass_coins_l2.toml").read_text()
                                                 .replace("scan_start_height = 0", "scan_start_height = 5"))
             env = {**os.environ, "L2_PUBLISHER_PUBKEY": "aa" * 32, "L2_VALIDATOR_PUBKEY": "b0" * 32,
-                   "L2_SCAN_START_HEIGHT": "7"}
+                   "L2_SCAN_START_HEIGHT": "7", "DEPLOY_HOST": "l2.example"}
             result = subprocess.run(["bash", str(script), str(base / "template.toml"), str(base / "out.toml")],
                                     env=env, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)

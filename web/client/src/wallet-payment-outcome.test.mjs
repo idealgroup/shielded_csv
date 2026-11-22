@@ -203,3 +203,13 @@ test("wallet replacement and lock-acquisition failures before pay are not-made",
   assert.equal(locked.paymentOutcome, "not-made");
   assert.equal(b.calls(), 0);
 });
+
+test("a payment tells its payee who paid only when the payer opted in", async () => {
+  const seen = [];
+  const b = sharedWallet({ pay: async (items) => { seen.push(items); return { ids: items.map((_, i) => i + 10) }; } });
+  const driver = createWalletDriver(b.options);
+  await driver.pay("alice", 3);
+  await driver.pay("alice", 3, { tellSender: true });
+  await driver.payMany([{ to: "alice", amount: 1, tellSender: true }, { to: "bob", amount: 2 }]);
+  assert.deepEqual(seen.flat().map(({ tell_sender }) => tell_sender), [false, true, true, false]);
+});

@@ -25,15 +25,18 @@ test("WASM marks only typed service verdicts as terminal gift errors", async () 
   };
   let rejectCourier = false;
   globalThis.fetch = async (request) => {
-    const response = rejectCourier ? new Response("already received; holds no coin", { status: 503 }) : Response.json({ entries: [] });
+    const response = rejectCourier ? new Response("already received; holds no coin", { status: 503 }) : Response.json({ lists: [] });
     Object.defineProperty(response, "url", { value: request.url });
     return response;
   };
   await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   const made = await GlassWallet.create(network);
-  await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), 0), (e) => e.giftCode === "NothingToSweep");
-  await assert.rejects(GlassWallet.prepare_gift_sweep(network, "01".repeat(16)), (e) => e.giftCode === "NothingToSweep");
+  // The courier's lists are sealed to each mailbox's key, which a test
+  // cannot make: a reply that does not open is a plain failure, not a verdict.
+  const malformed = (e) => e.giftCode === undefined && e.message.includes("malformed");
+  await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), 0), malformed);
+  await assert.rejects(GlassWallet.prepare_gift_sweep(network, "01".repeat(16)), malformed);
   rejectCourier = true;
   await assert.rejects(GlassWallet.sweep_gift(network, "01".repeat(16), 0), (e) => e.giftCode === undefined && e.message.includes("already received"));
   await assert.rejects(GlassWallet.prepare_gift_sweep(network, "01".repeat(16)), (e) => e.giftCode === undefined && e.message.includes("already received"));

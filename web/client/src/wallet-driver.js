@@ -176,22 +176,21 @@ export function createWalletDriver({
         emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
       }
     }
-    const couriers = couriersUsed();
+    // The courier the contacts' cards name too: a restored browser has not
+    // chosen it, and its mailboxes are collected there.
+    const couriers = [...new Set([...couriersUsed(), await step(() => w.contacts_courier())].filter(Boolean))];
     if (couriers.length) {
-      // Payments pending for this wallet and requests sent to it, the newest
-      // request too, since the wallet keeps only so many.
-      const mail = () => step(() => `${w.incoming().length} ${w.requests().at(-1)?.request}`);
+      // Payments pending for this wallet, requests sent to it (the newest
+      // too, since the wallet keeps only so many), introductions, and the
+      // contacts' state, which an acceptance or update changes.
+      const mail = () => step(() => JSON.stringify([
+        w.incoming().length, w.requests().at(-1)?.request, w.introductions(), w.contacts(),
+      ]));
       const before = await mail();
-      // One step, so no request is issued while another courier is set.
+      // The wallet's own courier stays, so no card or request names another.
       await step(async () => {
-        try {
-          for (const courier of couriers) {
-            w.set_courier(courier);
-            await w.receive().catch(() => {});
-          }
-        } finally {
-          w.set_courier(network.courier ?? undefined);
-        }
+        w.set_collect_couriers(couriers);
+        await w.receive().catch(() => {});
       });
       if ((await mail()) !== before) emitWalletEvent({ type: "mail_arrived" });
     }
@@ -208,7 +207,7 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats, { beforePay } = {}) {
+  async function pay(request, sats, { beforePay, tellSender = false } = {}) {
     let owner, items;
     try {
       owner = acting();
@@ -217,7 +216,7 @@ export function createWalletDriver({
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
       const to = String(request).trim();
       const parsed = await parseRequest(to);
-      items = [{ to, amount, download: !parsed.courier }];
+      items = [{ to, amount, download: !parsed.courier, tell_sender: tellSender }];
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
@@ -230,9 +229,9 @@ export function createWalletDriver({
     try {
       owner = acting();
       items = await Promise.all(
-        recipients.map(async ({ to, amount }) => {
+        recipients.map(async ({ to, amount, tellSender = false }) => {
           const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
+          return { to: String(to).trim(), amount: Number(amount), download: !request.courier, tell_sender: tellSender };
         }),
       );
     } catch (error) {
@@ -283,7 +282,10 @@ export function createWalletDriver({
   async function getHistory(limit = 20) {
     const snapshot = await serialized(() => {
       const w = requireWallet();
-      return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(), publicationFailure: publicationRetries.failure(w) };
+      return {
+        history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
+        contacts: w.contacts(), introductions: w.introductions(), publicationFailure: publicationRetries.failure(w),
+      };
     });
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
   }

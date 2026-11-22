@@ -2,68 +2,90 @@
 //!
 //! A wallet keeps one encrypted backup of its account at a courier, named by
 //! the x-only public key of [`IDSeed::backup_key`](crate::resource::id::IDSeed::backup_key).
-//! Each upload names the backup it replaces by hash ([`ZERO_DIGEST`](crate::hash::ZERO_DIGEST)
-//! for the first) and is signed by that key over [`backup_message`]; the
+//! Each upload names the backup it replaces by [`backup_digest`] (32 zero
+//! bytes for the first) and is signed by that key over [`backup_message`],
+//! which also covers the new backup's digest and the courier's origin; the
 //! courier stores it only when the signature verifies and the named backup is
-//! the one it holds. Anyone can read a backup, so the previous hash is what
-//! keeps an older signed upload from being replayed over a newer one.
+//! the one it holds. The previous digest keeps an older signed upload from
+//! being replayed over a newer one, and the new digest keeps whoever relays
+//! the upload from changing its contents.
 
-use secp256k1::{Message, SECP256K1};
+use bitcoin::hashes::{Hash, sha256};
 
 use crate::claim::sigil::Signature;
-use crate::hash::{Digest, hash_bytes};
-use crate::resource::id::{PrivateKey, PublicKey, tag};
+use crate::courier::{TAG_BACKUP, push_prefixed, sign, tagged_hash, verify};
+use crate::resource::id::{PrivateKey, PublicKey};
 
-/// The BIP340 message a backup upload is signed over:
+/// The digest a backup is named by: its SHA-256.
+pub fn backup_digest(backup: &[u8]) -> [u8; 32] {
+    sha256::Hash::hash(backup).to_byte_array()
+}
+
+/// What a backup upload is signed over:
 ///
 /// ```text
-/// H(0x0a ‖ key ‖ previous ‖ H(backup))   // 1 + 3 × 32 bytes
+/// H_bak(len ‖ origin ‖ d_old ‖ d_new)
 /// ```
 ///
-/// the backup's key, the hash of the backup it replaces, and its own hash
-/// ([`hash_bytes`] of the stored bytes).
-pub fn backup_message(key: &PublicKey, previous: &Digest, backup: &[u8]) -> Message {
-    let mut preimage = [0u8; 97];
-    preimage[0] = tag::BACKUP_MESSAGE;
-    preimage[1..33].copy_from_slice(&key.to_bytes());
-    preimage[33..65].copy_from_slice(previous);
-    preimage[65..].copy_from_slice(&hash_bytes(backup));
-    Message::from_digest(hash_bytes(&preimage))
+/// the courier's origin, the digest of the backup it replaces and that of the
+/// new backup.
+pub fn backup_message(origin: &str, previous: &[u8; 32], backup: &[u8]) -> [u8; 32] {
+    let mut preimage = Vec::new();
+    push_prefixed(&mut preimage, origin.as_bytes());
+    preimage.extend_from_slice(previous);
+    preimage.extend_from_slice(&backup_digest(backup));
+    tagged_hash(TAG_BACKUP, &preimage)
 }
 
-/// Sign `backup` as the replacement of the backup hashing to `previous`.
-pub fn sign_backup(key: &PrivateKey, previous: &Digest, backup: &[u8]) -> Signature {
-    let message = backup_message(&key.derive_pubkey(), previous, backup);
-    Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, &key.keypair()))
+/// Sign `backup` as the replacement, at the courier at `origin`, of the backup
+/// whose digest is `previous`.
+pub fn sign_backup(
+    key: &PrivateKey,
+    origin: &str,
+    previous: &[u8; 32],
+    backup: &[u8],
+) -> Signature {
+    sign(key, &backup_message(origin, previous, backup))
 }
 
-/// Whether `signature` is `key`'s for `backup` replacing `previous`.
+/// Whether `signature` is `key`'s for `backup` replacing `previous` at the
+/// courier at `origin`.
 pub fn verify_backup(
     key: &PublicKey,
-    previous: &Digest,
+    origin: &str,
+    previous: &[u8; 32],
     backup: &[u8],
     signature: &Signature,
 ) -> bool {
-    SECP256K1
-        .verify_schnorr(&signature.0, &backup_message(key, previous, backup), &key.0)
-        .is_ok()
+    verify(key, &backup_message(origin, previous, backup), signature)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::ZERO_DIGEST;
     use crate::resource::id::IDSeed;
 
+    const ORIGIN: &str = "https://c.example";
+
     #[test]
-    fn a_backup_signature_binds_key_previous_and_contents() {
+    fn a_backup_signature_binds_origin_previous_and_contents() {
         let key = IDSeed([7; 32]).backup_key();
         let public = key.derive_pubkey();
-        let signature = sign_backup(&key, &ZERO_DIGEST, b"backup");
-        assert!(verify_backup(&public, &ZERO_DIGEST, b"backup", &signature));
-        assert!(!verify_backup(&public, &[1; 32], b"backup", &signature));
-        assert!(!verify_backup(&public, &ZERO_DIGEST, b"other", &signature));
+        let zero = [0u8; 32];
+        let signature = sign_backup(&key, ORIGIN, &zero, b"backup");
+        assert!(verify_backup(&public, ORIGIN, &zero, b"backup", &signature));
+        assert!(!verify_backup(
+            &public,
+            "https://d.example",
+            &zero,
+            b"backup",
+            &signature
+        ));
+        assert!(!verify_backup(
+            &public, ORIGIN, &[1; 32], b"backup", &signature
+        ));
+        assert!(!verify_backup(&public, ORIGIN, &zero, b"other", &signature));
         let other = IDSeed([8; 32]).backup_key().derive_pubkey();
-        assert!(!verify_backup(&other, &ZERO_DIGEST, b"backup", &signature));
+        assert!(!verify_backup(&other, ORIGIN, &zero, b"backup", &signature));
     }
 }

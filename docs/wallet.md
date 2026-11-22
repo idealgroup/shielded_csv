@@ -124,14 +124,15 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
+| address key | `H(0x15 ‖ seed ‖ i_le)` | per-address secret key `q_i`; signs that address's requests |
+| address binding | `H(0x14 ‖ identity ‖ blind_i)` | binds an address to the account |
+| address | `H(0x04 ‖ Q_i ‖ binding_i)` | a diversified address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
 | backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
-| backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
-| contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
-| request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
+| backup message | `H_bak(len ‖ origin ‖ H(previous) ‖ H(backup))` | what a backup upload's signature is over: the BIP340 tagged SHA-256 hash (tag `scsv/backup`) of the courier's origin and the SHA-256 digests of the backup it replaces and the new one ([Backup and restore](#backup-and-restore)) |
+| request hash | `H_req(len ‖ hrp ‖ records)` | what a request's signature is over ([payment requests](protocol.md#payment-requests)) |
 | faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
@@ -276,7 +277,9 @@ this best-effort pass; `pay`, the CLI ratchet command, and the browser cycle
 arrange post-ratchet delivery. The ratchet itself performs no courier uploads,
 so deferred faucet callers retain control of delivery timing. Manual file or
 download handoffs can be repeated with `deliver` after ratcheting. Both handoffs
-may coexist at the courier; identifier-based replay checks credit only once.
+may coexist at the courier, and so may repeats of one: each post is sealed
+afresh, so the courier cannot tell it holds a copy. Identifier-based replay
+checks credit only once.
 Sweep success follows the persisted completed-proof delivery state, so an earlier
 failed pending upload cannot override a later successful proof upload.
 `handoff_delivered` remembers the first successful handoff even if a later proof
@@ -287,12 +290,22 @@ A failed pending delivery remains eligible for every `deliver_pending` call,
 including after reopening, without waiting for the payer's ratchet.
 Without a receipt (a sigil found already in the ledger) the coins wait for the
 ratchet and go over as proofs. On the receiving side a courier pull, or a
-handoff by hand, checks a pending coin — the prepared sigil verifies, the coin
-opens under the sent coins it exposes, the coin is addressed here, and the
-receipt verifies under the receipt key (`Network::receipt_key`: the pinned
+handoff by hand, checks a pending coin, the cheapest check first: the receipt
+verifies under the receipt key (`Network::receipt_key`: the pinned
 `publisher_key` under L1 sequencing, the validator under validator
-sequencing) — and authenticates the prepared endpoint under the pinned validator before
-keeping it in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
+sequencing), the coin is addressed to an issued address (the mailbox's own, from
+a courier) and is new, it opens under the sent coins its prepared sigil exposes,
+and the prepared sigil's proof verifies, last. The service remembers, for the
+session, the `R` and `N` of each proof that verified by its sigil, so a later
+handoff on that sigil is checked by membership under them alone and one naming
+others is refused; and the hash of each proof that failed (the newest 256 of
+each are kept), so an identical copy is refused without proof work. A failed
+proof is never held against its sigil, which anyone holding the receipt can
+attach to junk: the genuine handoff on it still credits. A coin proof handed
+over whole has no receipt, so its recipient, newness and authenticated
+publication root are checked before it is verified. A pending coin that passes
+is kept, once the validator has authenticated its prepared endpoint,
+in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
 preconfirmed and not in the balance. An unknown endpoint is deferred without
 being persisted or marked seen, so a lagging validator can catch up.
 Pending candidates are identified by coin identifier and prepared statement,
@@ -443,13 +456,14 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the ID, not to a key** — the spec's "commitment to an
+**Addresses commit to the ID and to a per-address key** — the spec's "commitment to an
 account ID, blinded for recipient privacy". Varying `i` gives **diversified
 addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
-link it to payments made to another. Blinds derive from the seed, so the keyfile
+link it to payments made to another. Blinds and keys derive from the seed, so the keyfile
 persists only an issued counter (`addresses_issued`) and a seed-plus-counter
 recovery with the same ID accumulator restores every address.
-`AccountState.identity` pins the one identity;
+An address is `H_addr(Q_i, H_bid(identity, blind_i))`; the receive relation takes `Q_i` and
+the blind as witnesses and only hashes them. `AccountState.identity` pins the one identity;
 `Wallet::new_address` issues; `wallet address --new` on the CLI.
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
 naming its own courier; the payer's sent `Transfer` keeps that courier, and
@@ -464,17 +478,29 @@ lands; the faucet's separate delivery worker retries its finalised proofs)
 or hands it over by hand. The payee
 pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
-every issued address, since a request carries no expiry and a payment may
-arrive on an old one. An entry that fails for a reason of its own (a coin
+every issued address in one signed batch request (256 mailboxes at most per
+request), since a request carries no expiry and a payment may arrive on an old
+one. The courier answers each listing sealed to that address's key, and
+every entry is an HPKE envelope the wallet opens under that address's key
+(anonymously, or authenticated under a contact's card keys; see
+[Contacts](#contacts-and-authenticated-messages)) into a
+[courier message](spec.md#courier-messages) (`CourierMessage`): a handoff is
+acted on, a request or introduction listed, a cancellation or contact update
+applied, and any other kind or an envelope that does not open is refused. A pull
+credits, keeps or refuses an entry, then deletes it from the courier once the
+wallet is saved. A retry saves a pending coin before deleting its courier entry,
+even if a failed save had already added the coin in memory. Deferred entries
+stay, and so do requests and introductions,
+which the session keeps only in memory until the user acts on them. An entry that fails for a reason of its own (a coin
 that overflows the balance, an invalid sender coin proof, or junk) is counted
-rejected and skipped, so one bad entry never blocks the entries after it.
+rejected and deleted, so one bad entry never blocks the entries after it.
 These entry-specific failures are classified explicitly. A failure of the
 wallet's own services, storage or configuration ends the pull without consuming
 the entry. This includes invalid history consistency proofs from a vRPC or
 archive: neither a failed sender-anchor check nor a failed receiver-history
 advance makes a valid payment invalid. Corrected proofs can credit it on the
-next pull in the same session. A payment to a bare address, or a request without a
-courier, goes to a file (`Destination::File`) or the platform's download
+next pull in the same session. A payment to a request without a
+courier goes to a file (`Destination::File`) or the platform's download
 (`Destination::FileDownload`; in the web app the payer shares it from the
 payment's history row). A payer may also choose a file over the request's
 courier: the payment's `courier` (where it delivers on its own) is then
@@ -670,7 +696,11 @@ that carries the account's secret.
   then, with no share sheet or a dismissed one, the link copied to paste.
   Making the wallet there is still allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
-  then cannot be swept at all, and the coin is gone. Until then only whoever
+  then cannot be swept at all, and the coin is gone. The gift link holds the
+  throwaway seed, so it derives the address key that signs the mailbox reads
+  and opens the sealed entries; a pull deletes the entry once the coin is
+  saved, so a second copy of the account can no longer pull it and is handed the
+  coin by hand (the giver's `handoff_for`) to race the first. Until then only whoever
   holds the link, the giver included, can take it back, by sweeping it into
   their own wallet: a giver who loses the link loses the coin.
 
@@ -680,41 +710,221 @@ can lose the race; and anyone who reads the link (a messenger's server, a
 shared screen) can sweep first, since the secret is the only thing that
 authorises the account. The first sweep to land wins, and nothing in the
 protocol shows who held the secret. The courier sees the gift account's
-address and its proof in plaintext, like any payee's. Send only small amounts
+address and the size of its sealed proof, like any payee's. Send only small amounts
 this way, and by a channel you trust.
 
-## Requests from contacts
+## Contacts and authenticated messages
 
-A contact is a name and a payment request of theirs for any amount, which
-names an address and its courier: enough both to pay them and to ask them to
-pay. `WalletService::send_request` posts a request to the courier a
-contact's request names, in the mailbox of its address, as its bech32m text,
-signed by the wallet's contact key, whose public key
-`WalletService::contact_card` puts on the request it hands out as its
-contact card ([signed requests](protocol.md#payment-requests)). The payer's pull
-lists every issued address, the contact card's included, and keeps each
-request for this wallet's network it finds there
-(`WalletService::requests`, the newest 50 kept for the session, listed
-once however often or wherever it was posted); `WalletService::has_paid` says
-whether this wallet has paid a request's address, which is the request's own.
+Contacts, cards and the authenticated courier messages are the spec's
+[Contact cards](spec.md#address-keys) and [Courier messages](spec.md#courier-messages);
+the state is `crates/wallet/src/contacts.rs` (persisted in the keyfile and its
+backup) and the flows are `WalletService`'s (`crates/wallet/src/service/contacts.rs`).
 
-A request is named only by the address it pays: the web app shows a
-contact's name only when that address is the one saved for the contact, so
-paying a request named after a contact pays that contact's saved address, and
-a request can never borrow a contact's name for another address. A name is the
-user's own note on an address and decides nothing else; the signature
-(`PaymentRequest::signer`) is not used to name a request. A request a
-contact sends on a fresh address is therefore listed by that address, like
-any other. Nothing else is checked: anyone who has one of the wallet's
-addresses can post a request, and the courier holds every request in
-plaintext, so it sees who asks whom for what (the one contact key links every
-request a wallet sends) and can withhold or alter a request.
-A signed request can be posted again by anyone who has it, which only asks
-again for a payment to its signer. Spam and unencrypted requests are accepted
-for now; a request is only ever paid by the user. Listing a request changes
-no account state, so new requests are listed while a finalisation awaits its
-ratchet, while the same pull defers its credits.
+**State.** The keyfile holds the index of the **public card**, the contacts,
+and the request tombstones. A contact has a name, its current **card** and its
+earlier cards (the newest 16), the blind indices of this wallet's own cards for it
+(the last is the one it knows), the requests sent it, the times of the last
+update applied and of the last update sent, an optional courier for this wallet's
+cards for it, the courier named by the card last sent it (`told`), whether it
+is owed an update (`due`), the hashes of the requests it cancelled, and `pending` while it has not accepted. A card is a signed
+any-amount request, persisted as its bech32m text, and names no amount or memo: a
+card that does is refused, in an introduction, an update or `add_contact`.
 
+**Public card.** `public_card` signs an any-amount request on an issued address
+the wallet marks as its public card, issuing one on first use;
+`rotate_public_card` moves it to a fresh address. The old address stays issued, so
+it is still collected, but it is no longer the public card: an introduction posted
+to it is refused.
+
+**Introduction.** `add_contact(name, card)` issues a fresh address as this
+wallet's card for the owner of a public card and posts an anonymous
+`Introduction` carrying it to the public card's mailbox; the contact is `pending`,
+and nothing but an introduction can be sent it (`Error::ContactPending`), since
+the mailbox it is known by takes anonymous messages only. A pull lists the
+introductions on the public card (`introductions`, session memory like requests;
+the entries stay at the courier until decided). `accept_introduction(card, name)`
+issues a card for the introducer and posts a `ContactUpdate` to the card the
+introduction carried, authenticated under the public card's key, with the current
+time; `dismiss_introduction` deletes the entry. The introducer applies the update
+as the contact's first update, which ends `pending`. The sender's card in an
+introduction or update must be for this network and be neither an address of the
+wallet's own nor another contact's. An introduction and an acceptance must also name
+a courier, since they are posted there: `add_contact` and `accept_introduction`
+refuse a card that names none (`Error::NoCourier`), and `add_contact` also refuses
+when the card this wallet would send names none, before issuing an address. An
+introduction received whose card names no courier is deleted unlisted, like a
+malformed entry on the public card. A contact's card in an update may
+name none: it means "pay me directly only, send me nothing". Requests,
+cancellations and updates to such a contact fail with `Error::NoCourier` (the
+update stays due), and a payment to it is handed over directly, by file or
+download; a later update that names a courier restores messaging.
+
+**Opening entries.** A pull groups the issued addresses by the courier they are
+collected at, cards kept for contacts first, so that an update is applied before
+messages sealed under the card it brings. The mailboxes where contacts are told to
+post (the public card, the cards kept for contacts, and the addresses of requests
+sent to them) are collected where the cards name: the contact's own courier if one
+was set for it, else the courier set for every contact
+(`contacts_courier`, which the web app adds to the couriers it collects at, so a
+restored browser finds it), else the wallet's; and also at the courier named by the
+card last sent that contact (`told`: the introduction's card, the acceptance's, or
+the last update's or new card), if that differs, since the contact posts there until
+it applies a newer card. So an acceptance or payment posted to the courier an
+introduction named is still collected after the wallet changed courier. Any other
+address is collected at the wallet's. Every issued address is also collected at
+each **collection courier** (`set_collect_couriers`, session state; URLs a request
+could not name are skipped): the web app sets the couriers it has used and lets one
+`receive` pull them all, rather than changing the wallet's own courier per pull,
+which would make the cards and requests sent meanwhile name whatever courier was
+set last. The wallet's own courier is not needed to pull when some group is
+collected anywhere (`MissingConfig` only when there is none). A courier whose list
+or fetch fails does not end the pull: the other couriers are pulled, and the
+receipts name the failed ones (`Receipts::unreachable`; the CLI warns); an error is
+returned only when every courier failed.
+
+A pull tries base mode first. A handoff always opens with the receiving address
+key. With opt-in attribution (`Recipient::tell_sender`, `glass wallet pay --tell`),
+the base envelope also carries a separate HPKE-authenticated commitment to the
+handoff. The receiving wallet checks it under the card keys of the one contact
+this mailbox is kept for, current first. While a rotation is pending, payments
+use the last card the peer acknowledged. The sender's card index is recorded
+on the payment (`Transfer::sender_card`) for delivery retries. Missing or unverifiable
+attribution leaves the handoff anonymous, and it still has to pass the coin
+checks.
+
+Introductions arrive in base mode on the public card. Requests, cancellations,
+updates and rotation acknowledgements arrive in authenticated mode under the
+contact's current key. The previous key may authenticate an exact replay of the
+last applied rotation, solely to get another acknowledgement. Other unopenable
+messages on contact mailboxes are kept for another pull, since a newer key may
+still be learned. Unsupported and unopenable entries on other mailboxes are
+discarded.
+
+**Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
+fresh address naming the courier this wallet's cards for that contact name, and
+keeps it with the contact: its address counts as one of the wallet's cards for
+the contact, so the receiver can verify the payer's optional attribution. The recipient
+lists it with the contact whose key authenticated it (`requests`,
+`Requested::from`); one request posted by two contacts is listed for each. Paying
+a request and `dismiss_request(hash)` add its request hash to the tombstones (the
+newest 1000, saved with the payment, so an unmade payment unmakes its tombstone);
+a cancellation adds it to that contact's own cancelled hashes (the newest 64 per
+contact), which cover that contact's requests only, so no contact can cancel
+another's or push out any other tombstone. Either deletes the entry from the
+courier, but a payment does so only once it can no longer be unmade, so an unmade
+payment leaves the request listed and at the courier. A tombstoned request that arrives again, in this or a later
+session, is deleted unlisted. A request with the same terms and a new nonce has
+another hash and is listed again.
+
+**Contact updates.** An update carries the sender's card for the recipient, with
+its courier, and a time in seconds: the clock, or one second past the last update
+sent to that contact if the clock has not advanced, so times strictly increase.
+The recipient applies it only if its time is later than that of the last it
+applied: a replay or a delayed older update does nothing. A card at the address of
+the current one only changes its courier; another becomes current and the old one
+is kept as an earlier card. `set_contacts_courier(contact, courier)` changes the
+courier this wallet's cards for one contact, or for all (also the wallet's own),
+name, and tells each in an update that keeps the card; cards given earlier at a
+courier the wallet left are no longer collected there. Setting none for all
+contacts (`None`, `None`) clears the contacts' courier and the wallet's own, and
+tells each that it takes payments directly only. A URL that is not a courier URL
+(`is_courier_url`: lowercase, no default port, https or loopback http) is refused,
+here and by `set_courier`. A failure to send an update is not an error: the
+contact stays due and is sent it by a later pull; only invalid input or a failure
+to save is returned. The courier set for all
+contacts is kept with them, so a card sent while the wallet collects at another
+courier (`set_collect_couriers`, as the web app does for each courier it uses) still
+names it, and so does a request sent to a contact. `new_contact_card(contact)`
+issues a fresh address for it on the user's request. Both parties need a courier.
+Before posting, the wallet durably saves the new mailbox and the exact update
+encrypted under the previous card key. A pull retries that envelope until the
+new mailbox receives a matching acknowledgement or a request or cancellation
+authenticated by the peer. Calling `new_contact_card` again while one is pending
+retries the same rotation and issues no further card: a pending rotation is not
+abandoned or replaced. Until it is acknowledged, the wallet seals its requests,
+cancellations and updates under the new card, which the peer opens once it has
+applied the rotation. A peer that can never open the update, such as one
+restored from a backup older than the card being replaced, leaves the rotation
+pending; the way out is a fresh introduction, which starts a new contact. An
+introduction to a public card an existing contact already holds is refused
+(`AlreadyContact`), so it goes in the direction not used the first time, or to
+a public card rotated since. The rotating wallet keeps polling the previously
+advertised courier and the couriers announced during the pending rotation.
+It can tell the peer about a replacement courier while waiting for confirmation.
+After reopening a keyfile, the wallet confirms the durability of saved rotation
+state before first posting or acknowledging a rotation, and before deleting the
+acknowledgement of a rotation the keyfile already records as completed. The same
+holds before sending any message to a contact whose rotation is pending here or
+whose rotated card this wallet applied: the peer takes a request or
+cancellation at its new card as an acknowledgement, so it must not go out ahead
+of the save. That is one save per session, made only when such a step happens;
+a completed rotation of this wallet's own card costs other messages nothing. The receiver saves a
+new card before acknowledging it. Later exact replays in the same session can be
+acknowledged at the current courier without another write.
+
+Courier-only updates have no peer acknowledgement. During a rotation, an
+acknowledgement for the card can end collection at the old courier before the
+peer reads a later courier update. The peer can still send payments to that old
+courier until it reads the update. Keeping the old courier as a collection
+courier lets the wallet continue to receive those payments.
+
+Courier updates are tracked per contact. A restore marks every contact due.
+Setting a courier marks the contacts affected by the change. When a contact
+accepts, the wallet marks it due so it learns any courier change made in the
+meantime. A pull first sends the updates that are due
+(`send_contact_updates`, to the due contacts only): a send clears its contact's
+flag, and a failure leaves only that contact due and does not stop the pull.
+
+**Restore.** The keyfile and backup hold the issued count and which addresses are
+the public card and each contact's cards. A backup older than a rotation can
+leave the wallet unable to authenticate contact control messages until the
+contact accepts a fresh introduction. A restore counts two more addresses as
+issued than the backup does, so it collects the mailboxes of indices `0` to
+`n + 1`, and marks every contact due an update. The wallet polls these two
+lookahead mailboxes at the default courier and at the wallet's own contact
+courier routes recorded in the backup. It keeps that routing across keyfile
+reopens and later restores. A handoff can open when the backup predates the
+mailbox's contact assignment, though its attribution is then unavailable.
+A card revealed beyond the lookahead before the next upload is not collected
+after a restore. The wallet has no deposit addresses, so none are excluded from
+collection ([status](status.md)).
+
+**Names.** The name shown for a request or payer is the contact whose card key
+authenticated the message. A name is the user's own note and decides nothing else.
+A handoff credited at once reports the contact (`Received::from`); one kept pending
+and credited later does not yet. A signed request can still be posted again by
+anyone who has it, which the tombstones handle once the wallet has dealt with it.
+Listing a request or introduction changes no account state, so they are listed while
+a finalisation awaits its ratchet, while the same pull defers its credits.
+
+**Clock.** Mailbox signatures and update times use the platform clock: the
+system's on native builds, the browser's (`Date.now`) in wasm.
+
+The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
+`add_contact(name, card)`, `contacts`, `rename_contact`, `introductions`,
+`accept_introduction(address, name)`, `dismiss_introduction(address)`,
+`send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
+`requests` (each with `hash`, `from`, `from_name`), `dismiss_request(hash)`,
+`set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
+`tell_sender`.
+
+
+## Courier client
+
+`courier::CourierClient` is one courier as the wallet uses it: built from the
+courier's URL, which is parsed into the origin and path prefix its signatures
+cover (`glass_core::courier::PublicUrl`, the node's own implementation), and
+the network's request prefix, which envelopes are bound to. Listing, reading and
+deleting a mailbox entry, and reading a backup, carry `Authorization: Mailbox …`,
+a signature by the address's key (the backup key, for a backup) over the
+method, the target with its prefix, and the time `t`
+([API](../API.md#courier)). A post carries the address's opening and no signature.
+The time is the wallet's clock plus the courier's lead over it, which is kept
+across requests and learnt from the `Date` header of a `401`, after which the
+request is sent once more; a wallet with no clock starts at zero and learns the
+courier's time that way. One lead serves every courier of a service, since it
+is the local clock's error. The courier's list responses are sealed to the
+address, so a replayed signature shows a replayer no mailbox.
 
 ## Backup and restore
 
@@ -766,11 +976,13 @@ Its revision preserves ordering when a later account or link change is backed up
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
-the hash of the backup it replaces (all zero for the first), a BIP340
-signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
-the backup. The courier replaces only the backup the upload names, so an
-older signed upload (the backups are public) cannot be replayed over a newer
-one. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
+the digest of the backup it replaces (all zero for the first), a BIP340
+signature by the backup key over `H_bak(origin ‖ previous ‖ digest(backup))`
+with the origin the client's `PublicUrl` gives, and the backup. The courier
+replaces only the backup the upload names, so an older signed upload cannot be
+replayed over a newer one, nor at another courier. Reading it (`GET
+/backup/{key}`) is signed by the backup key too, which restore derives from the
+words. Like `deliver_pending`, `back_up` is best effort: the CLI calls it after each
 command, the web app after each background cycle (but not for the wallet its
 login screen makes ahead, until Create takes it), and a failed upload is tried
 again on the next call. It runs inside a payment at one point only:
@@ -783,17 +995,19 @@ upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
-to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
-fewer saves, every ratchet, coin, address and transfer it records also
-recorded here, and its pending sigil, if it holds one, ratcheted on here or
-still pending here under the same key, as itself or re-signed at another
-anchor; only the ledger tells a re-sign from a diverging copy's own sigil), or opens under this seed but holds an older format (an older
-version's backup, `WalletError::OlderBackup`); anything else — a copy of the
-wallet that moved on its own way, a copy holding a sigil under a key this
-wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
-can neither ratchet nor sign again), a newer format, or a backup of this
-format that does not decode — is
-`Error::BackupConflict`, and the backup is left in place. `precedes` orders
+to this wallet or an earlier state of it, or opens under this seed and holds
+an older format (`WalletError::OlderBackup`). An earlier state, as checked by
+`Wallet::precedes`, belongs to the same account, has fewer saves, and records
+ratchets, coins, addresses, transfers and recovered routing windows that the
+wallet still holds. The replacement also preserves saved contact-card
+assignments and rotation progress, each for the same peer: a contact is told
+apart by the address of the first card the wallet held for it, so a diverged
+copy that gave the same contact id and card index to someone else is refused. It can record an acknowledgement or a
+later rotation. A pending sigil in the earlier state must have ratcheted here
+or still be pending under the same key. Only the ledger distinguishes a
+re-sign from a diverging copy's sigil. If one of these checks fails, the wallet
+returns `Error::BackupConflict` and the stored backup stays in place.
+`precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
 the other saved more often, issuing addresses, say), the one with more saves
@@ -1726,7 +1940,12 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 24 add the identity of the network the account
+Wallet keyfile and backup format 28 records pending and applied contact-card
+rotations and the known courier routes for restored lookahead addresses.
+Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
+with each sent payment the opening of the address it paid, which a post to its
+courier carries; format 25 follows the address-key preimage (old addresses no
+longer open); format 24 adds the identity of the network the account
 was made on, under consensus version 14's hashes: a wallet opened or restored
 under another network's configuration is refused (`Error::OtherNetwork`). Format 23 adds typed Lightning withdrawal openings and
 pending payout state; format 22 keeps only the recording time of a paid
@@ -1737,9 +1956,8 @@ openings and settlement
 outcomes to format 19's prepared sigils, pending incoming candidates, independent
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
-delivery flags; older formats lack the combined recovery state. All formats
-through 22 are recognised as older from their format prefix and refused without
-migration. Keyfiles and encrypted backups use the same versioned account record.
+delivery flags. Keyfiles and encrypted backups use the same versioned account
+record and require format 28.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

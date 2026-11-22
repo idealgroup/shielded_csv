@@ -166,10 +166,11 @@ identity (`BalanceError::WrongRecipient`) rather than asserting it — a receive
 that stamped itself in would make any leaked code claimable by whoever holds it.
 The check is the spec's transition 4 ("verify recipient: Address belongs to current
 account") as an **identity-equality opening**: `coin.recipient` must equal
-`H(0x04 ‖ identity ‖ blind)` for the identity pinned in the state *being credited*, with
-only the blind free. Knowing another account's identity digest and blinds therefore
+`H(0x04 ‖ Q ‖ H(0x14 ‖ identity ‖ blind))` for the identity pinned in the state *being
+credited*, with only the key `Q` and the blind free (witnesses, hashed and never used in
+curve arithmetic). Knowing another account's identity digest and blinds therefore
 does not let you credit a coin addressed to them — knowledge is not the credential,
-the account being mutated is. (`Wallet::receive` finds the blind by scanning its
+the account being mutated is. (`Wallet::receive` finds the key and blind by scanning its
 issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
@@ -316,12 +317,12 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | Type | Field | Value |
 |---|---|---|
 | 0 | version | `u8`, required, `0` |
-| 2 | address | 32 bytes, required: the payee's diversified address |
-| 3 | courier | UTF-8 `http(s)` URL with no userinfo or fragment: where the payer delivers the coin proof |
+| 2 | address | 64 bytes, required: the opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `H(0x04 ‖ Q ‖ b)` |
+| 3 | courier | UTF-8 URL, `https` or, for a loopback host only, `http`, with no userinfo, query or fragment: where the payer delivers the coin handoff |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
-| 9 | key | 32 bytes, an x-only public key: on a contact card, its wallet's contact key; on a request sent to a contact, the key that signed it |
-| 11 | signature | 64 bytes, BIP340 by `key` over the request without this record |
+| 8 | nonce | 16 random bytes, required: tells otherwise equal requests apart |
+| 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -336,36 +337,33 @@ and shared links and QR codes are `https://<site>/#pay=<request>` instead,
 which a first-time visitor or a camera app can open, and whose request, after
 the `#`, never reaches the site's server; the web app reads that form and the
 `?pay=<request>` one earlier versions handed out, the CLI neither. A payer refuses a
-request for another network, and also accepts a bare 64-hex address as a
-request with no courier, amount or memo. Without a courier the payer hands
-the coin proof over itself. A payee can also send a request to a contact: its
-bech32m text is posted to the courier the contact's own request names, in
-that request's address's mailbox, where the contact's wallet finds it
-([incoming requests](wallet.md#requests-from-contacts)).
+request for another network, and a bare address is no request: it carries no
+key to check a signature by. Without a courier the payer hands the coin proof
+over itself. A payee can also send a request to a contact, as an authenticated
+courier message to the card the contact gave it, where the contact's wallet finds
+it ([incoming requests](wallet.md#contacts-and-authenticated-messages)).
 
-**Signed requests.** A wallet's contact key is `H(0x0b ‖ seed)` read as a
-secp256k1 secret key (`IDSeed::contact_key`; tags `0x08`–`0x0a` are the
-[account backup](#account-backups)'s keys and upload message). Its contact card — the request for
-any amount it hands out with its name — carries the key's x-only public key
-as `key`. A request it sends a contact carries the same `key` and a
-BIP340 signature (without auxiliary randomness, so the same request signs the
-same) over
+**Signed requests.** A request is signed by the key `Q` of the address it
+pays, `IDSeed::address_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340
+signature (without auxiliary randomness, so the same request signs the same)
+over the **request hash**
 
 ```
-H(0x0c ‖ s)
+H_req(len ‖ hrp ‖ records)
 ```
 
-`s` being the request's bech32m text, lowercase, without the signature
-record: the network's human-readable part and every other field, the key
-included, in their one encoding (`glass_core::contact`,
-`PaymentRequest::signed`; **protocol format**, pinned in tests). A payer
-re-encodes the fields it read to check it (`PaymentRequest::signer`), so
-unknown odd records are not covered, and a signature over a stream that
-carried them does not verify. A valid signature only says the key's holder
-made the request; whose key it is comes from the card the payer saved.
-Both fields are odd, so a parser that predates them skips them and reads
-the request they were added to; the encoding of a request without them is
-unchanged.
+the BIP340 tagged SHA-256 hash with tag `scsv/request` (`glass_core::courier`),
+of the network's human-readable part, length-prefixed (BigSize), and the bytes
+of the records in order without the signature record (**protocol format**,
+pinned in tests). Unknown odd records are covered: a payer keeps them and
+re-encodes to the signed bytes. A request whose signature does not verify is
+refused when read (`PaymentRequest::decode`), and the hash also names the
+request (`PaymentRequest::request_hash`). The signature shows that the owner of
+the paid address made the request with exactly these fields, and names no
+sender. A wallet signs requests for its own issued addresses only
+(`Wallet::signed_request`); a contact card is such a request for any amount.
+Editing a request's terms signs it again under a fresh nonce
+(`WalletService::resign`).
 
 ## Account backups
 

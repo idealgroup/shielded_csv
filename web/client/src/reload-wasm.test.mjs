@@ -45,7 +45,7 @@ test("WASM automatic reload preserves backup state while fresh opens and real ch
   const wallets = [];
   try {
     await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-    const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", backup: "http://backup.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+    const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", backup: "http://backup.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
     const made = await GlassWallet.create(network);
     const original = made.wallet;
     wallets.push(original);

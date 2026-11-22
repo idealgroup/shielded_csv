@@ -1,13 +1,17 @@
 //! Persistent, opaque proof mailboxes.
 //!
-//! Routes:
+//! Routes (see [`glass_core::courier`] for the signatures; every request
+//! but a post and the health check carries an `Authorization: Mailbox` header):
 //! - `GET /health` — liveness.
-//! - `POST /{address}` — store bytes, deduplicated by content hash.
-//! - `GET /{address}` — list entries oldest first.
-//! - `GET /{address}/{id}` — fetch the stored bytes.
+//! - `POST /{address}` — store an envelope behind the address's opening,
+//!   deduplicated by content hash; the reply never says whether it was held.
+//! - `GET /{address}` — list entries oldest first, sealed to the address's key.
+//! - `GET /{address}/{id}` — fetch the stored envelope.
+//! - `DELETE /{address}/{id}` — delete it; idempotent.
+//! - `POST /list` — list many mailboxes at once.
 //! - `PUT /backup/{key}` — replace the account backup `key` names, signed
 //!   by that key (see [`glass_core::backup`]).
-//! - `GET /backup/{key}` — fetch it.
+//! - `GET /backup/{key}` — fetch it, signed by that key.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -18,15 +22,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path as RoutePath, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, OriginalUri, Path as RoutePath, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header::AUTHORIZATION},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
-use glass_core::backup::verify_backup;
+use glass_core::backup::{backup_digest, verify_backup};
 use glass_core::claim::sigil::Signature;
+use glass_core::courier::{
+    PublicUrl, Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
+};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
-use glass_core::resource::id::{Address, PublicKey};
+use glass_core::resource::id::{Address, AddressOpening, PublicKey};
 use serde::Serialize;
 
 use crate::rpc::{OCTET_STREAM, parse_address};
@@ -38,9 +45,11 @@ pub const SWEEP_SECS: u64 = 3600;
 /// Least an entry is charged against the store cap, so tiny bodies cannot
 /// fill the disk with files and mailbox directories.
 pub const ENTRY_FLOOR: u64 = 4096;
+/// Most mailboxes one `POST /list` may name.
+const MAX_LIST_ENTRIES: usize = 256;
 /// Largest account backup a courier keeps.
 pub const MAX_BACKUP_BYTES: usize = 1024 * 1024;
-/// What a backup upload carries before the backup: the hash of the backup
+/// What a backup upload carries before the backup: the digest of the backup
 /// it replaces and the signature.
 const BACKUP_HEADER: usize = 32 + 64;
 /// What a backup is kept behind on disk: the time of its last upload, in
@@ -174,8 +183,9 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Create `dir` and its missing parents for this user alone: a mailbox's name
-/// is the read capability for it, and coin proofs are stored in plaintext.
+/// Create `dir` and its missing parents for this user alone: entries are
+/// sealed, but which mailboxes exist, their sizes and times are still the
+/// courier's to keep to itself.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut dirs = fs::DirBuilder::new();
     dirs.recursive(true);
@@ -295,6 +305,10 @@ impl CourierStore {
     }
 
     /// Store `body` in `address`'s mailbox, durably, unless it is already there.
+    ///
+    /// The caps are checked before whether the body is held already, so a
+    /// full mailbox or store refuses a copy too: the reply never tells a
+    /// poster whether an earlier copy is still there, or was read and deleted.
     pub fn post(&self, address: &Address, body: &[u8], now: u64) -> Result<Posted, PostError> {
         let mut store = self.store.lock().unwrap();
         if body.is_empty() {
@@ -303,10 +317,6 @@ impl CourierStore {
         let dir = store.dir.join(hex::encode(address.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         let id = hash_bytes(body);
-        if entries.iter().any(|e| e.id == id) {
-            File::open(&dir)?.sync_all()?;
-            return Ok(Posted { id, new: false });
-        }
         if entries.len() >= self.limits.mailbox_cap {
             return Err(PostError::MailboxFull);
         }
@@ -317,6 +327,10 @@ impl CourierStore {
         };
         if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
+        }
+        if entries.iter().any(|e| e.id == id) {
+            File::open(&dir)?.sync_all()?;
+            return Ok(Posted { id, new: false });
         }
         create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
@@ -337,6 +351,20 @@ impl CourierStore {
         Ok(expire(&mut store, &dir, self.limits.ttl_secs, now)?.0)
     }
 
+    /// Delete entry `id` from `address`'s mailbox; nothing happens if it is
+    /// already gone.
+    pub fn delete(&self, address: &Address, id: &Digest, now: u64) -> io::Result<()> {
+        let mut store = self.store.lock().unwrap();
+        let dir = store.dir.join(hex::encode(address.0));
+        let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
+        if let Some(entry) = entries.iter().find(|e| &e.id == id) {
+            fs::remove_file(entry_path(&dir, entry))?;
+            store.bytes -= charge(entry);
+            File::open(&dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// The body of entry `id`, if present and unexpired.
     pub fn fetch(&self, address: &Address, id: &Digest, now: u64) -> io::Result<Option<Vec<u8>>> {
         let mut store = self.store.lock().unwrap();
@@ -350,13 +378,14 @@ impl CourierStore {
     }
 
     /// Replace the backup `key` names with `backup`, durably, if `signature`
-    /// is `key`'s over it replacing `previous` and `previous` is the hash of
-    /// the backup held ([`ZERO_DIGEST`] when there is none). A backup
+    /// is `key`'s over it replacing `previous` at the courier at `origin` and
+    /// `previous` is the digest of the backup held ([`ZERO_DIGEST`] when there is none). A backup
     /// expires a TTL after its last upload, so its owner keeps it by
     /// uploading it again, and backups count against a cap of their own.
     pub fn put_backup(
         &self,
         key: &PublicKey,
+        origin: &str,
         previous: &Digest,
         signature: &Signature,
         backup: &[u8],
@@ -365,7 +394,7 @@ impl CourierStore {
         if backup.len() > MAX_BACKUP_BYTES {
             return Err(BackupError::TooLarge);
         }
-        if !verify_backup(key, previous, backup, signature) {
+        if !verify_backup(key, origin, previous, backup, signature) {
             return Err(BackupError::BadSignature);
         }
         let mut store = self.store.lock().unwrap();
@@ -379,7 +408,7 @@ impl CourierStore {
         )?;
         if held
             .as_deref()
-            .map_or(ZERO_DIGEST, |held| hash_bytes(&held[STORED_AT..]))
+            .map_or(ZERO_DIGEST, |held| backup_digest(&held[STORED_AT..]))
             != *previous
         {
             return Err(BackupError::NotLatest);
@@ -448,7 +477,6 @@ impl CourierStore {
 #[derive(Serialize)]
 struct PostedResponse {
     id: String,
-    new: bool,
 }
 #[derive(Serialize)]
 struct EntryResponse {
@@ -460,29 +488,141 @@ struct EntryResponse {
 struct ListResponse {
     entries: Vec<EntryResponse>,
 }
+#[derive(Serialize)]
+struct ListsResponse {
+    lists: Vec<String>,
+}
 
-/// The courier's HTTP API.
-pub fn router(store: Arc<CourierStore>) -> Router {
+/// What every handler needs: the store, and the public URL and network prefix
+/// that signatures and list envelopes are bound to.
+struct Courier {
+    store: Arc<CourierStore>,
+    url: PublicUrl,
+    /// The network's request prefix, for list envelopes.
+    hrp: &'static str,
+}
+
+impl Courier {
+    /// Whether `signature` is `key`'s over this request: `method`, its
+    /// target (the URL prefix, then the path and query as received) and `t`,
+    /// at this courier's origin, with `t` within the window of `now`.
+    fn signed(
+        &self,
+        key: &PublicKey,
+        method: &str,
+        uri: &Uri,
+        t: u64,
+        signature: &Signature,
+        now: u64,
+    ) -> bool {
+        let target = format!("{}{}", self.url.prefix, target(uri));
+        fresh(t, now)
+            && verify(
+                key,
+                &mailbox_message(&self.url.origin, method, &target, t),
+                signature,
+            )
+    }
+
+    /// The opening of `address` if the request carries a valid mailbox
+    /// authorization for it.
+    #[allow(clippy::result_large_err)]
+    fn mailbox(
+        &self,
+        address: &Address,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        now: u64,
+    ) -> Result<AddressOpening, Response> {
+        let (subject, t, signature) = authorization_header(headers, 64).ok_or_else(unauthorized)?;
+        let opening = AddressOpening::from_bytes(&subject.try_into().expect("64 bytes"))
+            .map_err(|_| unauthorized())?;
+        if opening.address() != *address
+            || !self.signed(&opening.key, method.as_str(), uri, t, &signature, now)
+        {
+            return Err(unauthorized());
+        }
+        Ok(opening)
+    }
+
+    /// `entries` as the list `opening`'s owner alone can read.
+    fn sealed_list(&self, opening: &AddressOpening, entries: Vec<Entry>) -> Vec<u8> {
+        let json = serde_json::to_vec(&ListResponse {
+            entries: entries
+                .into_iter()
+                .map(|e| EntryResponse {
+                    id: hex::encode(e.id),
+                    size: e.size,
+                    posted_at: e.posted_at,
+                })
+                .collect(),
+        })
+        .expect("a list serializes");
+        seal(
+            &opening.key,
+            None,
+            &envelope_info(self.hrp, Purpose::List, &opening.address()),
+            &json,
+            &mut rand::rng(),
+        )
+    }
+}
+
+fn target(uri: &Uri) -> &str {
+    uri.path_and_query().map_or(uri.path(), |p| p.as_str())
+}
+
+fn authorization_header(
+    headers: &HeaderMap,
+    subject_len: usize,
+) -> Option<(Vec<u8>, u64, Signature)> {
+    parse_authorization(headers.get(AUTHORIZATION)?.to_str().ok()?, subject_len)
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        "missing, stale or invalid authorization",
+    )
+        .into_response()
+}
+
+/// The courier's HTTP API, for the courier at `url` on the network whose
+/// request prefix is `hrp`.
+pub fn router(store: Arc<CourierStore>, url: PublicUrl, hrp: &'static str) -> Router {
     Router::new()
         .route("/health", get(|| async { "OK" }))
-        .route("/{address}", get(list).post(post))
-        .route("/{address}/{id}", get(fetch))
+        .route("/list", post(list_many))
+        .route("/{address}", get(list).post(post_message))
+        .route("/{address}/{id}", get(fetch).delete(delete))
         .route(
             "/backup/{key}",
             get(backup)
                 .put(put_backup)
                 .layer(DefaultBodyLimit::max(BACKUP_HEADER + MAX_BACKUP_BYTES)),
         )
-        .with_state(store)
+        .with_state(Arc::new(Courier { store, url, hrp }))
         .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
         .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 
+/// The request prefix of the network a node's `da` backend is: `rscsv` for
+/// the in-memory ledger, `tscsv` for the test chains.
+pub fn hrp_for_da(da: &str) -> &'static str {
+    if da == "memory" { "rscsv" } else { "tscsv" }
+}
+
 /// Serve the courier on `addr`.
-pub async fn serve(store: Arc<CourierStore>, addr: &str) -> io::Result<()> {
+pub async fn serve(
+    store: Arc<CourierStore>,
+    addr: &str,
+    url: PublicUrl,
+    hrp: &'static str,
+) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    crate::rpc::serve(listener, router(store)).await
+    crate::rpc::serve(listener, router(store, url, hrp)).await
 }
 
 /// Sweep expired entries now, and again every [`SWEEP_SECS`]: a node
@@ -522,8 +662,25 @@ fn io_error(e: io::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
 }
 
-async fn post(
-    State(store): State<Arc<CourierStore>>,
+#[allow(clippy::result_large_err)]
+fn parse_entry_id(id: &str) -> Result<Digest, Response> {
+    hex::decode(id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "id must be 64 hex chars (32 bytes)",
+            )
+                .into_response()
+        })
+}
+
+/// The body is the address's opening, then the envelope. Posting is open, so
+/// the reply is the same whether or not the courier already held the
+/// envelope.
+async fn post_message(
+    State(courier): State<Arc<Courier>>,
     RoutePath(address): RoutePath<String>,
     body: Bytes,
 ) -> Response {
@@ -531,20 +688,31 @@ async fn post(
         Ok(a) => Address(a),
         Err(r) => return r,
     };
-    match blocking(store, move |s| s.post(&address, &body, now())).await {
+    let opening = body
+        .first_chunk::<64>()
+        .and_then(|opening| AddressOpening::from_bytes(opening).ok())
+        .filter(|opening| opening.address() == address);
+    if opening.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "the body is the address's 64-byte opening, then the envelope",
+        )
+            .into_response();
+    }
+    let envelope = body.slice(64..);
+    match blocking(courier.store.clone(), move |s| {
+        s.post(&address, &envelope, now())
+    })
+    .await
+    {
         Ok(p) => (
-            if p.new {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
+            StatusCode::CREATED,
             Json(PostedResponse {
                 id: hex::encode(p.id),
-                new: p.new,
             }),
         )
             .into_response(),
-        Err(PostError::Empty) => (StatusCode::BAD_REQUEST, "empty body").into_response(),
+        Err(PostError::Empty) => (StatusCode::BAD_REQUEST, "empty envelope").into_response(),
         Err(PostError::MailboxFull) => {
             (StatusCode::INSUFFICIENT_STORAGE, "mailbox full").into_response()
         }
@@ -556,22 +724,89 @@ async fn post(
 }
 
 async fn list(
-    State(store): State<Arc<CourierStore>>,
+    State(courier): State<Arc<Courier>>,
     RoutePath(address): RoutePath<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
     let address = match parse_address(&address) {
         Ok(a) => Address(a),
         Err(r) => return r,
     };
-    match blocking(store, move |s| s.list(&address, now())).await {
-        Ok(entries) => Json(ListResponse {
-            entries: entries
-                .into_iter()
-                .map(|e| EntryResponse {
-                    id: hex::encode(e.id),
-                    size: e.size,
-                    posted_at: e.posted_at,
-                })
+    let now = now();
+    let opening = match courier.mailbox(&address, &method, &uri, &headers, now) {
+        Ok(opening) => opening,
+        Err(r) => return r,
+    };
+    match blocking(courier.store.clone(), move |s| s.list(&address, now)).await {
+        Ok(entries) => ([OCTET_STREAM], courier.sealed_list(&opening, entries)).into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+/// The body is `t`, then an opening and signature for each mailbox; each
+/// signature is over the request's own method and target. One bad entry
+/// fails the whole request.
+async fn list_many(
+    State(courier): State<Arc<Courier>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Response {
+    const ENTRY: usize = 64 + 64;
+    let Some((t, entries)) = body.split_first_chunk::<8>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "the body starts with an 8-byte time",
+        )
+            .into_response();
+    };
+    let t = u64::from_be_bytes(*t);
+    if entries.len() % ENTRY != 0 || entries.len() / ENTRY > MAX_LIST_ENTRIES {
+        return (
+            StatusCode::BAD_REQUEST,
+            "the body is a time, then at most 256 openings with signatures",
+        )
+            .into_response();
+    }
+    let now = now();
+    let mut openings = Vec::new();
+    for entry in entries.as_chunks::<ENTRY>().0 {
+        let (opening, signature) = entry.split_at(64);
+        let opening = AddressOpening::from_bytes(opening.try_into().expect("64 bytes"));
+        let signature = secp256k1::schnorr::Signature::from_slice(signature);
+        let (Ok(opening), Ok(signature)) = (opening, signature) else {
+            return unauthorized();
+        };
+        if !courier.signed(
+            &opening.key,
+            method.as_str(),
+            &uri,
+            t,
+            &Signature(signature),
+            now,
+        ) {
+            return unauthorized();
+        }
+        openings.push(opening);
+    }
+    let lists = blocking(courier.store.clone(), {
+        let addresses: Vec<_> = openings.iter().map(AddressOpening::address).collect();
+        move |s| {
+            addresses
+                .iter()
+                .map(|address| s.list(address, now))
+                .collect::<io::Result<Vec<_>>>()
+        }
+    })
+    .await;
+    match lists {
+        Ok(lists) => Json(ListsResponse {
+            lists: openings
+                .iter()
+                .zip(lists)
+                .map(|(opening, entries)| hex::encode(courier.sealed_list(opening, entries)))
                 .collect(),
         })
         .into_response(),
@@ -580,23 +815,53 @@ async fn list(
 }
 
 async fn fetch(
-    State(store): State<Arc<CourierStore>>,
+    State(courier): State<Arc<Courier>>,
     RoutePath((address, id)): RoutePath<(String, String)>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
     let address = match parse_address(&address) {
         Ok(a) => Address(a),
         Err(r) => return r,
     };
-    let Some(id) = hex::decode(id).ok().and_then(|b| b.try_into().ok()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "id must be 64 hex chars (32 bytes)",
-        )
-            .into_response();
+    let id = match parse_entry_id(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
     };
-    match blocking(store, move |s| s.fetch(&address, &id, now())).await {
+    let now = now();
+    if let Err(r) = courier.mailbox(&address, &method, &uri, &headers, now) {
+        return r;
+    }
+    match blocking(courier.store.clone(), move |s| s.fetch(&address, &id, now)).await {
         Ok(Some(body)) => ([OCTET_STREAM], body).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+/// Idempotent: an entry already gone is deleted all the same.
+async fn delete(
+    State(courier): State<Arc<Courier>>,
+    RoutePath((address, id)): RoutePath<(String, String)>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => Address(a),
+        Err(r) => return r,
+    };
+    let id = match parse_entry_id(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let now = now();
+    if let Err(r) = courier.mailbox(&address, &method, &uri, &headers, now) {
+        return r;
+    }
+    match blocking(courier.store.clone(), move |s| s.delete(&address, &id, now)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => io_error(e),
     }
 }
@@ -616,10 +881,10 @@ fn parse_key(s: &str) -> Result<PublicKey, Response> {
         })
 }
 
-/// The body is the hash of the backup replaced, the signature, then the
+/// The body is the digest of the backup replaced, the signature, then the
 /// backup.
 async fn put_backup(
-    State(store): State<Arc<CourierStore>>,
+    State(courier): State<Arc<Courier>>,
     RoutePath(key): RoutePath<String>,
     body: Bytes,
 ) -> Response {
@@ -636,13 +901,21 @@ async fn put_backup(
     }) else {
         return (
             StatusCode::BAD_REQUEST,
-            "the body is a 32-byte hash and a 64-byte signature, then the backup",
+            "the body is a 32-byte digest and a 64-byte signature, then the backup",
         )
             .into_response();
     };
     let backup = body.slice(BACKUP_HEADER..);
-    match blocking(store, move |s| {
-        s.put_backup(&key, &previous, &Signature(signature), &backup, now())
+    let origin = courier.url.origin.clone();
+    match blocking(courier.store.clone(), move |s| {
+        s.put_backup(
+            &key,
+            &origin,
+            &previous,
+            &Signature(signature),
+            &backup,
+            now(),
+        )
     })
     .await
     {
@@ -663,15 +936,28 @@ async fn put_backup(
     }
 }
 
+/// Reading a backup takes a signature by its key, so the ciphertext is not
+/// there for anyone who learns the key's name.
 async fn backup(
-    State(store): State<Arc<CourierStore>>,
+    State(courier): State<Arc<Courier>>,
     RoutePath(key): RoutePath<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
     let key = match parse_key(&key) {
         Ok(key) => key,
         Err(r) => return r,
     };
-    match blocking(store, move |s| s.backup(&key, now())).await {
+    let now = now();
+    let Some((subject, t, signature)) = authorization_header(&headers, 32) else {
+        return unauthorized();
+    };
+    if subject != key.to_bytes() || !courier.signed(&key, method.as_str(), &uri, t, &signature, now)
+    {
+        return unauthorized();
+    }
+    match blocking(courier.store.clone(), move |s| s.backup(&key, now)).await {
         Ok(Some(backup)) => ([OCTET_STREAM], backup).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => io_error(e),
@@ -681,8 +967,13 @@ async fn backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use glass_core::backup::sign_backup;
+    use glass_core::courier::{authorization, open, sign};
+    use glass_core::resource::id::{IDSeed, PrivateKey};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ORIGIN: &str = "https://courier.test";
+    const HRP: &str = "tscsv";
 
     fn scratch() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -723,6 +1014,12 @@ mod tests {
         store.post(&address, b"second", 2).unwrap();
         assert!(matches!(
             store.post(&address, b"third", 3),
+            Err(PostError::MailboxFull)
+        ));
+        // A full mailbox refuses a copy of what it holds as it refuses a new
+        // body: the reply does not say whether the copy is still there.
+        assert!(matches!(
+            store.post(&address, b"not a proof", 3),
             Err(PostError::MailboxFull)
         ));
         assert!(matches!(
@@ -813,7 +1110,7 @@ mod tests {
         let key = glass_core::resource::id::IDSeed([seed; 32]).backup_key();
         (
             key.derive_pubkey(),
-            glass_core::backup::sign_backup(&key, previous, backup),
+            sign_backup(&key, ORIGIN, previous, backup),
         )
     }
 
@@ -824,37 +1121,51 @@ mod tests {
         let (key, first) = signed(1, &ZERO_DIGEST, b"first");
         assert_eq!(store.backup(&key, 1).unwrap(), None);
         store
-            .put_backup(&key, &ZERO_DIGEST, &first, b"first", 1)
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &first, b"first", 1)
             .unwrap();
         assert_eq!(store.backup(&key, 1).unwrap().unwrap(), b"first");
         // Signed by another key, or over other contents.
-        let (_, other) = signed(2, &hash_bytes(b"first"), b"second");
+        let (_, other) = signed(2, &backup_digest(b"first"), b"second");
         assert!(matches!(
-            store.put_backup(&key, &hash_bytes(b"first"), &other, b"second", 1),
+            store.put_backup(&key, ORIGIN, &backup_digest(b"first"), &other, b"second", 1),
             Err(BackupError::BadSignature)
         ));
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &first, b"forged", 1),
+            store.put_backup(&key, ORIGIN, &ZERO_DIGEST, &first, b"forged", 1),
             Err(BackupError::BadSignature)
         ));
         // A previous hash other than the held backup's.
         let (_, wrong) = signed(1, &[9; 32], b"second");
         assert!(matches!(
-            store.put_backup(&key, &[9; 32], &wrong, b"second", 1),
+            store.put_backup(&key, ORIGIN, &[9; 32], &wrong, b"second", 1),
             Err(BackupError::NotLatest)
         ));
-        let (_, second) = signed(1, &hash_bytes(b"first"), b"second");
+        let (_, second) = signed(1, &backup_digest(b"first"), b"second");
         store
-            .put_backup(&key, &hash_bytes(b"first"), &second, b"second", 1)
+            .put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"first"),
+                &second,
+                b"second",
+                1,
+            )
             .unwrap();
         assert_eq!(store.backup(&key, 1).unwrap().unwrap(), b"second");
         // Neither earlier upload can be replayed over it.
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &first, b"first", 1),
+            store.put_backup(&key, ORIGIN, &ZERO_DIGEST, &first, b"first", 1),
             Err(BackupError::NotLatest)
         ));
         assert!(matches!(
-            store.put_backup(&key, &hash_bytes(b"first"), &second, b"second", 1),
+            store.put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"first"),
+                &second,
+                b"second",
+                1
+            ),
             Err(BackupError::NotLatest)
         ));
         let backups: Vec<_> = fs::read_dir(dir.join(BACKUPS))
@@ -875,30 +1186,44 @@ mod tests {
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
         let (key, first) = signed(1, &ZERO_DIGEST, b"backup");
         store
-            .put_backup(&key, &ZERO_DIGEST, &first, b"backup", 1)
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &first, b"backup", 1)
             .unwrap();
         // Uploaded again over itself, it is kept a TTL from then.
-        let (_, again) = signed(1, &hash_bytes(b"backup"), b"backup");
+        let (_, again) = signed(1, &backup_digest(b"backup"), b"backup");
         store
-            .put_backup(&key, &hash_bytes(b"backup"), &again, b"backup", 10)
+            .put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"backup"),
+                &again,
+                b"backup",
+                10,
+            )
             .unwrap();
         assert_eq!(store.backup(&key, 19).unwrap().unwrap(), b"backup");
         assert_eq!(store.backup(&key, 20).unwrap(), None);
         // Gone, it is replaced only as the first backup, which frees the cap
         // for it.
         assert!(matches!(
-            store.put_backup(&key, &hash_bytes(b"backup"), &again, b"backup", 20),
+            store.put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"backup"),
+                &again,
+                b"backup",
+                20
+            ),
             Err(BackupError::NotLatest)
         ));
         store
-            .put_backup(&key, &ZERO_DIGEST, &first, b"backup", 20)
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &first, b"backup", 20)
             .unwrap();
         // The sweep removes an expired backup and frees what it held.
         assert_eq!(store.sweep(30).unwrap(), 1);
         assert!(fs::read_dir(dir.join(BACKUPS)).unwrap().next().is_none());
         let (other, signature) = signed(2, &ZERO_DIGEST, b"other");
         store
-            .put_backup(&other, &ZERO_DIGEST, &signature, b"other", 30)
+            .put_backup(&other, ORIGIN, &ZERO_DIGEST, &signature, b"other", 30)
             .unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -910,30 +1235,44 @@ mod tests {
         let big = vec![0; MAX_BACKUP_BYTES + 1];
         let (key, signature) = signed(1, &ZERO_DIGEST, &big);
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &signature, &big, 1),
+            store.put_backup(&key, ORIGIN, &ZERO_DIGEST, &signature, &big, 1),
             Err(BackupError::TooLarge)
         ));
         let (key, signature) = signed(1, &ZERO_DIGEST, b"first");
         store
-            .put_backup(&key, &ZERO_DIGEST, &signature, b"first", 1)
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &signature, b"first", 1)
             .unwrap();
         // The backups are full, but a backup replaced frees what it held.
         let (other, signature) = signed(2, &ZERO_DIGEST, b"other");
         assert!(matches!(
-            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other", 1),
+            store.put_backup(&other, ORIGIN, &ZERO_DIGEST, &signature, b"other", 1),
             Err(BackupError::StoreFull)
         ));
-        let (_, signature) = signed(1, &hash_bytes(b"first"), b"second");
+        let (_, signature) = signed(1, &backup_digest(b"first"), b"second");
         store
-            .put_backup(&key, &hash_bytes(b"first"), &signature, b"second", 1)
+            .put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"first"),
+                &signature,
+                b"second",
+                1,
+            )
             .unwrap();
         // They leave the mailboxes their whole cap, and the reverse.
         for i in 0..2 {
             store.post(&Address([i; 32]), b"proof", 1).unwrap();
         }
-        let (_, signature) = signed(1, &hash_bytes(b"second"), b"third");
+        let (_, signature) = signed(1, &backup_digest(b"second"), b"third");
         store
-            .put_backup(&key, &hash_bytes(b"second"), &signature, b"third", 1)
+            .put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"second"),
+                &signature,
+                b"third",
+                1,
+            )
             .unwrap();
         // Reopened, the store counts each again, and drops an interrupted
         // backup.
@@ -947,7 +1286,7 @@ mod tests {
         ));
         let (_, signature) = signed(2, &ZERO_DIGEST, b"other");
         assert!(matches!(
-            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other", 2),
+            store.put_backup(&other, ORIGIN, &ZERO_DIGEST, &signature, b"other", 2),
             Err(BackupError::StoreFull)
         ));
         fs::remove_dir_all(dir).unwrap();
@@ -975,137 +1314,534 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn courier_router_stores_and_serves_backups() {
+    /// A courier on a local port, and a client for it.
+    struct Server {
+        url: String,
+        dir: PathBuf,
+        http: reqwest::Client,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn serve(limits: CourierLimits) -> Server {
+        serve_at(limits, ORIGIN).await
+    }
+
+    async fn serve_at(limits: CourierLimits, url: &str) -> Server {
+        let url = PublicUrl::parse(url).unwrap();
         let dir = scratch();
-        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let store = Arc::new(CourierStore::open(dir.clone(), limits).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
-        let (key, signature) = signed(1, &ZERO_DIGEST, b"backup");
-        let key = hex::encode(key.to_bytes());
-        let body = |previous: &Digest, signature: &Signature, backup: &[u8]| {
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router(store, url, HRP))
+                .await
+                .unwrap()
+        });
+        Server {
+            url: base,
+            dir,
+            http: reqwest::Client::new(),
+            task,
+        }
+    }
+
+    impl Server {
+        async fn send(
+            &self,
+            method: &str,
+            target: &str,
+            authorization: Option<String>,
+            body: Vec<u8>,
+        ) -> (u16, Vec<u8>) {
+            let mut request = self
+                .http
+                .request(method.parse().unwrap(), format!("{}{target}", self.url))
+                .body(body);
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            let response = request.send().await.unwrap();
+            (
+                response.status().as_u16(),
+                response.bytes().await.unwrap().to_vec(),
+            )
+        }
+
+        async fn status(
+            &self,
+            method: &str,
+            target: &str,
+            authorization: Option<String>,
+            body: Vec<u8>,
+        ) -> u16 {
+            self.send(method, target, authorization, body).await.0
+        }
+
+        /// Post `envelope` to `owner`'s mailbox, returning the reply.
+        async fn post(&self, owner: &Owner, envelope: &[u8]) -> (u16, Vec<u8>) {
+            let body = [&owner.opening.to_bytes()[..], envelope].concat();
+            self.send("POST", &format!("/{}", owner.address()), None, body)
+                .await
+        }
+
+        /// The entries `owner`'s list response holds, opened with `key`.
+        async fn list(&self, owner: &Owner, key: &PrivateKey) -> Option<Vec<serde_json::Value>> {
+            let target = format!("/{}", owner.address());
+            let (status, body) = self
+                .send("GET", &target, owner.auth("GET", &target), vec![])
+                .await;
+            assert_eq!(status, 200);
+            open_list(key, &owner.opening.address(), &body)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn open_list(
+        key: &PrivateKey,
+        address: &Address,
+        envelope: &[u8],
+    ) -> Option<Vec<serde_json::Value>> {
+        let info = envelope_info(HRP, Purpose::List, address);
+        let json: serde_json::Value =
+            serde_json::from_slice(&open(key, None, &info, envelope)?).ok()?;
+        Some(json["entries"].as_array().unwrap().clone())
+    }
+
+    /// Someone who owns a mailbox: an address key and its opening.
+    struct Owner {
+        key: PrivateKey,
+        opening: AddressOpening,
+    }
+
+    fn owner(n: u8) -> Owner {
+        let key = IDSeed([n; 32]).address_key(0);
+        Owner {
+            opening: AddressOpening {
+                key: key.derive_pubkey(),
+                binding: [n; 32],
+            },
+            key,
+        }
+    }
+
+    impl Owner {
+        fn address(&self) -> String {
+            hex::encode(self.opening.address().0)
+        }
+
+        /// The header for a request signed at `origin` at time `t`.
+        fn auth_at(&self, origin: &str, method: &str, target: &str, t: u64) -> String {
+            let signature = sign(&self.key, &mailbox_message(origin, method, target, t));
+            authorization(&self.opening.to_bytes(), t, &signature)
+        }
+
+        fn auth(&self, method: &str, target: &str) -> Option<String> {
+            Some(self.auth_at(ORIGIN, method, target, now()))
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_access_lists_fetches_and_deletes() {
+        let server = serve(CourierLimits::default()).await;
+        let (alice, bob) = (owner(1), owner(2));
+
+        let (status, first) = server.post(&alice, b"envelope").await;
+        assert_eq!(status, 201);
+        // The reply is the same whether or not the envelope was held.
+        assert_eq!(server.post(&alice, b"envelope").await, (201, first.clone()));
+        let id = hex::encode(hash_bytes(b"envelope"));
+        assert_eq!(first, format!(r#"{{"id":"{id}"}}"#).into_bytes());
+
+        let entries = server.list(&alice, &alice.key).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], id);
+        assert_eq!(entries[0]["size"], 8);
+        // Only the address key opens the list.
+        let target = format!("/{}", alice.address());
+        let (_, sealed) = server
+            .send("GET", &target, alice.auth("GET", &target), vec![])
+            .await;
+        assert!(open_list(&bob.key, &alice.opening.address(), &sealed).is_none());
+        assert!(open_list(&alice.key, &bob.opening.address(), &sealed).is_none());
+        assert!(server.list(&bob, &bob.key).await.unwrap().is_empty());
+
+        let entry = format!("/{}/{id}", alice.address());
+        let (status, body) = server
+            .send("GET", &entry, alice.auth("GET", &entry), vec![])
+            .await;
+        assert_eq!((status, body.as_slice()), (200, &b"envelope"[..]));
+
+        for _ in 0..2 {
+            let status = server
+                .status("DELETE", &entry, alice.auth("DELETE", &entry), vec![])
+                .await;
+            assert_eq!(status, 204, "deletion is idempotent");
+        }
+        assert!(server.list(&alice, &alice.key).await.unwrap().is_empty());
+        let status = server
+            .status("GET", &entry, alice.auth("GET", &entry), vec![])
+            .await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_valid_signature_are_refused() {
+        let server = serve(CourierLimits::default()).await;
+        let (alice, bob) = (owner(1), owner(2));
+        server.post(&alice, b"envelope").await;
+        let id = hex::encode(hash_bytes(b"envelope"));
+        let t = now();
+        for (method, target) in [
+            ("GET", format!("/{}", alice.address())),
+            ("GET", format!("/{}/{id}", alice.address())),
+            ("DELETE", format!("/{}/{id}", alice.address())),
+        ] {
+            let signed = |owner: &Owner, origin: &str, method: &str, target: &str, t: u64| {
+                Some(owner.auth_at(origin, method, target, t))
+            };
+            let other_target = format!("/{}/{id}x", alice.address());
+            let cases = [
+                ("no header", None),
+                ("garbage", Some("Mailbox 00".to_string())),
+                ("not Mailbox", Some("Bearer 00".to_string())),
+                ("stale", signed(&alice, ORIGIN, method, &target, t - 400)),
+                ("future", signed(&alice, ORIGIN, method, &target, t + 400)),
+                (
+                    "another origin",
+                    signed(&alice, "https://other.test", method, &target, t),
+                ),
+                (
+                    "another method",
+                    signed(
+                        &alice,
+                        ORIGIN,
+                        if method == "GET" { "DELETE" } else { "GET" },
+                        &target,
+                        t,
+                    ),
+                ),
+                (
+                    "another target",
+                    signed(&alice, ORIGIN, method, &other_target, t),
+                ),
+                (
+                    // Alice's opening, signed by Bob's key.
+                    "wrong key",
+                    Some(authorization(
+                        &alice.opening.to_bytes(),
+                        t,
+                        &sign(&bob.key, &mailbox_message(ORIGIN, method, &target, t)),
+                    )),
+                ),
+                // Bob's valid authorization for his own mailbox.
+                ("another opening", signed(&bob, ORIGIN, method, &target, t)),
+            ];
+            for (what, header) in cases {
+                let status = server.status(method, &target, header, vec![]).await;
+                assert_eq!(status, 401, "{method} {target}: {what}");
+            }
+        }
+        // Nothing was deleted by any of them.
+        assert_eq!(server.list(&alice, &alice.key).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_post_needs_the_opening_of_its_address() {
+        let server = serve(CourierLimits::default()).await;
+        let (alice, bob) = (owner(1), owner(2));
+        let target = format!("/{}", alice.address());
+        let bobs = [&bob.opening.to_bytes()[..], b"envelope"].concat();
+        let cases = [
+            ("another address's opening", bobs),
+            ("no opening", b"envelope".to_vec()),
+            ("no envelope", alice.opening.to_bytes().to_vec()),
+            (
+                "a key that is not a point",
+                [&[0xff; 32][..], &[1; 32], b"e"].concat(),
+            ),
+        ];
+        for (what, body) in cases {
+            assert_eq!(
+                server.status("POST", &target, None, body).await,
+                400,
+                "{what}"
+            );
+        }
+        assert!(server.list(&alice, &alice.key).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_lists_each_mailbox_in_order_and_fails_whole_on_a_bad_entry() {
+        let server = serve(CourierLimits::default()).await;
+        let (alice, bob, carol) = (owner(1), owner(2), owner(3));
+        server.post(&alice, b"a1").await;
+        server.post(&alice, b"a2").await;
+        server.post(&bob, b"b1").await;
+        let t = now();
+        let entry = |owner: &Owner, method: &str, t: u64| {
+            let signature = sign(&owner.key, &mailbox_message(ORIGIN, method, "/list", t));
+            [&owner.opening.to_bytes()[..], &signature.0.serialize()].concat()
+        };
+        let body = |entries: &[Vec<u8>]| [&t.to_be_bytes()[..], &entries.concat()].concat();
+
+        let (status, response) = server
+            .send(
+                "POST",
+                "/list",
+                None,
+                body(&[
+                    entry(&bob, "POST", t),
+                    entry(&carol, "POST", t),
+                    entry(&alice, "POST", t),
+                ]),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let lists: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        let lists: Vec<_> = lists["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| hex::decode(l.as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(lists.len(), 3);
+        let counts = [(&bob, 1), (&carol, 0), (&alice, 2)];
+        for (list, (owner, count)) in lists.iter().zip(counts) {
+            let entries = open_list(&owner.key, &owner.opening.address(), list).unwrap();
+            assert_eq!(entries.len(), count);
+        }
+        let entries = open_list(&alice.key, &alice.opening.address(), &lists[2]).unwrap();
+        let mut ordered = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["posted_at"].as_u64().unwrap(),
+                    entry["id"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(ordered.is_sorted());
+        let mut ids = [
+            hex::encode(hash_bytes(b"a1")),
+            hex::encode(hash_bytes(b"a2")),
+        ];
+        ids.sort();
+        ordered.sort_by_key(|&(_, id)| id);
+        assert_eq!(
+            ordered.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            ids
+        );
+        assert!(open_list(&bob.key, &bob.opening.address(), &lists[2]).is_none());
+
+        // One bad entry fails the batch: another method, a stale time, or
+        // a signature by another key.
+        let forged = [
+            &alice.opening.to_bytes()[..],
+            &sign(&bob.key, &mailbox_message(ORIGIN, "POST", "/list", t))
+                .0
+                .serialize(),
+        ]
+        .concat();
+        for bad in [entry(&carol, "GET", t), forged] {
+            let status = server
+                .status(
+                    "POST",
+                    "/list",
+                    None,
+                    body(&[entry(&alice, "POST", t), bad]),
+                )
+                .await;
+            assert_eq!(status, 401);
+        }
+        let stale = [
+            &(t - 400).to_be_bytes()[..],
+            &entry(&alice, "POST", t - 400),
+        ]
+        .concat();
+        assert_eq!(server.status("POST", "/list", None, stale).await, 401);
+
+        // Malformed and oversized batches.
+        assert_eq!(server.status("POST", "/list", None, vec![0; 7]).await, 400);
+        let ragged = [body(&[entry(&alice, "POST", t)]), vec![0]].concat();
+        assert_eq!(server.status("POST", "/list", None, ragged).await, 400);
+        let many = vec![entry(&alice, "POST", t); 257];
+        assert_eq!(server.status("POST", "/list", None, body(&many)).await, 400);
+        let max = vec![entry(&alice, "POST", t); 256];
+        assert_eq!(server.status("POST", "/list", None, body(&max)).await, 200);
+    }
+
+    #[tokio::test]
+    async fn backups_are_signed_to_upload_and_to_read() {
+        let server = serve(CourierLimits::default()).await;
+        let key = IDSeed([1; 32]).backup_key();
+        let public = key.derive_pubkey();
+        let target = format!("/backup/{}", hex::encode(public.to_bytes()));
+        let upload = |origin: &str, previous: &Digest, signed: &[u8], backup: &[u8]| {
+            let signature = sign_backup(&key, origin, previous, signed);
             [&previous[..], &signature.0.serialize(), backup].concat()
         };
-        let upload = body(&ZERO_DIGEST, &signature, b"backup");
-        tokio::task::spawn_blocking(move || {
-            let request = |method: &str, path: &str, body: &[u8]| {
-                let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                write!(
-                    stream,
-                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                )
-                .unwrap();
-                let _ = stream.write_all(body);
-                let mut response = Vec::new();
-                let _ = stream.read_to_end(&mut response);
-                String::from_utf8_lossy(&response).into_owned()
-            };
-            let path = format!("/backup/{key}");
-            let cases: [(&str, &str, Vec<u8>, &str); 7] = [
-                ("GET", &path, vec![], "404"),
-                ("PUT", "/backup/bad", upload.clone(), "400"),
-                ("PUT", &path, vec![0; 95], "400"),
-                ("PUT", &path, [&upload[..], b"!"].concat(), "403"),
-                ("PUT", &path, upload.clone(), "204"),
-                ("PUT", &path, upload.clone(), "409"),
-                (
-                    "PUT",
-                    &path,
-                    vec![0; BACKUP_HEADER + MAX_BACKUP_BYTES + 1],
-                    "413",
-                ),
-            ];
-            for (method, path, body, expected) in cases {
-                let response = request(method, path, &body);
-                assert!(
-                    response.starts_with(&format!("HTTP/1.1 {expected}")),
-                    "{method} {path}: {response}"
-                );
-            }
-            let response = request("GET", &path, &[]);
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            assert!(response.ends_with("\r\n\r\nbackup"), "{response}");
-        })
-        .await
-        .unwrap();
-        server.abort();
-        fs::remove_dir_all(dir).unwrap();
+        let read = |key: &PrivateKey, subject: &PublicKey, method: &str, t: u64| {
+            let signature = sign(key, &mailbox_message(ORIGIN, method, &target, t));
+            Some(authorization(&subject.to_bytes(), t, &signature))
+        };
+        let t = now();
+        let mine = read(&key, &public, "GET", t);
+
+        assert_eq!(
+            server.status("GET", &target, mine.clone(), vec![]).await,
+            404
+        );
+        let cases = [
+            // Signed for another courier, over other contents, or naming a
+            // backup the courier does not hold.
+            (
+                upload("https://other.test", &ZERO_DIGEST, b"first", b"first"),
+                403,
+            ),
+            (upload(ORIGIN, &ZERO_DIGEST, b"other", b"first"), 403),
+            (upload(ORIGIN, &[9; 32], b"first", b"first"), 409),
+            (upload(ORIGIN, &ZERO_DIGEST, b"first", b"first"), 204),
+            (upload(ORIGIN, &ZERO_DIGEST, b"first", b"first"), 409),
+            (vec![0; BACKUP_HEADER - 1], 400),
+            (vec![0; BACKUP_HEADER + MAX_BACKUP_BYTES + 1], 413),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(server.status("PUT", &target, None, body).await, expected);
+        }
+        let bad_key = server
+            .status(
+                "PUT",
+                "/backup/bad",
+                None,
+                upload(ORIGIN, &ZERO_DIGEST, b"x", b"x"),
+            )
+            .await;
+        assert_eq!(bad_key, 400);
+        let second = upload(ORIGIN, &backup_digest(b"first"), b"second", b"second");
+        assert_eq!(server.status("PUT", &target, None, second).await, 204);
+
+        let (status, body) = server.send("GET", &target, mine, vec![]).await;
+        assert_eq!((status, body.as_slice()), (200, &b"second"[..]));
+
+        // Reading takes a signature by the key, for this method, target and
+        // time.
+        let other = IDSeed([2; 32]).backup_key();
+        let others = other.derive_pubkey();
+        let unsigned_for_it = [
+            ("no header", None),
+            ("another key", read(&other, &others, "GET", t)),
+            (
+                "another key signing as this one",
+                read(&other, &public, "GET", t),
+            ),
+            ("another method", read(&key, &public, "DELETE", t)),
+            ("stale", read(&key, &public, "GET", t - 400)),
+        ];
+        for (what, header) in unsigned_for_it {
+            assert_eq!(
+                server.status("GET", &target, header, vec![]).await,
+                401,
+                "{what}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn courier_router_rejects_bad_address_and_oversized_body() {
-        let dir = scratch();
-        let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
-        tokio::task::spawn_blocking(move || {
-            let cases = [
-                ("bad".to_string(), 1, "400"),
-                (hex::encode([0; 32]), MAX_PROOF_BYTES + 1, "413"),
-            ];
-            for (path, length, expected) in cases {
-                let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                write!(
-                    stream,
-                    "POST /{path} HTTP/1.1\r\nHost: localhost\r\n\
-                     Content-Length: {length}\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-                let _ = stream.write_all(&vec![1; length]);
-                let mut response = String::new();
-                let _ = stream.read_to_string(&mut response);
-                assert!(
-                    response.starts_with(&format!("HTTP/1.1 {expected}")),
-                    "{response}"
-                );
-            }
-        })
-        .await
-        .unwrap();
-        server.abort();
-        fs::remove_dir_all(dir).unwrap();
+    async fn courier_router_rejects_bad_address_id_and_oversized_body() {
+        let server = serve(limits()).await;
+        let owner = owner(1);
+        let address = owner.address();
+        let oversized = vec![1; MAX_PROOF_BYTES + 1];
+        assert_eq!(server.status("POST", "/bad", None, vec![1]).await, 400);
+        assert_eq!(
+            server
+                .status("POST", &format!("/{address}"), None, oversized)
+                .await,
+            413
+        );
+        let target = format!("/{address}/bad");
+        assert_eq!(
+            server
+                .status("GET", &target, owner.auth("GET", &target), vec![])
+                .await,
+            400
+        );
     }
 
+    /// A browser wallet on another origin may send `Authorization`: the
+    /// preflight's requested headers are allowed by name, not by `*`, which
+    /// does not cover it, and `Date` is exposed for the clock correction.
     #[tokio::test]
-    async fn courier_router_rejects_bad_id_and_isolates_mailboxes() {
-        let dir = scratch();
-        let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
-        let id = hex::encode(store.post(&Address([1; 32]), b"proof", now()).unwrap().id);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
-        tokio::task::spawn_blocking(move || {
-            let cases = [
-                (hex::encode([1; 32]), id.clone(), "200"),
-                (hex::encode([1; 32]), "bad".to_string(), "400"),
-                (hex::encode([2; 32]), id, "404"),
-            ];
-            for (address, id, expected) in cases {
-                let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                write!(
-                    stream,
-                    "GET /{address}/{id} HTTP/1.1\r\nHost: localhost\r\n\
-                     Connection: close\r\n\r\n"
-                )
-                .unwrap();
-                let mut response = String::new();
-                stream.read_to_string(&mut response).unwrap();
-                assert!(
-                    response.starts_with(&format!("HTTP/1.1 {expected}")),
-                    "{response}"
-                );
-            }
-        })
-        .await
-        .unwrap();
-        server.abort();
-        fs::remove_dir_all(dir).unwrap();
+    async fn a_preflight_allows_the_authorization_header() {
+        let server = serve(limits()).await;
+        let response = reqwest::Client::new()
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{}/{}", server.url, owner(1).address()),
+            )
+            .header("Origin", "https://wallet.example")
+            .header("Access-Control-Request-Method", "DELETE")
+            .header("Access-Control-Request-Headers", "authorization")
+            .send()
+            .await
+            .unwrap();
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_ascii_lowercase())
+        };
+        assert!(
+            header("access-control-allow-headers").is_some_and(|h| h.contains("authorization"))
+        );
+        let response = reqwest::Client::new()
+            .get(format!("{}/health", server.url))
+            .header("Origin", "https://wallet.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-expose-headers")
+                .map(|v| v.to_str().unwrap()),
+            Some("*")
+        );
+    }
+
+    /// Behind a proxy that strips `/courier`, the courier receives bare
+    /// paths but verifies what the wallet signed: the prefixed target.
+    #[tokio::test]
+    async fn signatures_cover_the_public_prefix() {
+        let server = serve_at(CourierLimits::default(), "https://c.example/courier/").await;
+        let alice = owner(1);
+        let origin = "https://c.example";
+        let t = now();
+        let bare = format!("/{}", alice.address());
+        let public = format!("/courier{bare}");
+        let header = |target: &str| Some(alice.auth_at(origin, "GET", target, t));
+        assert_eq!(
+            server.status("GET", &bare, header(&public), vec![]).await,
+            200
+        );
+        assert_eq!(
+            server.status("GET", &bare, header(&bare), vec![]).await,
+            401
+        );
+
+        let entry = |target: &str| {
+            let signature = sign(&alice.key, &mailbox_message(origin, "POST", target, t));
+            [&alice.opening.to_bytes()[..], &signature.0.serialize()].concat()
+        };
+        let body = |target: &str| [&t.to_be_bytes()[..], &entry(target)].concat();
+        let status = |body| server.status("POST", "/list", None, body);
+        assert_eq!(status(body("/courier/list")).await, 200);
+        assert_eq!(status(body("/list")).await, 401);
     }
 }

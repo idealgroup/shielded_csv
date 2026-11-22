@@ -6,7 +6,7 @@ export function FaucetClaimForm({ actions, value, onChange, busy, children }) {
   return (
     <div className="flex flex-col gap-3 text-sm">
       <label className="flex flex-col gap-2">
-        Wallet address or payment request
+        Payment request
         <input className={control} value={value} readOnly={!onChange} disabled={busy}
           onChange={onChange && (event => onChange(event.target.value))}
           autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={2048} />

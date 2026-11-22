@@ -1,14 +1,19 @@
-//! HTTP client for opaque courier mailboxes and account backups; proof
-//! decoding and backup encryption belong to the wallet.
+//! HTTP client for a courier's mailboxes and account backups. Mailbox reads
+//! and deletions, and backup reads, carry a signature by the address's key
+//! (or the backup key); everything a mailbox holds is a sealed envelope that
+//! the wallet opens ([`crate::message`]), and the courier never sees inside.
 
-use crate::request::PaymentRequest;
-use crate::rpc::HttpClient;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use crate::message::{CourierMessage, seal_message};
 use crate::transport::{Response, SharedTransport, TransportError};
 use glass_core::claim::sigil::Signature;
+use glass_core::courier::{
+    PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
+};
 use glass_core::hash::Digest;
-use glass_core::relations::coin::{CoinHandoff, CoinProof, PendingCoin};
-use glass_core::resource::id::{Address, PublicKey};
-use glass_core::wire;
+use glass_core::resource::id::{Address, AddressOpening, PrivateKey, PublicKey};
 use serde::Deserialize;
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
@@ -17,10 +22,45 @@ use serde::Deserialize;
 /// the wallet buffer an endless body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// How many mailboxes one batch listing names: few enough that the listings
+/// of that many full mailboxes (a default courier holds 64 entries each,
+/// about 14 KB sealed and hex-encoded) stay well under
+/// [`MAX_RESPONSE_BYTES`], so that filling some mailboxes cannot stop a
+/// wallet from listing all of them. A courier lists at most 256 per request.
+const LISTS_PER_REQUEST: usize = 32;
+
+/// Unix seconds now, from the platform.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type SharedClock = Arc<dyn Fn() -> u64>;
+
+/// A mailbox the wallet reads: the opening of its address, which the courier
+/// checks, and the key that signs for it.
+#[derive(Clone, Copy)]
+pub struct Mailbox {
+    pub opening: AddressOpening,
+    pub key: PrivateKey,
+}
+
+impl Mailbox {
+    pub fn address(&self) -> Address {
+        self.opening.address()
+    }
+}
+
 /// A courier's mailboxes, addressed by recipient address digest.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CourierClient {
-    http: HttpClient,
+    transport: SharedTransport,
+    url: PublicUrl,
+    /// The network's request prefix, which envelopes are bound to.
+    hrp: &'static str,
+    clock: Option<SharedClock>,
+    /// How far the courier's clock is ahead of the local one, in seconds,
+    /// as of its last `401`. It is the local clock's error, so clients for
+    /// every courier of a wallet share one.
+    skew: Arc<AtomicI64>,
 }
 
 /// A mailbox entry as listed: content hash, size, posting time.
@@ -31,49 +71,27 @@ pub struct Entry {
     pub posted_at: u64,
 }
 
-/// What a mailbox entry holds: a payment's coin proof, the payment pending
-/// its sigil's publication, or a payment request someone asks the mailbox's
-/// owner to pay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mail {
-    Proof(Box<CoinProof>),
-    Pending(Box<PendingCoin>),
-    Request(Box<PaymentRequest>),
-}
-
-impl Mail {
-    /// Read an entry. The two coin handoffs share one tagged wire encoding
-    /// ([`CoinHandoff`]), so neither reads as the other; a request is its
-    /// bech32m text, whose first byte is no handoff tag and whose checksum no
-    /// wire encoding passes by chance. `None` for anything else.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        wire::decode_exact(bytes)
-            .map(|handoff| match handoff {
-                CoinHandoff::Proof(proof) => Mail::Proof(proof),
-                CoinHandoff::Pending(pending) => Mail::Pending(pending),
-            })
-            .or_else(|| {
-                let text = std::str::from_utf8(bytes).ok()?;
-                PaymentRequest::decode(text)
-                    .ok()
-                    .map(|r| Mail::Request(Box::new(r)))
-            })
-    }
-}
-
-/// A delivery's entry id, and whether the courier lacked it before.
+/// A delivery's entry id. The courier does not say whether it held the
+/// envelope before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     pub id: Digest,
-    pub new: bool,
 }
 
 /// A courier request that failed.
 #[derive(Debug)]
 pub enum ClientError {
     Http(TransportError),
-    Rejected { status: u16, message: String },
+    Rejected {
+        status: u16,
+        message: String,
+    },
     Malformed,
+    /// The courier URL is not `http(s)://host[:port][/path]` in lowercase
+    /// with no default port, userinfo, query or fragment.
+    BadUrl(String),
+    /// The message to post carries a card or request that cannot be encoded.
+    Unsendable,
 }
 
 impl std::fmt::Display for ClientError {
@@ -82,6 +100,8 @@ impl std::fmt::Display for ClientError {
             Self::Http(e) => write!(f, "courier request failed: {e}"),
             Self::Rejected { status, message } => write!(f, "courier returned {status}: {message}"),
             Self::Malformed => write!(f, "courier returned a malformed response"),
+            Self::BadUrl(e) => write!(f, "{e}"),
+            Self::Unsendable => write!(f, "the message cannot be encoded"),
         }
     }
 }
@@ -120,62 +140,176 @@ fn body(response: Response) -> Result<Vec<u8>, ClientError> {
 }
 
 impl CourierClient {
-    pub fn new(base_url: impl Into<String>) -> Self {
-        Self {
-            http: HttpClient::new(base_url),
+    /// A client for the courier at `url`, on the network whose request prefix
+    /// is `hrp`. Without [`Self::with_clock`] it starts from time 0 and
+    /// learns the courier's time from its first refusal.
+    pub fn with_transport(
+        url: &str,
+        transport: SharedTransport,
+        hrp: &'static str,
+    ) -> Result<Self, ClientError> {
+        Ok(Self {
+            transport,
+            url: PublicUrl::parse(url).map_err(ClientError::BadUrl)?,
+            hrp,
+            clock: None,
+            skew: Arc::default(),
+        })
+    }
+
+    /// Sign with `clock`'s time plus `skew`, the courier's lead over it,
+    /// which this client updates.
+    pub fn with_clock(mut self, clock: Option<SharedClock>, skew: Arc<AtomicI64>) -> Self {
+        self.clock = clock;
+        self.skew = skew;
+        self
+    }
+
+    /// The origin signatures bind: the courier's, as the wallet reaches it.
+    pub fn origin(&self) -> &str {
+        &self.url.origin
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}{path}", self.url.origin, self.url.prefix)
+    }
+
+    fn time(&self) -> u64 {
+        let local = self.clock.as_ref().map_or(0, |clock| clock());
+        local.saturating_add_signed(self.skew.load(Ordering::Relaxed))
+    }
+
+    /// Send a request signed for `path`, built by `sign_for` from the time
+    /// and the signed target (the prefix and path) into an `Authorization`
+    /// header and a body. A `401` is retried once at the courier's time, from
+    /// its `Date` header, which is kept for the next request.
+    async fn signed(
+        &self,
+        method: &'static str,
+        path: &str,
+        sign_for: impl Fn(u64, &str) -> (Option<String>, Vec<u8>),
+    ) -> Result<Response, ClientError> {
+        let target = format!("{}{path}", self.url.prefix);
+        let mut retried = false;
+        loop {
+            let t = self.time();
+            let (authorization, request) = sign_for(t, &target);
+            let response = self
+                .transport
+                .request(
+                    method,
+                    &self.url(path),
+                    authorization,
+                    request,
+                    MAX_RESPONSE_BYTES,
+                )
+                .await?;
+            match response.date {
+                Some(date) if response.status == 401 && !retried => {
+                    let local = self.clock.as_ref().map_or(0, |clock| clock());
+                    self.skew
+                        .store(date as i64 - local as i64, Ordering::Relaxed);
+                    retried = true;
+                }
+                _ => return Ok(response),
+            }
         }
     }
 
-    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
-        Self {
-            http: HttpClient::with_transport(base_url, transport),
-        }
+    /// A signed request on `mailbox`'s address: `GET`, or `DELETE` of an entry.
+    async fn authorised(
+        &self,
+        method: &'static str,
+        mailbox: &Mailbox,
+        path: &str,
+    ) -> Result<Response, ClientError> {
+        self.signed(method, path, |t, target| {
+            let signature = sign(
+                &mailbox.key,
+                &mailbox_message(&self.url.origin, method, target, t),
+            );
+            (
+                Some(authorization(&mailbox.opening.to_bytes(), t, &signature)),
+                Vec::new(),
+            )
+        })
+        .await
     }
 
-    /// Post `handoff` — a coin's proof, or the coin pending its sigil's
-    /// publication — to its recipient's mailbox.
-    pub async fn deliver(&self, handoff: &CoinHandoff) -> Result<Delivered, ClientError> {
-        self.post(&handoff.coin().recipient, wire::encode(handoff))
-            .await
+    /// Post a message sealed to the address `to` opens. For a handoff,
+    /// `sender` adds authenticated attribution inside the base envelope.
+    pub async fn send(
+        &self,
+        to: &AddressOpening,
+        sender: Option<&PrivateKey>,
+        message: &CourierMessage,
+    ) -> Result<Delivered, ClientError> {
+        let envelope =
+            seal_message(self.hrp, to, sender, message).ok_or(ClientError::Unsendable)?;
+        self.post(to, &envelope).await
     }
 
-    /// Post `request`, a payment request's bech32m text, to `payer`'s
-    /// mailbox: asking that wallet to pay it.
-    pub async fn ask(&self, payer: &Address, request: &str) -> Result<Delivered, ClientError> {
-        self.post(payer, request.as_bytes().to_vec()).await
-    }
-
-    async fn post(&self, recipient: &Address, bytes: Vec<u8>) -> Result<Delivered, ClientError> {
+    /// Post `envelope` to the mailbox of the address `to` opens; the courier
+    /// checks the opening.
+    pub async fn post(
+        &self,
+        to: &AddressOpening,
+        envelope: &[u8],
+    ) -> Result<Delivered, ClientError> {
         let response = self
-            .http
-            .transport()
+            .transport
             .post(
-                &self.http.url(&hex::encode(recipient.0)),
+                &self.url(&format!("/{}", hex::encode(to.address().0))),
                 "application/octet-stream",
-                bytes,
+                [&to.to_bytes()[..], envelope].concat(),
                 MAX_RESPONSE_BYTES,
             )
             .await?;
         #[derive(Deserialize)]
         struct Posted {
             id: String,
-            new: bool,
         }
         let posted: Posted =
             serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
         Ok(Delivered {
             id: digest(&posted.id)?,
-            new: posted.new,
         })
     }
 
-    /// The entries in `address`'s mailbox, oldest first.
-    pub async fn list(&self, address: &Address) -> Result<Vec<Entry>, ClientError> {
-        let response = self
-            .http
-            .transport()
-            .get(&self.http.url(&hex::encode(address.0)), MAX_RESPONSE_BYTES)
-            .await?;
+    /// The entries in each of `mailboxes`, oldest first, in order: one
+    /// request per [`LISTS_PER_REQUEST`] mailboxes, each listing sealed by the courier to its
+    /// address's key.
+    pub async fn list(&self, mailboxes: &[Mailbox]) -> Result<Vec<Vec<Entry>>, ClientError> {
+        let mut lists = Vec::with_capacity(mailboxes.len());
+        for chunk in mailboxes.chunks(LISTS_PER_REQUEST) {
+            let response = self
+                .signed("POST", "/list", |t, target| {
+                    let message = mailbox_message(&self.url.origin, "POST", target, t);
+                    let mut request = t.to_be_bytes().to_vec();
+                    for mailbox in chunk {
+                        request.extend_from_slice(&mailbox.opening.to_bytes());
+                        request.extend_from_slice(&sign(&mailbox.key, &message).0.serialize());
+                    }
+                    (None, request)
+                })
+                .await?;
+            #[derive(Deserialize)]
+            struct Listed {
+                lists: Vec<String>,
+            }
+            let listed: Listed =
+                serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+            if listed.lists.len() != chunk.len() {
+                return Err(ClientError::Malformed);
+            }
+            for (mailbox, sealed) in chunk.iter().zip(listed.lists) {
+                lists.push(self.open_list(mailbox, &sealed)?);
+            }
+        }
+        Ok(lists)
+    }
+
+    fn open_list(&self, mailbox: &Mailbox, sealed: &str) -> Result<Vec<Entry>, ClientError> {
         #[derive(Deserialize)]
         struct WireEntry {
             id: String,
@@ -186,8 +320,12 @@ impl CourierClient {
         struct Listed {
             entries: Vec<WireEntry>,
         }
-        let listed: Listed =
-            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+        let info = envelope_info(self.hrp, Purpose::List, &mailbox.address());
+        let listed: Listed = hex::decode(sealed)
+            .ok()
+            .and_then(|envelope| open(&mailbox.key, None, &info, &envelope))
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .ok_or(ClientError::Malformed)?;
         listed
             .entries
             .into_iter()
@@ -201,6 +339,38 @@ impl CourierClient {
             .collect()
     }
 
+    /// Entry `id` of `mailbox`, as posted: an envelope for the wallet to
+    /// open. `None` if absent or expired.
+    pub async fn fetch(
+        &self,
+        mailbox: &Mailbox,
+        id: &Digest,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let response = self
+            .authorised(
+                "GET",
+                mailbox,
+                &format!("/{}/{}", hex::encode(mailbox.address().0), hex::encode(id)),
+            )
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        body(response).map(Some)
+    }
+
+    /// Delete entry `id` from `mailbox`; deleting an absent entry succeeds.
+    pub async fn delete(&self, mailbox: &Mailbox, id: &Digest) -> Result<(), ClientError> {
+        let response = self
+            .authorised(
+                "DELETE",
+                mailbox,
+                &format!("/{}/{}", hex::encode(mailbox.address().0), hex::encode(id)),
+            )
+            .await?;
+        body(response).map(|_| ())
+    }
+
     /// Replace the backup `key` names with `backup`, under `signature` by
     /// that key over it replacing the backup hashing to `previous`. A
     /// courier holding another backup answers `409`.
@@ -212,8 +382,7 @@ impl CourierClient {
         backup: &[u8],
     ) -> Result<(), ClientError> {
         let response = self
-            .http
-            .transport()
+            .transport
             .put(
                 &self.backup_url(key),
                 "application/octet-stream",
@@ -224,12 +393,19 @@ impl CourierClient {
         body(response).map(|_| ())
     }
 
-    /// The backup `key` names; `None` if the courier holds none.
-    pub async fn backup(&self, key: &PublicKey) -> Result<Option<Vec<u8>>, ClientError> {
+    /// The backup `key` names; `None` if the courier holds none. Only the
+    /// key's owner can read it: the request is signed by `key`.
+    pub async fn backup(&self, key: &PrivateKey) -> Result<Option<Vec<u8>>, ClientError> {
+        let public = key.derive_pubkey();
+        let path = format!("/backup/{}", hex::encode(public.to_bytes()));
         let response = self
-            .http
-            .transport()
-            .get(&self.backup_url(key), MAX_RESPONSE_BYTES)
+            .signed("GET", &path, |t, target| {
+                let signature = sign(key, &mailbox_message(&self.url.origin, "GET", target, t));
+                (
+                    Some(authorization(&public.to_bytes(), t, &signature)),
+                    Vec::new(),
+                )
+            })
             .await?;
         if response.status == 404 {
             return Ok(None);
@@ -238,59 +414,48 @@ impl CourierClient {
     }
 
     fn backup_url(&self, key: &PublicKey) -> String {
-        self.http
-            .url(&format!("backup/{}", hex::encode(key.to_bytes())))
-    }
-
-    /// Entry `id`, decoded ([`Mail::decode`]); `None` if absent or expired.
-    pub async fn fetch(&self, address: &Address, id: &Digest) -> Result<Option<Mail>, ClientError> {
-        let response = self
-            .http
-            .transport()
-            .get(
-                &self
-                    .http
-                    .url(&format!("{}/{}", hex::encode(address.0), hex::encode(id))),
-                MAX_RESPONSE_BYTES,
-            )
-            .await?;
-        if response.status == 404 {
-            return Ok(None);
-        }
-        Mail::decode(&body(response)?)
-            .map(Some)
-            .ok_or(ClientError::Malformed)
+        self.url(&format!("/backup/{}", hex::encode(key.to_bytes())))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::open_message;
     use crate::request::Chain;
+    use crate::transport::ReqwestTransport;
     use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
-    use glass_core::relations::coin::CoinRelationProof;
-    use glass_core::relations::prepare_sigil::{PrepareSigilProof, PreparedSigil};
+    use glass_core::relations::coin::{CoinHandoff, CoinProof, CoinRelationProof};
+    use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_node::courier::{CourierLimits, CourierStore};
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
 
-    fn coin() -> Coin {
-        Coin {
-            identifier: [1; 32],
-            recipient: Address([2; 32]),
-            amount: Value(3),
-            anchor: StateRoot::empty(),
+    /// The mailbox of address `n`: its opening and the key that signs for it.
+    fn mailbox(n: u8) -> Mailbox {
+        let key = IDSeed([n; 32]).address_key(0);
+        Mailbox {
+            opening: AddressOpening {
+                key: key.derive_pubkey(),
+                binding: [n; 32],
+            },
+            key,
         }
     }
 
     /// A coin proof as the courier carries it: the statement, written
     /// directly, since the courier reads none of it.
-    fn proof() -> CoinProof {
-        let coin = coin();
+    fn handoff_to(mailbox: &Mailbox) -> CoinHandoff {
+        let coin = Coin {
+            identifier: [1; 32],
+            recipient: mailbox.address(),
+            amount: Value(3),
+            anchor: StateRoot::empty(),
+        };
         let mut mmr = MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
-        CoinProof {
+        CoinHandoff::Proof(Box::new(CoinProof {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
@@ -298,29 +463,25 @@ mod tests {
             sent_count: 1,
             anchor: StateRoot([3; 32]),
             proof: CoinRelationProof,
-        }
+        }))
     }
 
-    /// The same coin pending its sigil's publication.
-    fn pending() -> PendingCoin {
-        let coin = coin();
-        let mut mmr = MmrAccumulator::new();
-        mmr.append(coin.outgoing_leaf());
-        let sigil = glass_core::testing::sigil(1);
-        PendingCoin {
-            prepared: PreparedSigil {
-                sigil,
-                end: StateRoot::genesis(),
-                end_ordinal: 0,
-                sent_root: CoinAccumulatorRoot(mmr.get_root()),
-                sent_count: 1,
-                proof: PrepareSigilProof,
-            },
-            coin,
-            index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            receipt: glass_core::testing::test_publisher().receipt(&sigil),
-        }
+    fn courier() -> (Arc<CourierStore>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "glass-wallet-courier-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        (store, dir)
+    }
+
+    fn client(url: &str) -> CourierClient {
+        CourierClient::with_transport(url, ReqwestTransport::shared(), Chain::Local.hrp()).unwrap()
     }
 
     /// A refusal keeps a short prefix of the body, without control
@@ -330,6 +491,7 @@ mod tests {
         let response = Response {
             status: 500,
             body: [b"\x1b[2Jno".as_slice(), &[b'x'; 10_000]].concat(),
+            date: None,
         };
         let Err(ClientError::Rejected { status, message }) = body(response) else {
             panic!("a 500 is a refusal");
@@ -339,109 +501,158 @@ mod tests {
         assert!(message.starts_with("[2Jnox"));
     }
 
-    fn request() -> PaymentRequest {
-        PaymentRequest {
-            amount: Some(Value(7)),
-            memo: Some("lunch".into()),
-            ..PaymentRequest::new(Chain::Local, Address([5; 32]))
-        }
-        .signed(&glass_core::resource::id::IDSeed([4; 32]).contact_key())
-        .unwrap()
-    }
-
     #[test]
-    fn entries_are_told_apart() {
-        let proof = proof();
-        let pending = pending();
-        let request = request();
-        let proof_bytes = wire::encode(&CoinHandoff::Proof(Box::new(proof.clone())));
-        assert_eq!(
-            Mail::decode(&proof_bytes),
-            Some(Mail::Proof(Box::new(proof.clone())))
-        );
-        assert_eq!(
-            Mail::decode(&wire::encode(&CoinHandoff::Pending(Box::new(
-                pending.clone()
-            )))),
-            Some(Mail::Pending(Box::new(pending)))
-        );
-        assert_eq!(
-            Mail::decode(request.encode().unwrap().as_bytes()),
-            Some(Mail::Request(Box::new(request.clone())))
-        );
-        let mut broken = request.encode().unwrap().into_bytes();
-        let last = broken.len() - 1;
-        broken[last] = if broken[last] == b'q' { b'p' } else { b'q' };
-        let mut truncated = proof_bytes.clone();
-        truncated.pop();
-        // An untagged proof is not a handoff.
-        let untagged = wire::encode(&proof);
-        for junk in [
-            &b"garbage"[..],
-            &[],
-            &[0xff; 40],
-            &broken,
-            &truncated,
-            &untagged,
-            format!("scsv:{}", request.encode().unwrap()).as_bytes(),
-        ] {
-            assert_eq!(Mail::decode(junk), None);
+    fn a_courier_url_is_checked_when_the_client_is_made() {
+        for bad in ["c.example", "https://C.example", "https://c.example:443"] {
+            assert!(matches!(
+                CourierClient::with_transport(bad, ReqwestTransport::shared(), "rscsv"),
+                Err(ClientError::BadUrl(_))
+            ));
         }
     }
 
     #[tokio::test]
     async fn courier_round_trip() {
-        let dir = std::env::temp_dir().join(format!("glass-wallet-courier-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
-        let url =
-            glass_node::testing::spawn_router(glass_node::courier::router(store.clone())).await;
-        let client = CourierClient::new(url);
-        let proof = CoinHandoff::Proof(Box::new(proof()));
-        let coin = *proof.coin();
-        let delivered = client.deliver(&proof).await.unwrap();
-        assert!(delivered.new);
-        let again = client.deliver(&proof).await.unwrap();
-        assert!(!again.new);
-        assert_eq!(again.id, delivered.id);
-        let entries = client.list(&coin.recipient).await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, delivered.id);
-        assert_eq!(entries[0].size, wire::encode(&proof).len() as u64);
-        let CoinHandoff::Proof(inner) = proof else {
-            unreachable!()
+        let (store, dir) = courier();
+        let url = glass_node::testing::spawn_courier(store).await;
+        let client = client(&url);
+        let (owner, other) = (mailbox(1), mailbox(2));
+        let handoff = handoff_to(&owner);
+        let message = CourierMessage::Handoff {
+            handoff: handoff.clone(),
         };
-        assert_eq!(
-            client.fetch(&coin.recipient, &delivered.id).await.unwrap(),
-            Some(Mail::Proof(inner))
-        );
-        assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
-        let pending = CoinHandoff::Pending(Box::new(pending()));
-        let posted = client.deliver(&pending).await.unwrap();
-        let CoinHandoff::Pending(inner) = pending else {
-            unreachable!()
+
+        let delivered = client.send(&owner.opening, None, &message).await.unwrap();
+        // Each seal draws a fresh ephemeral key, so a repeat is another entry.
+        let second = client.send(&owner.opening, None, &message).await.unwrap();
+        assert_ne!(second.id, delivered.id);
+        let lists = client.list(&[owner, other]).await.unwrap();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].len(), 2);
+        assert!(lists[1].is_empty());
+        let listed = lists[0].iter().find(|e| e.id == delivered.id).unwrap();
+
+        let envelope = client.fetch(&owner, &delivered.id).await.unwrap().unwrap();
+        assert_eq!(envelope.len() as u64, listed.size);
+        let open = |key: &PrivateKey, opening: &AddressOpening| {
+            open_message(Chain::Local.hrp(), opening, key, None, &envelope)
         };
+        assert_eq!(open(&owner.key, &owner.opening), Some(message));
+        // Another address's key reads nothing, nor does the right key under
+        // another network's prefix.
+        assert_eq!(open(&other.key, &owner.opening), None);
+        assert_eq!(open(&other.key, &other.opening), None);
         assert_eq!(
-            client.fetch(&coin.recipient, &posted.id).await.unwrap(),
-            Some(Mail::Pending(inner))
+            open_message("tscsv", &owner.opening, &owner.key, None, &envelope),
+            None
         );
-        let asked = client
-            .ask(&coin.recipient, &request().encode().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            client.fetch(&coin.recipient, &asked.id).await.unwrap(),
-            Some(Mail::Request(Box::new(request())))
-        );
+        assert_eq!(client.fetch(&owner, &[0; 32]).await.unwrap(), None);
+
+        // Another key cannot read the owner's mailbox, nor delete from it.
+        let forger = Mailbox {
+            opening: owner.opening,
+            key: other.key,
+        };
+        for refused in [
+            client.list(&[forger]).await.map(|_| ()),
+            client.fetch(&forger, &delivered.id).await.map(|_| ()),
+            client.delete(&forger, &delivered.id).await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(ClientError::Rejected { status: 401, .. })
+            ));
+        }
+        assert_eq!(client.list(&[owner]).await.unwrap()[0].len(), 2);
+
+        client.delete(&owner, &delivered.id).await.unwrap();
+        client.delete(&owner, &delivered.id).await.unwrap();
+        assert_eq!(client.fetch(&owner, &delivered.id).await.unwrap(), None);
+        assert_eq!(client.list(&[owner]).await.unwrap()[0].len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A batch of full mailboxes still fits the response cap: filling a
+    /// wallet's mailboxes does not stop it listing them.
+    #[tokio::test]
+    async fn a_batch_of_full_mailboxes_is_listed() {
+        let (store, dir) = courier();
+        let mailboxes: Vec<_> = (0..LISTS_PER_REQUEST as u8).map(mailbox).collect();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let garbage = store.post(&coin.recipient, b"garbage", now).unwrap();
-        assert!(matches!(
-            client.fetch(&coin.recipient, &garbage.id).await,
-            Err(ClientError::Malformed)
-        ));
+        for mailbox in &mailboxes {
+            for n in 0..CourierLimits::default().mailbox_cap as u32 {
+                store
+                    .post(&mailbox.address(), &n.to_be_bytes(), now)
+                    .unwrap();
+            }
+        }
+        let url = glass_node::testing::spawn_courier(store).await;
+        let lists = client(&url).list(&mailboxes).await.unwrap();
+        assert!(lists.iter().all(|list| list.len() == 64));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// More mailboxes than one request lists are listed in several, in order.
+    #[tokio::test]
+    async fn a_long_listing_is_split_and_kept_in_order() {
+        let (store, dir) = courier();
+        let url = glass_node::testing::spawn_courier(store).await;
+        let client = client(&url);
+        let mailboxes: Vec<_> = (0..=255).map(mailbox).collect();
+        let count = LISTS_PER_REQUEST + 3;
+        let mailboxes: Vec<_> = mailboxes.iter().cycle().take(count).copied().collect();
+        // Only the last mailbox holds anything.
+        let last = mailboxes[count - 1];
+        client
+            .send(
+                &last.opening,
+                None,
+                &CourierMessage::Handoff {
+                    handoff: handoff_to(&last),
+                },
+            )
+            .await
+            .unwrap();
+        let lists = client.list(&mailboxes).await.unwrap();
+        assert_eq!(lists.len(), count);
+        let holding: Vec<_> = (0..count).filter(|&i| !lists[i].is_empty()).collect();
+        // The cycle repeats a mailbox, so it is listed wherever it appears.
+        assert!(holding.contains(&(count - 1)));
+        assert!(
+            holding
+                .iter()
+                .all(|&i| mailboxes[i].address() == last.address())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A wallet whose clock is hours off signs with the courier's time after
+    /// its first refusal, and keeps it.
+    #[tokio::test]
+    async fn a_skewed_clock_is_corrected_from_the_couriers_date() {
+        let (store, dir) = courier();
+        let url = glass_node::testing::spawn_courier(store).await;
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let skew = Arc::new(AtomicI64::new(0));
+        let behind = Arc::new(AtomicU64::new(real - 3 * 3600));
+        let clock: SharedClock = {
+            let behind = behind.clone();
+            Arc::new(move || behind.load(Ordering::SeqCst))
+        };
+        let client = client(&url).with_clock(Some(clock), skew.clone());
+        let owner = mailbox(1);
+        assert!(client.list(&[owner]).await.unwrap()[0].is_empty());
+        let learned = skew.load(Ordering::SeqCst);
+        assert!(
+            (3 * 3600 - 2..=3 * 3600 + 2).contains(&learned),
+            "learned {learned}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

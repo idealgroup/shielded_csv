@@ -5,26 +5,43 @@ import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import { JSDOM, VirtualConsole } from "jsdom";
 import init, { destination } from "../client/pkg/glass_faucet.js";
+import initWallet, { GlassWallet } from "../client/pkg/glass_wallet.js";
 
 const address = "3c".repeat(32);
 const courier = "https://dev-wallet.example/courier";
 const faucet = "https://dev-faucet.example/faucet";
 const pendingKey = "glass_direct_faucet_signin";
 
-test("direct claim addresses use the network's chain and courier", async () => {
+test("direct claim destinations are the network's own signed requests", async () => {
   await init({ module_or_path: await readFile(new URL("../client/pkg/glass_faucet_bg.wasm", import.meta.url)) });
-  const request = destination(address, courier, "test");
-  assert.match(request, /^tscsv1/);
-  assert.equal(destination(request, courier, "test"), request);
-  assert.throws(() => destination(request, "https://another.example/courier", "test"), /different courier/);
-  assert.throws(() => destination("unrecognized address", courier, "test"), /encoding|checksum/);
-  // The chain is the deployment's: its own requests pass, another's do not.
-  const main = destination(address, courier, "main");
-  assert.match(main, /^scsv1/);
-  assert.equal(destination(main, courier, "main"), main);
-  assert.match(destination(address, courier, "local"), /^rscsv1/);
-  assert.throws(() => destination(request, courier, "main"));
-  assert.throws(() => destination(address, courier, "signet"), /chain must be/);
+  await initWallet({ module_or_path: await readFile(new URL("../client/pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  // A wallet needs a browser store; nothing is fetched.
+  globalThis.Window = class { static [Symbol.hasInstance](value) { return value === globalThis; } };
+  globalThis.window = globalThis;
+  const saved = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  globalThis.fetch = async () => { throw new Error("offline"); };
+  const network = {
+    publisher: "http://publisher.invalid", courier, chain: "local", uniqueness_window: 200, max_anchor_age: 100,
+    publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+  };
+  const { wallet } = await GlassWallet.create(network);
+  try {
+    const request = await wallet.new_request();
+    assert.match(request, /^rscsv1/);
+    assert.equal(destination(request, courier, "local"), request);
+    assert.throws(() => destination(request, "https://another.example/courier", "local"), /different courier/);
+    // A bare address is no payment destination, and neither is other text.
+    assert.throws(() => destination(address, courier, "local"), /encoding|checksum/);
+    assert.throws(() => destination("unrecognized address", courier, "local"), /encoding|checksum/);
+    // The chain is the deployment's: its own requests pass, another's do not.
+    assert.throws(() => destination(request, courier, "main"));
+    assert.throws(() => destination(request, courier, "signet"), /chain must be/);
+  } finally { wallet.free(); }
 });
 
 test("direct sign-in preserves the destination and retries redemption after the OAuth return", async () => {

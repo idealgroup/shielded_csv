@@ -45,6 +45,7 @@ bech32 = "0.11"
 # with PKCE, over the workspace's reqwest.
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"
+bitcoin-hpke = "0.20"
 # The faucet keys its nullifiers and derives its day keys with HMAC-SHA256.
 hmac = "0.12"
 async-trait = "0.1"

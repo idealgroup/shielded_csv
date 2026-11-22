@@ -138,7 +138,7 @@ impl Nodes {
         let courier_dir = scratch("courier-store");
         let courier =
             Arc::new(CourierStore::open(courier_dir.clone(), CourierLimits::default()).unwrap());
-        let courier_url = serve(glass_node::courier::router(courier.clone())).await;
+        let courier_url = glass_node::testing::spawn_courier(courier.clone()).await;
         Self {
             courier,
             courier_url,
@@ -253,6 +253,16 @@ fn load(path: &Path) -> Wallet {
     Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// A signed request for `wallet`'s first address naming no courier: what a
+/// payer is given in place of a bare address.
+fn request_to(wallet: &Wallet) -> String {
+    wallet
+        .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
 /// The coin code a `create-coin` printed: the one all-hex line of its output.
 fn code_from(send_output: &str) -> String {
     send_output
@@ -304,7 +314,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(ok, "{err}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("the courier already holds it"), "{err}");
+    assert!(err.contains("handed over to the courier"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
@@ -318,9 +328,15 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .courier
         .post(
             &bob.address(),
-            &glass_core::wire::encode(&glass_core::relations::coin::CoinHandoff::Proof(Box::new(
-                forged,
-            ))),
+            &glass_wallet::message::seal_message(
+                "rscsv",
+                &bob.opening_at(0),
+                None,
+                &glass_wallet::message::CourierMessage::Handoff {
+                    handoff: glass_core::relations::coin::CoinHandoff::Proof(Box::new(forged)),
+                },
+            )
+            .unwrap(),
             first - 1,
         )
         .unwrap();
@@ -333,10 +349,10 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(out.contains("nothing new at the courier"), "{out}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("already holds"), "{err}");
+    assert!(err.contains("handed over to the courier"), "{err}");
     // A bare address names no courier: the proof is the sender's to hand
     // over.
-    let carol_hex = hex::encode(carol.address().to_bytes());
+    let carol_hex = request_to(&carol);
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
@@ -410,7 +426,70 @@ async fn a_wallet_is_restored_from_its_words_through_the_binary() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(stdout.contains("balance:  4"), "{stdout}");
-    assert_eq!(load(&restored), load(&keyfile));
+    // The same account, collecting two addresses beyond the backup's count.
+    let (restored, original) = (load(&restored), load(&keyfile));
+    assert_eq!(restored.addresses_issued(), original.addresses_issued() + 2);
+    assert_eq!(restored.history(), original.history());
+    assert_eq!(restored.balance(), original.balance());
+    assert_eq!(restored.mnemonic(), original.mnemonic());
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
+}
+
+/// Contacts through the binary: introduction, acceptance, a request sent and
+/// listed with the sender's name, then dismissed and cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contacts_and_requests_through_the_binary() {
+    let nodes = Nodes::spawn().await;
+    let dir = scratch("contacts");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    for path in [&alice_key, &bob_key] {
+        std::fs::write(path, new_wallet(&mut rng).to_keyfile()).unwrap();
+    }
+    let flags = nodes.flags();
+    let run = async |keyfile: &Path, args: &[&str]| {
+        let (ok, out, err) = glass(&dir, keyfile, &flags, args).await;
+        assert!(ok, "{args:?}: {err}");
+        out
+    };
+
+    let card = run(&bob_key, &["contact", "card"]).await;
+    run(&alice_key, &["contact", "add", "bob", &card]).await;
+    assert!(
+        run(&alice_key, &["contact", "list"])
+            .await
+            .contains("pending")
+    );
+    let introductions = run(&bob_key, &["contact", "introductions"]).await;
+    let address = introductions.split_whitespace().next().unwrap().to_owned();
+    run(&bob_key, &["contact", "accept", &address, "alice"]).await;
+    run(&alice_key, &["receive"]).await;
+    let list = run(&alice_key, &["contact", "list"]).await;
+    assert!(list.contains("bob") && !list.contains("pending"), "{list}");
+
+    let hash = run(
+        &alice_key,
+        &["request", "send", "0", "--amount", "5", "--memo", "lunch"],
+    )
+    .await;
+    let listed = run(&bob_key, &["request", "list"]).await;
+    assert!(
+        listed.starts_with(&hash) && listed.contains("from alice") && listed.contains("lunch"),
+        "{listed}"
+    );
+    run(&alice_key, &["request", "cancel", "0", &hash]).await;
+    assert_eq!(
+        run(&bob_key, &["request", "list"]).await,
+        "no requests waiting"
+    );
+    // A request sent and dismissed is not listed again.
+    let hash = run(&alice_key, &["request", "send", "0"]).await;
+    run(&bob_key, &["request", "dismiss", &hash]).await;
+    assert_eq!(
+        run(&bob_key, &["request", "list"]).await,
+        "no requests waiting"
+    );
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
 }

@@ -269,6 +269,16 @@ fn load(path: &Path) -> Wallet {
     Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// A signed request for `wallet`'s first address naming no courier: what a
+/// payer is given in place of a bare address.
+fn request_to(wallet: &Wallet) -> String {
+    wallet
+        .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
 /// The coin code a `create-coin` printed: the one all-hex line of its output.
 fn code_from(send_output: &str) -> String {
     send_output
@@ -293,7 +303,7 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     alice.mint(Value(10)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
     std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
-    let bob_address = hex::encode(bob.address().to_bytes());
+    let bob_address = request_to(&bob);
     let flags = nodes.flags();
 
     // Two sends, offline: same upcoming nullifier on both codes, and the
@@ -463,8 +473,8 @@ async fn pay_takes_a_group_per_recipient() {
     alice.mint(Value(10)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
     std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
-    let bob_address = hex::encode(bob.address().to_bytes());
-    let carol_address = hex::encode(new_wallet(&mut rng).address().to_bytes());
+    let bob_address = request_to(&bob);
+    let carol_address = request_to(&new_wallet(&mut rng));
     let flags = nodes.flags();
     let pay = |extra: &[&str]| {
         let mut args = vec!["pay", "--timeout", "0"];

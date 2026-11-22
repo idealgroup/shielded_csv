@@ -24,7 +24,7 @@ function storage(map = new Map(), broken = false) {
 
 function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError, historyRows } = {}) {
   const state = { pending, receipt: false, nullifier: NULLIFIER, identity, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
-  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, pendingDeliveries: 0 };
+  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, pendingDeliveries: 0, collected: [] };
   const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", confirmation: "confirmed", proof_delivered: false, courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
   const addPending = () => {
     state.pending = true;
@@ -59,7 +59,10 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
     async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver_pending() { calls.pendingDeliveries++; },
-    incoming: () => [], requests: () => [], set_courier: () => {},
+    incoming: () => [], requests: () => [], contacts: () => [], introductions() { return this.arrived; }, arrived: [],
+    set_courier: () => assert.fail("the cycle must not change the wallet's own courier"),
+    set_collect_couriers(couriers) { calls.collected.push(couriers); },
+    contacts_courier: () => "https://contacts.example",
   };
   return w;
 }
@@ -67,15 +70,16 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
 function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenStorage = false, locked = async (fn) => fn() } = {}) {
   const localStorage = storage(map, brokenStorage);
   const changes = [];
+  const events = [];
   const publicationRetries = createPublicationRetries({ storage: localStorage, network, changed: (...args) => changes.push(args) });
   const context = createWalletDriver({
     locked, getWallet: () => w, walletIdentity: () => w.identity(), publicationRetries, network,
-    emitWalletEvent: () => {}, couriersUsed: () => [network.courier],
+    emitWalletEvent: (event) => events.push(event), couriersUsed: () => [network.courier],
     defaultCourier: network.courier, ensureReady: async () => {},
     parseRequest: async () => ({ courier: network.courier }),
     giftSecret: () => "44".repeat(16),
   });
-  return { context, w, map, publicationRetries, changes };
+  return { context, w, map, publicationRetries, changes, events };
 }
 
 for (const method of ["pay", "payMany", "giveGift"]) {
@@ -103,6 +107,20 @@ for (const method of ["pay", "payMany", "giveGift"]) {
     assert.ok(!saved.includes("peer-controlled"));
   });
 }
+
+test("a cycle collects at the chosen and the contacts' couriers without changing the wallet's own", async () => {
+  const b = browser({ w: wasmWallet({ pending: false, reject: null }) });
+  await b.context.cycle();
+  assert.deepEqual(b.w.calls.collected, [[NETWORK.courier, "https://contacts.example"]]);
+  assert.equal(b.w.calls.receive, 1, "one pull for all the couriers");
+});
+
+test("an introduction arriving alone is announced as mail", async () => {
+  const b = browser({ w: wasmWallet({ pending: false, reject: null }) });
+  b.w.receive = async () => { b.w.arrived = [{ card: "tscsv1card", address: "aa", timestamp: 1 }]; };
+  await b.context.cycle();
+  assert.equal(b.events.filter((e) => e.type === "mail_arrived").length, 1);
+});
 
 // Imported CLI publications can finalize a mint or received coin without
 // creating any sent-history row. The pending sigil remains signed and saved.

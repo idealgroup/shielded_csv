@@ -40,7 +40,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // block's sigil root, and commits the network identity in the genesis leaf
 // and in the validator's root and block signatures. It changes every hash,
 // root and signature.
-pub const CONSENSUS_VERSION: u32 = 14;
+// Version 15 commits each address to its own key, a free witness of the
+// receive relation: `H_addr(Q, H_bid(identity, blind))`.
+pub const CONSENSUS_VERSION: u32 = 15;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

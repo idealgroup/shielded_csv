@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import test from "node:test";
+import init, { GlassWallet } from "../pkg/glass_wallet.js";
+// Exercise the compiled binding's contact calls, with a browser-storage shim
+// and a courier that takes every post. No external service is used.
+test("WASM contacts: the public card, re-signed requests, contacts and bare addresses", async () => {
+  class BrowserWindow {
+    static [Symbol.hasInstance](value) { return value === globalThis; }
+  }
+  globalThis.Window = BrowserWindow;
+  globalThis.window = globalThis;
+  const saved = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const nativeTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (...args) => {
+    const timer = nativeTimeout(...args);
+    timer.unref();
+    return timer;
+  };
+  const posts = [];
+  globalThis.fetch = async (request) => {
+    posts.push(`${request.method} ${new URL(request.url).pathname}`);
+    const response = Response.json({ id: "00".repeat(32) });
+    Object.defineProperty(response, "url", { value: request.url });
+    return response;
+  };
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  // One wallet lives in the browser store: take the other's card, then replace it.
+  const other = (await GlassWallet.create(network)).wallet;
+  const othersCard = await other.public_card();
+  other.free();
+  GlassWallet.clear_keyfile();
+  const { wallet } = await GlassWallet.create(network);
+  try {
+    // The public card is one address until it is rotated (each call signs it afresh).
+    const addressOf = (card) => GlassWallet.parse_request(network, card).address;
+    const card = await wallet.public_card();
+    assert.match(card, /^rscsv1/);
+    assert.equal(addressOf(await wallet.public_card()), addressOf(card));
+    assert.notEqual(addressOf(await wallet.rotate_public_card()), addressOf(card));
+
+    // A request is signed again with other terms or another courier, on its own address.
+    const request = await wallet.new_request();
+    const { address } = GlassWallet.parse_request(network, request);
+    const priced = GlassWallet.parse_request(network, wallet.with_terms(request, 5n, "dinner"));
+    assert.deepEqual([priced.address, priced.amount, priced.memo], [address, 5, "dinner"]);
+    const moved = GlassWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));
+    assert.deepEqual([moved.address, moved.courier], [address, "https://other.invalid"]);
+    assert.equal(GlassWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
+
+    // A bare address is not a payment.
+    assert.throws(() => GlassWallet.parse_request(network, address));
+
+    // Adding a contact sends an introduction and leaves the contact pending.
+    assert.deepEqual(wallet.contacts(), []);
+    const id = await wallet.add_contact("Bob", othersCard);
+    const [bob] = wallet.contacts();
+    assert.deepEqual([bob.id, bob.name, bob.pending, bob.requests.length], [id, "Bob", true, 0]);
+    assert.ok(posts.some((post) => post.startsWith("POST")), "the introduction is posted to the courier");
+    await wallet.rename_contact(id, "Robert");
+    assert.equal(wallet.contacts()[0].name, "Robert");
+    assert.deepEqual(wallet.introductions(), []);
+    assert.deepEqual(wallet.requests(), []);
+    // A request cannot be sent to a contact that has not accepted.
+    await assert.rejects(wallet.send_contact_request(id, 5n, "dinner"), /pending|accept/i);
+  } finally {
+    wallet.free();
+  }
+});

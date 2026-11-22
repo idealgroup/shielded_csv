@@ -78,6 +78,7 @@ jobs:
           L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
           L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
           L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
           d="$RUNNER_TEMP/l2-config"
           rm -rf "$d" && mkdir -m 700 "$d"

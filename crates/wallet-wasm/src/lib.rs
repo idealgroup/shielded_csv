@@ -357,6 +357,23 @@ async fn within_deadline(
 }
 
 impl Transport for TimeoutTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.request(
+            method,
+            url,
+            authorization,
+            body,
+            max_body,
+        )))
+    }
+
     fn get<'a>(
         &'a self,
         url: &'a str,
@@ -698,7 +715,7 @@ struct DeliveredView {
 impl DeliveredView {
     fn new(id: u64, delivered: Result<Delivered, glass_wallet::service::Error>) -> Self {
         let (delivered, proof, error) = match delivered {
-            Ok(Delivered::Courier { .. }) => (Some("courier"), None, None),
+            Ok(Delivered::Courier) => (Some("courier"), None, None),
             Ok(Delivered::Download(proof)) => (Some("download"), Some(proof.to_string()), None),
             Err(e) => (None, None, Some(e.to_string())),
         };
@@ -1165,19 +1182,24 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Payment requests posted to this wallet's courier mailboxes, oldest
-    /// first, each once: `[{ request, address, signer, amount, memo,
-    /// timestamp, paid }]`, `request` the request to pay, `address` the
-    /// address it pays, `signer` the contact key whose signature on it
-    /// verifies (hex, `null` for none): its sender's only if it is the key
-    /// on that sender's saved contact card. `paid` whether this wallet has
-    /// paid that address.
+    /// Payment requests contacts sent this wallet, as pulled from its
+    /// courier mailboxes, oldest first, each once, none that was paid,
+    /// dismissed or cancelled: `[{ request, hash, from, from_name, address,
+    /// amount, memo, timestamp, paid }]`. `request` is the request to pay
+    /// (`pay` with it, and `tell_sender` to tell the contact who paid; it is
+    /// then settled), `hash` its request hash in hex (`dismiss_request`),
+    /// `from` and `from_name` the contact whose card key authenticated it,
+    /// and `address` the address it pays; its signature by that address's
+    /// key was checked when it was read. `paid` whether this wallet has paid
+    /// that address.
     pub fn requests(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
             request: String,
+            hash: String,
+            from: u32,
+            from_name: Option<String>,
             address: String,
-            signer: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
             timestamp: u64,
@@ -1190,12 +1212,14 @@ impl GlassWallet {
             .map(|r| {
                 Ok(View {
                     request: r.request.encode().map_err(error)?,
-                    address: hex::encode(r.request.address.to_bytes()),
-                    signer: r.signer.map(|k| hex::encode(k.to_bytes())),
+                    hash: hex::encode(r.hash()),
+                    from: r.from,
+                    from_name: service.contact(r.from).ok().map(|c| c.name.clone()),
+                    address: hex::encode(r.request.address().to_bytes()),
                     amount: r.request.amount.map(|a| a.0),
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
-                    paid: service.has_paid(&r.request.address),
+                    paid: service.has_paid(&r.request.address()),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1236,7 +1260,16 @@ impl GlassWallet {
     /// Name another courier as this wallet's (`undefined` for none): the
     /// courier new requests name and `receive` pulls from.
     pub fn set_courier(&self, courier: Option<String>) -> Result<(), JsValue> {
-        self.service_mut()?.set_courier(courier);
+        self.service_mut()?
+            .set_courier(courier)
+            .map_err(service_error)
+    }
+
+    /// Collect the mail of every issued address at these couriers too
+    /// (`receive` pulls there), without changing the courier new requests
+    /// and cards name. Not a courier URL: skipped. Kept for the session.
+    pub fn set_collect_couriers(&self, couriers: Vec<String>) -> Result<(), JsValue> {
+        self.service_mut()?.set_collect_couriers(couriers);
         Ok(())
     }
 
@@ -1258,10 +1291,9 @@ impl GlassWallet {
         request.encode().map_err(error)
     }
 
-    /// Read a payment request for `network`, or a bare 64-hex address:
-    /// `{ address, courier, amount, memo, key }`, `key` the contact key a
-    /// contact card carries (hex, `null` for none). Static, so reading one
-    /// never waits for the wallet's own calls.
+    /// Read a payment request for `network`, checking its signature:
+    /// `{ address, courier, amount, memo }`. Static, so reading one never
+    /// waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let request =
             PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
@@ -1271,59 +1303,325 @@ impl GlassWallet {
             courier: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
-            key: Option<String>,
         }
         to_js(&View {
-            address: hex::encode(request.address.to_bytes()),
+            address: hex::encode(request.address().to_bytes()),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
-            key: request.key.map(|k| hex::encode(k.to_bytes())),
         })
     }
 
-    /// `request` asking `amount` (`undefined`: any amount) with `memo`
-    /// instead, the rest kept: the same address and courier. Static, so a
-    /// request issued ahead takes an amount or a message at once.
+    /// `request`, one of this wallet's own, asking `amount` (`undefined`:
+    /// any amount) with `memo` instead, the rest kept: the same address and
+    /// courier, signed again under a fresh nonce.
     pub fn with_terms(
-        network: JsValue,
+        &self,
         request: String,
         amount: Option<u64>,
         memo: Option<String>,
     ) -> Result<String, JsValue> {
-        let mut request =
-            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        let service = self.service()?;
+        let mut request = service.parse_request(&request).map_err(error)?;
         request.amount = amount.map(Value);
         request.memo = memo;
-        request.encode().map_err(error)
+        service
+            .resign(&request)
+            .map_err(error)?
+            .encode()
+            .map_err(error)
     }
 
-    /// `request` naming `courier` instead (`undefined` for none), the rest
-    /// kept: the same address, so a payment to either is this wallet's.
-    /// Static, so changing the courier never waits for the wallet's calls.
+    /// `request`, one of this wallet's own, naming `courier` instead
+    /// (`undefined` for none), the rest kept: the same address, so a payment
+    /// to either is this wallet's. Signed again under a fresh nonce.
     pub fn with_courier(
-        network: JsValue,
-        request: String,
-        courier: Option<String>,
-    ) -> Result<String, JsValue> {
-        let mut request =
-            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
-        request.courier = courier;
-        request.encode().map_err(error)
-    }
-
-    /// `request` as this wallet's contact card: naming `courier`
-    /// (`undefined` for none) and carrying the key the requests
-    /// `send_request` sends are signed by.
-    pub fn contact_card(
         &self,
         request: String,
         courier: Option<String>,
     ) -> Result<String, JsValue> {
         let service = self.service()?;
-        let mut card = service.parse_request(&request).map_err(error)?;
-        card.courier = courier;
-        service.contact_card(card).encode().map_err(error)
+        let mut request = service.parse_request(&request).map_err(error)?;
+        request.courier = courier;
+        service
+            .resign(&request)
+            .map_err(error)?
+            .encode()
+            .map_err(error)
+    }
+
+    /// The contact card on the already-issued address at `index`: a signed
+    /// request for any amount, naming this wallet's courier.
+    pub fn contact_card(&self, index: u32) -> Result<String, JsValue> {
+        let card = self
+            .service()?
+            .request_at(index, None, None)
+            .map_err(error)?;
+        card.encode().map_err(error)
+    }
+
+    /// The public card (`tscsv1…`): a request for any amount that people who
+    /// have not met this wallet can introduce themselves to. Issued on the
+    /// first call.
+    pub async fn public_card(&self) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let card = service.borrow_mut().public_card().await.map_err(error)?;
+        card.encode().map_err(error)
+    }
+
+    /// Move the public card to a fresh address, for instance after spam, and
+    /// return it. Cards shared before go stale and take no introductions.
+    pub async fn rotate_public_card(&self) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let card = service
+            .borrow_mut()
+            .rotate_public_card()
+            .await
+            .map_err(error)?;
+        card.encode().map_err(error)
+    }
+
+    /// Add the owner of the public card `card` as contact `name`: sends them
+    /// an anonymous introduction carrying a card issued for them. Returns the
+    /// contact's id. The contact is `pending` until they accept.
+    pub async fn add_contact(&self, name: String, card: String) -> Result<u32, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let card = service.borrow().parse_request(&card).map_err(error)?;
+        let id = service
+            .borrow_mut()
+            .add_contact(name, &card)
+            .await
+            .map_err(service_error)?;
+        Ok(id)
+    }
+
+    /// The contacts, oldest first: `[{ id, name, card, pending, courier,
+    /// applied_at, sent_at, requests: [{ request, hash, amount, memo }] }]`.
+    /// `card` is the contact's current card, the `to` to `pay` it with;
+    /// `pending` while it has not accepted the introduction (nothing but an
+    /// introduction can be sent it); `courier` the one this wallet's cards
+    /// for it name if not the wallet's own; `card_courier` the one its card
+    /// names (`null`: it takes payments directly only and no messages);
+    /// `applied_at` and `sent_at` the times (unix seconds) of the last update from it and to it;
+    /// `requests` those sent to it.
+    pub fn contacts(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct RequestView {
+            request: String,
+            hash: String,
+            amount: Option<u64>,
+            memo: Option<String>,
+        }
+        #[derive(Serialize)]
+        struct View {
+            id: u32,
+            name: String,
+            card: String,
+            pending: bool,
+            courier: Option<String>,
+            card_courier: Option<String>,
+            applied_at: u64,
+            sent_at: u64,
+            requests: Vec<RequestView>,
+        }
+        let service = self.service()?;
+        let views = service
+            .contacts()
+            .iter()
+            .map(|c| {
+                Ok(View {
+                    id: c.id,
+                    name: c.name.clone(),
+                    card: c.card.0.encode().map_err(error)?,
+                    pending: c.pending,
+                    courier: c.courier.clone(),
+                    card_courier: c.card.0.courier.clone(),
+                    applied_at: c.applied_at,
+                    sent_at: c.sent_at,
+                    requests: c
+                        .requests
+                        .iter()
+                        .map(|sent| {
+                            Ok(RequestView {
+                                request: sent.request.0.encode().map_err(error)?,
+                                hash: hex::encode(sent.request.0.request_hash().map_err(error)?),
+                                amount: sent.request.0.amount.map(|a| a.0),
+                                memo: sent.request.0.memo.clone(),
+                            })
+                        })
+                        .collect::<Result<_, JsValue>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
+    /// Change what the wallet calls contact `id`.
+    pub async fn rename_contact(&self, id: u32, name: String) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .rename_contact(id, name)
+            .await
+            .map_err(error)
+    }
+
+    /// The introductions waiting for a decision, oldest first, as the last
+    /// `receive` found them: `[{ card, address, timestamp }]`, `address` the
+    /// card's address in hex, which names the introduction to
+    /// `accept_introduction` and `dismiss_introduction`.
+    pub fn introductions(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            card: String,
+            address: String,
+            timestamp: u64,
+        }
+        let views = self
+            .service()?
+            .introductions()
+            .iter()
+            .map(|i| {
+                Ok(View {
+                    card: i.card.encode().map_err(error)?,
+                    address: hex::encode(i.card.address().to_bytes()),
+                    timestamp: i.posted_at,
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
+    /// Accept the introduction from the card at `address` as contact `name`;
+    /// they are sent a card of their own. Returns the contact's id.
+    pub async fn accept_introduction(&self, address: String, name: String) -> Result<u32, JsValue> {
+        let address = glass_core::resource::id::Address(parse_hash32(&address)?);
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let id = service
+            .borrow_mut()
+            .accept_introduction(address, name)
+            .await
+            .map_err(service_error)?;
+        Ok(id)
+    }
+
+    /// Dismiss the introduction from the card at `address`.
+    pub async fn dismiss_introduction(&self, address: String) -> Result<(), JsValue> {
+        let address = glass_core::resource::id::Address(parse_hash32(&address)?);
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .dismiss_introduction(address)
+            .await
+            .map_err(error)
+    }
+
+    /// Ask contact `id` to pay `amount` (`undefined`: any amount) with an
+    /// optional memo: a signed request on a fresh address, sent
+    /// authenticated. Returns `{ request, hash }`; `hash` names it to
+    /// `cancel_contact_request`.
+    pub async fn send_contact_request(
+        &self,
+        id: u32,
+        amount: Option<u64>,
+        memo: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let request = service
+            .borrow_mut()
+            .send_contact_request(id, amount.map(Value), memo)
+            .await
+            .map_err(service_error)?;
+        #[derive(Serialize)]
+        struct View {
+            request: String,
+            hash: String,
+        }
+        to_js(&View {
+            request: request.encode().map_err(error)?,
+            hash: hex::encode(request.request_hash().map_err(error)?),
+        })
+    }
+
+    /// Take back the request with `hash` (hex) sent to contact `id`.
+    pub async fn cancel_contact_request(&self, id: u32, hash: String) -> Result<(), JsValue> {
+        let hash = parse_hash32(&hash)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .cancel_contact_request(id, hash)
+            .await
+            .map_err(service_error)
+    }
+
+    /// Dismiss the request with `hash` (hex): it is deleted from the courier
+    /// and ignored if posted again. Paying a request does the same.
+    pub async fn dismiss_request(&self, hash: String) -> Result<(), JsValue> {
+        let hash = parse_hash32(&hash)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .dismiss_request(hash)
+            .await
+            .map_err(error)
+    }
+
+    /// Name `courier` (`undefined` for none) in this wallet's cards for
+    /// contact `id`, or for every contact when `id` is `undefined`, which also
+    /// sets the wallet's own courier. Each contact is told in a contact
+    /// update; one still pending is told when it accepts. An update that
+    /// cannot be sent yet is no error: a later pull sends it.
+    pub async fn set_contacts_courier(
+        &self,
+        id: Option<u32>,
+        courier: Option<String>,
+    ) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .set_contacts_courier(id, courier)
+            .await
+            .map_err(service_error)
+    }
+
+    /// The courier this wallet's cards name for every contact, where the
+    /// mailboxes kept for contacts are collected; `undefined` if none was
+    /// set. A restored wallet collects there as well as at the courier it
+    /// is given.
+    pub fn contacts_courier(&self) -> Result<Option<String>, JsValue> {
+        Ok(self.service()?.contacts_courier().map(str::to_string))
+    }
+
+    /// Give contact `id` a fresh card, for instance after a key leak.
+    pub async fn new_contact_card(&self, id: u32) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .new_contact_card(id)
+            .await
+            .map_err(service_error)
     }
 
     /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.
@@ -1355,10 +1653,12 @@ impl GlassWallet {
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
-    /// `{ to, amount?, courier?, download? }`: `to` a payment request or bare
+    /// `{ to, amount?, courier?, download?, tell_sender? }`: `to` a payment request or bare
     /// address; `amount` required when the request names none; `courier`
     /// where the proof goes, the request's own by default; `download: true`
-    /// to have the proof handed back instead. Asks the ledger for up to
+    /// to have the proof handed back instead; `tell_sender: true` authenticates the
+    /// handoff under this wallet's card for the payee when it is a contact
+    /// (`to` its card or the request it sent), anonymous otherwise. Asks the ledger for up to
     /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
     /// `deliver` finish the payments). Returns `{ ids, nullifier, balance,
     /// landed, deliveries: [{ id, delivered?, proof?, error? }] }`.
@@ -1370,6 +1670,9 @@ impl GlassWallet {
             courier: Option<String>,
             #[serde(default)]
             download: bool,
+            /// Tell the payee, if it is a contact, who paid.
+            #[serde(default)]
+            tell_sender: bool,
         }
         let inputs: Vec<RecipientInput> =
             serde_wasm_bindgen::from_value(recipients).map_err(error)?;
@@ -1387,6 +1690,7 @@ impl GlassWallet {
                         (false, Some(courier)) => Some(Destination::Courier(courier)),
                         (false, None) => None,
                     },
+                    tell_sender: input.tell_sender,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
@@ -1746,19 +2050,6 @@ impl GlassWallet {
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
         to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
-    }
-
-    /// Ask whoever `to` belongs to — a contact's payment request — to pay
-    /// `request`, signed by this wallet's contact key: posted to the courier
-    /// `to` names, in the mailbox of its address.
-    pub async fn send_request(&self, to: String, request: String) -> Result<(), JsValue> {
-        let turn = self.turn.clone();
-        let _turn = turn.lock().await;
-        let service = self.service.clone();
-        let service = service.borrow();
-        let to = service.parse_request(&to).map_err(error)?;
-        let request = service.parse_request(&request).map_err(error)?;
-        service.send_request(&to, &request).await.map_err(error)
     }
 
     /// What the network's bridge pays: `{ min_value, max_value?, scripts,
@@ -2144,7 +2435,10 @@ impl GlassWallet {
     /// Credit coins: from the sender's coin proof `handoff`, or — without
     /// one — every new proof in this wallet's courier mailboxes. A bare coin
     /// code is refused. Returns `{ received: [{ amount, balance,
-    /// ledger_state, transfer }], rejected, deferred }`.
+    /// ledger_state, transfer, from? }], rejected, deferred, unreachable }`, `from` the
+    /// contact whose card key authenticated a coin credited at once. Pulling
+    /// also sends the contact updates that are due, and refreshes
+    /// `requests` and `introductions`.
     pub async fn receive(&self, handoff: Option<String>) -> Result<JsValue, JsValue> {
         let origin = match handoff {
             Some(handoff) => Origin::Handoff(
@@ -2160,6 +2454,7 @@ impl GlassWallet {
         let receipts = service.borrow_mut().receive(origin).await.map_err(error)?;
         #[derive(Serialize)]
         struct ReceivedView {
+            from: Option<u32>,
             amount: u64,
             balance: u64,
             ledger_state: LedgerStateView,
@@ -2170,12 +2465,14 @@ impl GlassWallet {
             received: Vec<ReceivedView>,
             rejected: usize,
             deferred: usize,
+            unreachable: Vec<String>,
         }
         to_js(&View {
             received: receipts
                 .received
                 .iter()
                 .map(|r| ReceivedView {
+                    from: r.from,
                     amount: r.amount.0,
                     balance: r.balance.0,
                     ledger_state: r.ledger_state.into(),
@@ -2184,6 +2481,7 @@ impl GlassWallet {
                 .collect(),
             rejected: receipts.rejected,
             deferred: receipts.deferred,
+            unreachable: receipts.unreachable,
         })
     }
 

@@ -24,7 +24,8 @@ LOCAL = json.loads((ROOT / 'web/client/network.json').read_text())
 IDENTITY = ROOT / 'deploy/network-identity.py'
 STAGING = ROOT / 'deploy/staging/network-json.py'
 RENDER = ROOT / 'deploy/render-l2-node-config.sh'
-L2_KEYS = {'L2_PUBLISHER_PUBKEY': 'aa' * 32, 'L2_VALIDATOR_PUBKEY': 'b0' * 32}
+L2_KEYS = {'L2_PUBLISHER_PUBKEY': 'aa' * 32, 'L2_VALIDATOR_PUBKEY': 'b0' * 32,
+           'DEPLOY_HOST': 'l2.example'}
 
 # (section, key, a plain value line's right-hand side) for every setting of
 # the network identity, and the validator key the wallet pins.

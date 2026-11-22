@@ -294,7 +294,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
     <>
       <FaucetAmount amount={(pending ? claims?.first : claims?.amount) ?? walletAmount} />
       <FaucetClaimForm actions={actions} value={input} onChange={pending ? undefined : setInput} busy={busy}>
-        <p className="text-[13px]">Use a receiving address or copy a payment request with no fixed amount. Check your wallet for the payment after claiming.</p>
+        <p className="text-[13px]">Copy a payment request with no fixed amount from your wallet's Request screen. Check your wallet for the payment after claiming.</p>
         {!claims && !notice && !pending && <p role="status" className="text-sm">Checking available claims…</p>}
         {notice && <p role={notice.error ? "alert" : "status"} className="text-sm">
           <strong>{notice.title}</strong>{notice.description && <> {notice.description}</>}

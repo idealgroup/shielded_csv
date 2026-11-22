@@ -43,7 +43,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let persistRequests = false;
   let claimReadsBlocked = false, claimWritesBlocked = false, requestFailure = null, sessionFull = false;
   const locks = [];
-  const courierCalls = [];
+  const courierCalls = [], contactCouriers = [], fetched = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
   if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map() });
   const fixture = fixtureWalletStates.get(values);
@@ -96,10 +96,6 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       observed.push(identity);
     },
     subscribe() {}, free() {}, back_up: async () => {}, balance: () => 5,
-    send_request: async (to, request) => {
-      assert.equal(holding, true);
-      return { to, request };
-    },
     new_request: async () => {
       assert.ok(holding, "receiving addresses are issued under the wallet lock");
       if (requestFailure) { const error = requestFailure; requestFailure = null; throw error; }
@@ -113,6 +109,11 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return value;
     },
     addresses: () => [...requestOwners].filter(([, owner]) => owner === identity).map(([request]) => request),
+    with_courier: (value, courier) => { courierCalls.push({ value, courier }); return value; },
+    with_terms: (value) => value,
+    set_contacts_courier: async (id, courier) => { contactCouriers.push({ id, courier }); },
+    set_collect_couriers: () => {},
+    contacts_courier: () => undefined,
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
     reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
@@ -186,11 +187,10 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       keyfileOwners.set("fixture-restored-keyfile", restoredOwner);
       return "fixture-restored-keyfile";
     },
-    with_courier: (network, value, courier) => { courierCalls.push({ value, courier }); return value; },
-    with_terms: (network, value) => value,
     parse_request: (network, value) => ({ address: value }),
   };
   const context = {
+    fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
     module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     document: { visibilityState: "hidden", createElement: () => ({ click() {} }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
@@ -299,7 +299,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   }
   vm.runInContext(code, context);
   return {
-    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, requestOwners, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked,
     isLocked: () => holding,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
@@ -369,7 +369,7 @@ test("client adapter activates the new wallet's metadata before issuing requests
   const { adapter } = harness({ stored: false });
   await adapter.createWallet({ mint: false });
   assert.equal(adapter.metadata.identity, ownerA);
-  assert.equal(adapter.metadata.getItem("glass_contact_card"), null);
+  assert.equal(adapter.metadata.getItem("glass_payees"), null);
 });
 
 test("provider retries reuse one unfinished receiver while providers and the welcome stay separate", async () => {
@@ -544,7 +544,7 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   assert.ok(failed.failures.some(error => error.name === "QuotaExceededError"));
   // Another tab reopened A while no retirement marker could be saved.
   const fresh = createWalletMetadata({ storage: app.storage, scope }); fresh.activate(ownerA);
-  fresh.setItem("glass_requests", '["fresh-a"]'); fresh.setItem("glass_contact_card", "fresh-card");
+  fresh.setItem("glass_requests", '["fresh-a"]'); fresh.setItem("glass_payees", "fresh-card");
   app.replaceInAnotherTab(ownerA);
   app.blockRegistryWrites(false);
   const locksBefore = app.locks.length;
@@ -554,7 +554,7 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   assert.equal(app.locks.at(-1), "glass-wallet");
   assert.equal(adapter.metadata.identity, ownerA);
   assert.equal(adapter.metadata.getItem("glass_requests"), '["fresh-a"]');
-  assert.equal(adapter.metadata.getItem("glass_contact_card"), "fresh-card");
+  assert.equal(adapter.metadata.getItem("glass_payees"), "fresh-card");
   assert.equal((await adapter.cleanupMetadata()).failures.length, 0);
   assert.equal(fresh.getItem("glass_requests"), '["fresh-a"]');
 });
@@ -563,7 +563,7 @@ test("cleanup survives a page reload when recording the replacement failed", asy
   const first = harness();
   await first.adapter.unlockStored();
   await first.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["old-a"]'));
-  await first.adapter.metadata.bind().transact(view => view.setItem("glass_contact_card", '"old-card"'));
+  await first.adapter.metadata.bind().transact(view => view.setItem("glass_payees", '"old-card"'));
   const oldKeys = [...first.values.keys()].filter(key => key.includes(ownerA) && !key.includes(":registry:"));
   first.blockRegistryWrites(true);
   first.replaceInAnotherTab(ownerB);
@@ -599,7 +599,7 @@ test("ordinary SDK calls adopt a restored identity's new generation even when it
   await adapter.getBalance();
   assert.ok(adapter.metadata.revision > before, "the new metadata generation must still be adopted");
   assert.equal(adapter.metadata.getItem("glass_requests"), '["restored-a"]');
-  await adapter.metadata.bind().transact(view => view.setItem("glass_dismissed", '["new-dismissal"]'));
+  await adapter.metadata.bind().transact(view => view.setItem("glass_payees", "{}"));
   assert.throws(() => staleView.setItem("glass_requests", '["stale-a"]'), /changed/i);
 });
 
@@ -668,6 +668,28 @@ for (const restored of [false, true]) {
     if (!restored) assert.ok([...app.values.keys()].every(key => !key.includes(ownerA)));
   });
 }
+
+test("choosing a courier tells every contact, rewrites the requests issued ahead and keeps the contact calls in the wallet's queue", async () => {
+  const app = harness({ courier: "https://network-courier.test" });
+  await app.adapter.unlockStored();
+  const ahead = await app.adapter.takeIssuedRequest();
+  assert.ok(ahead, "requests are issued ahead as the wallet opens");
+  await app.adapter.setCourier("https://chosen-courier.test/");
+  assert.equal(JSON.stringify(app.contactCouriers), '[{"courier":"https://chosen-courier.test"}]', "all contacts at once, as the wallet's own");
+  assert.equal(app.courierCalls.at(-1).courier, "https://chosen-courier.test", "the requests issued ahead name it too");
+  await app.adapter.contactBook.setCourier(7, "https://contact-courier.test/");
+  assert.equal(JSON.stringify(app.contactCouriers.at(-1)), '{"id":7,"courier":"https://contact-courier.test"}', "one contact alone");
+  const calls = app.contactCouriers.length;
+  await app.adapter.setCourier(null);
+  assert.equal(JSON.stringify(app.contactCouriers.slice(calls)), '[{}]', "none: the cards name no courier, and every contact is told");
+  assert.equal(app.courierCalls.at(-1).courier, undefined, "the wallet's own courier is cleared");
+});
+
+test("a courier is checked by its health route, which needs no signature", async () => {
+  const app = harness({ courier: "https://network-courier.test" });
+  await app.adapter.checkCourier("https://chosen-courier.test/");
+  assert.deepEqual(app.fetched, ["https://chosen-courier.test/health"]);
+});
 
 test("a previous network's wallet is removed only at the revision the user saved or was warned about", async () => {
   const CHANGED = /wallet has changed/;
@@ -1432,44 +1454,6 @@ test("a committed restore remains authoritative if its local sequence mirror is 
   assert.ok(sharedDb.get("latest").seq > restored.seq);
 });
 
-test("dispatch starts under the reconciled wallet lock and waits on the courier outside it", async () => {
-  const app = harness({ sharedDb: new Map() });
-  await app.adapter.unlockStored();
-  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
-  let startDispatch;
-  const started = new Promise(resolve => { startDispatch = resolve; });
-  let courierResponds;
-  const response = new Promise(resolve => { courierResponds = resolve; });
-  const post = app.adapter.dispatchForRequest(ownerA, request, () => {
-    assert.equal(app.isLocked(), true);
-    startDispatch();
-    return response;
-  });
-  try {
-    await started;
-    const nextTurn = await Promise.race([
-      app.adapter.getBalance(),
-      new Promise(resolve => setImmediate(() => resolve(null))),
-    ]);
-    assert.equal(nextTurn?.available, 5);
-  } finally { courierResponds("accepted"); }
-  assert.equal(await post, "accepted");
-
-  const dispatch = () => assert.fail("a request missing from the current wallet cannot dispatch");
-  await assert.rejects(app.adapter.dispatchForRequest(ownerA, "unissued", dispatch), /wallet stored here changed/);
-  app.shareFromAnotherTab(ownerB);
-  await assert.rejects(app.adapter.dispatchForRequest(ownerA, request, dispatch), /wallet stored here changed/);
-});
-
-test("contact asks send only receiving addresses held by the reconciled wallet", async () => {
-  const app = harness({ sharedDb: new Map() });
-  await app.adapter.unlockStored();
-  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
-  assert.deepEqual(await app.adapter.sendRequest("contact", request), { to: "contact", request });
-  app.shareFromAnotherTab(ownerB);
-  await assert.rejects(app.adapter.sendRequest("contact", request), { code: "RequestAddressMissing" });
-});
-
 test("a save after a restore is kept when its count cannot be written either", async () => {
   for (const sharedFails of [false, true]) {
     const sharedDb = new Map();
@@ -1784,32 +1768,6 @@ test("a wallet is not taken while the shared keyfile is another wallet's", async
   assert.equal(sharedDb.get("latest").hex, "fixture-keyfile-a");
 });
 
-test("a payment link's request is not posted from a keyfile the shared copy lacks", async () => {
-  const sharedDb = new Map();
-  const app = harness({ sharedDb });
-  app.persistIssuedRequests();
-  await app.adapter.unlockStored();
-  // A request is issued, and the keyfile holding it is not shared: the
-  // store stops keeping keyfiles.
-  sharedDb.rejectKeyfile = true;
-  const request = (await app.adapter.createLightningInvoice()).encoded_invoice;
-  const local = app.values.get(KEYFILE);
-  assert.notEqual(sharedDb.get("latest").hex, local);
-  // The post is not started: a tab going on from the shared copy would
-  // not hold the address it names.
-  let posted = 0;
-  const dispatch = () => { posted += 1; return Promise.resolve(); };
-  await assert.rejects(app.adapter.dispatchForRequest(ownerA, request, dispatch), (error) => error.code === "WalletUnreconciled");
-  assert.equal(posted, 0);
-  // Once the store keeps it, the keyfile is shared before the post starts.
-  sharedDb.rejectKeyfile = false;
-  await app.adapter.dispatchForRequest(ownerA, request, () => {
-    assert.equal(sharedDb.get("latest").hex, local);
-    return dispatch();
-  });
-  assert.equal(posted, 1);
-});
-
 test("a gift is not signed for a fresh address the shared keyfile lacks", async () => {
   const sharedDb = new Map();
   const app = harness({ sharedDb });
@@ -1957,26 +1915,6 @@ test("an address is not handed out for a keyfile saved here and not yet shared",
   await a.adapter.getBalance();
   assert.equal(sharedDb.get("latest").hex, a.values.get(KEYFILE));
   assert.equal((await a.adapter.checkStored()).owner, ownerA);
-});
-
-test("an address the open wallet issued and the stored keyfile does not hold is not sent or posted", async () => {
-  const sharedDb = new Map();
-  const app = harness({ sharedDb });
-  await app.adapter.unlockStored();
-  // The open wallet issued an address whose save failed: it is in the
-  // wallet's memory, and not in the keyfile stored.
-  const { encoded_invoice: request } = await app.adapter.createLightningInvoice();
-  app.keyfileHolds(app.values.get(KEYFILE), []);
-  // An ask to a contact, the contact card and a payment link's post all
-  // answer for the stored keyfile, under the wallet's lock.
-  await assert.rejects(app.adapter.sendRequest("contact-request", request), (error) => error.code === "RequestAddressMissing");
-  assert.equal(await app.adapter.contactRequest(request), null);
-  let posted = false;
-  await assert.rejects(app.adapter.dispatchForRequest(ownerA, request, () => { posted = true; return Promise.resolve(); }), /stored here changed/);
-  assert.equal(posted, false);
-  // Held by the stored keyfile, it is sent.
-  app.keyfileHolds(app.values.get(KEYFILE), [request]);
-  assert.deepEqual(await app.adapter.sendRequest("contact-request", request), { to: "contact-request", request });
 });
 
 test("a wallet made ahead never clears one another tab has restored, whichever read of it fails", async () => {

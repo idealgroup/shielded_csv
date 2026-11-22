@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::CoinCode;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
-use glass_core::resource::{id::Address, value::Value};
+use glass_core::resource::{
+    id::{Address, AddressOpening},
+    value::Value,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
@@ -100,6 +103,15 @@ pub struct Transfer {
     /// when the payer chose a file instead: the default for a `deliver` that
     /// names no destination. Nothing delivers to it on its own.
     pub request_courier: Option<String>,
+    /// For a sent payment made to a request, the opening of the address it
+    /// paid, which a post to a courier must carry. `None` for a received coin
+    /// and for a payment with no request, which only a file or download can
+    /// hand over.
+    pub recipient_opening: Option<AddressOpening>,
+    /// For a sent payment, the blind index of the payer's card for the payee
+    /// whose key authenticates its handoff, telling a contact who paid.
+    /// `None`: anonymous, as it always is to a payee that is no contact.
+    pub sender_card: Option<u32>,
 }
 
 impl Transfer {

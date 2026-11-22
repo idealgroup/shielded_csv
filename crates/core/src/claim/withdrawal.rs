@@ -1049,12 +1049,12 @@ mod tests {
         );
         assert!(a.opens(&a.commitment()));
         assert!(!b.opens(&a.commitment()));
-        // The same bytes as an address preimage: identity ‖ blind is 64
-        // bytes, and a 32-byte script with a 32-byte salt is 66 with its
+        // The same bytes as an address-binding preimage: identity ‖ blind is
+        // 64 bytes, and a 32-byte script with a 32-byte salt is 66 with its
         // length, under another tag besides.
         let script = [7u8; 32].to_vec();
         let w = opening(script, 9).commitment();
-        assert_ne!(w, Address::derive(&[7u8; 32], &[9u8; 32]));
+        assert_ne!(w.0, Address::binding(&[7u8; 32], &[9u8; 32]));
     }
 
     #[test]

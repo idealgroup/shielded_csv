@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
-import { createRequestActions, createRequestHistory } from "./request-history.js";
+import { createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
@@ -30,13 +30,11 @@ async function harness(failOn = "write", entries = initial, initialTransfers = [
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   let history;
-  let beforeAsk;
   function Wallet({ transfers }) {
     const [rows, setRows] = React.useState(entries);
     const [store] = React.useState(() => createRequestHistory({ storage, key: "requests", changed: setRows }));
     history = store;
-    const { error, retry, flush } = useRequestPayments(store, transfers);
-    beforeAsk = flush;
+    const { error, retry } = useRequestPayments(store, transfers);
     return React.createElement("div", null,
       React.createElement("p", null, "Wallet remains open"),
       React.createElement("p", null, `Paid: ${rows[0].paid}`),
@@ -47,7 +45,6 @@ async function harness(failOn = "write", entries = initial, initialTransfers = [
   await render(initialTransfers);
   return {
     host, storage, history, render,
-    actions: (wallet) => createRequestActions({ wallet, ready: Promise.resolve(), history, beforeAsk }),
     persisted: () => JSON.parse(saved),
     recover() { failing = false; },
     async retry() { await act(async () => host.querySelector("button").click()); },
@@ -126,70 +123,6 @@ test("receipts arriving during an asynchronous save survive an overlapping faile
     assert.deepEqual(saved[0].payments, { "alice-payment": 5, "bob-payment": 2 });
     assert.equal(host.textContent, "saved");
   } finally { await act(async () => root.unmount()); host.remove(); }
-});
-
-const oldAttempt = { ...initial[0], to: "Alice", askedFrom: "alice", memo: "daily", delivery: "unconfirmed" };
-function askWallet() {
-  const sent = [];
-  let issued = 0;
-  return {
-    sent, issued: () => issued,
-    parseRequest: async request => ({ address: request, courier: "https://courier.test" }),
-    createRequest: async () => `new-${++issued}`,
-    courier: () => ({ current: "https://courier.test" }),
-    sendRequest: async (to, request) => { sent.push(request); },
-  };
-}
-
-test("an ask stops on failed reconciliation, then saves retained payments before retrying", async () => {
-  const app = await harness("write", [oldAttempt]);
-  const wallet = askWallet();
-  try {
-    await act(async () => {
-      await assert.rejects(app.actions(wallet).ask({ name: "Alice", request: "alice" }, 5, "daily"), { name: "QuotaExceededError" });
-    });
-    assert.equal(wallet.issued(), 0);
-    assert.deepEqual(wallet.sent, []);
-    assert.equal(app.persisted()[0].paid, 0);
-    assert.match(app.host.textContent, /Wallet remains open/);
-    // The receipt has left the latest page and storage recovers without
-    // either the user clicking Retry saving or a new transfer arriving.
-    await app.render([]);
-    app.recover();
-    await act(async () => { await app.actions(wallet).ask({ name: "Alice", request: "alice" }, 5, "daily"); });
-    assert.deepEqual(wallet.sent, ["new-1"]);
-    assert.equal(wallet.issued(), 1);
-    assert.equal(app.persisted().find(row => row.request === "owed").paid, 5);
-    assert.equal(app.persisted().find(row => row.request === "owed").delivery, "fulfilled");
-    assert.equal(app.host.querySelector('[role="alert"]'), null);
-  } finally { await app.close(); }
-});
-
-test("an ask waiting on request parsing reconciles payments observed by a later render", async () => {
-  const app = await harness("write", [oldAttempt], []);
-  const wallet = askWallet();
-  const parse = wallet.parseRequest;
-  let finish;
-  let started;
-  const parsing = new Promise(resolve => { started = resolve; });
-  wallet.parseRequest = async request => {
-    if (request === "alice") {
-      started();
-      await new Promise(resolve => { finish = resolve; });
-    }
-    return parse(request);
-  };
-  // Capture the controller before the payment is observed.
-  const actions = app.actions(wallet);
-  const pending = actions.ask({ name: "Alice", request: "alice" }, 5, "daily");
-  try {
-    await parsing;
-    await app.render([payment]);
-    app.recover();
-    await act(async () => { finish(); await pending; });
-    assert.deepEqual(wallet.sent, ["new-1"]);
-    assert.equal(app.persisted().find(row => row.request === "owed").paid, 5);
-  } finally { finish?.(); await pending.catch(() => {}); await app.close(); }
 });
 
 for (const sameWallet of [true, false]) {

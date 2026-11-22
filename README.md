@@ -50,7 +50,9 @@ $ALICE balance && $BOB balance
 ```
 
 `glass wallet --help` documents the rest (each payment-flow step,
-`update-ledger-state`, `status`, diversified addresses, endpoint overrides).
+`update-ledger-state`, `status`, diversified addresses, endpoint overrides, and
+`contact` and `request` for introducing wallets to each other and asking a contact
+to pay).
 
 Configuration is one `glass_coins.toml`, bitcoin.conf style, read from the
 working directory unless `--config` points elsewhere, with CLI flags taking

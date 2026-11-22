@@ -69,6 +69,9 @@ block_time_ms = 2000
 [courier]
 enable = true
 addr = "127.0.0.1:9510"
+# What wallets sign requests for: the courier's public URL, which Caddy
+# serves under /courier with the prefix stripped.
+url = "https://DEPLOY_HOST/courier"
 data_dir = "/var/lib/glass-faucet-test/node-v12/courier"
 mailbox_cap = 64
 store_cap_mb = 1024

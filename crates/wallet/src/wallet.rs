@@ -16,8 +16,9 @@
 //! - the **identity** ([`IDSeed::identity`]), the account id
 //!   `H(accumulator ‖ genesis pubkey ‖ salt)`, which the committed
 //!   [`AccountState::identity`] pins and every address opens to;
-//! - the account's **diversified addresses**, `H(identity ‖ blind_i)` with
-//!   per-index blinds derived from the seed — see [`Wallet::new_address`]. Many
+//! - the account's **diversified addresses**, `H(Q_i ‖ H(identity ‖ blind_i))`
+//!   with a per-index key `Q_i` and blind derived from the seed — see
+//!   [`Wallet::new_address`]. Many
 //!   are valid at once and are mutually unlinkable, so a payer holding one
 //!   cannot link it to payments made to another;
 //! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), BIP32 children of
@@ -117,6 +118,9 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use rand::{RngExt, rngs::StdRng};
+
+use crate::contacts::Contacts;
+use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
@@ -136,7 +140,7 @@ use glass_core::relations::state_transition::{
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
-use glass_core::resource::id::{Address, IDSeed, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, AddressOpening, IDSeed, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
@@ -176,6 +180,11 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
+    /// The saved courier routes for each restored lookahead window, keyed by
+    /// the window's first address index. Retained across later restores.
+    lookahead_couriers: BTreeMap<u32, Vec<String>>,
+    /// The contacts, the public card and the request tombstones.
+    contacts: Contacts,
     /// The sigil [`Self::finalise`] signed over `state`, prepared, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
     /// account is refused meanwhile ([`WalletError::PublicationPending`]),
@@ -234,6 +243,13 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 28 persists contact-card rotations, the first card held for each
+// contact and restored lookahead courier routes.
+// Format 27 adds the contacts, the public card and the request tombstones,
+// and the card that tells a payee who paid.
+// Format 26 keeps the opening of the address each sent payment paid, which a
+// post to its courier carries. Format 25 follows the address-key preimage: old
+// addresses no longer open.
 // Format 24 adds the identity of the network the account was made on, under
 // consensus version 14's hashes: the account commitment, coin identifiers and
 // leaves, and the roots an account binds all changed, so a format 23 keyfile
@@ -246,7 +262,11 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 24;
+const KEYFILE_FORMAT: u32 = 28;
+
+/// How many addresses beyond a backup's count a wallet restored from it
+/// collects: cards revealed after its last upload (spec: Address keys).
+const RESTORE_LOOKAHEAD: u32 = 2;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -409,10 +429,14 @@ struct AccountRecord {
     /// The identity of the network the account was made on, whose root
     /// `id_accumulator` is ([`Wallet::network`]).
     network: NetworkId,
-    /// How many diversified addresses have been issued. The only address state
-    /// worth persisting — the blinds themselves re-derive from the seed, so a
-    /// seed-plus-counter recovery restores every address.
+    /// How many diversified addresses have been issued. The blinds re-derive
+    /// from the seed, so the counter suffices to reconstruct the addresses.
     addresses_issued: u32,
+    /// The saved courier routes for each restored lookahead window, keyed by
+    /// the window's first address index. Retained across later restores.
+    lookahead_couriers: BTreeMap<u32, Vec<String>>,
+    /// The contacts, the public card and the request tombstones.
+    contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending>,
     /// The last finalisation ratcheted on.
@@ -525,6 +549,8 @@ impl Wallet {
                 id_accumulator,
                 network: NetworkId::unbound(),
                 addresses_issued: 1,
+                lookahead_couriers: BTreeMap::new(),
+                contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,
                 incoming: Vec::new(),
@@ -576,6 +602,24 @@ impl Wallet {
         {
             return Err(WalletError::BadKeyfile);
         }
+        if !p.contacts.valid_rotations(p.addresses_issued) {
+            return Err(WalletError::BadKeyfile);
+        }
+        let mut next_window = 1;
+        for (&first, couriers) in &p.lookahead_couriers {
+            let end = first
+                .checked_add(RESTORE_LOOKAHEAD)
+                .ok_or(WalletError::BadKeyfile)?;
+            if first < next_window
+                || end > p.addresses_issued
+                || couriers.is_empty()
+                || !couriers.is_sorted_by(|left, right| left < right)
+                || couriers.iter().any(|courier| !is_courier_url(courier))
+            {
+                return Err(WalletError::BadKeyfile);
+            }
+            next_window = end;
+        }
         let mut wallet = Self {
             seed,
             index: p.index,
@@ -584,6 +628,8 @@ impl Wallet {
             network: p.network,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
+            lookahead_couriers: p.lookahead_couriers,
+            contacts: p.contacts,
             pending: p.pending,
             finalisation: p.finalisation,
             incoming: p.incoming,
@@ -649,8 +695,7 @@ impl Wallet {
         }
         // Every pending incoming coin verifies and is addressed here.
         if wallet.incoming.iter().any(|incoming| {
-            !incoming.pending.verify()
-                || wallet.blind_for(incoming.pending.coin.recipient).is_none()
+            !incoming.pending.verify() || wallet.index_of(incoming.pending.coin.recipient).is_none()
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -711,13 +756,55 @@ impl Wallet {
         self.address_at(0)
     }
 
+    /// The opening of the first receiving address.
+    pub fn opening(&self) -> AddressOpening {
+        self.opening_at(0)
+    }
+
     /// The account's diversified address at blind index `index`. Addresses are
     /// mutually unlinkable and all simultaneously valid; see [`Address`].
     pub fn address_at(&self, index: u32) -> Address {
-        Address::derive(
-            &self.state.identity,
-            &IDSeed(self.seed).address_blind(index),
-        )
+        self.opening_at(index).address()
+    }
+
+    /// The public opening `(Q, b)` of the address at `index`: what the
+    /// wallet shares in place of the bare address.
+    pub fn opening_at(&self, index: u32) -> AddressOpening {
+        let seed = IDSeed(self.seed);
+        AddressOpening {
+            key: seed.address_key(index).derive_pubkey(),
+            binding: Address::binding(&self.state.identity, &seed.address_blind(index)),
+        }
+    }
+
+    /// The secret key of the address at `index`: it signs the requests and
+    /// mailbox access of that address alone.
+    pub fn address_key(&self, index: u32) -> PrivateKey {
+        IDSeed(self.seed).address_key(index)
+    }
+
+    /// A request for the issued address at `index`, signed by that address's
+    /// key and carrying a fresh random nonce. Fails for an address this
+    /// wallet has not issued: it signs requests for its own addresses only.
+    pub fn signed_request(
+        &self,
+        chain: Chain,
+        index: u32,
+        courier: Option<String>,
+        amount: Option<Value>,
+        memo: Option<String>,
+    ) -> Result<PaymentRequest, RequestError> {
+        if index >= self.addresses_issued {
+            return Err(RequestError::Malformed("address is not issued"));
+        }
+        let nonce: [u8; 16] = rand::make_rng::<StdRng>().random();
+        PaymentRequest {
+            courier,
+            amount,
+            memo,
+            ..PaymentRequest::new(chain, self.opening_at(index), nonce)
+        }
+        .signed(&self.address_key(index))
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -728,25 +815,46 @@ impl Wallet {
         self.address_at(index)
     }
 
-    /// How many addresses this wallet has issued — the only address state the
-    /// keyfile needs, since the blinds re-derive from the seed.
+    /// The contacts, the public card and the request tombstones.
+    pub fn contacts(&self) -> &Contacts {
+        &self.contacts
+    }
+
+    pub(crate) fn contacts_mut(&mut self) -> &mut Contacts {
+        &mut self.contacts
+    }
+
+    /// How many addresses this wallet has issued.
     pub fn addresses_issued(&self) -> u32 {
         self.addresses_issued
     }
 
-    /// The blind opening `address` as one of this account's own, if it is one:
-    /// a scan over the issued indices (fine at demo scale; a real wallet would
-    /// index it). `None` means the address is not this account's.
-    fn blind_for(&self, address: Address) -> Option<Digest> {
-        (0..self.addresses_issued)
-            .map(|index| IDSeed(self.seed).address_blind(index))
-            .find(|blind| Address::derive(&self.state.identity, blind) == address)
+    /// Additional courier routes saved for this address when it was recovered
+    /// from beyond a backup's issued-address count.
+    pub(crate) fn lookahead_couriers(&self, index: u32) -> &[String] {
+        self.lookahead_couriers
+            .range(..=index)
+            .next_back()
+            .filter(|(first, _)| index - *first < RESTORE_LOOKAHEAD)
+            .map_or(&[], |(_, couriers)| couriers.as_slice())
     }
 
-    /// The key that signs the payment requests this wallet sends its
-    /// contacts ([`IDSeed::contact_key`]).
-    pub fn contact_key(&self) -> PrivateKey {
-        IDSeed(self.seed).contact_key()
+    /// The index of the issued address `address` is, if it is one of this
+    /// account's own: a scan over the issued indices (fine at demo scale; a
+    /// real wallet would index it). `None` means the address is not this
+    /// account's.
+    pub fn index_of(&self, address: Address) -> Option<u32> {
+        (0..self.addresses_issued).find(|&index| self.address_at(index) == address)
+    }
+
+    /// The key and blind opening `address` as one of this account's own, the
+    /// witnesses [`AccountState::receive`] takes.
+    fn witness_for(&self, address: Address) -> Option<(PublicKey, Digest)> {
+        let index = self.index_of(address)?;
+        Some((
+            self.opening_at(index).key,
+            IDSeed(self.seed).address_blind(index),
+        ))
     }
 
     /// The current balance.
@@ -900,13 +1008,13 @@ impl Wallet {
         if !coin.is_finalised() {
             return Err(WalletError::Unfinalised);
         }
-        let blind = self
-            .blind_for(coin.recipient)
+        let (key, blind) = self
+            .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
         self.state
-            .receive(coin, &blind, &absence)
+            .receive(coin, &key, &blind, &absence)
             .map_err(WalletError::Balance)?;
         self.received_coins.push(*coin);
         self.record(Transfer {
@@ -925,6 +1033,8 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            recipient_opening: None,
+            sender_card: None,
         });
         Ok(())
     }
@@ -1039,11 +1149,19 @@ impl Wallet {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination).
-    pub fn route_last_transfer(&mut self, courier: Option<String>, requested: Option<String>) {
+    /// chose another destination), and the opening of the address it pays.
+    pub fn route_last_transfer(
+        &mut self,
+        courier: Option<String>,
+        requested: Option<String>,
+        recipient: AddressOpening,
+        sender_card: Option<u32>,
+    ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
+            last.recipient_opening = Some(recipient);
+            last.sender_card = sender_card;
         }
     }
 
@@ -1197,8 +1315,8 @@ impl Wallet {
             .placed_ledger_state(proof.time(), consistency)
             .ok_or(WalletError::UnchainableRoot)?;
         let coin = proof.credited();
-        let blind = self
-            .blind_for(coin.recipient)
+        let (key, blind) = self
+            .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
@@ -1215,6 +1333,7 @@ impl Wallet {
                 account,
                 claimed,
                 proof.clone(),
+                key,
                 blind,
                 absence,
                 consistency.clone(),
@@ -1231,11 +1350,14 @@ impl Wallet {
     }
 
     /// Keep a coin handed over before its sigil landed, to be credited once
-    /// it has ([`Self::incoming`]): the pending coin verifies
-    /// ([`PendingCoin::verify`]), is addressed to one of this wallet's
-    /// addresses, and is not already received or kept. That its receipt is
-    /// the network's admitting party's is the caller's check, since the key
-    /// is the network's. True when newly kept; false when it was kept
+    /// it has ([`Self::incoming`]): the coin opens under the sent coins its
+    /// prepared sigil exposes ([`PendingCoin::opens_under`]), is addressed to
+    /// one of this wallet's addresses, and is not already received or kept.
+    /// That its receipt is the network's admitting party's, and that the
+    /// prepared sigil's proof verifies ([`PreparedSigil::verify`]), are the
+    /// caller's checks: the first since the key is the network's, the second
+    /// so that a proof already verified for the sigil is not verified again.
+    /// True when newly kept; false when it was kept
     /// already. Needs no transition, so a pending ratchet does not refuse
     /// it.
     pub fn receive_pending(
@@ -1243,10 +1365,10 @@ impl Wallet {
         pending: PendingCoin,
         posted_at: Option<u64>,
     ) -> Result<bool, WalletError> {
-        if !pending.verify() {
+        if !pending.opens_under(&pending.prepared.sent_root, pending.prepared.sent_count) {
             return Err(WalletError::CoinProofRejected);
         }
-        if self.blind_for(pending.coin.recipient).is_none() {
+        if self.index_of(pending.coin.recipient).is_none() {
             return Err(WalletError::Balance(BalanceError::WrongRecipient));
         }
         if self.has_received(&pending.coin.identifier) {
@@ -1445,6 +1567,8 @@ impl Wallet {
             txid: None,
             courier: None,
             request_courier: None,
+            recipient_opening: None,
+            sender_card: None,
         });
         Ok(coin)
     }
@@ -1963,6 +2087,8 @@ impl Wallet {
             id_accumulator: self.id_accumulator,
             network: self.network,
             addresses_issued: self.addresses_issued,
+            lookahead_couriers: self.lookahead_couriers.clone(),
+            contacts: self.contacts.clone(),
             pending: self.pending.clone(),
             finalisation: self.finalisation.clone(),
             incoming: self.incoming.clone(),
@@ -2030,9 +2156,11 @@ impl Wallet {
     }
 
     /// Whether this wallet is an earlier state of `later`: the same account,
-    /// saved fewer times, with every ratchet, coin, address and transfer it
-    /// records recorded in `later` too, and its pending sigil, if any,
-    /// ratcheted on there or still pending there under the same key, as
+    /// saved fewer times, with every ratchet, coin, address, transfer and
+    /// restored routing window it records present in `later` too. The later
+    /// state must preserve contact-card assignments and rotation progress.
+    /// Its pending sigil, if any, must be ratcheted on there or still pending
+    /// under the same key, as
     /// itself or re-signed at a newer anchor once it went stale. Two copies of
     /// one wallet that have each moved on are not, nor is a copy that signed a
     /// sigil under a key a later-saved copy has not signed under: replacing it
@@ -2045,7 +2173,12 @@ impl Wallet {
             && later.received_coins.starts_with(&self.received_coins)
             && later.sent_coins.starts_with(&self.sent_coins)
             && self.addresses_issued <= later.addresses_issued
+            && self
+                .lookahead_couriers
+                .iter()
+                .all(|(first, couriers)| later.lookahead_couriers.get(first) == Some(couriers))
             && self.history.len() <= later.history.len()
+            && later.contacts.preserves_rotations(&self.contacts)
             && self.pending_sigil().is_none_or(|sigil| {
                 later.ratcheted.contains(&sigil.nullifier())
                     || later
@@ -2067,11 +2200,16 @@ impl Wallet {
         IDSeed(self.seed).faucet_token_key()
     }
 
-    /// The key that names the backup of the wallet `mnemonic` derives.
-    pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PublicKey, WalletError> {
-        Ok(IDSeed(seed_of(entropy_of(mnemonic)?))
-            .backup_key()
-            .derive_pubkey())
+    /// The secret behind [`Self::backup_key`]: it signs backup reads and
+    /// uploads. Not to be logged or shown.
+    pub fn backup_signing_key(&self) -> PrivateKey {
+        IDSeed(self.seed).backup_key()
+    }
+
+    /// The secret key that names and reads the backup of the wallet
+    /// `mnemonic` derives.
+    pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PrivateKey, WalletError> {
+        Ok(IDSeed(seed_of(entropy_of(mnemonic)?)).backup_key())
     }
 
     fn backup_plaintext(&self) -> Vec<u8> {
@@ -2103,16 +2241,46 @@ impl Wallet {
 
     /// Sign `backup` as the replacement of the backup hashing to `previous`
     /// ([`glass_core::backup`]).
-    pub fn sign_backup(&self, previous: &Digest, backup: &[u8]) -> Signature {
-        glass_core::backup::sign_backup(&IDSeed(self.seed).backup_key(), previous, backup)
+    pub fn sign_backup(&self, origin: &str, previous: &Digest, backup: &[u8]) -> Signature {
+        glass_core::backup::sign_backup(&self.backup_signing_key(), origin, previous, backup)
     }
 
     /// Restore the wallet `mnemonic` backed up in `backup`: the account the
     /// backup holds, with identity, keys and addresses derived from the seed
-    /// and the backup's ID accumulator, checked as a keyfile is.
+    /// and the backup's ID accumulator, checked as a keyfile is. It counts
+    /// two more addresses issued than the backup does ([`RESTORE_LOOKAHEAD`]).
     pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
         let entropy = entropy_of(mnemonic)?;
-        Self::restore(seed_of(entropy), Some(entropy), backup)
+        let mut wallet = Self::restore(seed_of(entropy), Some(entropy), backup)?;
+        // Lookahead addresses have no saved contact assignment. Snapshot
+        // the wallet's advertised routes before a contact update can replace
+        // them ahead of the first pull.
+        let first = wallet.addresses_issued;
+        let end = first
+            .checked_add(RESTORE_LOOKAHEAD)
+            .ok_or(WalletError::BadBackup)?;
+        let mut couriers: Vec<_> = wallet
+            .contacts
+            .courier()
+            .into_iter()
+            .chain(wallet.contacts.list().iter().flat_map(|contact| {
+                contact.courier.iter().chain(&contact.told).chain(
+                    contact
+                        .pending_rotation
+                        .iter()
+                        .flat_map(|rotation| &rotation.couriers),
+                )
+            }))
+            .cloned()
+            .collect();
+        couriers.sort_unstable();
+        couriers.dedup();
+        if !couriers.is_empty() {
+            wallet.lookahead_couriers.insert(first, couriers);
+        }
+        wallet.addresses_issued = end;
+        wallet.contacts.set_all_due();
+        Ok(wallet)
     }
 
     /// The wallet a backup by this wallet's seed holds: an earlier or later
@@ -2637,6 +2805,8 @@ mod tests {
                 network: NetworkId::unbound(),
                 ratcheted: Vec::new(),
                 addresses_issued: 1,
+                lookahead_couriers: BTreeMap::new(),
+                contacts: Contacts::default(),
                 pending: None,
                 finalisation: None,
                 incoming: Vec::new(),
@@ -2753,7 +2923,12 @@ mod tests {
 
         let backup = w.seal_backup(&mut rng);
         assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
-        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), w);
+        // A restore collects two addresses beyond the backup's, and owes
+        // every contact an update.
+        let mut restored = w.clone();
+        restored.addresses_issued += RESTORE_LOOKAHEAD;
+        restored.contacts.set_all_due();
+        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), restored);
         assert_eq!(w.open_backup(&backup).unwrap(), w);
         // Other words cannot open it, nor can a changed backup be opened.
         let other = Wallet::generate(&mut rng).mnemonic().unwrap();
@@ -3142,6 +3317,7 @@ mod tests {
         let genesis_state = w.state.clone();
 
         // --- an incoming coin ------------------------------------------
+        let address_key = IDSeed(w.seed).address_key(0).derive_pubkey();
         let address_blind = IDSeed(w.seed).address_blind(0);
         // The sender's only sent coin, finalised; its validity proof is
         // anchored at root 1, the root the wallet will adopt as the coin's
@@ -3239,6 +3415,7 @@ mod tests {
             account,
             received_state,
             coin_proof,
+            address_key,
             address_blind,
             absence,
             genesis_to_root1,
@@ -3601,7 +3778,11 @@ mod tests {
         assert_eq!(a.state.identity, a.identity());
         assert_eq!(
             a.address(),
-            Address::derive(&a.identity(), &IDSeed(seed).address_blind(0))
+            Address::open(
+                &IDSeed(seed).address_key(0).derive_pubkey(),
+                &a.identity(),
+                &IDSeed(seed).address_blind(0)
+            )
         );
 
         // Genesis-key stability: the accumulator is fixed at generate, so later
@@ -3657,6 +3838,7 @@ mod tests {
         assert_eq!(
             mallory.state.receive(
                 &coin,
+                &IDSeed(bob.seed).address_key(1).derive_pubkey(),
                 &IDSeed(bob.seed).address_blind(1),
                 &received_coin_absence(&[], &coin.identifier).unwrap()
             ),

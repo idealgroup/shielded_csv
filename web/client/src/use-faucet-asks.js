@@ -338,12 +338,13 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     const bound = await openContext();
     requireCurrent(bound);
     // The faucet page's own claims, which no ask of this wallet stands for,
-    // are paid to an address of their own: a payment to an ask's address
-    // would be taken for that ask's.
+    // are paid to a request of their own, on an address no ask uses: a
+    // payment to an ask's address would be taken for that ask's. A bare
+    // address is not payable.
     if (provider === "direct") {
-      const { address } = await wallet.parseRequest(await wallet.createRequest());
+      const request = await wallet.createRequest();
       requireCurrent(bound);
-      return address;
+      return request;
     }
     // Keep the welcome address distinct even if the user previews a provider
     // before the startup lookup finishes.

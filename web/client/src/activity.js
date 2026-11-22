@@ -8,7 +8,7 @@ function isoTime(seconds) {
 }
 
 // Map a wallet snapshot to Activity without changing verification candidates.
-export function activityHistory({ history, receipt, incoming, requests }, limit = 20) {
+export function activityHistory({ history, receipt, incoming, requests, contacts = [], introductions = [] }, limit = 20) {
   // Handed over by their payers once preconfirmed, verified; not in the
   // balance until their sigils land and the wallet completes their proofs.
   // A payment may have several prepared candidates. Show its latest retained
@@ -51,15 +51,18 @@ export function activityHistory({ history, receipt, incoming, requests }, limit 
       withdrawal: t.withdrawal ?? null,
     };
   });
-  // Requests sent to this wallet, found in its mailboxes this session.
+  // Requests contacts sent this wallet, not yet paid or dismissed, found in
+  // its mailboxes this session; `from` is the contact whose key authenticated one.
   const requested = requests.map((r) => ({
     request: r.request,
+    hash: r.hash,
     address: r.address,
-    signer: r.signer ?? null,
+    from: r.from,
+    fromName: r.from_name ?? null,
     amount: r.amount ? Number(r.amount) : null,
     memo: r.memo ?? "",
     created: isoTime(r.timestamp) ?? new Date().toISOString(),
     paid: r.paid,
   }));
-  return { transfers: [...announced, ...transfers].slice(0, limit), requested };
+  return { transfers: [...announced, ...transfers].slice(0, limit), requested, contacts, introductions };
 }

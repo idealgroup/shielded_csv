@@ -292,7 +292,7 @@ async fn pay(
     amount: u64,
     node: &ValidatorNode,
 ) -> u64 {
-    let to = PaymentRequest::new(Chain::Local, payee.new_address().await.unwrap());
+    let to = payee.new_request(None, None).await.unwrap();
     let sequencer = node.publisher.clone();
     let paid = payer
         .pay(
@@ -300,6 +300,7 @@ async fn pay(
                 to,
                 amount: Some(Value(amount)),
                 destination: Some(Destination::FileDownload),
+                tell_sender: false,
             }],
             Duration::from_secs(60),
             |_| {
@@ -361,7 +362,7 @@ async fn validator_sequencing_end_to_end() {
     bob.mint(Value(10)).await.unwrap();
     // Assemble Alice's handoff without recording a successful delivery, so
     // the failed courier attempt below genuinely starts from Confirmed.
-    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    let to = bob.new_request(None, None).await.unwrap();
     let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
     let alice_paid = alice.history().last().unwrap().id;
     alice.publish().await.unwrap();
@@ -768,7 +769,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
 
     // Initial ratchet/receive lookups also use a positive archive location
     // when the primary index has no entry.
-    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    let to = bob.new_request(None, None).await.unwrap();
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
     node.publisher.lock().await.sequence();
@@ -809,8 +810,10 @@ async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
     let mut node = ValidatorNode::start(&da, &dir).await;
     let store =
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
-    let (url, task) = serve(glass_node::courier::router(store)).await;
-    node.servers.push(task);
+    let (listener, router, url) = glass_node::testing::courier_router(store).await;
+    node.servers.push(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap()
+    }));
     node.network.backup = Some(url.clone());
     let keyfile = dir.join("alice.bin");
     let mut alice = create_wallet(&node.network, &keyfile).await;
@@ -823,8 +826,8 @@ async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
         pay(&mut alice, &mut bob, 1, &node).await;
     }
     alice.back_up().await.unwrap();
-    let client = CourierClient::with_transport(&url, ReqwestTransport::shared());
-    let backup_key = alice.wallet().backup_key();
+    let client = CourierClient::with_transport(&url, ReqwestTransport::shared(), "rscsv").unwrap();
+    let backup_key = alice.wallet().backup_signing_key();
     let before = client.backup(&backup_key).await.unwrap().unwrap();
     let revision = alice.wallet().revision();
     // Six unlinked keys take two batches. Both batches save their deadlines
@@ -909,7 +912,8 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
     let fail_upload = Arc::new(AtomicBool::new(false));
     let fail = fail_upload.clone();
-    let router = glass_node::courier::router(store).layer(axum::middleware::from_fn(
+    let (listener, router, url) = glass_node::testing::courier_router(store).await;
+    let router = router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let fail = fail.clone();
             async move {
@@ -923,16 +927,17 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
             }
         },
     ));
-    let (url, task) = serve(router).await;
-    node.servers.push(task);
+    node.servers.push(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap()
+    }));
     node.network.backup = Some(url.clone());
     let mut alice = create_wallet(&node.network, &dir.join("alice.bin")).await;
     let mut bob = create_wallet(&node.network, &dir.join("bob.bin")).await;
     alice.mint(Value(10)).await.unwrap();
     pay(&mut alice, &mut bob, 1, &node).await;
     alice.back_up().await.unwrap();
-    let client = CourierClient::with_transport(&url, ReqwestTransport::shared());
-    let backup_key = alice.wallet().backup_key();
+    let client = CourierClient::with_transport(&url, ReqwestTransport::shared(), "rscsv").unwrap();
+    let backup_key = alice.wallet().backup_signing_key();
     let first_session_backup = client.backup(&backup_key).await.unwrap().unwrap();
 
     // A genuinely new tab still performs its once-per-session keepalive.
@@ -1009,7 +1014,7 @@ async fn l2_confirmation_survives_failed_consistency_and_reopen() {
     let keyfile = dir.join("alice.bin");
     let mut alice = create_wallet(&node.network, &keyfile).await;
     alice.mint(Value(10)).await.unwrap();
-    let to = PaymentRequest::new(Chain::Local, alice.new_address().await.unwrap());
+    let to = alice.new_request(None, None).await.unwrap();
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
     let pending = *alice.wallet().pending_sigil().unwrap();

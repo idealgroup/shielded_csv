@@ -10,7 +10,7 @@ use crate::{
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
     relations::{RelationError, coin::CoinProof, ensure},
-    resource::id::Address,
+    resource::id::{Address, PublicKey},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,10 +74,12 @@ fn check_coin_anchor(
 ///
 /// - `coin_proof` recursively verifies: the stub, plus the hash-only
 ///   opening of the coin below the sent count its statement carries.
-/// - `c.recipient == H(0x04 ‖ σ.identity ‖ blind)` ([`Address::derive`]).
-///   `blind` is supplied by the caller; `identity` is read from `state`, the
-///   account being credited — so knowing another account's identity and
-///   blinds proves nothing here.
+/// - `c.recipient == H_addr(Q, H_bid(σ.identity, blind))` ([`Address::open`]).
+///   `Q` and `blind` are supplied by the caller; `identity` is read from
+///   `state`, the account being credited — so knowing another account's
+///   identity and blinds proves nothing here. `Q` is a free witness that is
+///   only hashed: no curve operation, and nothing ties it to the account
+///   beyond the address itself.
 /// - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
 ///   `key_of(c.identifier)` unset in the received-coins accumulator under
 ///   the root `σ` commits to
@@ -101,6 +103,7 @@ pub fn update_incoming_coin_accumulator(
     state: super::Account,
     claimed: AccountState,
     coin_proof: CoinProof,
+    key: PublicKey,
     blind: Digest,
     absence: CompiledNonInclusionProof,
     ledger_consistency: impl Into<MmrConsistencyProof>,
@@ -110,7 +113,7 @@ pub fn update_incoming_coin_accumulator(
     let coin = coin_proof.credited();
 
     ensure(
-        coin.recipient == Address::derive(&state.state.identity, &blind),
+        coin.recipient == Address::open(&key, &state.state.identity, &blind),
         "coin is not addressed to this account",
     )?;
     ensure(
@@ -182,6 +185,11 @@ mod tests {
         (vrpc, first, second)
     }
 
+    /// The address key the receiving tests address coins under.
+    fn key() -> PublicKey {
+        IDSeed([6u8; 32]).address_key(0).derive_pubkey()
+    }
+
     /// An account holding `ledger_state` — a well-formed genesis account at
     /// that root.
     fn account_at(ledger_state: StateRoot) -> Account {
@@ -233,12 +241,12 @@ mod tests {
         let (_vrpc, first, _second) = ledger();
         let state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         let coin = coin(&proof);
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin, &blind, &absence(&[], &proof))
+            .receive(&coin, &key(), &blind, &absence(&[], &proof))
             .unwrap();
 
         let bare = Coin {
@@ -250,6 +258,7 @@ mod tests {
             state,
             claimed.clone(),
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
@@ -281,14 +290,14 @@ mod tests {
         let (vrpc, first, second) = ledger();
         let state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), second);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), second);
         let consistency = vrpc
             .root_consistency_between(&first, &second)
             .expect("a real gap to prove consistency over");
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
         claimed.ledger_state = second;
 
@@ -297,6 +306,7 @@ mod tests {
             state,
             claimed.clone(),
             proof,
+            key(),
             blind,
             absence,
             consistency,
@@ -315,14 +325,14 @@ mod tests {
         let (vrpc, first, second) = ledger();
         let state = account_at(second);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         let consistency = vrpc
             .root_consistency_between(&first, &second)
             .expect("a real gap to prove consistency over");
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
 
         let absence = absence(&[], &proof);
@@ -330,6 +340,7 @@ mod tests {
             state,
             claimed.clone(),
             proof,
+            key(),
             blind,
             absence,
             consistency,
@@ -349,7 +360,7 @@ mod tests {
         let mut state = account_at(first);
         state.proof.anchor = second;
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         let claimed = state.state.clone();
 
         let absence = absence(&[], &proof);
@@ -357,6 +368,7 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
@@ -372,14 +384,14 @@ mod tests {
         let (vrpc, first, _second) = ledger();
         let state = account_at(StateRoot::genesis());
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         let consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &first)
             .expect("a proof from the genesis root");
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
         claimed.ledger_state = first;
 
@@ -388,6 +400,7 @@ mod tests {
             state,
             claimed.clone(),
             proof,
+            key(),
             blind,
             absence,
             consistency,
@@ -408,7 +421,7 @@ mod tests {
         let state = account_at(first);
         let blind = [1u8; 32];
         let proof = proof(
-            Address::derive(&state.state.identity, &blind),
+            Address::open(&key(), &state.state.identity, &blind),
             StateRoot([0xab; 32]),
         );
         let consistency = vrpc
@@ -417,11 +430,11 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(state, claimed, proof, blind, absence, consistency)
+        update_incoming_coin_accumulator(state, claimed, proof, key(), blind, absence, consistency)
             .unwrap();
     }
 
@@ -433,11 +446,11 @@ mod tests {
         let (_vrpc, first, second) = ledger();
         let state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), second);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), second);
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
         claimed.ledger_state = second;
 
@@ -446,6 +459,7 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
@@ -462,7 +476,7 @@ mod tests {
         let (_vrpc, first, _second) = ledger();
         let state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
 
         let mut claimed = state.state.clone();
         let bare = Coin {
@@ -470,7 +484,7 @@ mod tests {
             ..proof.coin
         };
         claimed
-            .receive(&bare, &blind, &absence(&[], &proof))
+            .receive(&bare, &key(), &blind, &absence(&[], &proof))
             .unwrap();
 
         let absence = absence(&[], &proof);
@@ -478,6 +492,7 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
@@ -498,7 +513,36 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             [9u8; 32],
+            absence,
+            crate::ledger::mmr::MmrConsistencyProof::identity(),
+        )
+        .unwrap();
+    }
+
+    /// The key is part of the address: the right identity and blind under
+    /// another key open a different address, so the coin is not credited.
+    #[test]
+    #[should_panic(expected = "not addressed to this account")]
+    fn rejects_an_opening_under_another_key() {
+        let (_vrpc, first, _second) = ledger();
+        let state = account_at(first);
+        let blind = [1u8; 32];
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
+        let mut claimed = state.state.clone();
+        claimed
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
+            .unwrap();
+
+        let other = IDSeed([6u8; 32]).address_key(1).derive_pubkey();
+        let absence = absence(&[], &proof);
+        update_incoming_coin_accumulator(
+            state,
+            claimed,
+            proof,
+            other,
+            blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         )
@@ -511,13 +555,13 @@ mod tests {
         let (_vrpc, first, _second) = ledger();
         let mut state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         // The only absence witness there is comes from before the coin was
         // received; it does not verify under the root that now holds it.
         let absence = absence(&[], &proof);
         state
             .state
-            .receive(&coin(&proof), &blind, &absence)
+            .receive(&coin(&proof), &key(), &blind, &absence)
             .unwrap();
         assert_eq!(
             received_coin_absence(&[coin(&proof)], &proof.coin.identifier),
@@ -529,6 +573,7 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
@@ -542,11 +587,11 @@ mod tests {
         let (_vrpc, first, _second) = ledger();
         let state = account_at(first);
         let blind = [1u8; 32];
-        let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &key(), &blind, &absence(&[], &proof))
             .unwrap();
         claimed.balance = Value(999); // should be 5
 
@@ -555,6 +600,7 @@ mod tests {
             state,
             claimed,
             proof,
+            key(),
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),

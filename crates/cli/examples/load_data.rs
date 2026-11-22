@@ -3,13 +3,14 @@
 //! shared backup content they sign.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example load_data -- [--config node.toml] [--reuse] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
+//! cargo run --release -p glass-cli --example load_data -- [--config node.toml] [--reuse] [--origin URL] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
 //! ```
 //!
 //! Writes `sigils.json` (`[[nullifier, transaction]]`), `cas.json` (`[[key,
 //! step, previous, signature, length]]`, each key's chain of uploads in order),
 //! `fill.json` (`[[key, signature, length]]`, a first upload each) and
-//! `content.bin`, all hex. A backup is the first `length` bytes of
+//! `content.bin`, all hex. Each upload is signed for the courier at `origin`
+//! (default `http://localhost:18080`, `load/profile.sh`'s node). A backup is the first `length` bytes of
 //! `content.bin`; its upload body is `previous ‖ signature ‖ backup`. The sigils are anchored at the genesis root, so a node accepts
 //! them until `A` blocks have passed.
 
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use glass_cli::wallet::NetworkArgs;
-use glass_core::backup::sign_backup;
+use glass_core::backup::{backup_digest, sign_backup};
 use glass_core::hash::{ZERO_DIGEST, hash_bytes};
 use glass_core::resource::id::IDSeed;
 use glass_core::testing::sigil_anchored;
@@ -48,6 +49,10 @@ struct Args {
     /// Reuse a complete dataset with the same genesis root, counts, and seed.
     #[arg(long)]
     reuse: bool,
+    /// The origin of the courier the backups are uploaded to, which each
+    /// upload's signature covers.
+    #[arg(long, default_value = "http://localhost:18080")]
+    origin: String,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -64,6 +69,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         seed,
         config,
         reuse,
+        origin,
     } = args;
     let network = NetworkArgs::default().network(&Config::load(Some(&config))?)?;
     network.consensus.check_bounds()?;
@@ -130,7 +136,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         for s in 0..cas_steps as usize {
             // Each step is a different length, so a different hash.
             let backup = &content[..8192 + s];
-            let signature = sign_backup(&key, &previous, backup);
+            let signature = sign_backup(&key, &origin, &previous, backup);
             cas.push(format!(
                 "[\"{}\",{s},\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),
@@ -138,7 +144,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
                 hex::encode(signature.0.as_ref()),
                 backup.len()
             ));
-            previous = hash_bytes(backup);
+            previous = backup_digest(backup);
         }
     }
     fs::write(out.join("cas.json"), format!("[{}]", cas.join(",")))?;
@@ -146,7 +152,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         .map(|n| {
             let key = key_of(1 << 32 | n);
             let backup = &content[..FILL_SIZES[n as usize % FILL_SIZES.len()]];
-            let signature = sign_backup(&key, &ZERO_DIGEST, backup);
+            let signature = sign_backup(&key, &origin, &ZERO_DIGEST, backup);
             format!(
                 "[\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),
@@ -180,6 +186,7 @@ mod tests {
                 seed,
                 config: config.clone(),
                 reuse: true,
+                origin: "http://localhost:18080".into(),
             })
             .unwrap();
         };
@@ -233,6 +240,7 @@ mod tests {
                 seed: 1,
                 config: config.clone(),
                 reuse: true,
+                origin: "http://localhost:18080".into(),
             })
             .unwrap();
             let rows: Vec<[String; 2]> =

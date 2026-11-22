@@ -117,7 +117,13 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
             giftCode: "GiftDestinationMissing",
           });
         }
-        return sign(recipient);
+        const index = w.addresses().indexOf(recipient);
+        if (index < 0) {
+          throw Object.assign(new Error("Restore the wallet this gift was prepared for to finish receiving it"), {
+            giftCode: "GiftDestinationMissing",
+          });
+        }
+        return sign(w.contact_card(index));
       }
       const held = addresses.has(GlassWallet.parse_request(network, issued).address);
       if (held) return sign(issued);
@@ -1375,8 +1381,8 @@ function keepIssued(requests, owner) {
 
 // Inside a wallet call: `w` is the wallet the lock opened, of this network.
 async function issueRequest(w) {
-  // Under the courier set now, should it have changed while this waited.
-  const request = withCourier(await w.new_request(undefined, undefined));
+  // The wallet names the courier set now, should it have changed while this waited.
+  const request = await w.new_request(undefined, undefined);
   const owner = w.identity();
   keepIssued([...issued(owner), request], owner);
 }
@@ -1503,24 +1509,6 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// Start a prepared payment-link POST while the reconciled wallet still
-// holds the destination. The courier's response must not hold up wallet
-// calls, so the promise from dispatch is awaited only after this turn.
-async function dispatchForRequest(owner, request, dispatch) {
-  let response;
-  await serialized(async () => {
-    const w = requireWallet();
-    if (w.identity() !== owner || !(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
-      throw new Error("The wallet stored here changed");
-    }
-    response = dispatch();
-    // Fetch may fail before the lock releases, when the caller can first
-    // receive the response promise.
-    response.catch(() => {});
-  });
-  return response;
-}
-
 // Welcome and proof recovery keep one receiving address in this browser;
 // another wallet gets a new one. Each provider keeps one unfinished claim
 // request, separate from the welcome and the other providers. A retry reuses
@@ -1568,7 +1556,7 @@ function faucetRequest({ provider = null, reuse = null } = {}) {
         request = await w.new_request(undefined, undefined);
         unsavedClaimRequests.set(pendingKey, request);
       }
-      request = GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+      request = w.with_courier(request, DEFAULT_COURIER ?? undefined);
       if (request !== stored) localStorage.setItem(key, request);
       unsavedClaimRequests.delete(pendingKey);
       return request;
@@ -1586,7 +1574,7 @@ async function keptFaucetRequest() {
     request = (await takeIssuedRequest()) ?? (await createLightningInvoice()).encoded_invoice;
     localStorage.setItem(FAUCET_REQUEST_KEY, request);
   }
-  return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+  return serialized(() => requireWallet().with_courier(request, DEFAULT_COURIER ?? undefined));
 }
 
 // The wallet's side of the faucet's claim tokens (get-coins.js): its token
@@ -1611,37 +1599,57 @@ function courier() {
   return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
 
-// Whether `url` answers as a courier: it lists an empty mailbox.
+// Whether `url` answers as a courier: its health check says it is up (a
+// mailbox is listed with a signature only the wallet can make).
 async function checkCourier(url) {
-  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`, { signal: AbortSignal.timeout(5000) });
-  if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
+  const res = await fetch(`${url.replace(/\/+$/, "")}/health`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok || (await res.text()).trim() !== "OK") throw new Error("That address does not answer as a courier");
 }
 
-// `request` naming the current courier (or none), on the same address.
-// Static, so it never waits behind the wallet's calls.
+// `request` naming the current courier (or none), on the same address, signed
+// again by the wallet: call it inside the wallet's queue.
 function withCourier(request) {
-  return GlassWallet.with_courier(network, request, network.courier ?? undefined);
+  return requireWallet().with_courier(request, network.courier ?? undefined);
 }
 
-// Name `url` as the courier new requests name, or none (`null`), and
-// remember it at once. The requests issued ahead are rewritten to name it,
-// on the same addresses, once the wasm has loaded (the menu is live before),
-// which the returned promise waits for; the wallet itself takes it up in its
-// queue, behind whatever the background cycle is doing.
+// `request` naming the current courier, signed again in the wallet's queue.
+function nameCourier(request) {
+  return serialized(() => withCourier(request));
+}
+
+// Name `url` as the courier new requests and every contact's cards name, or
+// none (`null`). The wallet takes it up in its queue, behind whatever the
+// background cycle is doing, tells each contact, and rewrites the requests
+// issued ahead to name it, on the same addresses; the returned promise waits
+// for all that, and the choice is remembered only once the wallet has it. With
+// none, the cards name no courier: contacts are to pay directly and send
+// nothing. A contact the update cannot reach yet is told by a later pull.
 function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
-  network.courier = chosen;
-  localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
-  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
-  return ensureReady().then(() => {
+  return ensureReady().then(() => serialized(async () => {
+    const w = requireWallet();
+    const previous = network.courier;
+    network.courier = chosen;
     try {
-      // Rewritten for whoever kept them: handing one out still waits on its
-      // owner being the wallet here.
-      const kept = keptRequests();
-      if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
-    } catch {}
-    serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
-  });
+      try {
+        // Rewritten for whoever kept them: handing one out still waits on its
+        // owner being the wallet here.
+        const kept = keptRequests();
+        if (kept && kept.chain === network.chain) keepIssued(kept.requests.map(withCourier), kept.owner);
+      } catch {}
+      await w.set_contacts_courier(undefined, chosen ?? undefined);
+    } catch (e) {
+      network.courier = previous;
+      throw e;
+    }
+    localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
+    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+  }));
+}
+
+// Name `url` (or none) in this wallet's cards for contact `id` alone.
+function setContactCourier(id, url) {
+  return serialized(() => requireWallet().set_contacts_courier(id, url ? url.replace(/\/+$/, "") : undefined));
 }
 
 // A payment request for `amount` (none: any amount), with an optional note the payer sees, on
@@ -1649,39 +1657,29 @@ function setCourier(url) {
 // request issued ahead takes them at once when there is one.
 async function createRequest(amount, memo) {
   const ahead = await takeIssuedRequest();
-  if (ahead) return GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined);
-  return serialized(async () =>
-    withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
-  );
+  if (ahead) return serialized(() => requireWallet().with_terms(ahead, amount ? BigInt(amount) : undefined, memo || undefined));
+  return serialized(() => requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined));
 }
 
-// `request` as a contact card hands it out: naming the courier requests name
-// now or, with none, this network's, so requests sent to it arrive, and
-// carrying the key the requests this wallet sends are signed by. Every
-// courier chosen stays pulled from, so one an older card named still is.
-// An older restored keyfile may no longer hold the card's address.
-function contactRequest(request) {
-  return serialized(async () => {
-    const w = requireWallet();
-    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) return null;
-    return w.contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined);
-  });
-}
-
-// Ask a contact to pay `request`, signed by the key on this wallet's
-// contact card: posted to the courier the contact's request `to` names, in
-// its address's mailbox.
-function sendRequest(to, request) {
-  return serialized(async () => {
-    const w = requireWallet();
-    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
-      throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
-        code: "RequestAddressMissing",
-      });
-    }
-    return w.send_request(to, request);
-  });
-}
+// Contacts, introductions and the requests sent between this wallet and its
+// contacts (docs/wallet.md, Contacts and authenticated messages). The wallet
+// keeps them in its keyfile and backup; reads are cheap, the mutations post
+// to the courier.
+const contactBook = {
+  publicCard: () => serialized(() => requireWallet().public_card()),
+  rotatePublicCard: () => serialized(() => requireWallet().rotate_public_card()),
+  add: (name, card) => serialized(() => requireWallet().add_contact(name, card)),
+  rename: (id, name) => serialized(() => requireWallet().rename_contact(id, name)),
+  acceptIntroduction: (address, name) => serialized(() => requireWallet().accept_introduction(address, name)),
+  dismissIntroduction: (address) => serialized(() => requireWallet().dismiss_introduction(address)),
+  sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
+  cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
+  dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),
+  newCard: (id) => serialized(() => requireWallet().new_contact_card(id)),
+  setCourier: setContactCourier,
+  // The contacts, their sent requests and the introductions waiting.
+  list: () => serialized(() => ({ contacts: requireWallet().contacts(), introductions: requireWallet().introductions() })),
+};
 
 // Copy or Share pressed on `request`, or on a contact card made from it:
 // `start` begins the copy or the share, called while the wallet's lock is
@@ -1784,12 +1782,11 @@ export {
   backupError,
   coinProof,
   createLightningInvoice,
-  dispatchForRequest,
   createRequest,
   courier,
   checkCourier,
   setCourier,
-  withCourier,
+  nameCourier,
   payMany,
   createWallet,
   faucetRequest,
@@ -1817,8 +1814,7 @@ export {
   parseRequest,
   claimGift,
   deliverPending,
-  contactRequest,
-  sendRequest,
+  contactBook,
   pay,
   shareProof,
   takeWallet,

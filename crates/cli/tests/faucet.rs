@@ -121,7 +121,7 @@ impl Nodes {
             ),
             archive: None,
             backup: None,
-            courier: Some(spawn_router(glass_node::courier::router(courier.clone())).await),
+            courier: Some(glass_node::testing::spawn_courier(courier.clone()).await),
             chain: Chain::Local,
             validator: Some(pinned),
             publisher_key: Some(publisher_key.public().0),
@@ -437,13 +437,43 @@ async fn wallet(network: &Network) -> WalletService {
     .0
 }
 
+/// The keys of the mailboxes `request` issued, by address: what lets a layer
+/// over the courier read the handoffs posted to them, which are sealed.
+static MAILBOX_KEYS: std::sync::OnceLock<
+    StdMutex<HashMap<[u8; 32], glass_core::resource::id::PrivateKey>>,
+> = std::sync::OnceLock::new();
+
+/// A new payment request of `wallet`, whose mailbox `posted_proof` can read.
 async fn request(wallet: &mut WalletService) -> String {
-    wallet
-        .new_request(None, None)
-        .await
+    let request = wallet.new_request(None, None).await.unwrap();
+    let account = wallet.wallet();
+    let index = account.addresses_issued() - 1;
+    MAILBOX_KEYS
+        .get_or_init(Default::default)
+        .lock()
         .unwrap()
-        .encode()
+        .insert(account.address_at(index).0, account.address_key(index));
+    request.encode().unwrap()
+}
+
+/// The coin proof a courier post carries, if it is a handoff to a mailbox
+/// `request` issued: the opening, then the sealed message.
+fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProof>> {
+    use glass_core::relations::coin::CoinHandoff;
+    use glass_wallet::message::{CourierMessage, open_message};
+    let (opening, envelope) = body.split_first_chunk::<64>()?;
+    let opening = glass_core::resource::id::AddressOpening::from_bytes(opening).ok()?;
+    let key = *MAILBOX_KEYS
+        .get()?
+        .lock()
         .unwrap()
+        .get(&opening.address().0)?;
+    match open_message(Chain::Local.hrp(), &opening, &key, None, envelope)? {
+        CourierMessage::Handoff {
+            handoff: CoinHandoff::Proof(proof),
+        } => Some(proof),
+        _ => None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1059,8 +1089,9 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
         made,
         serde_json::json!({ "payment_coins": [hex::encode(recipient.history()[0].coin)] })
     );
-    assert!(nodes.courier.sweep(u64::MAX).unwrap() > 0);
-    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    // The recipient's pull deleted what it credited; expire whatever else.
+    nodes.courier.sweep(u64::MAX).unwrap();
+    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
     for _ in 0..2 {
         assert_eq!(
             welcome_status(&listener, &to).await,
@@ -1070,7 +1101,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     // A paid address remains inspectable with no balance left, but reading it
     // must not restart delivery after the courier's stored proof has expired.
     faucet.settle().await;
-    assert!(nodes.courier.list(&parsed.address, 0).unwrap().is_empty());
+    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
     let mut other = wallet(&nodes.network).await;
     assert_eq!(
         welcome_status(&listener, &request(&mut other).await).await,
@@ -1420,6 +1451,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     let mut changed =
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
     changed.memo = Some("retry with a different memo".into());
+    let changed = recipient.resign(&changed).unwrap();
     // The undelivered state is rebuilt from persisted sent history.
     assert_eq!(
         faucet.queue_welcome_status(&changed.encode().unwrap()),
@@ -1562,9 +1594,13 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     };
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let address = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain)
+    let opening = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain)
         .unwrap()
-        .address;
+        .opening;
+    let address = opening.address();
+    // The coin proof a stored envelope holds for the recipient.
+    let proof_in =
+        |envelope: &[u8]| posted_proof(&[&opening.to_bytes()[..], envelope].concat()).unwrap();
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     faucet.queue_welcome(&to).unwrap();
     faucet.pay_welcomes().await;
@@ -1575,11 +1611,13 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     let original: Vec<_> = entries
         .iter()
         .map(|entry| {
-            nodes
-                .courier
-                .fetch(&address, &entry.id, 0)
-                .unwrap()
-                .unwrap()
+            proof_in(
+                &nodes
+                    .courier
+                    .fetch(&address, &entry.id, 0)
+                    .unwrap()
+                    .unwrap(),
+            )
         })
         .collect();
     assert!(!original.is_empty());
@@ -1606,11 +1644,13 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     faucet.settle().await;
     let entries = nodes.courier.list(&address, 0).unwrap();
     assert_eq!(entries.len(), 1);
-    let recovered = nodes
-        .courier
-        .fetch(&address, &entries[0].id, 0)
-        .unwrap()
-        .unwrap();
+    let recovered = proof_in(
+        &nodes
+            .courier
+            .fetch(&address, &entries[0].id, 0)
+            .unwrap()
+            .unwrap(),
+    );
     assert!(
         !original.contains(&recovered),
         "a later ratchet changes the account proof while preserving the coin"
@@ -1655,39 +1695,36 @@ async fn slow_recovery_upload_does_not_block_new_welcomes() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (g, s, r) = (gate.clone(), started.clone(), release.clone());
-    let router =
-        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let (g, s, r) = (g.clone(), s.clone(), r.clone());
-                let observed = observed.clone();
-                async move {
-                    let (parts, body) = req.into_parts();
-                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                    if matches!(
-                        glass_wallet::courier::Mail::decode(&bytes),
-                        Some(glass_wallet::courier::Mail::Proof(_))
-                    ) {
-                        observed.fetch_add(1, Ordering::SeqCst);
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (g, s, r) = (g.clone(), s.clone(), r.clone());
+                    let observed = observed.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        if posted_proof(&bytes).is_some() {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if parts.method == axum::http::Method::POST
+                            && posted_proof(&bytes).is_some()
+                            && g.swap(false, Ordering::SeqCst)
+                        {
+                            s.notify_one();
+                            r.notified().await;
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
                     }
-                    if parts.method == axum::http::Method::POST
-                        && matches!(
-                            glass_wallet::courier::Mail::decode(&bytes),
-                            Some(glass_wallet::courier::Mail::Proof(_))
-                        )
-                        && g.swap(false, Ordering::SeqCst)
-                    {
-                        s.notify_one();
-                        r.notified().await;
-                    }
-                    next.run(axum::extract::Request::from_parts(
-                        parts,
-                        axum::body::Body::from(bytes),
-                    ))
-                    .await
-                }
-            },
-        ));
-    nodes.network.courier = Some(spawn_router(router).await);
+                },
+            ))
+        })
+        .await,
+    );
     let section = FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
         app: Some("https://app.test/".into()),
@@ -1763,21 +1800,30 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
     let mut nodes = Nodes::spawn(&dir).await;
     let reject = Arc::new(AtomicBool::new(false));
     let gate = reject.clone();
-    let router = glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
-            let gate = gate.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                if gate.load(Ordering::SeqCst)
-                    && matches!(glass_wallet::courier::Mail::decode(&bytes), Some(glass_wallet::courier::Mail::Proof(proof)) if proof.index == 0)
-                {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
-                next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
-            }
-        }));
-    nodes.network.courier = Some(spawn_router(router).await);
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let gate = gate.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        if gate.load(Ordering::SeqCst)
+                            && posted_proof(&bytes).is_some_and(|proof| proof.index == 0)
+                        {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
     let provider = spawn_router(provider_router(Provider::default())).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1871,34 +1917,35 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
     let mut nodes = Nodes::spawn(&dir).await;
     let uploads = Arc::new(StdMutex::new(Vec::new()));
     let observed = uploads.clone();
-    let router =
-        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let observed = observed.clone();
-                async move {
-                    let (parts, body) = req.into_parts();
-                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                    if let Some(glass_wallet::courier::Mail::Proof(proof)) =
-                        glass_wallet::courier::Mail::decode(&bytes)
-                    {
-                        let delayed = {
-                            let mut uploads = observed.lock().unwrap();
-                            uploads.push(proof.index);
-                            uploads.len() == 2 && proof.index == 0
-                        };
-                        if delayed {
-                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let observed = observed.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        if let Some(proof) = posted_proof(&bytes) {
+                            let delayed = {
+                                let mut uploads = observed.lock().unwrap();
+                                uploads.push(proof.index);
+                                uploads.len() == 2 && proof.index == 0
+                            };
+                            if delayed {
+                                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                            }
                         }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
                     }
-                    next.run(axum::extract::Request::from_parts(
-                        parts,
-                        axum::body::Body::from(bytes),
-                    ))
-                    .await
-                }
-            },
-        ));
-    nodes.network.courier = Some(spawn_router(router).await);
+                },
+            ))
+        })
+        .await,
+    );
     let section = FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
         app: Some("https://app.test/".into()),
@@ -1954,29 +2001,30 @@ async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() 
     let _ = std::fs::remove_dir_all(&dir);
     let mut nodes = Nodes::spawn(&dir).await;
     let slow_first = Arc::new(AtomicBool::new(true));
-    let router =
-        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let slow_first = slow_first.clone();
-                async move {
-                    let (parts, body) = req.into_parts();
-                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                    if matches!(
-                        glass_wallet::courier::Mail::decode(&bytes),
-                        Some(glass_wallet::courier::Mail::Proof(_))
-                    ) && slow_first.swap(false, Ordering::SeqCst)
-                    {
-                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let slow_first = slow_first.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        if posted_proof(&bytes).is_some()
+                            && slow_first.swap(false, Ordering::SeqCst)
+                        {
+                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
                     }
-                    next.run(axum::extract::Request::from_parts(
-                        parts,
-                        axum::body::Body::from(bytes),
-                    ))
-                    .await
-                }
-            },
-        ));
-    nodes.network.courier = Some(spawn_router(router).await);
+                },
+            ))
+        })
+        .await,
+    );
     let section = FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
         app: Some("https://app.test/".into()),

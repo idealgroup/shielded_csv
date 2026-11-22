@@ -74,10 +74,9 @@ impl Account {
 
     /// This account's diversified address at blind index `index`.
     ///
-    /// Follows the same construction as the shipping wallet: a blinded
-    /// commitment to the account **ID** (see [`Address`]), not to any key —
-    /// which is what the spec asks for, and what lets an address outlive the
-    /// ephemeral keys that rotate under it.
+    /// Follows the same construction as the shipping wallet: a commitment to
+    /// a per-address key and, blinded, to the account **ID** (see
+    /// [`Address`]) — never to the ephemeral keys that rotate under it.
     pub fn address(&self, index: u32) -> Address {
         self.id.address(index)
     }
@@ -118,13 +117,14 @@ impl Account {
     /// Receive a coin addressed to one of this account's issued addresses,
     /// scanning blind indices `0..issued` for the opening.
     pub fn receive(&mut self, coin: &Coin, issued: u32) -> Result<(), BalanceError> {
-        let blind = (0..issued)
-            .map(|index| self.id.randomness.address_blind(index))
-            .find(|blind| Address::derive(&self.state.identity, blind) == coin.recipient)
+        let index = (0..issued)
+            .find(|&index| self.id.address(index) == coin.recipient)
             .ok_or(BalanceError::WrongRecipient)?;
+        let key = self.id.randomness.address_key(index).derive_pubkey();
+        let blind = self.id.randomness.address_blind(index);
         let absence = account_state::received_coin_absence(&self.received, &coin.identifier)
             .ok_or(BalanceError::AlreadyReceived)?;
-        self.state.receive(coin, &blind, &absence)?;
+        self.state.receive(coin, &key, &blind, &absence)?;
         self.received.push(*coin);
         Ok(())
     }

@@ -906,6 +906,9 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 15 commits each address to its own key,
+`H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
+relation that is only hashed; wallet keyfile format 25 and later follow it.
 Wallet keyfile and backup format 24 add the identity of the network the account
 was made on, under version 14's hashes. Format 23 added typed Lightning withdrawal openings and pending payout
 state; format 21 added the withdrawal token an

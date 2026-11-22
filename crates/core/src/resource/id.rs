@@ -40,7 +40,15 @@ impl ID {
 
     /// This ID's diversified address at `index` (see [`Address::derive`]).
     pub fn address(&self, index: u32) -> Address {
-        Address::derive(&self.identity(), &self.randomness.address_blind(index))
+        self.opening(index).address()
+    }
+
+    /// The public opening `(Q, b)` of this ID's address at `index`.
+    pub fn opening(&self, index: u32) -> AddressOpening {
+        AddressOpening {
+            key: self.randomness.address_key(index).derive_pubkey(),
+            binding: Address::binding(&self.identity(), &self.randomness.address_blind(index)),
+        }
     }
 
     /// This ID's ephemeral key at rotation `index` (see
@@ -81,15 +89,9 @@ pub(crate) mod tag {
     pub const BACKUP_KEY: u8 = 0x08;
     /// [`IDSeed::backup_cipher_key`] — the key the backup is encrypted under.
     pub const BACKUP_CIPHER: u8 = 0x09;
-    /// The message a backup's signature is over: its key, the backup it
-    /// replaces and its own hash (`crate::backup`).
-    pub const BACKUP_MESSAGE: u8 = 0x0a;
-    /// [`IDSeed::contact_key`] — the key that signs the payment requests a
-    /// wallet sends its contacts.
-    pub const CONTACT_KEY: u8 = 0x0b;
-    /// The message a payment request sent to a contact is signed over
-    /// (`crate::contact`).
-    pub const REQUEST_MESSAGE: u8 = 0x0c;
+    // 0x0a, 0x0b and 0x0c are retired: the backup message, the per-seed
+    // contact key and the request message moved to the courier's tagged
+    // hashes (`crate::courier`) and per-address keys. Never reuse them.
     /// An MMR root: the bagged peaks bound to the leaf count
     /// (`crate::ledger::mmr`).
     pub const MMR_ROOT: u8 = 0x0d;
@@ -118,6 +120,11 @@ pub(crate) mod tag {
     /// over: the network's identity, the block's ordinal, its bundle and
     /// its root (`crate::validator`).
     pub const BLOCK_MESSAGE: u8 = 0x13;
+    /// [`Address::binding`] — the half of an address that binds it to the
+    /// account id: `H_bid(identity, blind)`.
+    pub const ADDRESS_BINDING: u8 = 0x14;
+    /// [`IDSeed::address_key`] — the per-index key an address commits to.
+    pub const ADDRESS_KEY: u8 = 0x15;
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -302,19 +309,22 @@ impl IDSeed {
         hash_bytes(&preimage)
     }
 
-    /// The key that signs the payment requests this seed's wallet sends its
-    /// contacts, whose x-only public key its contact card carries:
+    /// The secret key of the account's address at `index`, which the address
+    /// commits to and which signs its requests and mailbox access and
+    /// receives its courier messages:
     ///
     /// ```text
-    /// contact_key = H(0x0b ‖ seed)
+    /// q_i = H(0x15 ‖ seed ‖ i_le)
     /// ```
     ///
-    /// From the seed alone, so a wallet restored from it signs as before and
-    /// the cards its contacts saved still name it.
-    pub fn contact_key(&self) -> PrivateKey {
-        let mut preimage = [0u8; 33];
-        preimage[0] = tag::CONTACT_KEY;
-        preimage[1..].copy_from_slice(&self.0);
+    /// A hash of the seed rather than a BIP32 child, so that the openings of
+    /// two addresses show no relation between their keys. From the seed, so
+    /// seed-only recovery restores every address with its key.
+    pub fn address_key(&self, index: u32) -> PrivateKey {
+        let mut preimage = [0u8; 37];
+        preimage[0] = tag::ADDRESS_KEY;
+        preimage[1..33].copy_from_slice(&self.0);
+        preimage[33..].copy_from_slice(&index.to_le_bytes());
         PrivateKey(
             SecretKey::from_slice(&hash_bytes(&preimage))
                 .expect("a digest is a valid secret key with overwhelming probability"),
@@ -446,42 +456,95 @@ impl PublicKey {
     }
 }
 
-/// A payment address: a **blinded commitment to an account ID**, which coins
-/// can be sent to (the spec's Address).
+/// A payment address: a commitment to a per-address key and, blinded, to an
+/// account ID (the spec's Address).
 ///
 /// ```text
-/// address_i = H(0x04 ‖ identity ‖ blind_i)
+/// b_i       = H(0x14 ‖ identity ‖ blind_i)     (Address::binding)
+/// address_i = H(0x04 ‖ Q_i ‖ b_i)              (Address::derive)
 /// ```
 ///
-/// where `identity` is [`IDSeed::identity`] and `blind_i` is
-/// [`IDSeed::address_blind`]. The blind hides *which* account an address
+/// where `identity` is [`IDSeed::identity`], `blind_i` is
+/// [`IDSeed::address_blind`] and `Q_i` the x-only public key of
+/// [`IDSeed::address_key`]. The blind hides *which* account an address
 /// belongs to; varying `i` gives **diversified addresses** — many
-/// simultaneously valid, mutually unlinkable addresses for one ID, so a payer
-/// holding one cannot link it to payments made to another. That is the
-/// recipient-privacy property a single lifetime address cannot have.
+/// simultaneously valid, mutually unlinkable addresses for one ID.
+///
+/// `Q_i` is what a payer verifies a request's signature under and encrypts
+/// courier messages to. The receive relation takes it as a free witness and
+/// only hashes it: binding the address to the account is `b_i`'s job, which
+/// opens against the credited account's own identity. Parties share an
+/// address as its [`AddressOpening`] `(Q, b)`, which shows nothing of the
+/// account.
 ///
 /// **Layout is protocol format**: the receiving side re-derives it to check the
-/// spec's transition-4 condition, "Address belongs to current account". Note
-/// what is *pinned* in that check and what is free — see
+/// spec's "Address belongs to current account" condition — see
 /// [`AccountState::receive`](crate::account::AccountState::receive).
-///
-/// It commits to the ID, deliberately not to any *key*: an account's ephemeral
-/// keys rotate on every spend, so an address built on one could not outlive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(pub Digest);
 
 impl Address {
-    /// Derive the address opening to `identity` under `blind`.
-    pub fn derive(identity: &Digest, blind: &Digest) -> Self {
+    /// The address committing to `key` and `binding`.
+    pub fn derive(key: &PublicKey, binding: &Digest) -> Self {
         let mut preimage = [0u8; 65];
         preimage[0] = tag::ADDRESS;
+        preimage[1..33].copy_from_slice(&key.to_bytes());
+        preimage[33..].copy_from_slice(binding);
+        Self(hash_bytes(&preimage))
+    }
+
+    /// The binding `b = H_bid(identity, blind)` of an address to an account.
+    pub fn binding(identity: &Digest, blind: &Digest) -> Digest {
+        let mut preimage = [0u8; 65];
+        preimage[0] = tag::ADDRESS_BINDING;
         preimage[1..33].copy_from_slice(identity);
         preimage[33..].copy_from_slice(blind);
-        Self(hash_bytes(&preimage))
+        hash_bytes(&preimage)
+    }
+
+    /// The address under `key` opening to `identity` with `blind`.
+    pub fn open(key: &PublicKey, identity: &Digest, blind: &Digest) -> Self {
+        Self::derive(key, &Self::binding(identity, blind))
     }
 
     pub fn to_bytes(self) -> Digest {
         self.0
+    }
+}
+
+/// The public opening `(Q, b)` of an address: what parties share in place of
+/// the bare address, so that a payer can check signatures by `Q` and encrypt
+/// to it. It identifies one address and nothing of its account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressOpening {
+    pub key: PublicKey,
+    pub binding: Digest,
+}
+
+impl AddressOpening {
+    /// The address this opens: `H_addr(Q, b)`.
+    pub fn address(&self) -> Address {
+        Address::derive(&self.key, &self.binding)
+    }
+
+    /// `Q ‖ b`.
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut bytes = [0u8; 64];
+        bytes[..32].copy_from_slice(&self.key.to_bytes());
+        bytes[32..].copy_from_slice(&self.binding);
+        bytes
+    }
+
+    /// Parse `Q ‖ b`; `Err` if `Q` is not a valid x-only key.
+    pub fn from_bytes(bytes: &[u8; 64]) -> Result<Self, secp256k1::Error> {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes[..32]);
+        let mut binding = [0u8; 32];
+        binding.copy_from_slice(&bytes[32..]);
+        Ok(Self {
+            key: PublicKey::from_bytes(key)?,
+            binding,
+        })
     }
 }
 
@@ -683,12 +746,21 @@ mod tests {
             "674631f74160bed2e8248a7a5f1948d70ae3002745658c77e1f3ccba27358772"
         );
         assert_eq!(
-            hex(&Address::derive(&identity, &seed.address_blind(0)).0),
-            "3d56fc214a8f81732b7d4150dc93e777918f28769f4ec0934ded16c50ef9b501"
+            hex(&seed.address_key(0).derive_pubkey().to_bytes()),
+            "a66e674b7f9a9f1ef93443b35cd3856ff7155f76dc2d4a372f7780097979dff2"
         );
         assert_eq!(
-            hex(&seed.contact_key().derive_pubkey().to_bytes()),
-            "39821a17cdbffe86f8cd5d8663f6ef135c8320fbe0263a170853cd8a2adf82c3"
+            hex(&Address::binding(&identity, &seed.address_blind(0))),
+            "3830fc474ed364db52acf6b30f42462f4c5baee716eb634619e498ee999ba3a8"
+        );
+        assert_eq!(
+            hex(&Address::open(
+                &seed.address_key(0).derive_pubkey(),
+                &identity,
+                &seed.address_blind(0)
+            )
+            .0),
+            "fbaa598867a77c6688c3ea07c84250c0522d1f4ada93786576e452de16880192"
         );
         assert_eq!(
             hex(&seed.backup_key().derive_pubkey().to_bytes()),

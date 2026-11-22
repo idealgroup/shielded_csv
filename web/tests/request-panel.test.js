@@ -30,7 +30,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
-  const contact = { name: "Alice", request: "alice-request" };
+  const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
+  const book = { contacts: [alice], introductions: [], requested: [], addresses: {} };
   const wallet = {
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },
@@ -74,6 +75,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
+      if (name.includes("contact-book")) return require("../client/src/contact-book.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};
     },
@@ -90,8 +92,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     const [entry, setEntry] = React.useState(shown);
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
-      request: "any-amount", link: "", shown: entry, contacts: { alice: contact }, price: 0,
-      header, foot, initialMode, onFoot() {}, onContact() {}, onCourier() {}, onAsk: async () => {},
+      request: "any-amount", shown: entry, book, price: 0,
+      header, foot, initialMode, onFoot() {}, actions: {}, onCourier() {}, onAsk: async () => {},
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -173,15 +175,15 @@ test("real RequestPanel: a one-visit QR override leaves the stored contacts pref
   finally { await nextVisit.close(); }
 });
 
-test("real RequestPanel: the closing modal retains its edit title and populated form", async () => {
+test("real RequestPanel: the closing modal retains its contact title and populated form", async () => {
   const app = await harness({ preferredMode: "contacts" });
   try {
     await app.click("Edit Alice");
-    assert.equal(app.host.querySelector('[data-modal-open="true"] h2').textContent, "Edit contact");
+    assert.equal(app.host.querySelector('[data-modal-open="true"] h2').textContent, "Contact");
     assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
-    await app.click("Close modal");
-    const closing = app.host.querySelector('[data-modal-open="false"]');
-    assert.equal(closing.querySelector("h2").textContent, "Edit contact");
+    await app.click(app.host.querySelector('[data-modal-open="true"] [aria-label="Close modal"]'));
+    const closing = [...app.host.querySelectorAll('[data-modal-open="false"]')].find((modal) => modal.querySelector("h2").textContent === "Contact");
+    assert.ok(closing, "the contact modal keeps its title while closing");
     assert.equal(closing.querySelector('input[aria-label="Name"]').value, "Alice");
   } finally { await app.close(); }
 });
