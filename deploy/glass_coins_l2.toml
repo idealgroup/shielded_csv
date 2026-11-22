@@ -67,6 +67,9 @@ block_time_ms = 2000
 [courier]
 enable = true
 addr = "127.0.0.2:9310"
+# What wallets sign requests for: the courier's public URL, which Caddy
+# serves under /courier on port 8443 with the prefix stripped.
+url = "https://DEPLOY_HOST:8443/courier"
 data_dir = "/var/lib/glasscoins/node-l2/courier"
 
 [explorer]

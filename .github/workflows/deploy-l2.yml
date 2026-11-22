@@ -137,6 +137,7 @@ jobs:
           sed -e "s#L2_VALIDATOR_PUBKEY#$L2_VALIDATOR_PUBKEY#" \
               -e "s#L2_PUBLISHER_PUBKEY#$L2_PUBLISHER_PUBKEY#" \
               -e "s#scan_start_height = 0#scan_start_height = $L2_SCAN_START_HEIGHT#" \
+              -e 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#' \
               deploy/glass_coins_l2.toml > "$local_stage/glass_coins_l2.toml"
           (
             printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"

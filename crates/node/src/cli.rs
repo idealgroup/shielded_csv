@@ -194,6 +194,7 @@ struct ValidatorSettings {
 
 struct CourierSettings {
     addr: String,
+    url: courier::PublicUrl,
     data_dir: PathBuf,
     limits: CourierLimits,
 }
@@ -383,8 +384,14 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             anyhow::bail!("[courier] data_dir is required");
         };
         let defaults = CourierLimits::default();
+        let addr = file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into());
+        let url = courier::PublicUrl::parse(
+            &file.courier.url.unwrap_or_else(|| format!("http://{addr}")),
+        )
+        .map_err(anyhow::Error::msg)?;
         Some(CourierSettings {
-            addr: file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into()),
+            addr,
+            url,
             data_dir,
             limits: CourierLimits {
                 mailbox_cap: file.courier.mailbox_cap.unwrap_or(defaults.mailbox_cap),
@@ -2000,7 +2007,7 @@ where
         set.spawn(async move { validator_server::serve(key, ledger, &addr).await });
     }
     if let Some(cfg) = &s.courier {
-        spawn_courier(set, cfg)?;
+        spawn_courier(set, cfg, &s.da)?;
     }
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
         // Whoever orders sigils signs their receipts: the publisher under L1
@@ -2132,12 +2139,14 @@ where
 fn spawn_courier(
     set: &mut JoinSet<std::io::Result<()>>,
     cfg: &CourierSettings,
+    da: &str,
 ) -> std::io::Result<()> {
     let store = Arc::new(CourierStore::open(cfg.data_dir.clone(), cfg.limits)?);
     courier::spawn_sweeper(store.clone());
     let addr = cfg.addr.clone();
     println!("courier listening on http://{addr}");
-    set.spawn(async move { courier::serve(store, &addr).await });
+    let (url, hrp) = (cfg.url.clone(), courier::hrp_for_da(da));
+    set.spawn(async move { courier::serve(store, &addr, url, hrp).await });
     Ok(())
 }
 
@@ -2146,6 +2155,7 @@ async fn run_courier_only(settings: Settings) -> anyhow::Result<()> {
     spawn_courier(
         &mut set,
         settings.courier.as_ref().expect("courier is enabled"),
+        &settings.da,
     )?;
     join_servers(set).await
 }

@@ -454,17 +454,40 @@ payment records.
 
 ## Courier
 
-Opaque, persistent mailboxes on default port `:8110`. Addresses and entry ids
-are 64-character hex digests; an entry's id is the hash of its raw body.
+Persistent mailboxes on default port `:8110`, one per address. Addresses and
+entry ids are 64-character hex digests; an entry's id is the hash of its
+stored envelope. Posts are open; every other mailbox route, and backup reads,
+carry `Authorization: Mailbox <hex(subject ‖ t ‖ sig)>` (`glass_core::courier`,
+spec "Mailbox access"): `subject` is the address's 64-byte opening `Q ‖ b`
+(the backup key for a backup read), `t` the Unix time as 8 big-endian bytes,
+and `sig` a BIP340 signature by `Q` over the courier's origin, the
+uppercase method, the request's path and query as received, and `t`. The
+courier answers `401` unless `H_addr(Q, b)` is the path's address, `t` is
+within 300 s of its clock and the signature verifies; it keeps no state for
+this. Every response carries a `Date` header for a wallet whose clock
+disagrees.
 
 | Route | Returns |
 |---|---|
 | `GET /health` | `200`, `OK` |
-| `POST /{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
-| `GET /{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
-| `GET /{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
-| `PUT /backup/{key}` | Octet-stream body: the 32-byte hash of the backup it replaces (all zero for the first), a 64-byte BIP340 signature by `key`, then the backup. `204` stored; `400` bad key or short body; `403` bad signature; `409` the courier holds another backup than the one named; `413` backup over `MAX_BACKUP_BYTES`; `507` backup cap reached; `500` I/O error. |
-| `GET /backup/{key}` | `200` octet-stream backup or `404` none or expired. `400` bad key; `500` I/O error. |
+| `POST /{address}` | Unauthenticated; octet-stream body: the address's 64-byte opening, then the envelope. `201` JSON `{ id }`, the same whether or not the envelope was already held. `400` bad address, an opening that does not hash to it, or an empty envelope; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
+| `GET /{address}` | Signed. `200` octet-stream: an envelope sealed to the address key (`Purpose::List`, the node's network prefix) holding JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `401`; `500` I/O error. |
+| `GET /{address}/{id}` | Signed. `200` octet-stream envelope as posted, or `404` absent/expired. `400` bad address or id; `401`; `500` I/O error. |
+| `DELETE /{address}/{id}` | Signed. `204`, also when the entry is already gone. `400` bad address or id; `401`; `500` I/O error. |
+| `POST /list` | Body: `t`, then `Q ‖ b ‖ sig` for each of at most 256 mailboxes, each `sig` over method `POST` and target `/list`. `200` JSON `{ lists: [hex envelope] }`, one per mailbox in order, each as `GET /{address}` returns. `401` if any entry fails (nothing is listed); `400` malformed or over 256 entries. |
+| `PUT /backup/{key}` | Signed in the body, no header; octet-stream body: the 32-byte SHA-256 digest of the backup it replaces (all zero for the first), a 64-byte BIP340 signature by `key` over `backup_message(origin, previous, backup)`, then the backup. `204` stored; `400` bad key or short body; `403` bad signature; `409` the courier holds another backup than the one named; `413` backup over `MAX_BACKUP_BYTES`; `507` backup cap reached; `500` I/O error. |
+| `GET /backup/{key}` | Signed by `key` (the subject is the 32-byte key). `200` octet-stream backup or `404` none or expired. `400` bad key; `401`; `500` I/O error. |
+
+`[courier] url` is the public base URL wallets reach the courier at, in
+lowercase `http(s)://host[:port][/path]` form (no userinfo, query, fragment or
+default port), and defaults to `http://{addr}`. Signatures cover its origin
+(RFC 6454 ASCII: `https://host`) and the target a wallet sends, which is the
+URL's path prefix followed by the route. A proxy that strips the prefix
+(Caddy's `/courier`, so `url = "https://host/courier"`) leaves the courier
+receiving the bare route, so it verifies over the prefix plus the path and query
+it received, and over prefix `/list` for the batch route. The URL is never taken
+from the request's `Host`. List envelopes use the
+network prefix of `da`: `rscsv` for `memory`, `tscsv` otherwise.
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
@@ -473,31 +496,31 @@ the store cap. Full mailboxes/stores refuse new entries without evicting
 existing ones. Expiry is checked on mailbox access and by an hourly sweep;
 `[courier] data_dir` is required.
 
-An address is the read capability for its mailbox: anyone holding it can list
-and fetch every handoff posted to it, and coin proofs and pending coins are
-stored in plaintext.
-Hand each payer its own address (`wallet address --new`). A gift (see [gifts](docs/wallet.md#gifts)) is a payment to the address of a throwaway account whose secret is in a link: the courier holds that mailbox like any other, and whoever has the link reads it. The store's
-directories are created `0700` and its files `0600`, so other accounts on the
-host cannot list or read mailboxes. Posting is open and
-unpriced, so anyone can fill the store, after which deliveries are refused
-(`507`) until entries expire. A wallet pulling lists every address it has
-issued from one client, so the courier can link them.
+A mailbox's contents are encrypted envelopes the courier cannot read
+([courier messages](docs/spec.md#courier-messages)); only the address's owner
+can list, fetch or delete them, but anyone holding the opening can post, so
+posting is unpriced and anyone can fill the store, after which deliveries are
+refused (`507`) until entries expire. The courier sees each mailbox's address
+and opening, and every client's network origin, so it can link the addresses a
+wallet collects. The store's directories are created `0700` and its files
+`0600`.
 
 It also keeps one account backup per key, for a wallet's encrypted backup
 ([wallet](docs/wallet.md#backup-and-restore)). `{key}` is a 64-character hex
-x-only public key. An upload is signed over
-`H(0x0a ‖ key ‖ previous ‖ H(backup))` (`glass_core::backup`), and replaces
-the backup held only when `previous` is the hash (`hash_bytes`) of that
-backup, so a signed upload cannot be replayed once another has replaced it,
-and of two writers only the one that read the latest wins. Replacement is
-atomic (temporary file, sync, rename). `MAX_BACKUP_BYTES` is 1 MiB. Backups
-count against a cap of their own, apart from the mailboxes', so they cannot
-crowd deliveries out: 256 MiB by default (`[courier] backup_cap_mb`), each
-backup at least 4 KiB. A backup expires a year after its last upload
-(`backup_ttl_days`, default 365), checked on access and by the hourly sweep;
-an upload over the backup held, even of the same backup, keeps it another
-year, and once expired it is as though none was held. The courier sees only
-the key and the ciphertext; anyone can read a backup.
+x-only public key. An upload is signed over the courier's origin, the digest
+of the backup it replaces and that of the new one (`glass_core::backup`), and
+replaces the backup held only when `previous` is the SHA-256 digest of that
+backup, so a signed upload cannot be replayed once another has replaced it or
+at another courier, and of two writers only the one that read the latest wins.
+Replacement is atomic (temporary file, sync, rename). `MAX_BACKUP_BYTES` is 1
+MiB. Backups count against a cap of their own, apart from the mailboxes', so
+they cannot crowd deliveries out: 256 MiB by default (`[courier]
+backup_cap_mb`), each backup at least 4 KiB. A backup expires a year after its
+last upload (`backup_ttl_days`, default 365), checked on access and by the
+hourly sweep; an upload over the backup held, even of the same backup, keeps
+it another year, and once expired it is as though none was held. Reading one
+takes a signature by its key; the courier sees only the key and the
+ciphertext.
 
 A payment reaches the mailbox as a `CoinHandoff` (tagged bincode): a
 **pending coin** — the payer's prepared sigil, the coin's opening in the sent
