@@ -112,7 +112,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     with_courier: (value, courier) => { courierCalls.push({ value, courier }); return value; },
     with_terms: (value) => value,
     set_contacts_courier: async (id, courier) => { contactCouriers.push({ id, courier }); },
-    set_courier: () => {},
+    set_collect_couriers: () => {},
     contacts_courier: () => undefined,
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],

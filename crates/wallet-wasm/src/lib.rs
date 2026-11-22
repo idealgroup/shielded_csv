@@ -1265,6 +1265,14 @@ impl GlassWallet {
             .map_err(service_error)
     }
 
+    /// Collect the mail of every issued address at these couriers too
+    /// (`receive` pulls there), without changing the courier new requests
+    /// and cards name. Not a courier URL: skipped. Kept for the session.
+    pub fn set_collect_couriers(&self, couriers: Vec<String>) -> Result<(), JsValue> {
+        self.service_mut()?.set_collect_couriers(couriers);
+        Ok(())
+    }
+
     /// A payment request (`tscsv1…`) on a fresh address, naming this
     /// wallet's courier and, if given, an amount and a memo.
     pub async fn new_request(
@@ -2427,7 +2435,7 @@ impl GlassWallet {
     /// Credit coins: from the sender's coin proof `handoff`, or — without
     /// one — every new proof in this wallet's courier mailboxes. A bare coin
     /// code is refused. Returns `{ received: [{ amount, balance,
-    /// ledger_state, transfer, from? }], rejected, deferred }`, `from` the
+    /// ledger_state, transfer, from? }], rejected, deferred, unreachable }`, `from` the
     /// contact whose card key authenticated a coin credited at once. Pulling
     /// also sends the contact updates that are due, and refreshes
     /// `requests` and `introductions`.
@@ -2457,6 +2465,7 @@ impl GlassWallet {
             received: Vec<ReceivedView>,
             rejected: usize,
             deferred: usize,
+            unreachable: Vec<String>,
         }
         to_js(&View {
             received: receipts
@@ -2472,6 +2481,7 @@ impl GlassWallet {
                 .collect(),
             rejected: receipts.rejected,
             deferred: receipts.deferred,
+            unreachable: receipts.unreachable,
         })
     }
 

@@ -414,6 +414,9 @@ pub struct Receipts {
     /// Courier entries whose anchor or coin time no configured proof service
     /// can chain yet; tried again on the next pull.
     pub deferred: usize,
+    /// Couriers whose mailboxes could not be listed or fetched from; the
+    /// others were pulled.
+    pub unreachable: Vec<String>,
 }
 
 /// One payee of [`WalletService::pay`].
@@ -1055,6 +1058,10 @@ pub struct WalletService {
     proofs_seen: ProofsSeen,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Couriers every issued address is also collected at, besides the
+    /// wallet's own and the contacts'. Session state: it names nothing in a
+    /// card.
+    collect_couriers: Vec<String>,
     /// Payment requests posted to this wallet's mailboxes.
     requests: Vec<Requested>,
     /// Introductions posted to this wallet's public card, waiting for its
@@ -1517,6 +1524,7 @@ impl WalletService {
             proofs_seen: ProofsSeen::default(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            collect_couriers: Vec::new(),
             requests: Vec::new(),
             introductions: Vec::new(),
             consensus_checked: false,
@@ -1571,10 +1579,11 @@ impl WalletService {
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
     /// wallet's own, or the one the cards and requests kept for contacts name,
-    /// and for a contact also the one its last card told it. The
-    /// cards kept for contacts come first, so that a contact update is
-    /// applied before the messages sealed under the card it brings.
-    fn mailboxes(&self, default: &str) -> Vec<(String, Vec<(u32, Mailbox)>)> {
+    /// and for a contact also the one its last card told it, and every
+    /// collection courier. The cards kept for contacts come first, so that a
+    /// contact update is applied before the messages sealed under the card it
+    /// brings.
+    fn mailboxes(&self, default: Option<&str>) -> Vec<(String, Vec<(u32, Mailbox)>)> {
         let contacts = self.wallet.contacts();
         let mut indices: Vec<u32> = (0..self.wallet.addresses_issued()).collect();
         indices.sort_by_key(|&index| !contacts.is_card(index));
@@ -1582,22 +1591,25 @@ impl WalletService {
         for index in indices {
             // Where the cards tell contacts to post: their own courier, else
             // the one for every contact, else the wallet's.
-            let shared = contacts.courier().map(String::as_str).unwrap_or(default);
-            let mut couriers = Vec::new();
+            let shared = contacts.courier().map(String::as_str).or(default);
+            let mut couriers: Vec<&str> = Vec::new();
             match contacts.role(index) {
                 Role::Contact(id) => {
                     if let Some(contact) = contacts.get(id) {
                         // Where the contact was last told to post, and where
                         // the cards name now if that has changed since.
                         couriers.extend(contact.told.as_deref());
-                        let now = contact.courier.as_deref().unwrap_or(shared);
-                        if !couriers.contains(&now) {
-                            couriers.push(now);
-                        }
+                        let now = contact.courier.as_deref().or(shared);
+                        couriers.extend(now.filter(|now| !couriers.contains(now)));
                     }
                 }
-                Role::Public => couriers.push(shared),
-                Role::Other => couriers.push(default),
+                Role::Public => couriers.extend(shared),
+                Role::Other => couriers.extend(default),
+            }
+            for courier in &self.collect_couriers {
+                if !couriers.contains(&courier.as_str()) {
+                    couriers.push(courier);
+                }
             }
             for courier in couriers {
                 let mailbox = self.mailbox(index);
@@ -1794,6 +1806,18 @@ impl WalletService {
         }
         self.network.courier = courier;
         Ok(())
+    }
+
+    /// Collect every issued address's mail at these couriers too, whatever
+    /// else it is collected at, on each pull. Unlike [`Self::set_courier`]
+    /// this changes no card or request, so a caller sweeping several couriers
+    /// names none of them in what the wallet sends meanwhile. Not a courier
+    /// URL a request could name: skipped. Kept for the session only.
+    pub fn set_collect_couriers(&mut self, couriers: Vec<String>) {
+        self.collect_couriers = couriers
+            .into_iter()
+            .filter(|courier| is_courier_url(courier))
+            .collect();
     }
 
     /// Read what a payer was given to pay: a request for this wallet's
@@ -3938,19 +3962,25 @@ impl WalletService {
     /// fetched again this session. A credit blocked by this wallet's own
     /// pending ratchet is deferred; other mail is still processed. A courier
     /// that cannot list or serve a mailbox ends the pull of its mailboxes
-    /// only: the others are pulled and the first such error is returned at
-    /// the end. A failure of the wallet's own services or storage ends the
-    /// pull.
+    /// only: the others are pulled, and the courier is named in
+    /// [`Receipts::unreachable`]. Only when every courier failed is the first
+    /// error returned. The wallet's own courier is not required, if some
+    /// other courier is collected at. A failure of the wallet's own services
+    /// or storage ends the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
-        let default = self.network.courier.clone().ok_or(Error::MissingConfig(
-            "courier is required to pull coin proofs",
-        ))?;
+        let default = self.network.courier.clone();
+        let groups = self.mailboxes(default.as_deref());
+        if groups.is_empty() {
+            return Err(Error::MissingConfig(
+                "courier is required to pull coin proofs",
+            ));
+        }
         let mut receipts = Receipts::default();
         // A courier that cannot be listed or fetched from does not stop the
-        // others: its error is returned once they were pulled.
+        // others.
         let mut unreachable = None;
-        for (url, group) in self.mailboxes(&default) {
-            self.pull_group(&url, &group, &mut receipts, &mut unreachable)
+        for (url, group) in groups.iter() {
+            self.pull_group(url, group, &mut receipts, &mut unreachable)
                 .await?;
         }
         // Pending coins whose sigil has landed since, this pull's included.
@@ -3959,12 +3989,15 @@ impl WalletService {
         receipts.received.extend(completed.received);
         receipts.rejected += completed.rejected;
         receipts.deferred += completed.deferred;
-        unreachable.map_or(Ok(receipts), Err)
+        match unreachable {
+            Some(e) if receipts.unreachable.len() == groups.len() => Err(e),
+            _ => Ok(receipts),
+        }
     }
 
     /// Pull the mailboxes of `group` at the courier `url`. A failure to
-    /// reach it ends only this group, and is kept in `unreachable` if it is
-    /// the first.
+    /// reach it ends only this group: the courier is named in the receipts, and
+    /// the error kept in `unreachable` if it is the first.
     async fn pull_group(
         &mut self,
         url: &str,
@@ -3975,6 +4008,7 @@ impl WalletService {
         let client = match self.courier_client(url) {
             Ok(client) => client,
             Err(e) => {
+                receipts.unreachable.push(url.to_string());
                 unreachable.get_or_insert(e);
                 return Ok(());
             }
@@ -3983,6 +4017,7 @@ impl WalletService {
         let lists = match client.list(&mailboxes).await {
             Ok(lists) => lists,
             Err(e) => {
+                receipts.unreachable.push(url.to_string());
                 unreachable.get_or_insert(e.into());
                 return Ok(());
             }
@@ -3996,6 +4031,7 @@ impl WalletService {
                     Ok(Some(envelope)) => envelope,
                     Ok(None) => continue,
                     Err(e) => {
+                        receipts.unreachable.push(url.to_string());
                         unreachable.get_or_insert(e.into());
                         return Ok(());
                     }
@@ -4171,6 +4207,7 @@ impl WalletService {
             }
             (None, CourierMessage::Introduction { card }) if role == Role::Public => {
                 if card.chain != self.network.chain
+                    || card.courier.is_none()
                     || self.wallet.index_of(card.address()).is_some()
                 {
                     return Err(Error::Courier(courier::ClientError::Malformed));
@@ -5031,8 +5068,6 @@ impl WalletService {
     }
 }
 
-/// A DA transaction id as a node serves it: 32 bytes of hex. What a node
-/// serves is stored in the keyfile and its backup, so nothing else is kept.
 /// Refuse a courier URL that a request could not name.
 fn check_courier_url(url: &str) -> Result<(), Error> {
     if is_courier_url(url) {
@@ -5044,6 +5079,8 @@ fn check_courier_url(url: &str) -> Result<(), Error> {
     }
 }
 
+/// A DA transaction id as a node serves it: 32 bytes of hex. What a node
+/// serves is stored in the keyfile and its backup, so nothing else is kept.
 fn is_txid(txid: &str) -> bool {
     txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
 }

@@ -66,8 +66,7 @@ impl WalletService {
 
     /// A signed card for the address at `index`, naming `courier`, else the
     /// courier set for every contact ([`Self::set_contacts_courier`]), else
-    /// this wallet's own. Not the wallet's courier of the moment alone: a
-    /// caller collecting at several couriers sets each in turn.
+    /// this wallet's own.
     fn card_at(&self, index: u32, courier: Option<&String>) -> Result<PaymentRequest, Error> {
         Ok(self.wallet.signed_request(
             self.network.chain,
@@ -135,6 +134,16 @@ impl WalletService {
     ) -> Result<ContactId, Error> {
         self.check_card(card)?;
         let courier = card.courier.as_ref().ok_or(Error::NoCourier)?;
+        // The card sent names a courier, or nothing could be sent to it.
+        if self
+            .wallet
+            .contacts()
+            .courier()
+            .or(self.network.courier.as_ref())
+            .is_none()
+        {
+            return Err(Error::NoCourier);
+        }
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let mine = self.card_at(index, None)?;

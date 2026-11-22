@@ -24,7 +24,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
   const credited = new Set();
   wallet ??= {
     history: () => [...credited].map((coin) => ({ direction: "received", coin })),
-    set_courier: () => {},
+    set_collect_couriers: () => {},
     with_courier: (request, url) => ({ ...request, courier: url }),
     receive: async () => { for (const coin of sent) credited.add(coin); },
   };
@@ -432,13 +432,14 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
 
 test("destination receive failures retain gift recovery and succeed after reload", async () => {
   const stored = new Map();
-  let currentCourier;
+  let collected;
   const wallet = {
     history: () => [],
-    set_courier: (courier) => { currentCourier = courier; },
+    set_courier: () => assert.fail("the wallet's own courier is not changed"),
+    set_collect_couriers: (couriers) => { collected = couriers; },
     with_courier: (request, url) => ({ ...request, courier: url }),
     receive: async () => {
-      assert.equal(currentCourier, "https://courier.example");
+      assert.deepEqual(collected, ["https://courier.example"]);
       throw new Error("validator unavailable");
     },
   };
@@ -446,7 +447,6 @@ test("destination receive failures retain gift recovery and succeed after reload
   const context = giftContext({ stored, sweep, wallet });
   context.network.courier = "https://custom.example";
   await assert.rejects(context.sweepGift(SECRET_A, () => {}), /validator unavailable/);
-  assert.equal(currentCourier, "https://custom.example", "restore the user's courier even on error");
   assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
   assert.equal(stored.has("glass_gift_address-a"), true);
 
@@ -464,7 +464,7 @@ test("a deferred gift receipt is not success and unrelated credits do not comple
   const stored = new Map();
   const wallet = {
     history: () => [{ direction: "received", coin: COIN_B }],
-    set_courier: () => {},
+    set_collect_couriers: () => {},
     with_courier: (request, url) => ({ ...request, courier: url }),
     receive: async () => ({ received: [], deferred: 1 }),
   };
@@ -475,21 +475,21 @@ test("a deferred gift receipt is not success and unrelated credits do not comple
 });
 
 test("gift receipt uses the default courier and verifies the exact credited coin", async () => {
-  let currentCourier;
+  let collected;
   let credited = false;
   const wallet = {
     history: () => credited ? [{ direction: "received", coin: COIN_A }] : [],
-    set_courier: (courier) => { currentCourier = courier; },
+    set_courier: () => assert.fail("the wallet's own courier is not changed"),
+    set_collect_couriers: (couriers) => { collected = couriers; },
     with_courier: (request, url) => ({ ...request, courier: url }),
     receive: async () => {
-      assert.equal(currentCourier, "https://courier.example");
+      assert.deepEqual(collected, ["https://courier.example"]);
       credited = true;
     },
   };
   const context = giftContext({ wallet, sweep: async () => ({ delivered: true }) });
   await context.sweepGift(SECRET_A, () => {});
   assert.equal(credited, true);
-  assert.equal(currentCourier, undefined, "restore the user's no-courier setting");
 });
 
 test("a gift credited by the background cycle completes without receiving twice", async () => {

@@ -180,20 +180,17 @@ export function createWalletDriver({
     // chosen it, and its mailboxes are collected there.
     const couriers = [...new Set([...couriersUsed(), await step(() => w.contacts_courier())].filter(Boolean))];
     if (couriers.length) {
-      // Payments pending for this wallet and requests sent to it, the newest
-      // request too, since the wallet keeps only so many.
-      const mail = () => step(() => `${w.incoming().length} ${w.requests().at(-1)?.request}`);
+      // Payments pending for this wallet, requests sent to it (the newest
+      // too, since the wallet keeps only so many), introductions, and the
+      // contacts' state, which an acceptance or update changes.
+      const mail = () => step(() => JSON.stringify([
+        w.incoming().length, w.requests().at(-1)?.request, w.introductions(), w.contacts(),
+      ]));
       const before = await mail();
-      // One step, so no request is issued while another courier is set.
+      // The wallet's own courier stays, so no card or request names another.
       await step(async () => {
-        try {
-          for (const courier of couriers) {
-            w.set_courier(courier);
-            await w.receive().catch(() => {});
-          }
-        } finally {
-          w.set_courier(network.courier ?? undefined);
-        }
+        w.set_collect_couriers(couriers);
+        await w.receive().catch(() => {});
       });
       if ((await mail()) !== before) emitWalletEvent({ type: "mail_arrived" });
     }

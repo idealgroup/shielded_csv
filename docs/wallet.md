@@ -748,7 +748,10 @@ as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
 a courier, since they are posted there: `add_contact` and `accept_introduction`
-refuse a card that names none (`Error::NoCourier`). A contact's card in an update may
+refuse a card that names none (`Error::NoCourier`), and `add_contact` also refuses
+when the card this wallet would send names none, before issuing an address. An
+introduction received whose card names no courier is deleted unlisted, like a
+malformed entry on the public card. A contact's card in an update may
 name none: it means "pay me directly only, send me nothing". Requests,
 cancellations and updates to such a contact fail with `Error::NoCourier` (the
 update stays due), and a payment to it is handed over directly, by file or
@@ -766,9 +769,16 @@ card last sent that contact (`told`: the introduction's card, the acceptance's, 
 the last update's or new card), if that differs, since the contact posts there until
 it applies a newer card. So an acceptance or payment posted to the courier an
 introduction named is still collected after the wallet changed courier. Any other
-address is collected at the wallet's. A courier whose list or fetch fails does not
-end the pull: the other couriers are pulled and the first error is returned at the
-end. An entry on the mailbox of a card kept for a contact, or of a request
+address is collected at the wallet's. Every issued address is also collected at
+each **collection courier** (`set_collect_couriers`, session state; URLs a request
+could not name are skipped): the web app sets the couriers it has used and lets one
+`receive` pull them all, rather than changing the wallet's own courier per pull,
+which would make the cards and requests sent meanwhile name whatever courier was
+set last. The wallet's own courier is not needed to pull when some group is
+collected anywhere (`MissingConfig` only when there is none). A courier whose list
+or fetch fails does not end the pull: the other couriers are pulled, and the
+receipts name the failed ones (`Receipts::unreachable`; the CLI warns); an error is
+returned only when every courier failed. An entry on the mailbox of a card kept for a contact, or of a request
 sent to one, is tried in authenticated mode under that contact's cards, current
 first and then the earlier ones, and then anonymously. Any other mailbox,
 the public card included, is tried anonymously only, and one contact's keys are
@@ -828,7 +838,7 @@ here and by `set_courier`. A failure to send an update is not an error: the
 contact stays due and is sent it by a later pull; only invalid input or a failure
 to save is returned. The courier set for all
 contacts is kept with them, so a card sent while the wallet collects at another
-courier (`set_courier`, as the web app does for each courier it uses) still
+courier (`set_collect_couriers`, as the web app does for each courier it uses) still
 names it, and so does a request sent to a contact. `new_contact_card(contact)`
 issues a fresh address for it, sent in an update authenticated under the card it
 replaces, and only on the user's request. Whether a contact is owed an update is

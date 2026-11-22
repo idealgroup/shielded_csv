@@ -222,12 +222,8 @@ export function createGiftClaims({
           const received = () => w.history().some((t) => t.direction === "received" && t.coin === result.coin);
           // A background pull or another tab may have credited it already.
           if (received()) return true;
-          try {
-            w.set_courier(defaultCourier);
-            await w.receive();
-          } finally {
-            w.set_courier(network.courier ?? undefined);
-          }
+          w.set_collect_couriers([defaultCourier]);
+          await w.receive();
           return received();
         });
         if (!credited) throw new Error("Gift delivered; waiting for your wallet to verify it");

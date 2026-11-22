@@ -1999,7 +1999,7 @@ for (const fail of [false, true]) {
     const receiving = new Promise(resolve => { entered = resolve; });
     const w = {
       ratchet_pending: () => false, history: () => [], update_ledger_state: async () => {},
-      incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_courier() {}, contacts_courier: () => undefined,
+      incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
       receive: async () => { entered(); await gate; },
     };
     const driver = createWalletDriver({

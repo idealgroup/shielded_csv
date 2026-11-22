@@ -245,8 +245,8 @@ enum Commands {
     /// Pay every `--to` on one sigil: make the coins, publish, wait for the
     /// block, ratchet, and deliver each proof.
     ///
-    /// Each `--to` is a payment request or a bare address (64 hex chars),
-    /// followed by up to two values, told apart by their form: an amount
+    /// Each `--to` is a payment request (`tscsv1…`; a bare address is
+    /// refused), followed by up to two values, told apart by their form: an amount
     /// (digits; required when the request names none, and equal to it when
     /// it does), and where the proof goes — a courier (`http(s)://…`; the
     /// request's own by default), a file to hand over yourself, or stdout
@@ -1401,6 +1401,9 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
                 "skipped {} entries that can never be credited",
                 receipts.rejected
             );
+        }
+        for courier in &receipts.unreachable {
+            eprintln!("warning: could not reach courier {courier}");
         }
         if receipts.deferred > 0 {
             eprintln!("deferred {} entries for a later pull", receipts.deferred);
