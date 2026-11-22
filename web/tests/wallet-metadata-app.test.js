@@ -2659,7 +2659,7 @@ test("real App: a request a contact sent shows the contact's name, and is dismis
   app.book.contacts = [alice]; app.book.requested = [fromAlice];
   try {
     await app.activate("wallet-a");
-    assert.match(app.host.textContent, /Alice requests ₿ 5/);
+    assert.match(app.host.textContent, /Alice requests/);
     assert.match(app.host.textContent, /lunch/);
     await app.expand("Alice requests");
     await app.click("Dismiss this request");

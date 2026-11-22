@@ -4121,9 +4121,14 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
 function requestedRow(entry, { onPay, onDismiss }) {
   const who = entry.fromName ?? shortAddress(entry.address);
   return {
-    title: `${who} requests ${entry.amount ? formatBtc(entry.amount) : "a payment"}`,
+    title: `${who} requests`,
     meta: [entry.memo, timeAgo(entry.created)].filter(Boolean).join(" · "),
-    right: subOf(<Swap id={entry.paid ? "paid" : "pay"}>{entry.paid ? "Paid" : "Pay"}</Swap>),
+    right: (
+      <>
+        {amountOf(entry.amount ? formatBtc(entry.amount) : "Any amount")}
+        {subOf(<Swap id={entry.paid ? "Paid" : "Open"}>{entry.paid ? "Paid" : "Open"}</Swap>)}
+      </>
+    ),
     actions: (
       <>
         <BarAction icon={CLOSE_ICON} label="Dismiss" name="Dismiss this request" onClick={onDismiss} />
@@ -4204,7 +4209,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
             const incoming = tx.direction === "INCOMING";
             const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
             const again = !incoming && contact && !contact.pending;
-            const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
+            const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
             let actions = null;
             if (tx.queued) {
               actions = (
