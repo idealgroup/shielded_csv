@@ -343,8 +343,14 @@ transaction standing, and one that conflicts a logged payout's inputs needs an
 operator. On an RPC backend the bridge keeps its own watch-only wallet,
 `glass-coins-bridge`, for the address.
 
-A pending claim with no retained inclusion after its anchor becomes stale is
-`expired`; on a pruned node this does not establish that the sigil never landed.
+A pending claim with no retained inclusion stays `acknowledged` while the
+ledger tip is fewer than `A` (`max_anchor_age`) L2 blocks past the sigil's
+exclusion endpoint. Once the tip is `A` or more L2 blocks past that endpoint,
+the sigil is ineligible for the next L2 block and the bridge marks the claim
+`expired`. A matching publication in the last eligible block, `A` blocks after
+the endpoint, still goes through proof completion and the confirmation depth
+check while its inclusion is retained. A pruned node can report `expired`
+after discarding an earlier publication.
 Any unpaid pending claim can be replaced with a verified later pending handoff
 or a completed proof. A completed proof can be replaced only when its anchor
 lacks complete publication evidence and the replacement proof's anchor has it;

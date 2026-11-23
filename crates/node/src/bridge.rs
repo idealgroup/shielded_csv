@@ -1154,7 +1154,9 @@ impl<S: SigilStore> Bridge<S> {
                         // the root, as it may while replaying a reorg.
                         let end_ordinal = ordinal_of(&ledger, &pending.prepared.end)
                             .unwrap_or(pending.prepared.end_ordinal);
-                        if tip_ordinal.saturating_sub(end_ordinal) > max_anchor_age {
+                        // At age A the anchor is outside the last A roots
+                        // that the next block can use.
+                        if tip_ordinal.saturating_sub(end_ordinal) >= max_anchor_age {
                             Outcome::Expired
                         } else {
                             Outcome::Waiting
@@ -3603,6 +3605,8 @@ mod tests {
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
         let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
         let nullifier = pending.nullifier();
+        let end_ordinal = pending.prepared.end_ordinal;
+        let max_anchor_age = vrpc.max_anchor_age();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let dir = temp_dir("pays");
@@ -3631,18 +3635,33 @@ mod tests {
         assert_eq!(settled.waiting, 1);
         assert!(settled.paid.is_empty());
 
-        // The sigil lands in block 2 and the scan indexes it: one
-        // confirmation, below the depth of 2.
-        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
-        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
-        land(&index, 2, root, nullifier);
+        // Publish in the last eligible block and index the landing. It has
+        // one confirmation, below the required depth of 2.
+        let publication_height = max_anchor_age + 1;
+        let root = {
+            let mut vrpc = vrpc.lock().await;
+            for height in 2..publication_height {
+                let root = vrpc.ledger().lock().unwrap().root();
+                let filler = sigil_anchored(u128::from(height) * 1_000, root);
+                vrpc.ingest_block(height, [bundle(&[filler])]);
+            }
+            vrpc.ingest_block(publication_height, [sigil_bundle]);
+            let publication = vrpc.inclusion(nullifier).unwrap();
+            assert_eq!(
+                publication.block.ordinal,
+                end_ordinal + u64::from(max_anchor_age)
+            );
+            publication.root
+        };
+        land(&index, publication_height, root, nullifier);
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.waiting, 1, "one confirmation is below the depth");
 
         // Another block on top: depth reached, the payout is recorded.
-        vrpc.lock()
-            .await
-            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
+        vrpc.lock().await.ingest_block(
+            publication_height + 1,
+            [bundle(&[sigil_anchored(2_000_000, root)])],
+        );
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.paid, vec![claim.key()]);
         let record = bridge.record(&claim.key()).unwrap();
@@ -3651,7 +3670,7 @@ mod tests {
         };
         assert_eq!(payout.script, hex::encode(p2wpkh(1)));
         assert_eq!(payout.value, 5_000);
-        assert_eq!(payout.height, 2);
+        assert_eq!(payout.height, publication_height);
         assert_eq!(payout.confirmations, 2);
         assert_eq!(payout.anchor, hex::encode(root.digest()));
         assert_eq!(bridge.payouts(), vec![payout.clone()]);
@@ -3904,8 +3923,8 @@ mod tests {
         ));
         assert!(bridge.records().is_empty());
 
-        // A good claim whose sigil never lands: once the ledger has passed
-        // its anchor by more than `A` blocks it expires, unpaid.
+        // A good claim whose sigil never lands expires when its anchor is
+        // too old for the next L2 block.
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -4461,7 +4480,8 @@ mod tests {
     async fn a_live_bridge_accepts_the_replacement_at_the_consensus_stale_boundary() {
         let (opening, coin) = withdrawal(p2wpkh(21), 21, 5_000, 21);
         let (vrpc, old, _) = sender(&[coin], 0);
-        let old_anchor = old.prepared.end.digest();
+        let end_ordinal = old.prepared.end_ordinal;
+        let max_anchor_age = vrpc.max_anchor_age();
         let old_claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(old.clone())),
             opening: opening.clone(),
@@ -4470,16 +4490,9 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
         bridge.submit(old_claim.clone()).await.unwrap();
-        let mut height = 1;
-        loop {
-            let stale = {
-                let v = vrpc.lock().await;
-                let fresh = v.ledger().lock().unwrap().anchor_is_fresh(&old_anchor);
-                !fresh
-            };
-            if stale {
-                break;
-            }
+        // Leave a gap in DA heights so only the L2 block count can drive expiry.
+        let mut height = 10;
+        for age in 1..=max_anchor_age {
             height += 1;
             {
                 let mut v = vrpc.lock().await;
@@ -4488,14 +4501,19 @@ mod tests {
                     height,
                     [bundle(&[sigil_anchored(70_000 + u128::from(height), root)])],
                 );
+                let tip_ordinal = v.non_inclusion(Nullifier::RESERVED).proof.block.ordinal;
+                assert_eq!(tip_ordinal, end_ordinal + u64::from(age));
             }
             let settled = bridge.settle().await.unwrap();
-            assert!(settled.paid.is_empty());
+            if age < max_anchor_age {
+                assert_eq!(settled.waiting, 1);
+            } else {
+                assert_eq!(settled.expired, vec![old_claim.key()]);
+            }
         }
         assert_eq!(
             bridge.record(&old_claim.key()).unwrap().state,
-            ClaimState::Acknowledged,
-            "bridge has not expired the claim when consensus already calls it dead"
+            ClaimState::Expired
         );
         // The wallet proves the old sigil dead and signs the same state afresh.
         let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
@@ -4525,7 +4543,7 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(new.clone())),
             opening: opening.clone(),
         };
-        // The replacement must displace the still-acknowledged old handoff.
+        // The replacement displaces the expired handoff.
         let again = bridge.submit(replacement.clone()).await.unwrap();
         assert!(again.new);
         assert_eq!(bridge.record(&old_claim.key()).unwrap().claim, replacement);
