@@ -46,8 +46,8 @@ use crate::{
 pub struct PrepareSigilProof;
 
 impl PrepareSigilProof {
-    fn verify(&self, _statement: &PreparedSigil) -> bool {
-        true
+    fn verify(&self, _statement: &PreparedSigil, uniqueness_window: u32) -> bool {
+        uniqueness_window != 0
     }
 }
 
@@ -72,15 +72,20 @@ pub struct PreparedSigil {
     pub sent_root: CoinAccumulatorRoot,
     /// Its length `N`: every leaf below it is finalised once the sigil lands.
     pub sent_count: u64,
+    /// Consensus uniqueness window claimed for exclusion coverage.
+    pub uniqueness_window: u32,
     pub proof: PrepareSigilProof,
 }
 
 impl PreparedSigil {
-    /// Check the public anchor/endpoint equality and the recursive proof
-    /// (still the PCD stub). Every relation taking a prepared predecessor
-    /// makes this check first.
-    pub fn verify(&self) -> bool {
-        self.sigil.anchor == self.end.digest() && self.proof.verify(self)
+    /// Check the public anchor/endpoint equality, the statement's consensus
+    /// window against the verifier's `uniqueness_window`, and the recursive
+    /// proof (still the PCD stub). [`verify_sigil`] makes this check first,
+    /// so every relation taking a prepared predecessor runs it.
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.uniqueness_window == uniqueness_window
+            && self.sigil.anchor == self.end.digest()
+            && self.proof.verify(self, uniqueness_window)
     }
 }
 
@@ -120,7 +125,10 @@ pub fn prepare_sigil(
     ledger_consistency: &MmrConsistencyProof,
     uniqueness_window: u32,
 ) -> Result<PreparedSigil, RelationError> {
-    ensure(account.verify(), "account validity proof does not verify")?;
+    ensure(
+        account.verify(uniqueness_window),
+        "account validity proof does not verify",
+    )?;
     let state = &account.state;
     // Established first, so the evidence below is about this state's own key
     // rather than whatever key the sigil happens to name.
@@ -152,6 +160,7 @@ pub fn prepare_sigil(
         end_ordinal,
         sent_root: state.sent_root(),
         sent_count: state.sent_count(),
+        uniqueness_window,
         proof: PrepareSigilProof,
     })
 }
@@ -171,9 +180,8 @@ pub fn prepare_sigil(
 /// - The sigil landed at most `B` blocks after `ℓ_t`'s newest block, `B`
 ///   being `uniqueness_window`, the consensus rule the verifier holds.
 ///
-/// The caller has verified `prepared` recursively; this reads only its
-/// statement. Nothing here reads account state, so a party holding only the
-/// prepared sigil can run it.
+/// Verify the prepared predecessor under the same window before checking
+/// publication. Nothing here reads account state.
 pub fn verify_sigil(
     prepared: &PreparedSigil,
     publication: &InclusionResponse,
@@ -181,6 +189,10 @@ pub fn verify_sigil(
     chain: &MmrConsistencyProof,
     uniqueness_window: u32,
 ) -> Result<(), RelationError> {
+    ensure(
+        prepared.verify(uniqueness_window),
+        "prepared sigil proof does not verify",
+    )?;
     super::publication::check_publication(
         &prepared.sigil,
         prepared.end_ordinal,
@@ -202,6 +214,8 @@ mod tests {
         resource::id::IDSeed,
         vrpc::{FullVrpc, RootConsistencyResponse},
     };
+
+    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
 
     /// A genesis account at the genesis root, a vRPC one filler block in,
     /// the account's exclusion range from birth to that block, and its sigil
@@ -275,7 +289,7 @@ mod tests {
         assert_eq!(prepared.end_ordinal, 1);
         assert_eq!(prepared.sent_root, account.state.sent_root());
         assert_eq!(prepared.sent_count, 0);
-        assert!(prepared.verify());
+        assert!(prepared.verify(B));
         assert_eq!(
             crate::wire::encode(&prepared),
             crate::wire::encode(&(
@@ -284,9 +298,25 @@ mod tests {
                 1u64,
                 account.state.sent_root(),
                 0u64,
+                B,
                 PrepareSigilProof
             ))
         );
+    }
+
+    #[test]
+    fn rejects_an_account_proof_for_another_window() {
+        let (vrpc, _, account, sigil, range, prepared) = prepared_from_birth();
+        let ancestry = vrpc
+            .root_consistency_between(&account.state.ledger_state, &range.root)
+            .unwrap();
+        assert!(prepared.verify(B));
+        assert!(matches!(
+            prepare_sigil(&account, 7, sigil, &range, &ancestry.proof, B + 1),
+            Err(RelationError::Violated(
+                "account validity proof does not verify"
+            ))
+        ));
     }
 
     #[test]
@@ -301,6 +331,7 @@ mod tests {
             account,
             claimed,
             ancestry.proof,
+            B,
         )
         .unwrap();
         let sigil = id
@@ -357,9 +388,10 @@ mod tests {
                     account.clone(),
                     claimed,
                     ancestry,
+                    B,
                 )
                 .unwrap();
-            assert!(divergent.verify());
+            assert!(divergent.verify(B));
             let sigil = id
                 .genesis_privkey()
                 .sign_account_state(&divergent.state.commit(7), range.root.digest());
@@ -535,8 +567,9 @@ mod tests {
     #[test]
     fn verifies_a_sigil_landing_a_equal_to_b_blocks_after_its_range() {
         let b = 3;
-        let (id, account) =
+        let (id, mut account) =
             crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
+        account.proof.uniqueness_window = b;
         let mut vrpc = FullVrpc::new(crate::vrpc::VrpcConfig {
             uniqueness_window: b,
             max_anchor_age: b,
@@ -601,7 +634,7 @@ mod tests {
             let mut altered = prepared.clone();
             altered.sigil = sigil;
             assert!(
-                !altered.verify(),
+                !altered.verify(B),
                 "handoff verification also enforces the public equality"
             );
         }

@@ -65,8 +65,8 @@ use crate::{
 pub struct CoinRelationProof;
 
 impl CoinRelationProof {
-    pub fn verify(&self) -> bool {
-        true
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        uniqueness_window != 0
     }
 }
 
@@ -91,6 +91,8 @@ pub struct CoinProof {
     /// `ℓ_pub`: the root the sigil's publication verified under, the coin's
     /// time.
     pub anchor: StateRoot,
+    /// Consensus uniqueness window claimed in the proof statement.
+    pub uniqueness_window: u32,
     pub proof: CoinRelationProof,
 }
 
@@ -127,7 +129,7 @@ impl CoinProof {
     ///   committed to, below its count: the coin is in the finalised state.
     ///
     /// `uniqueness_window` is the consensus window `B`, a public input. The
-    /// statement is the coin, `(R, N)` and `published_at`.
+    /// statement carries the coin, `(R, N)`, `published_at`, and this window.
     pub fn prove(witness: CoinWitness, uniqueness_window: u32) -> Result<Self, RelationError> {
         let CoinWitness {
             prepared,
@@ -138,7 +140,6 @@ impl CoinProof {
             index,
             opening,
         } = witness;
-        ensure(prepared.verify(), "prepared sigil proof does not verify")?;
         verify_sigil(
             &prepared,
             &publication,
@@ -153,6 +154,7 @@ impl CoinProof {
             sent_root: prepared.sent_root,
             sent_count: prepared.sent_count,
             anchor: published_at,
+            uniqueness_window,
             proof: CoinRelationProof,
         };
         ensure(
@@ -195,13 +197,16 @@ impl CoinProof {
     }
 
     /// The spec's "recursively verify incoming coin proof π_c": the proof
-    /// holds (the PCD stub), and the coin's leaf opens at `index` against the
+    /// holds (the PCD stub), the statement uses the verifier's consensus
+    /// window, and the coin's leaf opens at `index` against the
     /// sent root below the count the statement carries
     /// ([`MmrAccumulator::verify_inclusion_at`]). All hash-only, so a
     /// relation can make them; whether the anchor is real is the receiver's
     /// check, out of circuit.
-    pub fn verify(&self) -> bool {
-        self.proof.verify() && self.opens()
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.uniqueness_window == uniqueness_window
+            && self.proof.verify(uniqueness_window)
+            && self.opens()
     }
 
     /// Whether the coin's `anchor` is a root the ledger's validator stands
@@ -247,8 +252,8 @@ impl PendingCoin {
     /// coin opens under the sent coins it exposes, below their count. The
     /// receipt is checked by the payee against the key its network pins,
     /// which no relation holds.
-    pub fn verify(&self) -> bool {
-        self.prepared.verify()
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.prepared.verify(uniqueness_window)
             && self.opens_under(&self.prepared.sent_root, self.prepared.sent_count)
     }
 
@@ -491,7 +496,7 @@ mod tests {
     fn the_statement_is_the_coin_the_sent_coins_and_the_publication_root() {
         let landed = landed(&[coin(5), coin(4), coin(6)]);
         let proof = CoinProof::prove(landed.witness(1), B).unwrap();
-        assert!(proof.verify());
+        assert!(proof.verify(B));
         assert_eq!(proof.coin, coin(4));
         assert_eq!(proof.index, 1);
         assert_eq!(proof.sent_root, landed.prepared.sent_root);
@@ -509,9 +514,32 @@ mod tests {
                 proof.sent_root,
                 proof.sent_count,
                 proof.anchor,
+                B,
                 CoinRelationProof
             ))
         );
+    }
+
+    #[test]
+    fn rejects_a_prepared_or_completed_coin_for_another_window() {
+        let landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        assert!(proof.verify(B));
+        assert!(!proof.verify(B + 1));
+        assert!(!landed.pending(0).verify(B + 1));
+        assert!(matches!(
+            CoinProof::prove(landed.witness(0), B + 1),
+            Err(RelationError::Violated(
+                "prepared sigil proof does not verify"
+            ))
+        ));
+
+        let mut no_window = proof;
+        no_window.uniqueness_window = 0;
+        assert!(!no_window.verify(0));
+        let mut pending = landed.pending(0);
+        pending.prepared.uniqueness_window = 0;
+        assert!(!pending.verify(0));
     }
 
     /// Every coin of one finalisation proves under the same prepared sigil
@@ -564,10 +592,10 @@ mod tests {
 
         let mut elsewhere = proof.clone();
         elsewhere.sent_root = CoinAccumulatorRoot([8u8; 32]);
-        assert!(!elsewhere.verify());
+        assert!(!elsewhere.verify(B));
         let mut beyond = proof.clone();
         beyond.sent_count = 1;
-        assert!(!beyond.verify());
+        assert!(!beyond.verify(B));
     }
 
     /// A coin at or past the exposed count is not in the finalised state —
@@ -617,14 +645,14 @@ mod tests {
     fn a_pending_coin_completes_into_the_coin_proof() {
         let landed = landed(&[coin(5), coin(4)]);
         let pending = landed.pending(1);
-        assert!(pending.verify());
+        assert!(pending.verify(B));
         assert_eq!(pending.nullifier(), landed.prepared.sigil.nullifier());
         let mut beyond = pending.clone();
         beyond.index = 5;
-        assert!(!beyond.verify());
+        assert!(!beyond.verify(B));
         let mut swapped = pending.clone();
         swapped.coin = coin(5);
-        assert!(!swapped.verify());
+        assert!(!swapped.verify(B));
 
         let completed = pending
             .complete(

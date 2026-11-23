@@ -366,7 +366,7 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(older.proof.index, 0);
     assert_eq!(older.proof.sent_count, 2);
     assert_eq!(older.proof.anchor, ratcheted.anchored_at);
-    assert!(older.proof.verify());
+    assert!(older.proof.verify(B));
 }
 
 /// `handoff` sealed to the address `to` opens, anonymously, as a courier
@@ -1359,7 +1359,7 @@ async fn a_junk_handoff_with_a_genuine_receipt_does_not_block_the_genuine_one() 
     // statement whose endpoint is not the sigil's: it fails verification.
     let mut junk = genuine.clone();
     junk.prepared.end = StateRoot([9; 32]);
-    assert!(!junk.prepared.verify());
+    assert!(!junk.prepared.verify(B));
     assert!(junk.opens_under(&junk.prepared.sent_root, junk.prepared.sent_count));
     // Listed before the genuine handoff, which the payer's pay posted.
     let now = unix_now();
@@ -3217,7 +3217,7 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
     invalid.coin.amount = Value(1);
-    assert!(!invalid.verify());
+    assert!(!invalid.verify(B));
     courier
         .post(
             &to,
@@ -7413,7 +7413,11 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
     let mut nodes = Nodes::start().await;
     let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
     let other_key = BridgeKey::new(SecretKey::from_slice(&[4; 32]).unwrap());
-    let mut alice = glass_wallet::Wallet::generate(&mut rand::make_rng());
+    let mut alice = glass_wallet::Wallet::generate_at_with_window(
+        &mut rand::make_rng(),
+        StateRoot::genesis(),
+        B,
+    );
     alice.mint(Value(30_000)).unwrap();
     let mut valid = std::collections::HashMap::new();
     for payment in 0..3 {

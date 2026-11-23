@@ -571,7 +571,8 @@ address to give. It is an ordinary payment to a throwaway account, and a link
 that carries the account's secret.
 
 - `Gift::new_secret` makes a 16-byte secret (32 hex digits). The account is the
-  one its 12 BIP39 words derive (`Wallet::from_mnemonic`), bound to the
+  one its 12 BIP39 words derive (`Wallet::from_mnemonic_with_window`, its
+  proof made under the network's uniqueness window), bound to the
   network's genesis root so that the secret and the network's configuration
   derive it again (`Gift::from_secret`). The genesis root is particular to a
   network, so one secret names a different account, at a different address,
@@ -1298,9 +1299,10 @@ drops the DA height and confirmations from a paid outcome. Format 23 adds
 typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
 identifier and root a keyfile holds. Format 29 introduced the compact
-publication proofs of consensus version 16. The wallet requires format 30,
-which stores the complete account proof statement. Older formats are refused
-and a wallet is created anew.
+publication proofs of consensus version 16, and format 30 stored the complete
+account proof statement. The wallet requires format 31, which adds the
+consensus window to proof statements. Older formats are refused and a wallet
+is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -1980,9 +1982,12 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 30 stores the complete account-state
-commitment and latest ledger root in the account validity proof. The wallet
-refuses earlier keyfiles and backups. Format 29 introduced the compact
+Wallet keyfile and backup format 31 records the configured uniqueness window
+in account proof and handoff statements, with version-17 ledger roots.
+Opening or restoring a wallet through `WalletService` checks the proof window
+against the local network configuration. The wallet refuses earlier keyfiles
+and backups. Format 30 stored the complete account-state commitment and latest
+ledger root in the account validity proof. Format 29 introduced the compact
 publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.

@@ -43,7 +43,7 @@ fn genesis() -> glass_core::ledger::StateRoot {
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
-    Wallet::generate_at(rng, genesis()).on_network(network)
+    Wallet::generate_at_with_window(rng, genesis(), WINDOW).on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus

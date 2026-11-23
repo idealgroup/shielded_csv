@@ -193,6 +193,16 @@ class StagingSite(unittest.TestCase):
         for body in re.findall(r"<<'REMOTE'\n(.*?)\n\s*REMOTE\n", workflow, re.S):
             self.assertNotIn('${{', body)
 
+    def test_the_bridge_uses_a_directory_of_its_current_store_format(self):
+        # The bridge refuses a store of another format even when it holds no
+        # claims, and the restart job rebuilds only the ledger, so a store
+        # format change needs a fresh directory.
+        config = (STAGING / 'glass_coins.toml').read_text()
+        bridge = re.search(r'(?ms)^\[bridge\]\n.*?^data_dir = "([^"]+)"', config).group(1)
+        source = (ROOT / 'crates/node/src/bridge.rs').read_text()
+        store_format = re.search(r'const STORE_FORMAT: u32 = (\d+);', source).group(1)
+        self.assertEqual(bridge, f'/var/lib/glass-faucet-test/bridge-v{store_format}')
+
     def test_units_run_as_the_staging_user_and_read_the_installed_config(self):
         for path in STAGING.glob('*.service'):
             unit = path.read_text()

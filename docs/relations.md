@@ -21,12 +21,15 @@ ordinal and carries it in its statement; the arithmetic check also protects
 standalone helper callers.
 
 **The consensus window `B` is a public input to the relations.**
-`prepare_sigil`, `ratchet` and `CoinProof::prove` take `uniqueness_window`,
-which `check_exclusion` and `check_publication` check the evidence against:
-the verifier holds it as the rule of the ledger the account lives on, the same
-value the ledger, publisher and wallet are configured with, and never reads it
-off a witness. Nothing in `crates/core/src/relations` consults
-`parameters::UNIQUENESS_WINDOW` directly.
+Account, prepared-sigil and coin proof verification takes the verifier's
+configured `uniqueness_window` and checks it against the statement. Each
+transition passes that same window to its predecessor verifiers. Preparation
+uses it to check that the authenticated exclusion snapshots cover the range
+continuously. Finalisation uses it to check the distance from the exclusion
+endpoint to publication. Wallet and bridge verification use their own ledger
+configuration. The statement equality is executable in Rust. The proof markers
+are stubs, so cryptographically enforcing the window inside a recursive proof
+still requires the proof backend.
 
 `prepare_sigil` also requires the sigil's signed anchor to equal `ℓ_t`,
 the exclusion endpoint. The prepared statement's public verification repeats
@@ -63,7 +66,8 @@ The commitment uses the transition's output state and private blind. The
 backend proof representation is internal. The recursive verifier is currently
 a stub. The Rust `Account::verify` check compares the statement's
 `ledger_state` and the existing `anchor`, `sent_root`, and `finalised_index`
-metadata with the input state. It does not open the commitment, because the
+metadata with the input state, and the statement's `uniqueness_window` with
+the verifier's configured window. It does not open the commitment, because the
 demo `mint` changes the balance without a transition.
 
 In real PCD, an account transition must prove that both public statement

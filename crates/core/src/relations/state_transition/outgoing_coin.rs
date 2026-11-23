@@ -15,8 +15,9 @@ impl OutgoingCoinProof {
         &self,
         _commitment: crate::claim::sigil::AccountStateCommitment,
         _ledger_state: crate::ledger::StateRoot,
+        uniqueness_window: u32,
     ) -> bool {
-        true
+        uniqueness_window != 0
     }
 }
 
@@ -41,8 +42,12 @@ pub fn update_outgoing_coin_accumulator(
     state: super::Account,
     claimed: AccountState,
     coin: Coin,
+    uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
-    ensure(state.verify(), "account validity proof does not verify")?;
+    ensure(
+        state.verify(uniqueness_window),
+        "account validity proof does not verify",
+    )?;
     ensure(coin.amount.in_range(), "coin value out of range")?;
     ensure(state.state.balance >= coin.amount, "insufficient balance")?;
     // A coin's anchor is set by the ratchet that finalises it, so an outgoing
@@ -79,6 +84,7 @@ pub fn update_outgoing_coin_accumulator(
         claimed,
         state.blind,
         super::RelationProof::OutgoingCoin(OutgoingCoinProof),
+        uniqueness_window,
     ))
 }
 
@@ -90,6 +96,8 @@ mod tests {
         relations::state_transition::Account,
         resource::{id::Address, value::Value},
     };
+
+    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
 
     fn account() -> Account {
         crate::testing::genesis_account_at(
@@ -108,9 +116,9 @@ mod tests {
         let mut claimed = state.state.clone();
         let coin = claimed.send(recipient, Value(4)).unwrap();
 
-        let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin).unwrap();
+        let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin, B).unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.proof.verify(B));
         assert_eq!(account.state, claimed);
         assert_eq!(claimed.balance, Value(6));
         assert_eq!(claimed.sent_count(), 1);
@@ -141,7 +149,7 @@ mod tests {
         claimed.balance = Value(0);
         claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
-        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
+        update_outgoing_coin_accumulator(state, claimed, coin, B).unwrap();
     }
 
     /// `coin_identifier` covers the payee and amount but not the anchor, so
@@ -162,7 +170,7 @@ mod tests {
             ..sent
         };
 
-        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
+        update_outgoing_coin_accumulator(state, claimed, coin, B).unwrap();
     }
 
     #[test]
@@ -183,6 +191,6 @@ mod tests {
         claimed.balance = Value(6);
         claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
-        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
+        update_outgoing_coin_accumulator(state, claimed, coin, B).unwrap();
     }
 }

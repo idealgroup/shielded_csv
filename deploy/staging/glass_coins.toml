@@ -93,7 +93,10 @@ depth = 1
 min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
-data_dir = "/var/lib/glass-faucet-test/bridge-v1"
+# One directory per bridge store format: the bridge refuses a store of
+# another format, even an empty one. Format 2 starts in bridge-v2; the
+# format-1 store stays in bridge-v1, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v2"
 
 # Lightning payouts use the funded Mutinynet LND on the staging host.
 # The operator installs the restricted macaroon and CA certificate locally.
@@ -107,9 +110,11 @@ fee_limit_sats = 10
 # are looked up at the stand-in for X the host runs
 # (deploy/staging/x-standin.mjs), which answers for posts made on its own
 # page and asks X for any other. A new `epoch` lets every account earn again.
+# The gate keeps its signing key and issuance record in the bridge store, so
+# a fresh store directory rejects earlier tokens and takes a new epoch.
 [bridge.gate]
 issuer = "https://DEPLOY_HOST/bridge"
-epoch = "staging-3"
+epoch = "staging-4"
 tokens = 8
 require = ["@ShieldedCSV"]
 oembed = "http://127.0.0.1:9570/oembed"

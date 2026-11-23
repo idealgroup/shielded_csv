@@ -115,7 +115,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// Interval between attempts while waiting for the lock.
 const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 1 introduces typed withdrawal destinations and durable LN intent.
-const STORE_FORMAT: u32 = 1;
+/// Version 2 records the proof's consensus uniqueness window in each claim.
+const STORE_FORMAT: u32 = 2;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -935,7 +936,17 @@ impl<S: SigilStore> Bridge<S> {
         // opening and receipt checks, but defer a policy refusal until we
         // know whether the bridge already holds a claim for this coin: one
         // it admitted earlier stays payable and recoverable.
-        let policy_error = match claim.verify(&self.config.policy) {
+        let uniqueness_window = self
+            .ledger
+            .lock()
+            .await
+            .ledger()
+            .lock()
+            .unwrap()
+            .config()
+            .consensus
+            .uniqueness_window;
+        let policy_error = match claim.verify(&self.config.policy, uniqueness_window) {
             Ok(()) => {
                 // Part of the admission policy, whatever `min_value` says
                 // and whether or not this bridge has a payer: a recorded
@@ -1135,7 +1146,13 @@ impl<S: SigilStore> Bridge<S> {
         }
         let ledger = self.ledger.lock().await;
         let max_anchor_age = u64::from(ledger.max_anchor_age());
-        let uniqueness_window = ledger.uniqueness_window();
+        let uniqueness_window = ledger
+            .ledger()
+            .lock()
+            .unwrap()
+            .config()
+            .consensus
+            .uniqueness_window;
         let scanned = ledger.tip_height();
         let tip_ordinal = ledger
             .non_inclusion(Nullifier::RESERVED)
@@ -1144,7 +1161,10 @@ impl<S: SigilStore> Bridge<S> {
             .ordinal;
         for record in pending {
             let outcome = match &record.claim.handoff {
-                CoinHandoff::Proof(proof) => Outcome::Proven((**proof).clone()),
+                CoinHandoff::Proof(proof) if proof.verify(uniqueness_window) => {
+                    Outcome::Proven(proof.clone())
+                }
+                CoinHandoff::Proof(_) => Outcome::Rejected("completed proof does not verify".into()),
                 CoinHandoff::Pending(pending) => match ledger.inclusion(pending.nullifier()) {
                     None => {
                         // Admission checked the stated ordinal against this
@@ -1184,7 +1204,9 @@ impl<S: SigilStore> Bridge<S> {
                                 chain,
                                 uniqueness_window,
                             ) {
-                                Ok(proof) if proof.verify() => Outcome::Proven(proof),
+                                Ok(proof) if proof.verify(uniqueness_window) => {
+                                    Outcome::Proven(Box::new(proof))
+                                }
                                 Ok(_) => {
                                     Outcome::Rejected("completed proof does not verify".into())
                                 }
@@ -1767,7 +1789,7 @@ enum Outcome {
     Waiting,
     Expired,
     Rejected(String),
-    Proven(CoinProof),
+    Proven(Box<CoinProof>),
 }
 
 // ---- HTTP
@@ -2737,6 +2759,10 @@ mod tests {
         std::fs::write(dir.join(LOG_FILE), b"{}\n").unwrap();
         assert!(
             matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
+        );
+        std::fs::write(dir.join(FORMAT_FILE), b"1\n").unwrap();
+        assert!(
+            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3759,7 +3785,7 @@ mod tests {
                 Bridge::open(changed.clone(), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
             for retry in [&claim, &proven] {
                 assert!(matches!(
-                    retry.verify(&changed.policy),
+                    retry.verify(&changed.policy, B),
                     Err(ClaimError::Policy(_))
                 ));
                 let recovered = bridge.submit(retry.clone()).await.unwrap();
@@ -3833,7 +3859,10 @@ mod tests {
             .root_consistency_between(&pending.prepared.end, &root)
             .unwrap()
             .proof;
-        let proof = pending.complete(publication, root, chain, B).unwrap();
+        let proof = pending
+            .clone()
+            .complete(publication, root, chain, B)
+            .unwrap();
         let index = PublicationIndex::default();
         land(&index, 2, root, nullifier);
 
@@ -3853,6 +3882,22 @@ mod tests {
         let dir = temp_dir("proof-repair");
         let bridge =
             Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index, Some(&dir)).unwrap();
+        let mut wrong_pending = pending;
+        wrong_pending.prepared.uniqueness_window = B + 1;
+        let wrong_pending = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(wrong_pending)),
+            opening: claim.opening.clone(),
+        };
+        let mut wrong_proof = claim.clone();
+        if let CoinHandoff::Proof(proof) = &mut wrong_proof.handoff {
+            proof.uniqueness_window = B + 1;
+        }
+        for wrong in [wrong_pending, wrong_proof] {
+            assert_eq!(
+                bridge.submit(wrong).await,
+                Err(SubmitError::Claim(ClaimError::HandoffRejected))
+            );
+        }
         // The current PCD stub permits a self-consistent proof at genesis,
         // which has no complete carrier evidence. Such a claim must not
         // occupy this leaf forever: a later valid completed proof replaces it.
@@ -3866,7 +3911,7 @@ mod tests {
         if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
             proof.sent_count += 1;
         }
-        assert!(equivalent.verify(&WithdrawalPolicy::default()).is_ok());
+        assert!(equivalent.verify(&WithdrawalPolicy::default(), B).is_ok());
         assert!(bridge.submit(equivalent).await.is_err());
         assert_eq!(
             std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(),
@@ -3979,7 +4024,7 @@ mod tests {
         );
         let mut low = config(1);
         low.policy.min_value = Value(400);
-        assert_eq!(small.verify(&low.policy), Ok(()));
+        assert_eq!(small.verify(&low.policy, B), Ok(()));
         let bridge = Bridge::open(
             low,
             Arc::new(Mutex::new(vrpc)),
@@ -4019,7 +4064,7 @@ mod tests {
         let honest = claim_at(stated);
         // Every one of them verifies as a handoff and carries the receipt.
         assert_eq!(
-            claim_at(u64::MAX).verify(&WithdrawalPolicy::default()),
+            claim_at(u64::MAX).verify(&WithdrawalPolicy::default(), B),
             Ok(())
         );
         let dir = temp_dir("stated-ordinal");
@@ -4565,7 +4610,7 @@ mod tests {
             .unwrap()
             .proof;
         let proof = new.clone().complete(publication, root, chain, B).unwrap();
-        assert!(proof.verify());
+        assert!(proof.verify(B));
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(proof)),
             opening,
@@ -4698,7 +4743,7 @@ mod tests {
                 let mut tightened = config(1);
                 tightened.policy.min_value = Value(6_000);
                 assert!(matches!(
-                    replacement.verify(&tightened.policy),
+                    replacement.verify(&tightened.policy, B),
                     Err(ClaimError::Policy(_))
                 ));
                 let bridge =

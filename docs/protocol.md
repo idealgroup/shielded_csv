@@ -150,14 +150,20 @@ log has a checkpoint and no scan cursor, so it scans from DA height 0 and its
 services wait until the scan reaches the tip; the node warns of this at
 startup.
 
-Consensus version 16 changes bundle verification, inclusion leaves, and
-publication proof fields. Nodes require a fresh version-16 history. Ledger
-sidecars use format 23. Wallet keyfile format 29 introduced the compact
-publication proofs, and format 30 stores the complete account proof statement
+Consensus version 17 binds the configured uniqueness window in the account,
+prepared-sigil and coin proof statements. It changes the proof and handoff
+encodings. Wallet keyfiles and backups use format 31, and bridge stores use
+format 2. Earlier files are refused. The version changes the network identity
+and genesis root. L2 block and signature encodings and the ledger sidecar
+layout (format 23) remain the same, and nodes require a fresh version-17 history.
+
+Consensus version 16 changed bundle verification, inclusion leaves, and
+publication proof fields. Wallet keyfile format 29 introduced the compact
+publication proofs, and format 30 stored the complete account proof statement
 in the wallet record. Historical v15 publications and pending wallet state
 belong to the earlier network. The validator-sequenced demo and staging both
-set `scan_start_height`, so their version-16 nodes scan again from that
-origin, not from the tip. The
+set `scan_start_height`, so after a consensus version change their nodes
+scan again from that origin, not from the tip. The
 L1-sequenced demo scans under a new marker and sees none of the earlier
 publications; the validator-sequenced demo and staging, on their retained
 markers, read the earlier batches and reject them.
@@ -194,17 +200,18 @@ commitment to the account state and verifies that the key is unpublished from
 the account anchor through the exclusion endpoint `ℓ_t`. That endpoint must
 equal the sigil's signed anchor. The wallet keeps the resulting statement
 `PreparedSigil { sigil, end: ℓ_t, end_ordinal: t, sent_root: R, sent_count: N,
-proof }`, which both handoffs use (`crates/core/src/relations/coin.rs`).
+uniqueness_window: B, proof }`, which both handoffs use (`crates/core/src/relations/coin.rs`).
 
 - A **pending coin** (`PendingCoin`): the prepared sigil, the untimed outgoing
   coin, its MMR opening and index under `R`, and the publisher's receipt. The
   sender hands it over as soon as the receipt is held, before the sigil
-  lands, and can go offline. The payee checks it (`PendingCoin::verify`, and
-  the receipt under the network's receipt key), keeps it, and once the sigil
-  is published completes it (`PendingCoin::complete`) with the publication
-  proof and the consistency proof from `ℓ_t` to the publication root.
+  lands, and can go offline. The payee verifies it against the configured
+  window and checks the receipt under the network's receipt key. Once the
+  sigil lands, the payee completes it (`PendingCoin::complete`) with the
+  publication proof and the consistency proof from `ℓ_t` to the publication root.
 - The **coin proof** (`CoinProof`): the untimed coin, its opening and index,
-  `R`, `N` and the **publication root** `ℓ_pub`, which is the coin's time
+  `R`, `N`, the **publication root** `ℓ_pub` and the uniqueness window `B`.
+  The publication root is the coin's time
   (`CoinProof::time`); `CoinProof::credited` produces the timed received coin.
   `CoinProof::prove` is the spec's account coin case: verify the prepared
   sigil, `verify_sigil` (the publication proof places the exact sigil under

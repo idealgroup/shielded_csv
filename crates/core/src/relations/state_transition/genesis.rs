@@ -18,8 +18,9 @@ impl GenesisProof {
         &self,
         _commitment: crate::claim::sigil::AccountStateCommitment,
         _ledger_state: crate::ledger::StateRoot,
+        uniqueness_window: u32,
     ) -> bool {
-        true
+        uniqueness_window != 0
     }
 }
 
@@ -49,7 +50,12 @@ pub fn genesis(
     salt: Digest,
     state: AccountState,
     blind: u128,
+    uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
+    ensure(
+        uniqueness_window != 0,
+        "consensus uniqueness window is zero",
+    )?;
     ensure(
         state.anchor == state.ledger_state,
         "σ.anchor is not σ.ledgerState",
@@ -73,6 +79,7 @@ pub fn genesis(
         state,
         blind,
         super::RelationProof::Genesis(GenesisProof),
+        uniqueness_window,
     ))
 }
 
@@ -84,6 +91,7 @@ mod tests {
     use crate::resource::id::IDSeed;
 
     const BLIND: u128 = 12;
+    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
 
     fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountState) {
         let (_, state) = crate::testing::genesis_account_state_at(seed, ledger_state);
@@ -94,7 +102,7 @@ mod tests {
     fn accepts_a_correctly_derived_genesis_account_at_the_empty_root() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        assert!(genesis(salt, state, BLIND).unwrap().proof.verify());
+        assert!(genesis(salt, state, BLIND, B).unwrap().proof.verify(B));
     }
 
     /// The current host verifier checks the account's ledger root, anchor,
@@ -102,27 +110,32 @@ mod tests {
     #[test]
     fn rejects_a_mismatched_ledger_root_or_legacy_verifier_metadata() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        let account = genesis(salt, state, BLIND).unwrap();
+        let account = genesis(salt, state, BLIND, B).unwrap();
         assert_eq!(account.proof.anchor, account.state.anchor);
         assert_eq!(
             account.proof.sent_root,
             crate::claim::coin::CoinAccumulatorRoot::empty()
         );
         assert_eq!(account.proof.finalised_index, 0);
-        assert!(account.verify());
+        assert_eq!(account.proof.uniqueness_window, B);
+        assert!(account.verify(B));
+        assert!(!account.verify(B + 1));
+        let mut no_window = account.clone();
+        no_window.proof.uniqueness_window = 0;
+        assert!(!no_window.verify(0));
 
         let mut restated = account.clone();
         restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
-        assert!(!restated.verify());
+        assert!(!restated.verify(B));
         let mut finalised = account.clone();
         finalised.proof.finalised_index = 1;
-        assert!(!finalised.verify());
+        assert!(!finalised.verify(B));
         let mut moved = account.clone();
         moved.proof.anchor = StateRoot([7u8; 32]);
-        assert!(!moved.verify());
+        assert!(!moved.verify(B));
         let mut advanced = account;
         advanced.proof.ledger_state = StateRoot([7u8; 32]);
-        assert!(!advanced.verify());
+        assert!(!advanced.verify(B));
     }
 
     /// A warm account anchors at the root its identity binds.
@@ -133,9 +146,9 @@ mod tests {
         let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), root);
 
-        let account = genesis(salt, state, BLIND).unwrap();
+        let account = genesis(salt, state, BLIND, B).unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.proof.verify(B));
         assert_eq!(account.state.anchor, root);
         assert_eq!(account.proof.anchor, root);
         assert_eq!(account.proof.ledger_state, root);
@@ -148,7 +161,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.anchor = StateRoot([4u8; 32]);
 
-        genesis(salt, state, BLIND).unwrap();
+        genesis(salt, state, BLIND, B).unwrap();
     }
 
     /// An identity bound to one root cannot stand up an account anchored at
@@ -163,7 +176,7 @@ mod tests {
         state.anchor = later;
         state.ledger_state = later;
 
-        genesis(salt, state, BLIND).unwrap();
+        genesis(salt, state, BLIND, B).unwrap();
     }
 
     /// The identity fixes the account's first nullifier: a state carrying
@@ -174,7 +187,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.pubkey = state.nullifier_pubkey;
 
-        genesis(salt, state, BLIND).unwrap();
+        genesis(salt, state, BLIND, B).unwrap();
     }
 
     #[test]
@@ -182,6 +195,6 @@ mod tests {
     fn rejects_a_salt_that_does_not_open_the_identity() {
         let (_, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        genesis([9u8; 32], state, BLIND).unwrap();
+        genesis([9u8; 32], state, BLIND, B).unwrap();
     }
 }

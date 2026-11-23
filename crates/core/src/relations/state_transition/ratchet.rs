@@ -16,8 +16,9 @@ impl RatchetProof {
         &self,
         _commitment: crate::claim::sigil::AccountStateCommitment,
         _ledger_state: crate::ledger::StateRoot,
+        uniqueness_window: u32,
     ) -> bool {
-        true
+        uniqueness_window != 0
     }
 }
 
@@ -46,7 +47,7 @@ pub fn ratchet(
     uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
     ensure(
-        finalised.verify(),
+        finalised.verify(uniqueness_window),
         "finalised account validity proof does not verify",
     )?;
 
@@ -64,6 +65,7 @@ pub fn ratchet(
         ratcheted,
         finalised.blind,
         super::RelationProof::Ratchet(RatchetProof),
+        uniqueness_window,
     ))
 }
 
@@ -218,7 +220,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.proof.verify(B));
         assert_eq!(account.state.ledger_state, published_at);
         assert_eq!(account.state.anchor, published_at);
     }
@@ -334,7 +336,7 @@ mod tests {
         let (id, first) = crate::testing::genesis_account_at(seed, root);
         let mut twin = first.state.clone();
         twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
-        let twin = super::super::genesis::genesis(seed.salt(), twin, 0).unwrap();
+        let twin = super::super::genesis::genesis(seed.salt(), twin, 0, uniqueness_window).unwrap();
         assert_eq!(twin.state.identity, first.state.identity);
         assert_eq!(twin.state.pubkey, first.state.pubkey);
 
@@ -434,7 +436,7 @@ mod tests {
             B,
         )
         .unwrap();
-        assert!(account.verify());
+        assert!(account.verify(B));
         assert_eq!(account.state, claimed);
     }
 
@@ -448,7 +450,8 @@ mod tests {
     fn ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range() {
         let b = 3;
         let seed = IDSeed([5u8; 32]);
-        let (id, finalised) = crate::testing::genesis_account_at(seed, StateRoot::genesis());
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, StateRoot::genesis());
+        finalised.proof.uniqueness_window = b;
         let blind = 7u128;
         // A vRPC at `A = B = b` with one filler block (ordinal 1), the range
         // from the genesis anchor to it, the sigil prepared against the
@@ -576,7 +579,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.proof.verify(B));
         assert_eq!(account.state, claimed);
         assert_eq!(account.proof.anchor, publication_root);
         assert_eq!(claimed.pubkey, finalised.state.nullifier_pubkey);
