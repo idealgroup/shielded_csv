@@ -202,6 +202,301 @@ class StagingSite(unittest.TestCase):
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
         self.assertIn('RestartPreventExitStatus=65 66\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
+    def rollover(self, base, records, staged='bridge-v2', chain=None, switches=False, rerun=False):
+        """Run the bridge-store guard for an installed store holding
+        `records`, against an esplora stand-in answering from `chain`
+        (txid to confirmations, the tip at height 100)."""
+        import http.server
+        import threading
+        old = base / 'bridge-v1'
+        configs = []
+        if not rerun:
+            old.mkdir(exist_ok=True)
+            (old / 'withdrawals.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+            for name, directory in [('installed', old), ('staged', base / staged)]:
+                config = base / f'{name}.toml'
+                config.write_text(f'[vrpc]\ndata_dir = "{base}/vrpc"\n[bridge]\nenable = true\n'
+                                  f'data_dir = "{directory}"\n[bridge.gate]\nissuer = "x"\n')
+                configs.append(str(config))
+        chain = chain or {}
+
+        def status(depth):
+            return {'confirmed': depth > 0, 'block_height': 101 - depth}
+
+        class Esplora(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                parts = self.path.split('/')
+                if self.path == '/blocks/tip/height':
+                    body = b'100'
+                elif parts[3] == 'outspend':
+                    # `chain['outspend']`: (spending txid, its confirmations).
+                    spender = chain.get('outspend')
+                    answer = {'spent': False}
+                    if spender and parts[2] == '11' * 32 and parts[4] == '0':
+                        answer = {'spent': True, 'txid': spender[0], 'status': status(spender[1])}
+                    body = json.dumps(answer).encode()
+                else:
+                    depth = chain.get(parts[2])
+                    if depth is None:
+                        self.send_error(404)
+                        return
+                    body = json.dumps(status(depth)).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Esplora)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            arguments = ['--switches'] if switches else ['--esplora', f'http://127.0.0.1:{server.server_port}']
+            if rerun:
+                configs = [str(base / 'installed.toml'), str(base / 'staged.toml')]
+            return subprocess.run(
+                [sys.executable, str(STAGING / 'check-bridge-rollover.py'), *arguments, *configs],
+                capture_output=True, text=True)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # A one-input, one-output transaction, with and without a witness: the
+    # same txid either way.
+    LEGACY_TX = ('02000000' '01' + '11' * 32 + '00000000' '00' 'ffffffff'
+                 '01' '1027000000000000' '00' '00000000')
+    SEGWIT_TX = ('02000000' '0001' '01' + '11' * 32 + '00000000' '00' 'ffffffff'
+                 '01' '1027000000000000' '00' '01' '01' 'aa' '00000000')
+
+    def txid(self):
+        import hashlib
+        raw = bytes.fromhex(self.LEGACY_TX)
+        return hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1].hex()
+
+    KEY = 'aa' * 32
+
+    def records(self):
+        key = self.KEY
+        return {
+            'claimed': {'event': 'claimed', 'key': key, 'claim': '00', 'acknowledgement': '00', 'received_at': 1},
+            'paid': {'event': 'settled', 'key': key, 'state': 'paid', 'payout': {'key': key}},
+            'signed': {'event': 'signed', 'key': key, 'transaction': self.SEGWIT_TX, 'fee': 1},
+            'lightning': {'event': 'settled', 'key': key, 'state': 'paid',
+                          'payout': {'key': key, 'lightning': {'preimage': '00'}}},
+            'pending': {'event': 'settled', 'key': key, 'state': 'lightning_pending', 'payout': {'key': key},
+                        'reason': 'Lightning payment is in flight; waiting for settlement'},
+            'expired': {'event': 'settled', 'key': key, 'state': 'expired'},
+            'rejected': {'event': 'settled', 'key': key, 'state': 'rejected', 'reason': 'x'},
+            'attempt': {'event': 'lightning_attempt', 'key': key, 'node_id': 'n', 'fee_limit_sats': 1},
+        }
+
+    def test_the_bridge_store_is_left_only_with_every_claim_reconciled(self):
+        r = self.records()
+        claimed, paid, signed = r['claimed'], r['paid'], r['signed']
+        cases = [
+            # (records, chain, allowed, what the refusal names)
+            ([], {}, True, ''),
+            ([claimed, r['expired']], {}, True, ''),
+            ([claimed, r['rejected']], {}, True, ''),
+            ([claimed, r['pending'], r['attempt'], r['lightning']], {}, True, ''),
+            # Acknowledged: the next settlement pass may pay it.
+            ([claimed], {}, False, 'acknowledged, not yet settled'),
+            # A replacement claim is acknowledged anew.
+            ([claimed, r['expired'], claimed], {}, False, 'acknowledged, not yet settled'),
+            ([claimed, paid], {}, False, 'no signed transaction'),
+            ([claimed, r['pending']], {}, False, 'Lightning payment pending'),
+            ([claimed, paid, signed], {}, False, 'unknown to the chain'),
+            ([claimed, paid, signed], {self.txid(): 0}, False, '0 of 6 confirmations'),
+            ([claimed, paid, signed], {self.txid(): 5}, False, '5 of 6 confirmations'),
+            ([claimed, paid, signed], {self.txid(): 6}, True, ''),
+            ([claimed, paid, {**signed, 'transaction': self.LEGACY_TX}], {self.txid(): 6}, True, ''),
+            ([claimed, paid, {**signed, 'transaction': 'zz'}], {}, False, 'not hex'),
+            # A log the bridge would not replay cannot be vouched for.
+            ([paid], {}, False, 'unknown claim'),
+            ([claimed, signed], {}, False, 'unpaid or already signed'),
+            ([claimed, paid, claimed], {}, False, 'replacement of a paid claim'),
+            ([claimed, {'event': 'settled', 'key': self.KEY, 'state': 'new'}], {}, False, 'unknown claim state'),
+            ([claimed, {'event': 'other', 'key': self.KEY}], {}, False, 'unknown event'),
+            ([{'key': self.KEY}], {}, False, 'not a bridge log record'),
+        ]
+        for records, chain, allowed, reason in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self.rollover(Path(tmp), records, chain=chain)
+                self.assertEqual(result.returncode, 0 if allowed else 1, (records, result.stderr))
+                self.assertIn(reason, result.stderr)
+
+    def test_the_bridge_store_guard_reads_the_log_as_the_bridge_replays_it(self):
+        r = self.records()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log = base / 'bridge-v1/withdrawals.jsonl'
+            self.assertEqual(self.rollover(base, [r['claimed'], r['expired']]).returncode, 0)
+            whole = log.read_text()
+            # A torn final record is what the bridge truncates at startup.
+            log.write_text(whole + '{"event":"claimed","key":"' + self.KEY)
+            self.assertEqual(self.guard(base).returncode, 0)
+            # A terminated record that does not parse is not.
+            log.write_text(whole + 'not json\n')
+            result = self.guard(base)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('not a bridge log record', result.stderr)
+            log.write_text(whole + '\n')
+            self.assertEqual(self.guard(base).returncode, 1)
+            # Nor is a log that cannot be read at all.
+            log.unlink()
+            log.mkdir()
+            result = self.guard(base)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('cannot be read', result.stderr)
+
+    def guard(self, base, *arguments):
+        return subprocess.run(
+            [sys.executable, str(STAGING / 'check-bridge-rollover.py'), '--esplora', 'http://127.0.0.1:1',
+             *arguments, str(base / 'installed.toml'), str(base / 'staged.toml')],
+            capture_output=True, text=True)
+
+    EXPIRED = 'Lightning invoice expired unpaid; funds remain in this claim and need operator recovery'
+    PAID_ELSEWHERE = 'invoice was already paid outside this withdrawal; manual recovery required'
+
+    def test_the_terminal_lightning_reasons_are_the_ones_the_bridge_logs(self):
+        bridge = (ROOT / 'crates/node/src/bridge.rs').read_text()
+        guard = (STAGING / 'check-bridge-rollover.py').read_text()
+        for reason in [self.EXPIRED, self.PAID_ELSEWHERE]:
+            self.assertEqual(bridge.count(f'"{reason}"'), 1, reason)
+            self.assertIn(f"'{reason}'", guard)
+
+    def test_an_operator_can_record_a_lightning_payout_the_bridge_will_not_make(self):
+        r = self.records()
+        mark = f'# settled by hand\n{self.KEY} refunded by hand, see the ops log\n'
+        for reason in [self.EXPIRED, self.PAID_ELSEWHERE]:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                terminal = {**r['pending'], 'reason': reason}
+                self.assertEqual(self.rollover(base, [r['claimed'], r['pending'], terminal]).returncode, 1)
+                (base / 'bridge-v1/rollover-reconciled').write_text(mark)
+                result = self.guard(base)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('taken as settled by the operator: refunded by hand', result.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.rollover(base, [r['claimed']])
+            reconciled = base / 'bridge-v1/rollover-reconciled'
+            reconciled.write_text(mark)
+            terminal = {**r['pending'], 'reason': self.EXPIRED}
+            for records, reason in [
+                # A payment the bridge may still make stays open: a refused
+                # deploy starts the bridge again, and it would pay.
+                ([r['claimed'], r['pending']], 'may still make this Lightning payment'),
+                ([r['claimed'], {**r['pending'], 'reason': None}], 'may still make this Lightning payment'),
+                # The last reason logged decides.
+                ([r['claimed'], terminal, r['pending']], 'may still make this Lightning payment'),
+                # The file settles nothing else.
+                ([r['claimed']], 'acknowledged, not yet settled'),
+                ([r['claimed'], r['paid']], 'no signed transaction'),
+                ([r['claimed'], r['expired']], 'not a pending Lightning payment or an unconfirmed'),
+            ]:
+                result = self.rollover(base, records)
+                self.assertEqual(result.returncode, 1, records)
+                self.assertIn(reason, result.stderr)
+            # A key of no claim, or a line with no note, is refused.
+            self.rollover(base, [r['claimed'], terminal])
+            reconciled.write_text(f'{self.KEY} refunded\n{"bb" * 32} refunded\n')
+            self.assertIn('not a pending Lightning payment or an unconfirmed', self.guard(base).stderr)
+            reconciled.write_text(f'{self.KEY}\n')
+            result = self.guard(base)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('expected a withdrawal key in hex and a note', result.stderr)
+
+    def test_an_operator_can_record_a_payout_the_chain_shows_conflicted(self):
+        r = self.records()
+        signed = [r['claimed'], r['paid'], r['signed']]
+        other = 'cc' * 32
+        cases = [
+            # (chain, allowed, what the refusal names)
+            # Unknown to the chain, an input spent by another final transaction.
+            ({'outspend': (other, 6)}, True, ''),
+            ({self.txid(): 0, 'outspend': (other, 9)}, True, ''),
+            # The conflict is not final, there is none, or the spender is the payout.
+            ({'outspend': (other, 5)}, False, 'does not show signed transaction'),
+            ({}, False, 'does not show signed transaction'),
+            ({self.txid(): 0, 'outspend': (self.txid(), 6)}, False, 'does not show signed transaction'),
+            # A payout that is confirming is not conflicted, whatever the file says.
+            ({self.txid(): 2, 'outspend': (other, 6)}, False, 'does not show signed transaction'),
+        ]
+        for chain, allowed, reason in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                self.rollover(base, signed)
+                (base / 'bridge-v1/rollover-reconciled').write_text(f'{self.KEY} paid again by hand\n')
+                result = self.rollover(base, signed, chain=chain, rerun=True)
+                self.assertEqual(result.returncode, 0 if allowed else 1, (chain, result.stderr))
+                self.assertIn(reason, result.stderr)
+                if allowed:
+                    self.assertIn('conflicted on the chain, taken as settled by the operator', result.stdout)
+        # Final on the chain needs no file, and without one a conflict is not assumed.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(self.rollover(base, signed, chain={self.txid(): 6}).returncode, 0)
+            result = self.rollover(base, signed, chain={'outspend': (other, 6)})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('unknown to the chain', result.stderr)
+
+    def test_a_config_the_deploy_cannot_read_is_never_taken_as_no_store(self):
+        r = self.records()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.rollover(base, [r['claimed'], r['paid']])
+            installed = base / 'installed.toml'
+            plain = installed.read_text()
+            line = f'data_dir = "{base}/bridge-v1"'
+            self.assertIn(line + '\n[bridge.gate]', plain)
+            # A trailing comment is TOML the reader takes: still a switch.
+            installed.write_text(plain.replace(line + '\n[bridge.gate]', line + '  # the claim log\n[bridge.gate]'))
+            self.assertEqual(self.guard(base, '--switches').returncode, 0)
+            self.assertEqual(self.guard(base).returncode, 1)
+            # Forms the reader does not take stop the deploy: neither answer.
+            for other in [f"data_dir = '{base}/bridge-v1'", f'"data_dir" = "{base}/bridge-v1"',
+                          'data_dir = """\nx"""']:
+                installed.write_text(plain.replace(line + '\n[bridge.gate]', other + '\n[bridge.gate]'))
+                for arguments in [('--switches',), ()]:
+                    result = self.guard(base, *arguments)
+                    self.assertNotIn(result.returncode, (0, 3), other)
+
+    def test_the_bridge_store_switch_is_read_from_the_configs_alone(self):
+        r = self.records()
+        open_claim = [r['claimed'], r['paid']]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # The same store: nothing is left behind, whatever it holds.
+            self.assertEqual(self.rollover(base, open_claim, staged='bridge-v1').returncode, 0)
+            self.assertEqual(self.rollover(base, open_claim, staged='bridge-v1', switches=True).returncode, 3)
+            # Another store is a switch whatever the log holds: empty,
+            # unreadable or absent, it is inspected only once the node stopped.
+            self.assertEqual(self.rollover(base, open_claim, switches=True).returncode, 0)
+            self.assertEqual(self.rollover(base, [], switches=True).returncode, 0)
+            (base / 'bridge-v1/withdrawals.jsonl').write_text('not json\n')
+            self.assertEqual(self.guard(base, '--switches').returncode, 0)
+            shutil.rmtree(base / 'bridge-v1')
+            self.assertEqual(self.guard(base, '--switches').returncode, 0)
+            # A store with no log holds no claim.
+            self.assertEqual(self.guard(base).returncode, 0)
+            # An unreachable chain cannot vouch for a signed payout.
+            signed = open_claim + [{**r['signed'], 'transaction': self.LEGACY_TX}]
+            self.rollover(base, signed)
+            result = self.guard(base)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('cannot check', result.stderr)
+            # A first install has no installed config and so no store.
+            for arguments, status in [((), 0), (('--switches',), 3)]:
+                result = subprocess.run(
+                    [sys.executable, str(STAGING / 'check-bridge-rollover.py'), *arguments,
+                     str(base / 'absent.toml'), str(base / 'staged.toml')], capture_output=True, text=True)
+                self.assertEqual(result.returncode, status)
+            # A failure of the script itself is neither answer.
+            result = subprocess.run([sys.executable, str(STAGING / 'check-bridge-rollover.py'), '--switches'],
+                                    capture_output=True, text=True)
+            self.assertNotIn(result.returncode, (0, 3))
+
     def restart(self, base, statuses):
         """Run the node restart against the stand-in host, the node exiting
         with each of `statuses` in turn before it serves."""
