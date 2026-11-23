@@ -93,6 +93,17 @@ depth = 1
 min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
+# The directory is named for the bridge's store format: a build that changes
+# the format gets a new directory, since the node refuses another format's
+# store (exit 65) and restart-node.sh never moves the bridge's claim log. An
+# earlier directory stays on the host for payout reconciliation. A payout it
+# signed but has not seen final, or recorded and not yet signed, is known to
+# that store alone, and a new one can spend the same outputs of the payout
+# key. The deploy therefore refuses to change this path while the installed
+# store has a claim that is not reconciled; a payout settled by hand is
+# recorded in the store's rollover-reconciled file
+# (deploy/staging/check-bridge-rollover.py). Only a deploy from main may
+# change it.
 data_dir = "/var/lib/glass-faucet-test/bridge-v1"
 
 # Lightning payouts use the funded Mutinynet LND on the staging host.

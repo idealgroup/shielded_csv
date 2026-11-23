@@ -343,6 +343,19 @@ transaction standing, and one that conflicts a logged payout's inputs needs an
 operator. On an RPC backend the bridge keeps its own watch-only wallet,
 `glass-coins-bridge`, for the address.
 
+A build that changes the store's format needs a new `[bridge] data_dir`, and
+the new store knows nothing of the old one's payouts while paying from the
+same key. The staging deploy therefore refuses to change the directory while
+the installed store holds a claim that is not reconciled
+(`deploy/staging/check-bridge-rollover.py`): acknowledged and unsettled, paid
+with no signed transaction, signed and not six confirmations deep, or a
+Lightning payment pending. An operator who settled a payout outside the
+bridge records its withdrawal key and a note in `rollover-reconciled` beside
+the log. The check accepts that only for a Lightning payment the bridge has
+logged as expired unpaid or paid elsewhere, and for a signed transaction the
+chain shows conflicted by another transaction six confirmations deep. Only a
+deploy from `main` may change the directory.
+
 A pending claim with no retained inclusion stays `acknowledged` while the
 ledger tip is fewer than `A` (`max_anchor_age`) L2 blocks past the sigil's
 exclusion endpoint. Once the tip is `A` or more L2 blocks past that endpoint,

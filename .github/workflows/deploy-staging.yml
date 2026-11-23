@@ -156,15 +156,17 @@ jobs:
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
             deploy/rebuild-l2-ledger.sh deploy/staging/restart-node.sh \
+            deploy/staging/check-bridge-rollover.py deploy/node_config.py \
             "deploy:$stage/"
 
       # Remote shell payloads travel over literal stdin, so nothing in them
       # is expanded on the runner.
       - name: Install and restart the node
         run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" "$GITHUB_REF" <<'REMOTE'
             set -e
             stage=$1
+            ref=$2
             unit=glass-faucet-test-node
             id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
             [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
@@ -172,6 +174,38 @@ jobs:
               runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
             done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
+            # A config that names another bridge store leaves the installed
+            # one behind, and both pay from one key. The switch is read from
+            # the two configs alone. Before anything is installed, the node
+            # stops, so the store cannot change, and only then is its log
+            # inspected: the deploy goes on only if every claim in it is
+            # reconciled. An open claim, a log that cannot be inspected or a
+            # failure to compare the configs fails the deploy with nothing
+            # installed, and a node that was stopped starts again as it was.
+            installed=/opt/glass-faucet-test/glass_coins.toml
+            switch=0
+            python3 "$stage/check-bridge-rollover.py" --switches "$installed" "$stage/glass_coins.toml" || switch=$?
+            case "$switch" in
+              0)
+                # Only main changes the store. A preview of a branch that
+                # did could leave payouts in its store, and the deploy that
+                # brings staging back, from a main without this check, would
+                # then leave them behind unchecked.
+                if [ "$ref" != refs/heads/main ]; then
+                  echo "::error title=Preview would change the staging bridge store::This build names another bridge store than the one installed. Only a deploy from main may change it, so nothing was installed."
+                  exit 1
+                fi
+                systemctl stop "$unit"
+                if ! python3 "$stage/check-bridge-rollover.py" "$installed" "$stage/glass_coins.toml"; then
+                  systemctl start "$unit"
+                  echo "::error title=Staging bridge store not reconciled::The installed bridge store has claims still open or could not be inspected, so the deploy did not switch stores. Nothing was installed and the node runs as before."
+                  exit 1
+                fi ;;
+              3) ;;
+              *)
+                echo "::error title=Staging bridge store check failed::The deploy could not tell whether it changes the bridge store. Nothing was installed."
+                exit 1 ;;
+            esac
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
             install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml

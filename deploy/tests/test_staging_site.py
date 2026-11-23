@@ -189,7 +189,8 @@ class StagingSite(unittest.TestCase):
 
     def test_remote_scripts_travel_over_quoted_stdin(self):
         workflow = (ROOT / '.github/workflows' / WORKFLOW).read_text()
-        self.assertEqual(workflow.count("bash -s -- \"$STAGE\" <<'REMOTE'"), 4)
+        self.assertEqual(workflow.count("bash -s -- \"$STAGE\" <<'REMOTE'"), 3)
+        self.assertEqual(workflow.count("bash -s -- \"$STAGE\" \"$GITHUB_REF\" <<'REMOTE'"), 1)
         for body in re.findall(r"<<'REMOTE'\n(.*?)\n\s*REMOTE\n", workflow, re.S):
             self.assertNotIn('${{', body)
 
@@ -496,6 +497,30 @@ class StagingSite(unittest.TestCase):
             result = subprocess.run([sys.executable, str(STAGING / 'check-bridge-rollover.py'), '--switches'],
                                     capture_output=True, text=True)
             self.assertNotIn(result.returncode, (0, 3))
+
+    def test_the_deploy_stops_the_node_before_it_inspects_the_bridge_store(self):
+        step = workflow_step('Install and restart the node', WORKFLOW)
+        probe = step.index('check-bridge-rollover.py" --switches')
+        stop = step.index('systemctl stop "$unit"')
+        guard = step.index('check-bridge-rollover.py" "$installed"')
+        self.assertLess(probe, stop)
+        self.assertLess(stop, guard)
+        self.assertLess(guard, step.index('install -m 755 "$stage/glass"'))
+        self.assertLess(guard, step.index('restart-node.sh'))
+        decision = step[probe:step.index('install -d /opt/glass-faucet-test')]
+        # Only "no switch" skips the check; any other answer stops the deploy.
+        self.assertIn('|| switch=$?', decision)
+        self.assertRegex(decision, r'\n\s+3\) ;;\n\s+\*\)\n(.*\n)*?\s+exit 1 ;;')
+        refusal = decision[decision.index('if ! python3'):decision.index('fi ;;')]
+        self.assertIn('systemctl start "$unit"', refusal)
+        self.assertIn('exit 1', refusal)
+        # A preview never changes the store: refused before the node stops.
+        preview = decision[decision.index('if [ "$ref" != refs/heads/main ]'):stop - probe]
+        self.assertIn('exit 1', preview)
+        self.assertIn('ref=$2\n', step)
+        self.assertIn('"$STAGE" "$GITHUB_REF" <<', step)
+        self.assertIn('deploy/node_config.py', workflow_step(
+            'Copy the binary, config, units, app and Caddy site', WORKFLOW))
 
     def restart(self, base, statuses):
         """Run the node restart against the stand-in host, the node exiting
