@@ -22,7 +22,7 @@ test("Lightning payments remain unpaid and followed until settlement succeeds", 
   assert.equal(withdrawalLabel(failed), "Lightning unpaid");
   assert.equal(withdrawalMemo(failed), failed.reason);
   assert.equal(withdrawalLabel({ ...pending, state: "paid" }), "Withdrawn to Lightning");
-  assert.equal(withdrawalLabel({ kind: "onchain", state: "paid" }), "Withdrawn to Bitcoin");
+  assert.equal(withdrawalLabel({ kind: "onchain", state: "paid" }), "Payout recorded");
 });
 
 test("Lightning prefixes choose the signed-invoice parser without accepting Glass requests", () => {
