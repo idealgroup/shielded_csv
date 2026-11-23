@@ -2326,7 +2326,9 @@ mod tests {
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::state::account::account_state::sent_coin_opening;
-    use glass_core::testing::{bundle, genesis_account_at, range_vrpc, sigil, sigil_anchored};
+    use glass_core::testing::{
+        bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil, sigil_anchored,
+    };
     use glass_core::vrpc::FullVrpc;
     use secp256k1::SecretKey;
 
@@ -2768,7 +2770,7 @@ mod tests {
         for coin in coins {
             account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
         }
-        account.proof.sent_root = account.state.sent_root();
+        refresh_account_stub(&mut account);
         let mut vrpc = range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
         let range = vrpc
@@ -4354,7 +4356,7 @@ mod tests {
                 }
                 let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
                 account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-                account.proof.sent_root = account.state.sent_root();
+                refresh_account_stub(&mut account);
                 let range = vrpc
                     .range_non_inclusion(old.nullifier(), &StateRoot::genesis())
                     .unwrap();
@@ -4500,7 +4502,7 @@ mod tests {
         // The wallet proves the old sigil dead and signs the same state afresh.
         let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
         account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-        account.proof.sent_root = account.state.sent_root();
+        refresh_account_stub(&mut account);
         let (signed, new) = {
             let v = vrpc.lock().await;
             let range = v
@@ -4617,7 +4619,7 @@ mod tests {
                 }
                 let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
                 account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-                account.proof.sent_root = account.state.sent_root();
+                refresh_account_stub(&mut account);
                 let range = vrpc
                     .range_non_inclusion(old.nullifier(), &StateRoot::genesis())
                     .unwrap();

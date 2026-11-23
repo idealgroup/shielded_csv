@@ -13,9 +13,8 @@ use crate::{
 
 /// A commitment to an account state (see
 /// [`AccountState::commit`](crate::account::AccountState::commit)):
-/// binds the identity, the keys, the balance, the roots of the three coin
-/// accumulators, and the ledger roots, hidden by the account's blinding
-/// factor.
+/// binds the identity, the keys, the balance, both coin accumulator roots,
+/// both ledger roots and the finalised index, hidden by the blinding factor.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub struct AccountStateCommitment(pub Digest);
 

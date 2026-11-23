@@ -46,7 +46,7 @@ use crate::{
 pub struct PrepareSigilProof;
 
 impl PrepareSigilProof {
-    pub fn verify(&self) -> bool {
+    fn verify(&self, _statement: &PreparedSigil) -> bool {
         true
     }
 }
@@ -80,7 +80,7 @@ impl PreparedSigil {
     /// (still the PCD stub). Every relation taking a prepared predecessor
     /// makes this check first.
     pub fn verify(&self) -> bool {
-        self.sigil.anchor == self.end.digest() && self.proof.verify()
+        self.sigil.anchor == self.end.digest() && self.proof.verify(self)
     }
 }
 
@@ -88,12 +88,13 @@ impl PreparedSigil {
 /// finalises the account `account` (Σ) once it lands, with `blind` opening
 /// ξ's commitment and `range` the exclusion evidence for Σ's key.
 ///
-/// - Σ's validity proof verifies: the predecessor, recursively.
+/// - Σ opens the complete state commitment of its verified predecessor proof.
 /// - `ξ.pubkey == Σ.pubkey` — ξ nullifies exactly this state. The two are
 ///   independently suppliable witnesses, so the equality needs checking.
 /// - `ξ.msg == cm(Σ, blind)` — ξ's commitment opens to Σ's plaintext fields,
 ///   which is what ties every field of Σ, not just its pubkey, to what is
-///   published on-chain.
+///   published on-chain. The account proof and sigil may use different
+///   blinds, but both must open to Σ.
 /// - `ξ.anchor == range.root` — consensus freshness and exclusion freshness
 ///   refer to the same root.
 /// - `range` proves Σ's key absent from Σ's own anchor through the newest
@@ -267,6 +268,7 @@ mod tests {
     fn the_statement_is_the_sigil_the_exclusion_end_and_the_sent_coins() {
         let (_vrpc, _id, account, sigil, range, prepared) = prepared_from_birth();
         assert_eq!(prepared.sigil, sigil);
+        assert_ne!(prepared.sigil.msg, account.proof.commitment);
         assert_eq!(prepared.end, range.root);
         assert_eq!(prepared.end_ordinal, 1);
         assert_eq!(prepared.sent_root, account.state.sent_root());
@@ -281,6 +283,33 @@ mod tests {
                 account.state.sent_root(),
                 0u64,
                 PrepareSigilProof
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_a_substituted_balance_even_when_it_opens_the_sigil_commitment() {
+        let (vrpc, id, mut account, _, range, _) = prepared_from_birth();
+        account.state.balance = crate::resource::value::Value(7);
+        let sigil_blind = 7;
+        let sigil = id
+            .genesis_privkey()
+            .sign_account_state(&account.state.commit(sigil_blind), range.root.digest());
+        let consistency = vrpc
+            .root_consistency_between(&account.state.ledger_state, &range.root)
+            .unwrap();
+
+        assert_eq!(
+            prepare_sigil(
+                &account,
+                sigil_blind,
+                sigil,
+                &range,
+                &consistency.proof,
+                crate::parameters::UNIQUENESS_WINDOW,
+            ),
+            Err(RelationError::Violated(
+                "account validity proof does not verify"
             ))
         );
     }

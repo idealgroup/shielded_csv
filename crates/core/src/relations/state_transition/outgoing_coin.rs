@@ -11,7 +11,11 @@ use crate::{
 pub struct OutgoingCoinProof;
 
 impl OutgoingCoinProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -71,16 +75,11 @@ pub fn update_outgoing_coin_accumulator(
         "claimed state does not match the outgoing-coin update",
     )?;
 
-    // Appending a coin moves the sent root, the one public input this
-    // relation changes.
-    let sent_root = claimed.sent_root();
-    Ok(super::Account {
-        state: claimed,
-        proof: state.proof.with_sent_root(
-            super::RelationProof::OutgoingCoin(OutgoingCoinProof),
-            sent_root,
-        ),
-    })
+    Ok(super::Account::from_transition(
+        claimed,
+        state.blind,
+        super::RelationProof::OutgoingCoin(OutgoingCoinProof),
+    ))
 }
 
 #[cfg(test)]
@@ -100,10 +99,17 @@ mod tests {
         .1
     }
 
+    fn funded_account() -> Account {
+        let state = account();
+        let amount = Value(10);
+        let mut claimed = state.state.clone();
+        claimed.mint(amount).unwrap();
+        super::super::demo_mint::demo_mint(state, claimed, amount).unwrap()
+    }
+
     #[test]
     fn debits_balance_and_returns_the_coin() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
+        let state = funded_account();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
@@ -111,7 +117,7 @@ mod tests {
 
         let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin).unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(claimed.balance, Value(6));
         assert_eq!(claimed.sent_count(), 1);
@@ -121,7 +127,7 @@ mod tests {
                 &crate::state::account::account_state::sent_coins_mmr(&[coin])
             )
         );
-        assert_eq!(account.proof.sent_root, claimed.sent_root());
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
     #[test]
@@ -149,8 +155,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "already carries an anchor")]
     fn rejects_an_outgoing_coin_that_claims_a_finalisation_time() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
+        let state = funded_account();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
@@ -167,8 +172,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "does not match its derivation")]
     fn rejects_a_coin_with_the_wrong_identifier() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
+        let state = funded_account();
 
         let recipient = Address(ZERO_DIGEST);
         let amount = Value(4);

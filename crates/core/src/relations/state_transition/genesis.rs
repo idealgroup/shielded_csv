@@ -14,7 +14,11 @@ use crate::{
 pub struct GenesisProof;
 
 impl GenesisProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -41,7 +45,11 @@ impl GenesisProof {
 ///
 /// Genesis is the root of the relation graph — no prior [`super::Account`] to
 /// verify — so it returns a fresh one wrapping `state` and its own proof.
-pub fn genesis(salt: Digest, state: AccountState) -> Result<super::Account, RelationError> {
+pub fn genesis(
+    salt: Digest,
+    state: AccountState,
+    blind: u128,
+) -> Result<super::Account, RelationError> {
     ensure(
         state.anchor == state.ledger_state,
         "σ.anchor is not σ.ledgerState",
@@ -61,13 +69,11 @@ pub fn genesis(salt: Digest, state: AccountState) -> Result<super::Account, Rela
         "genesis account has finalised coins",
     )?;
 
-    let proof = super::AccountValidityProof {
-        relation: super::RelationProof::Genesis(GenesisProof),
-        anchor: state.anchor,
-        sent_root: state.sent_root(),
-        finalised_index: state.finalised_index,
-    };
-    Ok(super::Account { state, proof })
+    Ok(super::Account::from_transition(
+        state,
+        blind,
+        super::RelationProof::Genesis(GenesisProof),
+    ))
 }
 
 #[cfg(test)]
@@ -76,6 +82,8 @@ mod tests {
     use crate::claim::sigil::Nullifier;
     use crate::ledger::StateRoot;
     use crate::resource::id::IDSeed;
+
+    const BLIND: u128 = 12;
 
     fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountState) {
         let (_, state) = crate::testing::genesis_account_state_at(seed, ledger_state);
@@ -86,33 +94,27 @@ mod tests {
     fn accepts_a_correctly_derived_genesis_account_at_the_empty_root() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        assert!(genesis(salt, state).unwrap().proof.verify());
+        assert!(genesis(salt, state, BLIND).unwrap().verify());
     }
 
-    /// The proof's public inputs are the state's anchor, sent root and
-    /// finalised index, and an account whose proof restates any of them is
-    /// not fit to advance.
     #[test]
-    fn the_proof_carries_the_states_anchor_sent_root_and_finalised_index() {
+    fn the_proof_binds_the_complete_state_and_its_ledger_root() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        let account = genesis(salt, state).unwrap();
-        assert_eq!(account.proof.anchor, account.state.anchor);
-        assert_eq!(
-            account.proof.sent_root,
-            crate::claim::coin::CoinAccumulatorRoot::empty()
-        );
-        assert_eq!(account.proof.finalised_index, 0);
+        let account = genesis(salt, state, BLIND).unwrap();
+        assert_eq!(account.proof.commitment, account.state.commit(BLIND));
+        assert_eq!(account.proof.ledger_state, account.state.ledger_state);
         assert!(account.verify());
 
         let mut restated = account.clone();
-        restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
+        restated.state.balance = Value(7);
         assert!(!restated.verify());
-        let mut finalised = account.clone();
-        finalised.proof.finalised_index = 1;
-        assert!(!finalised.verify());
-        let mut moved = account;
-        moved.proof.anchor = StateRoot([7u8; 32]);
-        assert!(!moved.verify());
+
+        let mut mismatched_root = account.clone();
+        mismatched_root.proof.ledger_state = StateRoot([7u8; 32]);
+        assert!(!mismatched_root.verify());
+
+        let wrong_opening = super::super::Account::new(account.state, BLIND + 1, account.proof);
+        assert!(!wrong_opening.verify());
     }
 
     /// A warm account anchors at the root its identity binds.
@@ -123,11 +125,11 @@ mod tests {
         let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), root);
 
-        let account = genesis(salt, state).unwrap();
+        let account = genesis(salt, state, BLIND).unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.verify());
         assert_eq!(account.state.anchor, root);
-        assert_eq!(account.proof.anchor, root);
+        assert_eq!(account.proof.ledger_state, root);
     }
 
     #[test]
@@ -136,7 +138,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.anchor = StateRoot([4u8; 32]);
 
-        genesis(salt, state).unwrap();
+        genesis(salt, state, BLIND).unwrap();
     }
 
     /// An identity bound to one root cannot stand up an account anchored at
@@ -151,7 +153,7 @@ mod tests {
         state.anchor = later;
         state.ledger_state = later;
 
-        genesis(salt, state).unwrap();
+        genesis(salt, state, BLIND).unwrap();
     }
 
     /// The identity fixes the account's first nullifier: a state carrying
@@ -162,7 +164,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.pubkey = state.nullifier_pubkey;
 
-        genesis(salt, state).unwrap();
+        genesis(salt, state, BLIND).unwrap();
     }
 
     #[test]
@@ -170,6 +172,6 @@ mod tests {
     fn rejects_a_salt_that_does_not_open_the_identity() {
         let (_, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        genesis([9u8; 32], state).unwrap();
+        genesis([9u8; 32], state, BLIND).unwrap();
     }
 }

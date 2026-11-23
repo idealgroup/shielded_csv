@@ -11,9 +11,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   MMR roots bind their leaf count, so the block ordinals proofs name are
   bound by the signed root. All ledger shapes maintain the same root. Persistence has checkpoint/reopen
   and crash-recovery tests. See [consensus](consensus.md).
-- The account relations check concrete witnesses and output states in Rust,
-  and the wallet runs them on its own transitions and keeps the account proof
-  they return.
+- The account relations check concrete witnesses and output states in Rust.
+  Each account proof statement carries the complete output-state commitment
+  and its latest ledger root. `Account::verify` checks both against the private
+  input state and opening. Preparation also opens the sigil commitment to
+  that same state, and Ratchet opens the commitment from its prepared proof.
+  The wallet runs the checks and stores the resulting account proof.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
   an SMT keyed by identifier; sent coins occupy an append-only MMR with a
   `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
@@ -32,9 +35,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   state's `ledger_state` to the exclusion endpoint. Combined with the
   publication consistency proof, this binds the sender's entire ledger view
   to the coin's publication history; checking the account anchor alone would
-  leave received value from another history unbound. The prepared statement
-  and physical formats are unchanged. Root authentication remains external,
-  and recursive proof verification remains a stub.
+  leave received value from another history unbound. Root authentication
+  remains external, and recursive proof verification remains a stub.
 - Prepared sigils bind the signed sigil anchor to the exclusion endpoint.
   Receivers authenticate that endpoint before persisting a pending handoff,
   retain replacement candidates separately, and drop only the candidate whose
@@ -93,11 +95,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 ## Missing security and functionality
 
 - **Recursive PCD remains a stub.** `TxProof` and relation proof markers do not
-  cryptographically prove account validity. `Account::verify` compares three
-  exposed fields (`anchor`, `sent_root`, `finalised_index`) and calls the stub.
-  The spec requires a recursive proof bound to the **complete account state**.
-  A valid coin opening or a signed ledger root does not supply this missing
-  binding. See [the proof types](../crates/core/src/relations/state_transition/mod.rs).
+  cryptographically prove account validity. A real verifier must authenticate
+  the account and prepared-sigil proof statements, and its circuits must
+  enforce the predecessor openings and transition constraints.
+  See [the proof types](../crates/core/src/relations/state_transition/mod.rs).
 - **Window consensus is not lifetime account validity.** The ledger enforces
   uniqueness within `B`. The wallet checks a range from its own account anchor;
   the publisher cannot authenticate a client-chosen account anchor without PCD.

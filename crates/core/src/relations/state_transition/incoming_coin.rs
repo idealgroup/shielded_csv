@@ -17,7 +17,11 @@ use crate::{
 pub struct IncomingCoinProof;
 
 impl IncomingCoinProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -152,12 +156,11 @@ pub fn update_incoming_coin_accumulator(
         "claimed state does not match the incoming-coin update",
     )?;
 
-    Ok(super::Account {
-        state: claimed,
-        proof: state
-            .proof
-            .advanced_by(super::RelationProof::IncomingCoin(IncomingCoinProof)),
-    })
+    Ok(super::Account::from_transition(
+        claimed,
+        state.blind,
+        super::RelationProof::IncomingCoin(IncomingCoinProof),
+    ))
 }
 
 #[cfg(test)]
@@ -265,7 +268,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.balance, Value(5));
         // What is credited is the finalised coin — time set — not the bare
@@ -280,7 +283,7 @@ mod tests {
         // The receiver's own anchor is untouched: only a publication of this
         // account's own sigil moves that.
         assert_eq!(account.state.anchor, first);
-        assert_eq!(account.proof.anchor, first);
+        assert_eq!(account.proof.ledger_state, first);
     }
 
     /// The receiver is behind the coin's anchor, so it advances onto it on a
@@ -315,6 +318,8 @@ mod tests {
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
+        assert_eq!(account.proof.ledger_state, second);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
     /// The receiver is ahead of the coin's anchor. The same proof places that
@@ -349,16 +354,18 @@ mod tests {
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
+        assert_eq!(account.proof.ledger_state, second);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
-    /// An account whose proof names a different anchor than its state is not
+    /// An account whose proof names a different ledger root than its state is not
     /// one any relation produced, and is refused before anything else.
     #[test]
     #[should_panic(expected = "account validity proof does not verify")]
-    fn rejects_an_account_whose_proof_anchor_is_not_its_states() {
+    fn rejects_an_account_whose_proof_ledger_root_differs_from_its_state() {
         let (_vrpc, first, second) = ledger();
         let mut state = account_at(first);
-        state.proof.anchor = second;
+        state.proof.ledger_state = second;
         let blind = [1u8; 32];
         let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         let claimed = state.state.clone();
@@ -553,16 +560,26 @@ mod tests {
     #[should_panic(expected = "not proven unreceived")]
     fn rejects_a_coin_already_received() {
         let (_vrpc, first, _second) = ledger();
-        let mut state = account_at(first);
+        let state = account_at(first);
         let blind = [1u8; 32];
         let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
         // The only absence witness there is comes from before the coin was
         // received; it does not verify under the root that now holds it.
         let absence = absence(&[], &proof);
-        state
-            .state
+        let mut claimed = state.state.clone();
+        claimed
             .receive(&coin(&proof), &key(), &blind, &absence)
             .unwrap();
+        let state = update_incoming_coin_accumulator(
+            state,
+            claimed,
+            proof.clone(),
+            key(),
+            blind,
+            absence.clone(),
+            crate::ledger::mmr::MmrConsistencyProof::identity(),
+        )
+        .unwrap();
         assert_eq!(
             received_coin_absence(&[coin(&proof)], &proof.coin.identifier),
             None
