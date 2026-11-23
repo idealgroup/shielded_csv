@@ -143,7 +143,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   Until then a long proof costs the node its bandwidth and one of four
   proving turns, not the ledger lock. The lifetime range proof from an old
   root has the same shape, one tile per `B` blocks, and is not bounded
-  either.
+  either. A caller can bound its own request (`?max_leaves=`): the wallet
+  does where it accepts only a short extension, when it checks a pending
+  coin's publication against the anchor-age limit.
 - **DA reorganisations do not roll the ledger back.** The node detects a
   reorganisation from its scan trail and rescans from the fork point; ledger
   blocks from orphaned DA blocks stay, and rescanned bundles change nothing.

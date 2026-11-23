@@ -78,7 +78,9 @@ use glass_core::resource::{
     value::Value,
 };
 use glass_core::validator::{AttestedResponse, AttestedRoot};
-use glass_core::vrpc::{InclusionResponse, InclusionStart, RangeNonInclusionResponse};
+use glass_core::vrpc::{
+    CandidateExpiryResponse, InclusionResponse, InclusionStart, RangeNonInclusionResponse,
+};
 
 /// A publication bound to both authenticated history and the requested start.
 struct LocatedPublication {
@@ -4965,62 +4967,45 @@ impl WalletService {
         }
     }
 
+    /// What an expiry response establishes for the candidate whose
+    /// exclusion proof ended at `end`: under a root the validator attests,
+    /// how many of the blocks after `end` it proves the nullifier absent
+    /// from. The response chains that root to `end` itself, so the count
+    /// needs no other fetch. All `A` admissible blocks is expiry, and so is
+    /// more: a service that can no longer make the proof ending at the
+    /// deadline answers with one ending at its tip.
     async fn check_candidate_expiry(
         proofs: &Proofs,
         nullifier: &Nullifier,
         end: StateRoot,
         consensus: Consensus,
-        range: Option<AttestedResponse<RangeNonInclusionResponse>>,
+        expiry: Option<AttestedResponse<CandidateExpiryResponse>>,
     ) -> Result<CandidateExpiry, Error> {
-        let Some(range) = range else {
+        let Some(expiry) = expiry else {
             return Ok(CandidateExpiry::Unavailable);
         };
         let attested = match proofs
             .validator
-            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .attest_relayed(&expiry.response.root, expiry.attestation.as_ref())
             .await
         {
             Ok(attested) => attested,
             Err(AttestError::Unknown) => return Ok(CandidateExpiry::Unavailable),
             Err(e) => return Err(e.into()),
         };
-        if !range.response.verify_against_root(
+        let Some(covered) = expiry.response.verify_against_root(
             &attested.root(),
             nullifier,
             &end,
             consensus.uniqueness_window,
-        ) {
-            return Err(Error::InvalidProof("invalid pending-coin expiry range"));
-        }
-        let range_proof = &range.response.range;
-        let tip = range_proof
-            .tip_ordinal()
-            .expect("a verified range has tiles");
-        let covered = tip - range_proof.anchor_block.ordinal;
-        let age = u64::from(consensus.max_anchor_age);
-        if covered < age {
-            return Ok(CandidateExpiry::Live);
-        }
-        if covered > age {
-            return Err(Error::InvalidProof(
-                "expiry proof extends beyond the deadline",
-            ));
-        }
-        let consistency = match Self::fetch_consistency(proofs, &end, &attested.root()).await {
-            Ok((proof, _)) => proof,
-            Err(Error::Pruned(_)) => return Ok(CandidateExpiry::Unavailable),
-            Err(e) => return Err(e),
+        ) else {
+            return Err(Error::InvalidProof("invalid pending-coin expiry proof"));
         };
-        if !MmrAccumulator::verify_consistency(
-            &attested.root().digest(),
-            &end.digest(),
-            &consistency,
-        ) {
-            return Err(Error::InvalidProof(
-                "invalid pending-coin expiry consistency proof",
-            ));
+        if covered < u64::from(consensus.max_anchor_age) {
+            Ok(CandidateExpiry::Live)
+        } else {
+            Ok(CandidateExpiry::Expired)
         }
-        Ok(CandidateExpiry::Expired)
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from the

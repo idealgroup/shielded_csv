@@ -5774,7 +5774,8 @@ impl glass_wallet::transport::Transport for PendingProofFault {
         Box::pin(async move {
             use glass_core::validator::AttestedResponse;
             use glass_core::vrpc::{
-                NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
+                CandidateExpiryResponse, NonInclusionResponse, RangeNonInclusionResponse,
+                RootConsistencyResponse,
             };
             let mut response =
                 glass_wallet::transport::Transport::get(&self.inner, url, cap).await?;
@@ -5790,6 +5791,25 @@ impl glass_wallet::transport::Transport for PendingProofFault {
                 let mut proof: AttestedResponse<NonInclusionResponse> =
                     wire::decode_exact(&response.body).unwrap();
                 proof.response.proof.block.ordinal = u64::MAX;
+                response.body = wire::encode(&proof);
+            } else if url.contains("/non-inclusion-range/")
+                && url.ends_with("/deadline")
+                && response.status == 200
+            {
+                let mut proof: AttestedResponse<CandidateExpiryResponse> =
+                    wire::decode_exact(&response.body).unwrap();
+                if self.mode == "ordinal" {
+                    // Before a block lands after the candidate's root the
+                    // response has no tile whose ordinal to forge, and
+                    // then it answers for another nullifier.
+                    match proof.response.tiles.last_mut() {
+                        Some(tile) => tile.block.ordinal = u64::MAX,
+                        None => proof.response.nullifier = Nullifier::RESERVED,
+                    }
+                } else if self.mode == "root" {
+                    proof.response.root = StateRoot([42; 32]);
+                    proof.attestation = None;
+                }
                 response.body = wire::encode(&proof);
             } else if url.contains("/non-inclusion-range/") && response.status == 200 {
                 let mut proof: AttestedResponse<RangeNonInclusionResponse> =

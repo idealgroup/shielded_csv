@@ -141,7 +141,8 @@ pub struct ServedRange {
 /// where it starts and ends, the tiles it will take, and the tip's tile if
 /// the range ends at the tip.
 struct RangePlan {
-    anchor_block: BlockCommitment,
+    /// The opening of the anchor's newest block, for a range that covers it.
+    anchor_block: Option<BlockCommitment>,
     end: StateRoot,
     as_of_leaves: u64,
     tip_height: Option<u32>,
@@ -151,14 +152,29 @@ struct RangePlan {
     /// still the tip. A block landing while the earlier tiles are made
     /// would otherwise turn it into a window to rebuild.
     last: Option<HistoricalNonInclusion>,
+    /// What the ledger had towards each tile when the plan was made, in the
+    /// order of `ordinals`, for a plan that must not depend on what the
+    /// ledger still retains when it is carried out; empty otherwise.
+    held: Vec<HeldSource>,
+}
+
+/// A tile's source as the plan found it, and, where that is a store to look
+/// in, the window to rebuild from should the store have nothing usable.
+struct HeldSource {
+    source: TileSource,
+    rebuild: Option<TileSource>,
 }
 
 impl<I: SigilStore> Ledger<I> {
+    /// The plan of a range from `anchor`'s newest block to `end`'s, or,
+    /// `after_anchor`, from the block after it: a range that needs nothing
+    /// of the anchor's own block, which a pruned ledger may no longer hold.
     fn range_plan(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
         end: Option<&StateRoot>,
+        after_anchor: bool,
     ) -> Option<RangePlan> {
         let end = end.copied().unwrap_or_else(|| self.root());
         let anchor_leaves = self.history_leaf_count_of(&anchor.digest())?;
@@ -166,8 +182,12 @@ impl<I: SigilStore> Ledger<I> {
         if as_of_leaves < anchor_leaves {
             return None;
         }
-        let start = anchor_leaves.checked_sub(1)?;
-        let anchor_block = self.retained_block_commitment(start)?;
+        let (start, anchor_block) = if after_anchor {
+            (anchor_leaves, None)
+        } else {
+            let start = anchor_leaves.checked_sub(1)?;
+            (start, Some(self.retained_block_commitment(start)?))
+        };
         let leaf_count = self.history_leaf_count();
         let ordinals = range_ordinals(
             start,
@@ -184,6 +204,25 @@ impl<I: SigilStore> Ledger<I> {
             }
             _ => None,
         };
+        // A range from after the anchor is a candidate's expiry proof, a
+        // few tiles at most and good for a few blocks only: a block landing
+        // before a tile is read could prune the window it is rebuilt from,
+        // with no later request able to make up for it. So everything the
+        // tiles take is read here, in the hold that chose them.
+        let mut held = Vec::new();
+        if after_anchor {
+            let tiles = ordinals.len() - usize::from(last.is_some());
+            for &ordinal in &ordinals[..tiles] {
+                let source = self.tile_source(nullifier, ordinal, as_of_leaves, false)?;
+                let rebuild = match &source {
+                    TileSource::Missing(missing) if !missing.rebuilds() => {
+                        self.tile_source(nullifier, ordinal, as_of_leaves, true)
+                    }
+                    _ => None,
+                };
+                held.push(HeldSource { source, rebuild });
+            }
+        }
         Some(RangePlan {
             anchor_block,
             end,
@@ -191,6 +230,7 @@ impl<I: SigilStore> Ledger<I> {
             tip_height: self.last_height(),
             ordinals,
             last,
+            held,
         })
     }
 
@@ -240,10 +280,93 @@ pub fn range_non_inclusion<I: SigilStore>(
     anchor: &StateRoot,
     end: Option<&StateRoot>,
 ) -> Option<ServedRange> {
-    let mut plan = ledger.with_ledger(|ledger| ledger.range_plan(nullifier, anchor, end))?;
+    let mut plan = ledger.with_ledger(|ledger| ledger.range_plan(nullifier, anchor, end, false))?;
+    let tiles = range_tiles(ledger, nullifier, &mut plan)?;
+    Some(ServedRange {
+        range: RangeNonInclusion {
+            anchor_block: plan.anchor_block?,
+            tiles,
+        },
+        root: plan.end,
+        tip_height: plan.tip_height,
+    })
+}
+
+/// What the window tiles proving a nullifier absent from every block after
+/// the newest of one root through the newest of another will take, settled
+/// in one hold of the ledger ([`Ledger::plan_tiles_after`]): the strict
+/// interval a candidate anchored at the first root can be published in.
+/// The plan holds the tip's tile and what every other tile is made from,
+/// so it stays servable from a pruned ledger whatever lands before it is
+/// carried out.
+pub struct TilesAfter {
+    end: StateRoot,
+    tip_height: Option<u32>,
+    /// `None` when the two roots are the same: no block, no tile.
+    plan: Option<RangePlan>,
+}
+
+impl TilesAfter {
+    /// The root the tiles verify under.
+    pub fn end(&self) -> StateRoot {
+        self.end
+    }
+
+    /// The tiles, oldest first, with the ledger's last DA height when the
+    /// plan was made; `None` if one is out of the ledger's reach.
+    pub fn tiles<I: SigilStore>(
+        self,
+        ledger: &impl WithLedger<I>,
+        nullifier: &Nullifier,
+    ) -> Option<(Vec<HistoricalNonInclusion>, Option<u32>)> {
+        let tiles = match self.plan {
+            Some(mut plan) => range_tiles(ledger, nullifier, &mut plan)?,
+            None => Vec::new(),
+        };
+        Some((tiles, self.tip_height))
+    }
+}
+
+impl<I: SigilStore> Ledger<I> {
+    /// Plan the tiles for `nullifier` from the block after the newest of
+    /// root `after` through the newest of root `end`. Unlike
+    /// [`range_non_inclusion`] this opens nothing of `after`'s own block, so
+    /// a pruned ledger serves it for as long as it can make the tiles, the
+    /// tip tile always. The plan holds what each tile takes, so it is
+    /// carried out whatever the ledger prunes meanwhile. `None` if `end` is
+    /// earlier than `after`, a root is unknown or a tile's window is
+    /// already out of reach.
+    pub fn plan_tiles_after(
+        &self,
+        nullifier: &Nullifier,
+        after: &StateRoot,
+        end: &StateRoot,
+    ) -> Option<TilesAfter> {
+        let plan = if end == after {
+            self.history_leaf_count_of(&end.digest())?;
+            None
+        } else {
+            Some(self.range_plan(nullifier, after, Some(end), true)?)
+        };
+        Some(TilesAfter {
+            end: *end,
+            tip_height: self.last_height(),
+            plan,
+        })
+    }
+}
+
+/// The tiles of `plan`, oldest first ([`range_non_inclusion`] says how the
+/// ledger is held meanwhile).
+fn range_tiles<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: &Nullifier,
+    plan: &mut RangePlan,
+) -> Option<Vec<HistoricalNonInclusion>> {
     let as_of_leaves = plan.as_of_leaves;
     let mut tiles = Vec::with_capacity(plan.ordinals.len());
     let last = plan.ordinals.len() - 1;
+    let mut held = std::mem::take(&mut plan.held).into_iter();
     for (i, &ordinal) in plan.ordinals.iter().enumerate() {
         if i == last
             && let Some(tile) = plan.last.take()
@@ -251,11 +374,20 @@ pub fn range_non_inclusion<I: SigilStore>(
             tiles.push(tile);
             break;
         }
+        let (mut next, mut fallback) = match held.next() {
+            Some(held) => (Some(held.source), held.rebuild),
+            None => (None, None),
+        };
         let mut rebuild = false;
         let tile = loop {
-            let source = ledger.with_ledger(|ledger| {
-                ledger.tile_source(nullifier, ordinal, as_of_leaves, rebuild)
-            })?;
+            // What the plan read is used first; the ledger is asked only
+            // for what it did not.
+            let source = match next.take() {
+                Some(source) => source,
+                None => ledger.with_ledger(|ledger| {
+                    ledger.tile_source(nullifier, ordinal, as_of_leaves, rebuild)
+                })?,
+            };
             match source {
                 TileSource::Tile(tile) => break tile,
                 TileSource::Snapshot(held) => break held.tile(nullifier),
@@ -266,21 +398,17 @@ pub fn range_non_inclusion<I: SigilStore>(
                     }
                     // The store had nothing usable: rebuild, if the ledger
                     // still retains the window.
-                    None if !rebuild => rebuild = true,
+                    None if !rebuild => {
+                        rebuild = true;
+                        next = fallback.take();
+                    }
                     None => return None,
                 },
             }
         };
         tiles.push(tile);
     }
-    Some(ServedRange {
-        range: RangeNonInclusion {
-            anchor_block: plan.anchor_block,
-            tiles,
-        },
-        root: plan.end,
-        tip_height: plan.tip_height,
-    })
+    Some(tiles)
 }
 
 #[cfg(test)]

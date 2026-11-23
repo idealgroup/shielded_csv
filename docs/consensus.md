@@ -744,9 +744,40 @@ occurrence of a recurring nullifier.
 The in-memory recurrence index is rebuilt from the existing sigil log, including
 after reopen, and follows truncation. Clients verify that an included block
 extends the requested root by one through `A` history leaves before treating
-an occurrence as matching or superseding a candidate. Expiry proofs cap their
+an occurrence as matching or superseding a candidate. They ask for that
+consistency proof bounded to `A` leaves (`?max_leaves=`), and the service
+refuses a longer one (`422`): a proof carries a hash per leaf, so one to an
+occurrence far past the limit could exceed what a response may hold, and it
+could not qualify the occurrence in any case. Expiry proofs cap their
 historical range at that deadline so a later occurrence cannot obscure absence
 during the candidate's admissible interval.
+
+An expiry proof (`CandidateExpiryResponse`, `vrpc::candidate_expiry`) covers
+the strict interval `(t, t+A]` after the candidate's exclusion root at ordinal
+`t`, which is exactly the blocks the candidate could be published in; block
+`t` itself is already covered by the candidate's exclusion proof. It carries
+window tiles ending at the deadline root's newest leaf and a consistency proof
+from the exclusion root to the deadline root. The consistency proof counts the
+leaves appended and the last tile fixes the deadline root's leaf count, so
+together they authenticate both ends of the interval without opening block
+`t`. A pruned vRPC has dropped that block by the deadline when `retention`
+is close to `A` (at `A = B = retention` always), and still serves the proof
+while it can make the tiles: the tip tile alone covers the interval at the
+deadline, since `A ≤ B`. After the deadline the tile there is a window to
+rebuild, which needs blocks back to `t+A−B+1`. A service that has pruned them
+answers from its tip instead while the tip is within `B` blocks of `t`: the
+tip's window then still holds every admissible block, and the proof covers
+`(t, tip]`. Absence from that superset expires the candidate just the same, so
+a wallet accepts any proof covering `A` blocks or more. The deadline proof is
+tried first because a nullifier that recurs after the deadline sits in the
+tip's window without having been published in time. Both are settled in one
+hold of the ledger, which also reads what each tile is made from (the tip's
+tile, a cached snapshot, or the window's nullifiers to rebuild it), so a block
+landing meanwhile, and what it prunes, cannot leave the request without a
+proof it was in time for. Once the tip is more than `B` blocks
+past `t` only the deadline proof remains. A pruned vRPC serves it for as long
+as it retains the deadline's window, blocks `t+A−B+1` through `t+A`, which a
+`retention` above `B` extends by a block each; after that the archive does.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
 BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in

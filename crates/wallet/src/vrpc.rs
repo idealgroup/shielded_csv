@@ -15,8 +15,8 @@ use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
-    InclusionResponse, InclusionStart, NonInclusionResponse, RangeNonInclusionResponse,
-    RootConsistencyResponse,
+    CandidateExpiryResponse, InclusionResponse, InclusionStart, NonInclusionResponse,
+    RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
 pub use crate::rpc::ClientError;
@@ -160,12 +160,13 @@ impl VrpcClient {
             .await
     }
 
-    /// Fetch absence through this candidate's last admissible block.
+    /// Fetch absence from the blocks after `anchor` through this candidate's
+    /// last admissible block (`GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
+    ) -> Result<Option<AttestedResponse<CandidateExpiryResponse>>, ClientError> {
         self.http
             .get_attested_optional(
                 &format!(
@@ -209,6 +210,19 @@ impl VrpcClient {
                 hex::encode(from.digest()),
                 hex::encode(to.digest())
             ))
+            .await
+    }
+
+    /// [`Self::root_consistency_between`] over at most `max_leaves` blocks
+    /// ([`HttpClient::root_consistency_within`](crate::rpc::HttpClient::root_consistency_within)).
+    pub async fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<crate::rpc::BoundedConsistency, ClientError> {
+        self.http
+            .root_consistency_within(from, to, max_leaves)
             .await
     }
 }
@@ -371,6 +385,31 @@ mod tests {
             .update_ledger_state(root_at_3, &consistency.proof)
             .unwrap();
         assert_eq!(wallet.ledger_state(), root_at_3);
+
+        // A caller that takes only a short extension is refused a longer
+        // one rather than sent it.
+        use crate::rpc::BoundedConsistency;
+        assert_eq!(
+            client
+                .root_consistency_within(&root_at_1, &root_at_3, 2)
+                .await
+                .unwrap(),
+            BoundedConsistency::Proof(consistency.proof.clone())
+        );
+        assert_eq!(
+            client
+                .root_consistency_within(&root_at_1, &root_at_3, 1)
+                .await
+                .unwrap(),
+            BoundedConsistency::TooFar
+        );
+        assert_eq!(
+            client
+                .root_consistency_within(&StateRoot([9u8; 32]), &root_at_3, 1)
+                .await
+                .unwrap(),
+            BoundedConsistency::Unknown
+        );
 
         // A forged target root the proof does not attest is refused.
         let forged = StateRoot([9u8; 32]);

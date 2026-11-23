@@ -14,8 +14,10 @@ use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
+use glass_core::vrpc::{
+    CandidateExpiryResponse, RangeNonInclusionResponse, RootConsistencyResponse,
+};
 use glass_core::vrpc::{InclusionResponse, InclusionStart};
-use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// A thin HTTP client for an archive endpoint, pinned to the wallet's
 /// consensus.
@@ -94,12 +96,13 @@ impl ArchiveClient {
             .await
     }
 
-    /// Fetch absence through this candidate's last admissible block.
+    /// Fetch absence from the blocks after `anchor` through this candidate's
+    /// last admissible block (`GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
+    ) -> Result<Option<AttestedResponse<CandidateExpiryResponse>>, ClientError> {
         self.http
             .get_attested_optional(
                 &format!(
@@ -182,6 +185,19 @@ impl ArchiveClient {
                 hex::encode(from.digest()),
                 hex::encode(to.digest())
             ))
+            .await
+    }
+
+    /// [`Self::root_consistency_between`] over at most `max_leaves` blocks
+    /// ([`HttpClient::root_consistency_within`](crate::rpc::HttpClient::root_consistency_within)).
+    pub async fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<crate::rpc::BoundedConsistency, ClientError> {
+        self.http
+            .root_consistency_within(from, to, max_leaves)
             .await
     }
 }

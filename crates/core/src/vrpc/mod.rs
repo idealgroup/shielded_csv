@@ -38,12 +38,12 @@ use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{AccountStateCommitment, inclusion_leaf};
 use crate::hash::Digest;
 use crate::ledger::block_tree::{self, BlockTreeProof};
-use crate::ledger::mmr::MmrConsistencyProof;
+use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
-    Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share,
+    Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share, tiles_cover,
 };
 use crate::parameters::Consensus;
 use crate::resource::id::PublicKey;
@@ -371,27 +371,71 @@ pub fn canonical_inclusion_from<I: SigilStore>(
     })
 }
 
-/// Range absence through the last admissible publication block of a
-/// candidate, even if the current tip has since advanced past that deadline.
+/// Absence from every admissible publication block of a candidate whose
+/// exclusion proof ended at root `anchor`, even if the current tip has since
+/// advanced past that deadline: the blocks strictly after `anchor`'s newest
+/// (ordinal `t`) through ordinal `t + A`, or through the tip while that is
+/// earlier. The anchor's own block is no part of the statement, since the
+/// candidate's exclusion proof already ends there, and none of it is opened:
+/// a vRPC that has pruned it still answers while it can make the tiles,
+/// which at the deadline is the tip tile alone.
+///
+/// Past the deadline the tile there is a window to rebuild, from blocks a
+/// pruned ledger may have dropped. While the tip is within `B` blocks of
+/// `t` the tip's own window still holds every admissible block, so the
+/// answer then ends at the tip instead: absence from more than was asked.
+/// The deadline is tried first, since a nullifier that recurs after it is
+/// in the tip's window without having been published in time.
 pub fn candidate_expiry<I: SigilStore>(
     ledger: &impl WithLedger<I>,
     nullifier: Nullifier,
     anchor: &StateRoot,
-) -> Option<RangeNonInclusionResponse> {
-    let (end, window) = ledger.with_ledger(|ledger| {
+) -> Option<CandidateExpiryResponse> {
+    // Both proofs are settled in one hold, with everything their tiles
+    // take. Each is good for a few blocks at the edge of what a pruned
+    // ledger retains, and a block landing between choosing a tile and
+    // reading it could leave neither.
+    let (deadline, live, consensus) = ledger.with_ledger(|ledger| {
         let ordinal = InclusionStart::At(*anchor).ordinal(ledger)?;
         let consensus = ledger.config().consensus;
         let deadline = ordinal.checked_add(u64::from(consensus.max_anchor_age))?;
         let tip = ledger.history_leaf_count().checked_sub(1)?;
+        let window = u64::from(consensus.uniqueness_window);
+        let live = (tip > deadline && tip - ordinal <= window)
+            .then(|| ledger.plan_tiles_after(&nullifier, anchor, &ledger.root()))
+            .flatten();
+        let end = ledger.root_after(deadline.min(tip))?;
         Some((
-            ledger.root_after(deadline.min(tip))?,
-            consensus.uniqueness_window,
+            ledger.plan_tiles_after(&nullifier, anchor, &end),
+            live,
+            consensus,
         ))
     })?;
-    let response = range_non_inclusion(ledger, nullifier, anchor, Some(&end))?;
-    response
-        .verify(&nullifier, anchor, window)
-        .then_some(response)
+    let prove = |plan: serving::TilesAfter, max_leaves: u32| {
+        let end = plan.end();
+        let (tiles, tip_height) = plan.tiles(ledger, &nullifier)?;
+        let consistency = serving::consistency_between_roots(
+            ledger,
+            &anchor.digest(),
+            &end.digest(),
+            u64::from(max_leaves),
+        )
+        .ok()?;
+        let response = CandidateExpiryResponse {
+            nullifier,
+            tiles,
+            consistency,
+            root: end,
+            tip_height,
+        };
+        response
+            .verify(&nullifier, anchor, consensus.uniqueness_window)
+            .is_some()
+            .then_some(response)
+    };
+    deadline
+        .and_then(|plan| prove(plan, consensus.max_anchor_age))
+        .or_else(|| prove(live?, consensus.uniqueness_window))
 }
 
 /// The inclusion response for a located sigil: its record, its path in its
@@ -613,6 +657,92 @@ impl RangeNonInclusionResponse {
     }
 }
 
+/// Absence of a candidate's nullifier from the blocks it could have been
+/// published in ([`candidate_expiry`]): every block strictly after the
+/// newest of the root its exclusion proof ended at, through the newest of
+/// [`Self::root`]. Both ends are authenticated by the consistency proof:
+/// it counts the blocks `root` appends to the candidate's root, and the last
+/// tile is `root`'s newest leaf, so the tiles must begin at the first block
+/// appended. The candidate's own root is not opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateExpiryResponse {
+    /// The nullifier this proves was absent across the interval.
+    pub nullifier: Nullifier,
+    /// The window tiles, oldest first, the last at `root`'s newest block;
+    /// none when `root` is the candidate's own root.
+    pub tiles: Vec<HistoricalNonInclusion>,
+    /// That `root` extends the candidate's root, by the blocks covered.
+    pub consistency: MmrConsistencyProof,
+    /// The root the proof verifies against: the one after the candidate's
+    /// last admissible block, or the tip while that is earlier, or while it
+    /// is later and the service can only prove from its tip.
+    pub root: StateRoot,
+    /// The service's last ingested DA height (freshness), or `None`.
+    pub tip_height: Option<u32>,
+}
+
+impl CandidateExpiryResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::wire::encode(self)
+    }
+
+    /// Decode a response; `None` unless `bytes` is exactly one encoded
+    /// response with no trailing data.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        crate::wire::decode_exact(bytes)
+    }
+
+    /// How many blocks after the newest of `anchor` this proves
+    /// `expected_nullifier` absent from, all of those up to [`Self::root`],
+    /// for the caller's own consensus window (see the soundness precondition
+    /// on [`RangeNonInclusion::verify`]); `None` if it proves no such
+    /// thing. Hash-only: that the root is one the ledger had is the caller's
+    /// to establish. A candidate anchored at `anchor` has expired once this
+    /// is `max_anchor_age` or more.
+    pub fn verify(
+        &self,
+        expected_nullifier: &Nullifier,
+        anchor: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Option<u64> {
+        self.verify_against_root(&self.root, expected_nullifier, anchor, uniqueness_window)
+    }
+
+    /// [`Self::verify`] against a `root` the caller holds rather than the
+    /// one this response names.
+    pub fn verify_against_root(
+        &self,
+        root: &StateRoot,
+        expected_nullifier: &Nullifier,
+        anchor: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Option<u64> {
+        if &self.nullifier != expected_nullifier {
+            return None;
+        }
+        let blocks = MmrAccumulator::verified_extension(
+            &root.digest(),
+            &anchor.digest(),
+            &self.consistency,
+        )?;
+        if blocks == 0 {
+            return self.tiles.is_empty().then_some(0);
+        }
+        // The last tile is checked to be `root`'s newest leaf, which places
+        // the first block appended to `anchor`.
+        let newest = self.tiles.last()?.block.ordinal;
+        let first = newest.checked_add(1)?.checked_sub(blocks)?;
+        tiles_cover(
+            &self.tiles,
+            &root.digest(),
+            &self.nullifier,
+            first,
+            uniqueness_window,
+        )
+        .then_some(blocks)
+    }
+}
+
 /// Inclusion of the `(sigil, publisher)` tuple that spent a nullifier — the
 /// recipient's counterpart to [`NonInclusionResponse`], and the proof an
 /// account finalises against: the sender's transition landed on the ledger.
@@ -708,6 +838,201 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
+    /// At the smallest retention a network allows (`A = B = retention`), the
+    /// block a candidate's exclusion proof ended at has left retention by
+    /// the candidate's deadline. Expiry is absence from the blocks after
+    /// it, so the proof is still served, and it counts those blocks from
+    /// roots alone.
+    #[test]
+    fn a_pruned_vrpc_proves_expiry_at_the_deadline_without_the_anchor_block() {
+        use crate::testing::{bundle, sigil_anchored};
+
+        let config = VrpcConfig {
+            uniqueness_window: 2,
+            max_anchor_age: 2,
+            retention: 2,
+        };
+        let land = |service: &mut Vrpc, height, sigil| {
+            assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
+            service.ledger().lock().unwrap().root()
+        };
+        let filler = |service: &mut Vrpc, height: u32| {
+            let root = service.ledger().lock().unwrap().root();
+            land(
+                service,
+                height,
+                sigil_anchored(u128::from(height) + 100, root),
+            )
+        };
+        let covered = |service: &Vrpc, nullifier, end: &StateRoot| {
+            candidate_expiry(service.ledger(), nullifier, end)
+                .map(|expiry| (expiry.root, expiry.verify(&nullifier, end, 2)))
+        };
+
+        let mut service = Vrpc::new(config);
+        let before = filler(&mut service, 1);
+        let end = filler(&mut service, 2);
+        let candidate = sigil_anchored(7, end);
+        let nullifier = candidate.nullifier();
+        assert_eq!(covered(&service, nullifier, &end), Some((end, Some(0))));
+        let next = filler(&mut service, 3);
+        assert_eq!(covered(&service, nullifier, &end), Some((next, Some(1))));
+        let deadline = filler(&mut service, 4);
+
+        // The range that opens the candidate's own block is out of reach.
+        assert!(range_non_inclusion(service.ledger(), nullifier, &end, Some(&deadline)).is_none());
+        let expiry = candidate_expiry(service.ledger(), nullifier, &end).unwrap();
+        assert_eq!(expiry.root, deadline);
+        assert_eq!(expiry.verify(&nullifier, &end, 2), Some(2));
+        // The interval is the one after the root asked about, and all of it.
+        assert_eq!(expiry.verify(&nullifier, &before, 2), None);
+        assert_eq!(expiry.verify(&nullifier, &next, 2), None);
+        let mut shifted = expiry.clone();
+        shifted.consistency = root_consistency(service.ledger(), &next, &deadline, u64::MAX)
+            .unwrap()
+            .proof;
+        assert_eq!(shifted.verify(&nullifier, &end, 2), None);
+        assert_eq!(shifted.verify(&nullifier, &next, 2), Some(1));
+        assert_eq!(
+            CandidateExpiryResponse::from_bytes(&expiry.to_bytes()),
+            Some(expiry)
+        );
+
+        // A candidate published in its last admissible block has not expired.
+        let mut service = Vrpc::new(config);
+        filler(&mut service, 1);
+        let end = filler(&mut service, 2);
+        let candidate = sigil_anchored(7, end);
+        filler(&mut service, 3);
+        land(&mut service, 4, candidate);
+        assert_eq!(covered(&service, candidate.nullifier(), &end), None);
+    }
+
+    /// A ledger a block lands in right after its first hold: between a
+    /// proof's being planned and its tiles being read.
+    struct Racing<'a> {
+        service: std::cell::RefCell<&'a mut Vrpc>,
+        land: std::cell::Cell<Option<(u32, crate::claim::sigil::Sigil)>>,
+    }
+
+    impl WithLedger<Pruned> for Racing<'_> {
+        fn with_ledger<R>(&self, read: impl FnOnce(&Ledger<Pruned>) -> R) -> R {
+            let read = read(&self.service.borrow().ledger().lock().unwrap());
+            if let Some((height, sigil)) = self.land.take() {
+                let payload = crate::testing::bundle(&[sigil]);
+                let outcome = self.service.borrow_mut().ingest_block(height, [payload]);
+                assert_eq!(outcome.accepted, 1);
+            }
+            read
+        }
+    }
+
+    /// The deadline's window is rebuilt from retained blocks, and the block
+    /// that prunes the oldest of them can land while the proof is made.
+    /// What the tile takes was read with the plan, so the proof is served.
+    #[test]
+    fn a_block_pruning_the_deadline_window_mid_request_leaves_the_proof() {
+        use crate::testing::{bundle, sigil_anchored};
+
+        let mut service = Vrpc::new(VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 4,
+            retention: 5,
+        });
+        let filler = |service: &mut Vrpc, height: u32| {
+            let root = service.ledger().lock().unwrap().root();
+            let sigil = sigil_anchored(u128::from(height) + 100, root);
+            assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
+            service.ledger().lock().unwrap().root()
+        };
+        let mut roots = vec![StateRoot::genesis()];
+        for height in 1..=13 {
+            roots.push(filler(&mut service, height));
+        }
+        let (end, deadline, tip) = (roots[8], roots[12], roots[13]);
+        let nullifier = sigil_anchored(7, end).nullifier();
+        // Blocks 9 to 13 are retained: the deadline's window, 9 to 12, is
+        // whole until block 14 lands, and the tip is past the live window.
+        let racing = Racing {
+            land: std::cell::Cell::new(Some((14, sigil_anchored(114, tip)))),
+            service: std::cell::RefCell::new(&mut service),
+        };
+        let raced = candidate_expiry(&racing, nullifier, &end).unwrap();
+        assert!(racing.land.take().is_none(), "the block landed meanwhile");
+        assert_eq!(raced.root, deadline);
+        assert_eq!(raced.verify(&nullifier, &end, 4), Some(4));
+    }
+
+    /// Past the deadline a pruned vRPC can no longer rebuild the window
+    /// there, but while its tip window still holds every admissible block it
+    /// proves the candidate dead from the tip.
+    #[test]
+    fn a_pruned_vrpc_proves_expiry_from_its_tip_after_the_deadline() {
+        use crate::testing::{bundle, sigil_anchored};
+
+        let config = VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 4,
+        };
+        let mut service = Vrpc::new(config);
+        let land = |service: &mut Vrpc, height: u32, sigil| {
+            assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
+            service.ledger().lock().unwrap().root()
+        };
+        let filler = |service: &mut Vrpc, height: u32| {
+            let root = service.ledger().lock().unwrap().root();
+            land(
+                service,
+                height,
+                sigil_anchored(u128::from(height) + 100, root),
+            )
+        };
+        let mut end = StateRoot::genesis();
+        for height in 1..=8 {
+            end = filler(&mut service, height);
+        }
+        let candidate = sigil_anchored(7, end);
+        let nullifier = candidate.nullifier();
+        let covered = |service: &Vrpc| {
+            candidate_expiry(service.ledger(), nullifier, &end)
+                .map(|expiry| (expiry.root, expiry.verify(&nullifier, &end, 4)))
+        };
+        filler(&mut service, 9);
+        let deadline = filler(&mut service, 10);
+        assert_eq!(covered(&service), Some((deadline, Some(2))));
+        // The deadline's window reaches back to block 7, which is gone.
+        let tip = filler(&mut service, 11);
+        assert_eq!(covered(&service), Some((tip, Some(3))));
+        let tip = filler(&mut service, 12);
+        assert_eq!(covered(&service), Some((tip, Some(4))));
+        // A block landing while that last proof is made changes nothing:
+        // the tip and its tile were taken in one hold of the ledger.
+        let racing = Racing {
+            land: std::cell::Cell::new(Some((13, sigil_anchored(113, tip)))),
+            service: std::cell::RefCell::new(&mut service),
+        };
+        let raced = candidate_expiry(&racing, nullifier, &end).unwrap();
+        assert!(racing.land.take().is_none(), "the block landed meanwhile");
+        assert_eq!(raced.root, tip);
+        assert_eq!(raced.verify(&nullifier, &end, 4), Some(4));
+        // With that block the tip's window has let go of block 9.
+        assert_eq!(covered(&service), None);
+
+        // Published in time, the candidate is in every window that could
+        // have proved it absent.
+        let mut service = Vrpc::new(config);
+        let mut end = StateRoot::genesis();
+        for height in 1..=8 {
+            end = filler(&mut service, height);
+        }
+        let candidate = sigil_anchored(7, end);
+        filler(&mut service, 9);
+        land(&mut service, 10, candidate);
+        filler(&mut service, 11);
+        assert!(candidate_expiry(service.ledger(), candidate.nullifier(), &end).is_none());
+    }
+
     #[test]
     fn a_candidate_stays_locatable_when_only_its_lookup_start_was_pruned() {
         use crate::testing::{bundle, sigil_anchored};
@@ -797,8 +1122,11 @@ mod tests {
         assert_eq!(archive.block.height, 9);
         let expiry = candidate_expiry(service.ledger(), nullifier, &endpoint).unwrap();
         assert_eq!(expiry.root, deadline);
-        assert_eq!(expiry.range.tip_ordinal(), Some(7));
-        assert!(expiry.verify(&nullifier, &endpoint, config.uniqueness_window));
+        assert_eq!(expiry.tiles.last().unwrap().block.ordinal, 7);
+        assert_eq!(
+            expiry.verify(&nullifier, &endpoint, config.uniqueness_window),
+            Some(2)
+        );
 
         for height in 10..25 {
             land(&mut service, height, u128::from(height) + 100);

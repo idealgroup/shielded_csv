@@ -28,7 +28,7 @@
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
-//!   two roots (hex), over any gap.
+//!   two roots (hex), over any gap, or at most `?max_leaves=` (else 422).
 //! - `GET /publication/{hex}`, `GET /publications/{root}` — where a sigil
 //!   and a root's block sit on the DA layer (JSON); see
 //!   [`PublicationIndex`].
@@ -46,13 +46,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{parse_nullifier, proving, reading};
+use crate::rpc::{ConsistencyQuery, parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::serving::WithLedger;
 use glass_core::ledger::{Archival, Ledger, StateRoot};
-use glass_core::vrpc::{self, FullVrpc, MAX_CONSISTENCY_LEAVES};
+use glass_core::vrpc::{self, FullVrpc};
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
@@ -329,13 +329,14 @@ async fn range_non_inclusion_as_of<A: ServedArchive>(
 async fn consistency_roots<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((from, to)): Path<(String, String)>,
+    Query(query): Query<ConsistencyQuery>,
 ) -> impl IntoResponse {
     let (from, to) = match (parse_nullifier(&from), parse_nullifier(&to)) {
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
     let ledger = state.reader();
-    let proof =
-        proving(move || vrpc::root_consistency(&ledger, &from, &to, MAX_CONSISTENCY_LEAVES)).await;
+    let max_leaves = query.max_leaves();
+    let proof = proving(move || vrpc::root_consistency(&ledger, &from, &to, max_leaves)).await;
     crate::rpc::consistency(proof, "")
 }

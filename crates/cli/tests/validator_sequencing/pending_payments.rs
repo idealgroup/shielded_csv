@@ -4,7 +4,7 @@
 use super::*;
 use glass_core::relations::coin::CoinHandoff;
 use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
+use glass_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_wallet::service::{Error, Handoff, Origin};
 use glass_wallet::storage::{MemoryStorage, Storage};
@@ -250,12 +250,18 @@ impl Transport for ProofFault {
                         date: None,
                     });
                 }
-                let mut proof: AttestedResponse<RangeNonInclusionResponse> =
+                let mut proof: AttestedResponse<CandidateExpiryResponse> =
                     glass_core::wire::decode_exact(&response.body).unwrap();
                 match self.fault {
-                    Fault::ExpiryOrdinal => {
-                        proof.response.range.tiles.last_mut().unwrap().block.ordinal = u64::MAX
-                    }
+                    // Before a block lands after the candidate's root the
+                    // response has no tile whose ordinal to forge, and
+                    // then it answers for another nullifier.
+                    Fault::ExpiryOrdinal => match proof.response.tiles.last_mut() {
+                        Some(tile) => tile.block.ordinal = u64::MAX,
+                        None => {
+                            proof.response.nullifier = glass_core::claim::sigil::Nullifier::RESERVED
+                        }
+                    },
                     Fault::ExpiryRoot => {
                         proof.response.root = StateRoot([42; 32]);
                         proof.attestation = None;
@@ -495,11 +501,16 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
         .await
         .unwrap();
     assert_eq!(short.status, 200);
-    let proof: AttestedResponse<RangeNonInclusionResponse> =
+    // No block has landed since the candidate's root: nothing is covered.
+    let proof: AttestedResponse<CandidateExpiryResponse> =
         glass_core::wire::decode_exact(&short.body).unwrap();
+    let end = StateRoot(signed.anchor);
+    assert_eq!(proof.response.root, end);
     assert_eq!(
-        proof.response.range.tip_ordinal(),
-        Some(proof.response.range.anchor_block.ordinal)
+        proof
+            .response
+            .verify(&signed.nullifier(), &end, CONSENSUS.uniqueness_window),
+        Some(0)
     );
 
     fixture.advance(CONSENSUS.max_anchor_age).await;

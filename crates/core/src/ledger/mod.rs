@@ -2034,40 +2034,13 @@ impl RangeNonInclusion {
         if !self.anchor_block.verify_tip(&anchor.digest()) {
             return false;
         }
-        let start = self.anchor_block.ordinal;
-        let Some((last, rest)) = self.tiles.split_last() else {
-            return false;
-        };
-        let b = uniqueness_window as u64;
-        let mut prev: Option<u64> = None;
-        for tile in rest.iter().chain(std::iter::once(last)) {
-            if !tile.verify(history_root, nullifier) {
-                return false;
-            }
-            let o = tile.block.ordinal;
-            // Every `ordinal` is an attacker-controlled wire field;
-            // `saturating_add` keeps the bounds honest without overflowing on
-            // adversarial values (which would panic under overflow-checks and
-            // merely wrap otherwise).
-            match prev {
-                // First tile must cover the anchor block: start ∈ [o-B+1, o].
-                None => {
-                    if o < start || o >= start.saturating_add(b) {
-                        return false;
-                    }
-                }
-                // Strictly forward, and no gap (advance by at most B).
-                Some(p) => {
-                    if o <= p || o > p.saturating_add(b) {
-                        return false;
-                    }
-                }
-            }
-            prev = Some(o);
-        }
-        // Coverage runs contiguously from the anchor, so ending at the root's
-        // newest leaf covers the whole range up to it.
-        last.block.verify_tip(history_root)
+        tiles_cover(
+            &self.tiles,
+            history_root,
+            nullifier,
+            self.anchor_block.ordinal,
+            uniqueness_window,
+        )
     }
 
     /// The last ordinal the range covers — the newest leaf of the root it
@@ -2075,6 +2048,55 @@ impl RangeNonInclusion {
     pub fn tip_ordinal(&self) -> Option<u64> {
         self.tiles.last().map(|tile| tile.block.ordinal)
     }
+}
+
+/// Whether `tiles` prove `nullifier` absent across every ordinal from
+/// `start` to `history_root`'s newest leaf, for consensus window
+/// `uniqueness_window` (`B`, under the precondition of
+/// [`RangeNonInclusion::verify`]): every tile verifies against
+/// `history_root`, the first tile's window reaches back to `start`,
+/// consecutive tiles advance by at most `B`, and the last tile is
+/// `history_root`'s newest leaf. `start` is the caller's to authenticate.
+pub fn tiles_cover(
+    tiles: &[HistoricalNonInclusion],
+    history_root: &Digest,
+    nullifier: &Nullifier,
+    start: u64,
+    uniqueness_window: u32,
+) -> bool {
+    let Some(last) = tiles.last() else {
+        return false;
+    };
+    let b = uniqueness_window as u64;
+    let mut prev: Option<u64> = None;
+    for tile in tiles {
+        if !tile.verify(history_root, nullifier) {
+            return false;
+        }
+        let o = tile.block.ordinal;
+        // Every `ordinal` is an attacker-controlled wire field;
+        // `saturating_add` keeps the bounds honest without overflowing on
+        // adversarial values (which would panic under overflow-checks and
+        // merely wrap otherwise).
+        match prev {
+            // First tile must cover the first block: start ∈ [o-B+1, o].
+            None => {
+                if o < start || o >= start.saturating_add(b) {
+                    return false;
+                }
+            }
+            // Strictly forward, and no gap (advance by at most B).
+            Some(p) => {
+                if o <= p || o > p.saturating_add(b) {
+                    return false;
+                }
+            }
+        }
+        prev = Some(o);
+    }
+    // Coverage runs contiguously from `start`, so ending at the root's
+    // newest leaf covers the whole range up to it.
+    last.block.verify_tip(history_root)
 }
 
 /// Full-history sigil queries, available only on a ledger that keeps the
