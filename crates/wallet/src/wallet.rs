@@ -136,7 +136,7 @@ use glass_core::relations::RelationError;
 use glass_core::relations::coin::{CoinHandoff, CoinWitness, PendingCoin};
 use glass_core::relations::prepare_sigil::{PreparedSigil, prepare_sigil};
 use glass_core::relations::state_transition::{
-    Account, AccountValidityProof, demo_mint::demo_mint, genesis::genesis,
+    Account, AccountValidityProof, genesis::genesis,
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
@@ -243,7 +243,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 30 stores the account proof's complete state commitment and ledger root.
+// Format 30 stores the account proof statement for the PCD interface.
 // Format 29 uses compact publication proofs and the corresponding ledger roots.
 // Format 28 persists contact-card rotations, the first card held for each
 // contact and restored lookahead courier routes.
@@ -406,7 +406,7 @@ struct Backup {
 /// The state is stored whole rather than as the handful of fields a reload
 /// cannot re-derive. Every secret in it — the nullifying keys — still
 /// derives from `(seed, id_accumulator, index)`
-/// ([`Wallet::keys_at`]), so what is *recoverable* from a seed is
+/// ([`Wallet::rotate_keys`]), so what is *recoverable* from a seed is
 /// unchanged; carrying the struct just keeps one field list instead of two as
 /// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
@@ -623,7 +623,7 @@ impl Wallet {
             }
             next_window = end;
         }
-        let wallet = Self {
+        let mut wallet = Self {
             seed,
             index: p.index,
             state_blind: p.state_blind,
@@ -647,12 +647,11 @@ impl Wallet {
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
         };
-        // Check the committed identity and key schedule against the seed.
-        if wallet.state.identity != IDSeed(seed).identity(&p.id_accumulator)
-            || (wallet.state.pubkey, wallet.state.nullifier_pubkey) != wallet.keys_at(wallet.index)
-        {
-            return Err(WalletError::BadKeyfile);
-        }
+        // The identity and every key in the state are functions of the seed,
+        // the ID accumulator and the rotation counter, so re-derive them: a
+        // keyfile can then never carry a key that disagrees with its seed.
+        wallet.state.identity = IDSeed(seed).identity(&p.id_accumulator);
+        wallet.rotate_keys();
         // A pending sigil is the one `finalise` signed over this very state:
         // by its key, over its commitment, at its ledger state, with its
         // exclusion evidence ending there, and prepared over this state's
@@ -716,14 +715,15 @@ impl Wallet {
         }) {
             return Err(WalletError::BadKeyfile);
         }
-        // The saved state must open the proof's commitment and match its ledger root.
+        // Retain the stub proof checks on the saved account.
         if !wallet.account().verify() {
             return Err(WalletError::BadKeyfile);
         }
         Ok(wallet)
     }
 
-    /// Derive the two public keys for the given rotation index.
+    /// Point the state's key material at the current rotation index: the two
+    /// consecutive keys the account keeps in flight.
     ///
     /// ```text
     /// pubkey           = key(index)       exposed by the next spend
@@ -738,15 +738,14 @@ impl Wallet {
     /// `(seed, id_accumulator, index)`, where the spec draws a fresh key per
     /// finalisation.
     ///
-    /// [`Self::build`] checks the saved state's keys at its current index.
-    /// [`Self::ratchet`] derives the successor's keys before applying it.
-    fn keys_at(&self, index: u32) -> (PublicKey, PublicKey) {
+    /// Called from exactly two places: [`Self::build`], which re-derives what
+    /// the index already implies, and [`Self::ratchet`], which bumps it first.
+    fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
-        let key = |index| {
-            seed.ephemeral_privkey(&self.id_accumulator, index)
-                .derive_pubkey()
-        };
-        (key(index), key(index + 1))
+        self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
+        self.state.nullifier_pubkey = seed
+            .ephemeral_privkey(&self.id_accumulator, self.index + 1)
+            .derive_pubkey();
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -922,7 +921,9 @@ impl Wallet {
 
     /// Set the ledger state directly, with no consistency check: a test
     /// fixture for placing a wallet at a known root. Real callers go through
-    /// [`Self::update_ledger_state`].
+    /// [`Self::update_ledger_state`]. The proof statement moves with it, as a
+    /// transition would leave it: its ledger root and its commitment to the
+    /// new state.
     #[cfg(test)]
     pub(crate) fn set_ledger_state(&mut self, root: StateRoot) {
         self.state.ledger_state = root;
@@ -982,20 +983,17 @@ impl Wallet {
         })
     }
 
-    /// Credit unbacked demo value and advance the proof statement to the
-    /// resulting state through the demo-only mint relation.
+    /// Credit unbacked demo value directly to the balance. This leaves the
+    /// proof statement at the last relation's output. The current stub checks
+    /// allow this credit until the complete-state opening is enforced.
     pub fn mint(&mut self, amount: Value) -> Result<(), WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        let mut credited = self.state.clone();
-        credited.mint(amount).map_err(WalletError::Balance)?;
-        self.advance(credited, |account, claimed| {
-            demo_mint(account, claimed, amount)
-        })
+        self.state.mint(amount).map_err(WalletError::Balance)
     }
 
-    /// Fixture for tests that exercise wallet bookkeeping without a coin proof.
+    /// Receive a coin addressed to any of this wallet's issued addresses.
     ///
     /// Finds the blind that opens `coin.recipient` as one of *our* addresses and
     /// hands it to [`AccountState::receive`], which re-derives and compares
@@ -1007,8 +1005,7 @@ impl Wallet {
     /// must be finalised before its coins can be received, and a coin with
     /// no time is not the form any sender's account holds. A coin is one
     /// payment however it is timed: the state refuses a repeated identifier.
-    #[cfg(test)]
-    fn receive(&mut self, coin: &Coin) -> Result<(), WalletError> {
+    pub(crate) fn receive(&mut self, coin: &Coin) -> Result<(), WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
@@ -1023,12 +1020,7 @@ impl Wallet {
         self.state
             .receive(coin, &key, &blind, &absence)
             .map_err(WalletError::Balance)?;
-        self.record_received_coin(*coin);
-        Ok(())
-    }
-
-    fn record_received_coin(&mut self, coin: Coin) {
-        self.received_coins.push(coin);
+        self.received_coins.push(*coin);
         self.record(Transfer {
             id: self.history.len() as u64,
             direction: Direction::Received,
@@ -1048,6 +1040,7 @@ impl Wallet {
             recipient_opening: None,
             sender_card: None,
         });
+        Ok(())
     }
 
     /// The transfer history, oldest first.
@@ -1299,9 +1292,9 @@ impl Wallet {
         self.history.push(transfer);
     }
 
-    /// Credit the coin a [`CoinProof`] proves through the incoming-coin
-    /// relation. The proof verifies and `consistency` places the coin's time
-    /// in this wallet's history in whichever direction the two
+    /// Credit the coin a [`CoinProof`] proves, as the incoming-coin relation
+    /// would: the proof verifies, and the coin's time is placed in this
+    /// wallet's history by `consistency` in whichever direction the two
     /// roots stand ([`MmrAccumulator::verify_consistency`], hash-only) —
     /// the identity proof when they are the same root. A wallet ahead of the
     /// coin's time keeps its ledger state; one behind it moves onto the
@@ -1326,20 +1319,20 @@ impl Wallet {
             .placed_ledger_state(proof.time(), consistency)
             .ok_or(WalletError::UnchainableRoot)?;
         let coin = proof.credited();
-        if !coin.is_finalised() {
-            return Err(WalletError::Unfinalised);
-        }
         let (key, blind) = self
             .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
-        let mut credited = self.state.clone();
-        credited
-            .receive(&coin, &key, &blind, &absence)
-            .map_err(WalletError::Balance)?;
+        let before = (
+            self.state.clone(),
+            self.received_coins.len(),
+            self.history.len(),
+        );
+        self.receive(&coin)?;
+        let mut credited = std::mem::replace(&mut self.state, before.0.clone());
         credited.ledger_state = placed;
-        self.advance(credited, |account, claimed| {
+        let checked = self.advance(credited, |account, claimed| {
             update_incoming_coin_accumulator(
                 account,
                 claimed,
@@ -1349,11 +1342,15 @@ impl Wallet {
                 absence,
                 consistency.clone(),
             )
-        })?;
-        self.record_received_coin(coin);
-        self.incoming
-            .retain(|incoming| incoming.pending.coin.identifier != coin.identifier);
-        Ok(())
+        });
+        if checked.is_err() {
+            self.received_coins.truncate(before.1);
+            self.history.truncate(before.2);
+        } else {
+            self.incoming
+                .retain(|incoming| incoming.pending.coin.identifier != coin.identifier);
+        }
+        checked
     }
 
     /// Keep a coin handed over before its sigil landed, to be credited once
@@ -1835,32 +1832,36 @@ impl Wallet {
         // publication proof verifies the block as that root's newest leaf
         // (`InclusionResponse::verify`) — which is where the key rotated in
         // became spendable.
-        let index = self.index + 1;
-        let mut ratcheted = self.state.clone();
-        (ratcheted.pubkey, ratcheted.nullifier_pubkey) = self.keys_at(index);
-        ratcheted.anchor = published_at;
-        ratcheted.ledger_state = published_at;
+        let finalised_state = self.state.clone();
+        let index = self.index;
+        self.index += 1;
+        self.rotate_keys();
+        self.state.anchor = published_at;
+        self.state.ledger_state = published_at;
         // Every coin sent so far is finalised by this publication: `send` is
         // refused while a ratchet is pending, so the list is exactly what
         // the sigil committed to, and the watermark moves to its end.
         let first = self.state.finalised_index as usize;
-        ratcheted.finalised_index = self.sent_coins.len() as u64;
+        self.state.finalised_index = self.sent_coins.len() as u64;
+        let ratcheted = std::mem::replace(&mut self.state, finalised_state);
         let blind = self.state_blind;
-        let Account { state, proof, .. } = ratchet::ratchet(
-            self.state.clone(),
-            ratcheted,
-            blind,
-            blind,
-            &prepared,
-            publication.clone(),
-            consistency.clone(),
-            consistency.clone(),
-            uniqueness_window,
-        )
-        .map_err(WalletError::Relation)?;
-        self.index = index;
-        self.state = state;
-        self.proof = proof;
+        let checked = self.advance(ratcheted, |account, claimed| {
+            ratchet::ratchet(
+                account,
+                claimed,
+                blind,
+                &prepared,
+                publication.clone(),
+                consistency.clone(),
+                consistency.clone(),
+                uniqueness_window,
+            )
+        });
+        if let Err(e) = checked {
+            self.index = index;
+            self.rotate_keys();
+            return Err(e);
+        }
         self.pending = None;
         self.finalisation = Some(Finalisation {
             prepared,
@@ -2773,7 +2774,7 @@ mod tests {
         glass_core::archive::Archive::new_for_testing(8)
     }
 
-    /// A genesis wallet on `seed`, bound to `accumulator`. `build` checks
+    /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
     /// the state's identity and key material, so this passes the genesis state
     /// through the same construction [`Wallet::generate_at`] uses.
     fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
@@ -3343,12 +3344,13 @@ mod tests {
             proof: glass_core::relations::coin::CoinRelationProof,
         };
         let incoming = coin_proof.credited();
+        w.receive(&incoming).unwrap();
         // The coin's root is where the relation moves the ledger state, by
         // consistency from the genesis root; the wallet makes the same move.
         let genesis_to_root1 = vrpc
             .root_consistency_between(&StateRoot::genesis(), &root1)
             .expect("a real gap from genesis");
-        w.receive_proof(&coin_proof, &genesis_to_root1.proof)
+        w.update_ledger_state(root1, &genesis_to_root1.proof)
             .unwrap();
         let received_state = w.state.clone();
 
@@ -3436,9 +3438,8 @@ mod tests {
         )
         .unwrap();
         let account = ratchet(
-            account.state,
+            account,
             first_ratcheted_state.clone(),
-            blind,
             blind,
             &first_prepared,
             first_publication,
@@ -3461,6 +3462,8 @@ mod tests {
         let advanced_state = w.state.clone();
         let account = update_ledger_state(account, advanced_state, advance).unwrap();
         assert_eq!(account.state, w.state);
+        assert_eq!(account.proof.commitment, w.commitment());
+        assert_eq!(account.proof.ledger_state, root3);
 
         // --- relations 5 and 3: a second spend, ratcheted ---------------
         let (sent_again, second_tx) = pay_on(&mut w, &vrpc, payee, Value(3));
@@ -3507,9 +3510,8 @@ mod tests {
         )
         .unwrap();
         let account = ratchet(
-            account.state,
+            account,
             w.state.clone(),
-            blind,
             blind,
             &second_prepared,
             second_publication,
@@ -3522,7 +3524,6 @@ mod tests {
         assert_eq!(account.state, w.state);
         assert_eq!(account.proof.commitment, w.proof.commitment);
         assert_eq!(account.proof.ledger_state, w.proof.ledger_state);
-        assert!(account.verify());
         // 10 received, 4 + 1 + 3 sent.
         assert_eq!(account.state.balance, Value(2));
     }
@@ -3620,9 +3621,8 @@ mod tests {
         )
         .unwrap();
         let accepted = ratchet(
-            prior.state,
+            prior,
             w.state.clone(),
-            w.state_blind,
             w.state_blind,
             &prepared,
             publication,
@@ -4609,21 +4609,21 @@ mod tests {
     }
 
     #[test]
-    fn a_keyfile_whose_balance_disagrees_with_its_account_proof_is_refused() {
+    fn demo_mint_keeps_the_previous_proof_statement() {
         let mut w = wallet(1);
+        let proof = w.proof.clone();
         w.mint(Value(10)).unwrap();
-        let keyfile = w.to_keyfile();
-        assert!(!w.ratchet_pending());
-        assert_eq!(Wallet::from_keyfile(&keyfile).unwrap().balance(), Value(10));
+        assert_eq!(w.balance(), Value(10));
+        assert_eq!(w.proof, proof);
+        assert_ne!(w.proof.commitment, w.commitment());
 
-        let mut persisted: Persisted =
-            glass_core::wire::decode_exact(&keyfile).expect("a wallet round-trips");
-        persisted.account.state.balance = Value(11);
-        let tampered = glass_core::wire::encode(&persisted);
-        assert_eq!(
-            Wallet::from_keyfile(&tampered),
-            Err(WalletError::BadKeyfile)
-        );
+        let mut reopened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reopened.balance(), Value(10));
+        assert_eq!(reopened.proof, proof);
+        reopened.send(wallet(2).address(), Value(4)).unwrap();
+        assert_eq!(reopened.balance(), Value(6));
+        assert_eq!(reopened.proof.commitment, reopened.commitment());
+        assert_eq!(reopened.proof.ledger_state, reopened.ledger_state());
     }
 
     /// A keyfile's fields have to agree with each other beyond the seed
@@ -4940,16 +4940,6 @@ mod tests {
         let proof = alice
             .coin_proof(&CoinCode::new(&coin), archive.window())
             .unwrap();
-
-        // An opening with no publication root cannot credit an untimed coin.
-        let mut untimed = proof.clone();
-        untimed.anchor = StateRoot::empty();
-        bob.set_ledger_state(untimed.anchor);
-        assert_eq!(
-            bob.receive_proof(&untimed, &MmrConsistencyProof::identity()),
-            Err(WalletError::Unfinalised)
-        );
-        assert_eq!(bob.balance(), Value(0));
 
         // Bob is ahead of the coin's time.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);

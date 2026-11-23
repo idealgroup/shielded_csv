@@ -4,7 +4,7 @@
 
 use crate::{
     account::AccountState,
-    relations::{RelationError, prepare_sigil::PreparedSigil},
+    relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
     vrpc::InclusionResponse,
 };
 
@@ -21,14 +21,14 @@ impl RatchetProof {
     }
 }
 
-/// Check that `ratcheted` is `finalised` (Σ_i) correctly ratcheted, from the
-/// prepared sigil (ξ_i) that published it, with `sigil_blind` opening ξ_i's
-/// commitment to Σ_i's plaintext fields. The proof commits to the output
-/// using `output_blind`.
+/// Check that `claimed` is `finalised` (Σ_i) correctly ratcheted, from the
+/// prepared sigil (ξ_i) that published it, with `blind` opening ξ_i's
+/// commitment to Σ_i's plaintext fields. The output statement uses the
+/// account's proof blind to commit to `ratcheted`.
 ///
-/// `prepared` is the predecessor proof: the spec's `PrepareSigil`, which
-/// verified Σ_i's own validity proof and the exclusion evidence for its key
-/// before the sigil was published. `publication` is the evidence that ξ_i
+/// PCD must verify `prepared` as Ratchet's recursive predecessor and open its
+/// exact sigil commitment to the input state. The host also runs its existing
+/// account sanity check. `publication` is the evidence that ξ_i
 /// landed, checked against the consensus window `uniqueness_window` (`B`, a
 /// public input) by `verify_sigil`, which `check_advance` runs. `sigil_chain`
 /// proves the publication root extends the root the exclusion evidence ended
@@ -36,29 +36,33 @@ impl RatchetProof {
 /// signs against the ledger state it holds, so it passes one proof twice.
 #[allow(clippy::too_many_arguments)]
 pub fn ratchet(
-    finalised: AccountState,
+    finalised: super::Account,
     ratcheted: AccountState,
-    sigil_blind: u128,
-    output_blind: u128,
+    blind: u128,
     prepared: &PreparedSigil,
     publication: InclusionResponse,
     sigil_chain: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
+    ensure(
+        finalised.verify(),
+        "finalised account validity proof does not verify",
+    )?;
+
     super::check_advance(
-        &finalised,
+        &finalised.state,
         &ratcheted,
         prepared,
         &publication,
-        sigil_blind,
+        blind,
         &sigil_chain.into(),
         &ledger_consistency.into(),
         uniqueness_window,
     )?;
     Ok(super::Account::from_transition(
         ratcheted,
-        output_blind,
+        finalised.blind,
         super::RelationProof::Ratchet(RatchetProof),
     ))
 }
@@ -66,38 +70,26 @@ pub fn ratchet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim::coin::Coin;
     use crate::claim::sigil::{Nullifier, Sigil};
     use crate::relations::prepare_sigil::prepare_sigil;
     use crate::vrpc::RangeNonInclusionResponse;
     use crate::{
         ledger::StateRoot,
-        resource::{
-            id::{Address, ID, IDSeed},
-            value::Value,
-        },
+        resource::id::{ID, IDSeed},
         vrpc::RootConsistencyResponse,
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
-    const OUTPUT_BLIND: u128 = 17;
 
-    fn account_with_unfinalised_coin() -> (ID, super::super::Account) {
-        use super::super::{demo_mint::demo_mint, outgoing_coin::update_outgoing_coin_accumulator};
-
-        let (id, account) =
-            crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
-        let amount = Value(1);
-        let mut funded = account.state.clone();
-        funded.mint(amount).unwrap();
-        let account = demo_mint(account, funded, amount).unwrap();
-        let mut debited = account.state.clone();
-        let coin = debited
-            .send(Address(crate::hash::ZERO_DIGEST), amount)
-            .unwrap();
-        (
-            id,
-            update_outgoing_coin_accumulator(account, debited, coin).unwrap(),
-        )
+    /// A coin this account has sent but not yet finalised.
+    fn unfinalised_coin() -> Coin {
+        Coin {
+            identifier: [9u8; 32],
+            recipient: crate::resource::id::Address(crate::hash::ZERO_DIGEST),
+            amount: crate::resource::value::Value(1),
+            anchor: crate::ledger::StateRoot::empty(),
+        }
     }
 
     /// A [`RangeNonInclusionResponse`] for `pubkey` covering one filler block
@@ -215,10 +207,9 @@ mod tests {
         );
 
         let account = ratchet(
-            finalised.state,
+            finalised,
             claimed.clone(),
             7,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -227,7 +218,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state.ledger_state, published_at);
         assert_eq!(account.state.anchor, published_at);
     }
@@ -279,10 +270,9 @@ mod tests {
         );
 
         let account = ratchet(
-            finalised.state,
+            finalised,
             claimed,
             7,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             consistency.proof.clone(),
@@ -292,8 +282,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(account.state.anchor, published_at);
-        // At Ratchet, the account anchor and the proof's ledger root coincide.
-        assert_eq!(account.proof.ledger_state, published_at);
+        // The proof carries the same anchor: the coins' time.
+        assert_eq!(account.proof.anchor, published_at);
     }
 
     #[test]
@@ -308,10 +298,9 @@ mod tests {
         );
 
         ratchet(
-            finalised.state,
+            finalised,
             claimed,
             7,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -414,21 +403,15 @@ mod tests {
     fn ratchets_a_first_publication_after_other_transitions() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
-        let (id, finalised) = crate::testing::genesis_account_at(seed, root);
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
+        finalised.proof.relation = super::super::RelationProof::IncomingCoin(
+            super::super::incoming_coin::IncomingCoinProof,
+        );
+
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
-        let consistency = vrpc.root_consistency_between(&root, &range.root).unwrap();
-        let mut advanced = finalised.state.clone();
-        advanced.ledger_state = range.root;
-        let finalised = super::super::update_ledger_state::update_ledger_state(
-            finalised,
-            advanced,
-            consistency,
-        )
-        .unwrap();
-
         let prepared = prepare(&id, &finalised, 7, &range, &vrpc);
-        let (publication, chain) = land(&mut vrpc, 2, prepared.sigil, &range.root);
+        let (publication, chain) = land(&mut vrpc, 2, prepared.sigil, &StateRoot::genesis());
         let publication_root = publication.root;
 
         let claimed = crate::testing::advanced_account_state(
@@ -441,10 +424,9 @@ mod tests {
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
         let account = ratchet(
-            finalised.state,
+            finalised,
             claimed.clone(),
             7,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -539,10 +521,9 @@ mod tests {
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
         let account = ratchet(
-            finalised.state,
+            finalised.clone(),
             claimed.clone(),
             blind,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -555,7 +536,12 @@ mod tests {
 
     #[test]
     fn ratchet_shifts_keys_and_finalises_sent_coins() {
-        let (id, finalised) = account_with_unfinalised_coin();
+        let seed = IDSeed([5u8; 32]);
+        let root = StateRoot::genesis();
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
+        let coin = unfinalised_coin();
+        finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
+        crate::testing::refresh_account_stub(&mut finalised);
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -579,10 +565,9 @@ mod tests {
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
         let account = ratchet(
-            finalised.state.clone(),
+            finalised.clone(),
             claimed.clone(),
             blind,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -591,9 +576,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
-        assert_eq!(account.proof.ledger_state, publication_root);
+        assert_eq!(account.proof.anchor, publication_root);
         assert_eq!(claimed.pubkey, finalised.state.nullifier_pubkey);
         assert_eq!(claimed.nullifier_pubkey, new_nullifier);
         assert_eq!(claimed.anchor, publication_root);
@@ -605,13 +590,21 @@ mod tests {
         assert_eq!(claimed.sent_count(), 1);
         assert_eq!(claimed.sent_root(), prepared.sent_root);
         assert_eq!(claimed.finalised_index, prepared.sent_count);
-        assert_eq!(account.proof.commitment, claimed.commit(OUTPUT_BLIND));
+        assert_eq!(account.proof.finalised_index, 1);
+        assert_eq!(account.proof.sent_root, claimed.sent_root());
+        assert_eq!(account.proof.ledger_state, publication_root);
+        assert_eq!(account.proof.commitment, claimed.commit(finalised.blind));
     }
 
     #[test]
     #[should_panic(expected = "transition's constraints")]
     fn rejects_a_claimed_state_that_keeps_sent_coins_unfinalised() {
-        let (id, finalised) = account_with_unfinalised_coin();
+        let seed = IDSeed([5u8; 32]);
+        let root = StateRoot::genesis();
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
+        let coin = unfinalised_coin();
+        finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
+        crate::testing::refresh_account_stub(&mut finalised);
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -632,10 +625,9 @@ mod tests {
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
         ratchet(
-            finalised.state,
+            finalised,
             claimed,
             blind,
-            OUTPUT_BLIND,
             &prepared,
             publication,
             sigil_chain,
@@ -657,16 +649,13 @@ mod tests {
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
-        let sigil_blind = 99;
-        let prepared = prepare(&id, &finalised, sigil_blind, &range, &vrpc);
+        let prepared = prepare(&id, &finalised, 99, &range, &vrpc);
         let (publication, ledger_consistency) =
             land(&mut vrpc, 2, prepared.sigil, &StateRoot::genesis());
         let publication_root = publication.root;
 
-        let mut substituted = finalised.state;
-        substituted.balance = Value(1);
         let claimed = crate::testing::advanced_account_state(
-            &substituted,
+            &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             publication_root,
         );
@@ -674,11 +663,12 @@ mod tests {
         let sigil_chain = vrpc
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
+        // Opened with a different blind than the one the sigil was prepared
+        // over.
         ratchet(
-            substituted,
+            finalised,
             claimed,
-            sigil_blind,
-            OUTPUT_BLIND,
+            7,
             &prepared,
             publication,
             sigil_chain,

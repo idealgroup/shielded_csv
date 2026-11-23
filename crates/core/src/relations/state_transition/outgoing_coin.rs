@@ -99,17 +99,10 @@ mod tests {
         .1
     }
 
-    fn funded_account() -> Account {
-        let state = account();
-        let amount = Value(10);
-        let mut claimed = state.state.clone();
-        claimed.mint(amount).unwrap();
-        super::super::demo_mint::demo_mint(state, claimed, amount).unwrap()
-    }
-
     #[test]
     fn debits_balance_and_returns_the_coin() {
-        let state = funded_account();
+        let mut state = account();
+        state.state.mint(Value(10)).unwrap();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
@@ -117,7 +110,7 @@ mod tests {
 
         let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin).unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(claimed.balance, Value(6));
         assert_eq!(claimed.sent_count(), 1);
@@ -127,6 +120,8 @@ mod tests {
                 &crate::state::account::account_state::sent_coins_mmr(&[coin])
             )
         );
+        assert_eq!(account.proof.sent_root, claimed.sent_root());
+        assert_eq!(account.proof.ledger_state, claimed.ledger_state);
         assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
@@ -155,7 +150,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "already carries an anchor")]
     fn rejects_an_outgoing_coin_that_claims_a_finalisation_time() {
-        let state = funded_account();
+        let mut state = account();
+        state.state.mint(Value(10)).unwrap();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
@@ -172,7 +168,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "does not match its derivation")]
     fn rejects_a_coin_with_the_wrong_identifier() {
-        let state = funded_account();
+        let mut state = account();
+        state.state.mint(Value(10)).unwrap();
 
         let recipient = Address(ZERO_DIGEST);
         let amount = Value(4);

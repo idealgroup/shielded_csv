@@ -110,6 +110,9 @@ pub fn genesis_account_at(
 pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Account) {
     account.proof.commitment = account.state.commit(account.blind);
     account.proof.ledger_state = account.state.ledger_state;
+    account.proof.anchor = account.state.anchor;
+    account.proof.sent_root = account.state.sent_root();
+    account.proof.finalised_index = account.state.finalised_index;
 }
 
 /// The state [`crate::relations::state_transition::ratchet::ratchet`] should

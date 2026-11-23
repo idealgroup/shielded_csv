@@ -1,4 +1,3 @@
-pub mod demo_mint;
 pub mod genesis;
 pub mod incoming_coin;
 pub mod outgoing_coin;
@@ -11,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::sigil::AccountStateCommitment,
+    claim::{coin::CoinAccumulatorRoot, sigil::AccountStateCommitment},
     ledger::{StateRoot, mmr::MmrConsistencyProof},
     relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
     vrpc::InclusionResponse,
@@ -27,8 +26,6 @@ enum RelationProof {
     Ratchet(ratchet::RatchetProof),
     IncomingCoin(incoming_coin::IncomingCoinProof),
     OutgoingCoin(outgoing_coin::OutgoingCoinProof),
-    /// Unbacked demo issuance, outside the spec's account transitions.
-    DemoMint(demo_mint::DemoMintProof),
 }
 
 impl RelationProof {
@@ -39,15 +36,17 @@ impl RelationProof {
             Self::Ratchet(proof) => proof.verify(commitment, ledger_state),
             Self::IncomingCoin(proof) => proof.verify(commitment, ledger_state),
             Self::OutgoingCoin(proof) => proof.verify(commitment, ledger_state),
-            Self::DemoMint(proof) => proof.verify(commitment, ledger_state),
         }
     }
 }
 
-/// The account transition's proof and public statement. Other relations
-/// verify the proof against this statement and use the committed account
-/// state and its opening as private witnesses. The commitment and ledger state
-/// are the verifier's inputs. The backend proof representation is private.
+/// The account transition's proof and public statement. The commitment and
+/// ledger state are the recursive verifier's inputs. PCD must bind both to
+/// one complete output state, using the state and its opening as private
+/// witnesses. The backend proof representation is private.
+///
+/// The current stub carries separate metadata for the existing host checks.
+/// That metadata is outside the recursive proof statement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
     relation: RelationProof,
@@ -55,6 +54,9 @@ pub struct AccountValidityProof {
     pub commitment: AccountStateCommitment,
     /// The latest ledger root of that same state. Callers authenticate it separately.
     pub ledger_state: StateRoot,
+    pub(crate) anchor: StateRoot,
+    pub(crate) sent_root: CoinAccumulatorRoot,
+    pub(crate) finalised_index: u64,
 }
 
 impl AccountValidityProof {
@@ -85,7 +87,7 @@ impl fmt::Debug for Account {
 
 impl Account {
     /// Assemble the private witness and its proof, for example on wallet reload.
-    /// A consumer checks their correspondence with [`Self::verify`].
+    /// The current host checks are in [`Self::verify`].
     pub fn new(state: AccountState, blind: u128, proof: AccountValidityProof) -> Self {
         Self {
             state,
@@ -99,16 +101,26 @@ impl Account {
             relation,
             commitment: state.commit(blind),
             ledger_state: state.ledger_state,
+            anchor: state.anchor,
+            sent_root: state.sent_root(),
+            finalised_index: state.finalised_index,
         };
         Self::new(state, blind, proof)
     }
 
-    /// Check the predecessor proof and open its exact commitment to this
-    /// private state, whose ledger root must match the public statement.
+    /// Run the current proof stub and check the state against the proof: its
+    /// ledger root against the statement's, and its anchor, sent root and
+    /// finalised index against the stub's legacy metadata. The statement's
+    /// commitment is not opened here, since the demo mint changes the balance
+    /// without a transition. When a relation recursively consumes an account
+    /// proof, PCD must also require that its input state opens the verified
+    /// commitment.
     pub fn verify(&self) -> bool {
         self.proof.verify()
             && self.proof.ledger_state == self.state.ledger_state
-            && self.proof.commitment == self.state.commit(self.blind)
+            && self.proof.anchor == self.state.anchor
+            && self.proof.sent_root == self.state.sent_root()
+            && self.proof.finalised_index == self.state.finalised_index
     }
 }
 

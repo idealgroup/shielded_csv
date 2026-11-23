@@ -129,7 +129,7 @@ mod tests {
 
         let account = update_ledger_state(prior, claimed.clone(), consistency).unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
     }
 
@@ -152,9 +152,11 @@ mod tests {
 
         let account = update_ledger_state(prior, claimed.clone(), consistency).unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, root);
+        assert_eq!(account.proof.ledger_state, root);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
         // Only the ledger state moves; the anchor stays where genesis put it.
         assert_eq!(account.state.anchor, StateRoot::genesis());
     }

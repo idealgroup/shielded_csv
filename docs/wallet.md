@@ -97,28 +97,28 @@ the receiver's ledger state. Services supply proofs within vRPC retention, with
 archive fallback beyond it. See `crates/wallet/src/wallet.rs` and
 `crates/wallet/src/service.rs` (`update_ledger_state`, `fetch_consistency`, `Wallet::update_ledger_state`).
 
-Each wallet transition runs the relation that checks it
+Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`): genesis at creation, the
 outgoing-coin relation on a send, the incoming-coin relation on a receive,
 update ledger state, and ratchet, plus the spec's PrepareSigil at
 `finalise`. The wallet persists the latest account proof, whose statement
-carries the complete state commitment and latest ledger root. `Wallet::build`
-checks the stored state and blind against that commitment and checks the
-ledger root. `mint` runs an unbacked demo transition that checks the
-predecessor and returns a demo proof marker for the credited state.
+carries the complete output commitment and latest ledger root of that
+transition. With recursive verification stubbed, `Wallet::build` checks the
+stored proof's ledger root, anchor, sent root and finalised index against the
+state, and does not open its commitment.
+The demo's `mint` changes the balance directly and keeps the last proof.
+The next checked transition records its own output commitment and ledger root.
 
 The pending sigil is kept **prepared** in a `PreparedSigil`, which contains
-the sigil, the exclusion root `ℓ_t` and its ordinal, and the sent root and
-count. `prepare_sigil` checks the account proof, opens its commitment and the
-sigil's commitment to the same state, and verifies the key and exclusion
-range. The wallet uses its stored state blind for both openings. Preparation
-also checks a private MMR consistency proof from the state's
-`ledger_state` to the exclusion endpoint, so value received on another
-history cannot be hidden in the prepared state. `Wallet::finalise` requires
-these roots to be equal and supplies an identity proof. Root authentication
-remains external and recursive verification remains a stub. Ratchet opens
-the sigil commitment in the prepared proof, checks publication and returns
-the next account proof. A payee needs the prepared proof and publication
+the sigil, exclusion root `ℓ_t` and its ordinal, and sent root and count.
+`prepare_sigil` checks the account proof with the stub and opens the sigil's
+commitment to the state using the wallet's stored blind. It also checks the
+key, exclusion range, and a private MMR consistency proof from the state's
+`ledger_state` to `ℓ_t`. `Wallet::finalise` requires those two roots to be equal
+and supplies an identity proof. The future PCD prover must open the verified
+account proof's commitment and the sigil commitment to the same state.
+Ratchet opens the input state against the sigil in the prepared proof and
+checks its publication. A payee uses the prepared proof and publication
 evidence to complete a pending coin.
 
 Pending-payment failure regressions run in both sequencing modes. The L1

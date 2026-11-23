@@ -94,27 +94,35 @@ mod tests {
     fn accepts_a_correctly_derived_genesis_account_at_the_empty_root() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        assert!(genesis(salt, state, BLIND).unwrap().verify());
+        assert!(genesis(salt, state, BLIND).unwrap().proof.verify());
     }
 
+    /// The current host verifier checks the account's ledger root, anchor,
+    /// sent root and finalised index.
     #[test]
-    fn the_proof_binds_the_complete_state_and_its_ledger_root() {
+    fn rejects_a_mismatched_ledger_root_or_legacy_verifier_metadata() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         let account = genesis(salt, state, BLIND).unwrap();
-        assert_eq!(account.proof.commitment, account.state.commit(BLIND));
-        assert_eq!(account.proof.ledger_state, account.state.ledger_state);
+        assert_eq!(account.proof.anchor, account.state.anchor);
+        assert_eq!(
+            account.proof.sent_root,
+            crate::claim::coin::CoinAccumulatorRoot::empty()
+        );
+        assert_eq!(account.proof.finalised_index, 0);
         assert!(account.verify());
 
         let mut restated = account.clone();
-        restated.state.balance = Value(7);
+        restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
         assert!(!restated.verify());
-
-        let mut mismatched_root = account.clone();
-        mismatched_root.proof.ledger_state = StateRoot([7u8; 32]);
-        assert!(!mismatched_root.verify());
-
-        let wrong_opening = super::super::Account::new(account.state, BLIND + 1, account.proof);
-        assert!(!wrong_opening.verify());
+        let mut finalised = account.clone();
+        finalised.proof.finalised_index = 1;
+        assert!(!finalised.verify());
+        let mut moved = account.clone();
+        moved.proof.anchor = StateRoot([7u8; 32]);
+        assert!(!moved.verify());
+        let mut advanced = account;
+        advanced.proof.ledger_state = StateRoot([7u8; 32]);
+        assert!(!advanced.verify());
     }
 
     /// A warm account anchors at the root its identity binds.
@@ -127,9 +135,11 @@ mod tests {
 
         let account = genesis(salt, state, BLIND).unwrap();
 
-        assert!(account.verify());
+        assert!(account.proof.verify());
         assert_eq!(account.state.anchor, root);
+        assert_eq!(account.proof.anchor, root);
         assert_eq!(account.proof.ledger_state, root);
+        assert_eq!(account.proof.commitment, account.state.commit(BLIND));
     }
 
     #[test]

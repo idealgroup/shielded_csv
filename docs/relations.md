@@ -9,8 +9,8 @@ The spec's relations as executable checkers. Each takes the witnesses a prover
 would present — the claimed output state included — and constrains them against
 each other, returning the first violated constraint as a `RelationError`
 naming it, so a wallet can run them on its own transitions. `state_transition` holds
-genesis, ledger state update, ratchet, incoming and outgoing coin transitions,
-and the demo mint transition. `prepare_sigil` holds the spec's PrepareSigil and
+the five account transitions (genesis, update ledgerState, ratchet, incoming
+coin, outgoing coin); `prepare_sigil` holds the spec's PrepareSigil and
 `verifySigil`, `coin` the coin proof and the pending coin a payee completes
 it from, and `exclusion` and `publication` the evidence checks they share.
 
@@ -57,50 +57,52 @@ question, settled out of circuit with the validator (`crates/core/src/validator.
 a root from which it can verify extension. Consistency alone does not establish
 consensus validity; the [validator trust boundary](status.md) still applies.
 
-An `AccountValidityProof` carries a commitment to the complete output state
-and that state's latest `ledger_state`. The state and its opening are private
-witnesses. Each relation consuming an account proof calls `Account::verify`,
-which invokes the predecessor verifier and checks that the supplied state
-opens its commitment and has its stated ledger root. These statement fields
-and opening checks define the contract the recursive proof backend enforces.
-The backend proof representation is internal to the proof type.
+Each account transition produces an `AccountValidityProof` whose statement
+carries the complete output commitment and the output's latest `ledger_state`.
+The commitment uses the transition's output state and private blind. The
+backend proof representation is internal. The recursive verifier is currently
+a stub. The Rust `Account::verify` check compares the statement's
+`ledger_state` and the existing `anchor`, `sent_root`, and `finalised_index`
+metadata with the input state. It does not open the commitment, because the
+demo `mint` changes the balance without a transition.
 
-`prepare_sigil` checks that the same state also opens the sigil's commitment.
-It checks the key and exclusion range and exposes a `PreparedSigil` containing
-the exact sigil, the exclusion root `ℓ_t` and its ordinal, and the sent root and
-count. `ratchet` takes the prepared proof as its predecessor, opens that exact
-sigil's commitment to its input state, checks publication and constrains the
-transition before returning the new state's proof. A payee uses the prepared
-proof, publication, and a sent-coin opening to complete the coin proof when
-the sigil lands. The account proof remains with the sender.
+In real PCD, an account transition must prove that both public statement
+fields describe the same output state. A successor that takes an account
+proof must recursively verify it and check that its private input state and
+blind open the certified commitment and agree with the certified `ledger_state`.
+`PrepareSigil` must use that same state to open the signed sigil commitment.
+The two commitments may use different blinds. `Ratchet` takes the prepared
+proof as its recursive predecessor and must open the commitment from that
+proof's exact sigil to the Ratchet input state.
 
-The private history proof in `prepare_sigil` ties the committed state's
-`ledger_state` to `ℓ_t`, and the later publication check ties `ℓ_t` to `ℓ_pub`.
-The wallet locates the account anchor at the start of its next exclusion range
-by opening the anchor root's newest block. The account proof and commitment
-openings remain private witnesses of preparation.
+The Rust implementation already opens the sigil commitment in `prepare_sigil`
+and `ratchet`. Preparation checks the key and exclusion range and exposes the
+sigil, exclusion root `ℓ_t` and its ordinal, and the sent root and count in
+`PreparedSigil`. Its private history proof shows `state.ledger_state ≼ ℓ_t`.
+Ratchet keeps the existing `Account::verify` sanity check, opens the input state
+against the prepared sigil, checks `ℓ_t ≼ ℓ_pub` and publication of that sigil,
+and constrains the output state. A payee uses the prepared proof, publication,
+and a sent-coin opening to complete the coin proof when the sigil lands. The
+account proof stays with the sender. When a relation needs the account anchor's
+position, a proof locates the anchor root's newest block.
 
 `genesis` checks an account's identity against its anchor and genesis
 `pubkey` (with the salt as witness), and `check_advance` carries `identity`
 forward unchanged, so every later state is bound by that one check. An
 account's first publication is an ordinary `ratchet`.
 
-The wallet runs these checkers on its own transitions and persists the
-`Account.proof` each returns. See `Wallet::advance` and `Wallet::ratchet` in
-`crates/wallet/src/wallet.rs`.
-The demo mint transition checks the predecessor opening, credits the balance
-with checked arithmetic and returns a demo proof marker bound to the updated
-state. This is unbacked issuance for the demo. Accepting demo mint in a real
-proof system would require an explicit issuance policy.
+The wallet runs these checkers on its own transitions (`Wallet::advance` in
+`crates/wallet/src/wallet.rs`) and persists the account proof each returns.
 
 ## Proof boundary
 
 `TxProof`, the relation proof markers, `PrepareSigilProof` and
-`CoinRelationProof` have stub verification. The commitment openings,
-Merkle/MMR checks and transition constraints execute in Rust. A recursive
-prover and verifier still need to enforce those constraints against the
-[spec's proof statements](spec.md#account-proof-binding). Callers verify
-validator signatures outside the relations.
+`CoinRelationProof` have stub verification. Hash derivations, sigil commitment
+openings, Merkle/MMR checks and transition constraints execute in Rust. The
+recursive verifier must authenticate the proof statements, and its circuits
+must enforce the complete predecessor-state openings in the
+[spec](spec.md#account-proof-binding). Callers verify validator signatures
+outside the relations.
 
 When adding a constraint, keep a valid transition and a rejected violating
 witness in the existing module tests. Use the
