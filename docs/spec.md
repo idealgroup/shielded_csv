@@ -209,7 +209,7 @@ Anyone can construct the deposit coin proof from public data; the recipient need
 
 A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment** $w$ (see [Data structures](#data-structures)) to an L1 output script $s$ under a salt $r$. The bridge pays $s$ once the coin is finalised. Consensus and the account relations are unchanged.
 
-1. The sender constructs the outgoing coin $(\mathsf{coinTag},w,v)$ with $\mathsf{Send}$, which constrains nothing about the recipient field. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
+1. The sender constructs the outgoing coin $(\mathsf{coinID},w,v)$ with $\mathsf{Send}$. The transition binds $w$ into the coin identifier and outgoing leaf. The bridge checks its opening separately. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
 2. The sender hands the bridge the **claim**: the contents of the handoff of [Payment flow](#payment-flow) step 4, unencrypted, plus the opening $(s,r)$. It may then go offline.
 3. The bridge checks the claim as a recipient checks a handoff. It also checks that $w$ opens to $(s,r)$, that $(s,v)$ meets its conditions (see [Bridge](#bridge)), and that the coin’s withdrawal key is not in its paid set. It returns a signed acknowledgement, which promises payment only on finalisation.
 4. Once the sigil has $D$ L1 confirmations, the bridge completes the coin proof from $\pi_{\mathsf{prep}}$ and its own publication proof, as a recipient would ([Payment flow](#payment-flow), step 6). It verifies the proof.
@@ -344,29 +344,14 @@ To receive a coin, the recipient proves that its address opens to the receiving 
 
 A coin contains:
 
-* **$\mathsf{coinTag}$**: A 32-byte identifier chosen by the sender, unique among the coins it sends to one recipient. It need not be globally unique and may be negotiated by sender and recipient.
+* **$\mathsf{coinID}$**: The 32-byte identifier under which the recipient records the coin. For an account coin, [Send](#send-outgoing-coin) derives and commits it in the outgoing leaf. The [deposit coin proof](#deposit-coin-proof) derives the deposit identifier from the authenticated deposit leaf under its own domain separator.
 * **$\mathsf{recipient}$**: The recipient’s address, or a withdrawal commitment.
 * **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
-* **$\mathsf{coinID}$**: The identifier under which the recipient records the coin, derived from $\mathsf{coinTag}$ by the coin proof. This field is absent from the immutable outgoing leaf.
-* **$\mathsf{anchor}$**: A ledger root under which the coin is proved finalised. This field is absent from the immutable outgoing leaf and supplied by the coin proof.
+* **$\mathsf{anchor}$**: A ledger root under which the coin is proved finalised, supplied by the coin proof.
 
-The immutable outgoing leaf consists of:
+The immutable outgoing leaf for an account coin consists of $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$. The sender identity and authenticated append index in the derivation distinguish debits from different accounts and successive debits from the same account, including payments with equal terms. The coin proof establishes membership of the leaf without disclosing the sender state used to derive its identifier.
 
-$$
-(\mathsf{coinTag},\mathsf{recipient},\mathsf{value}).
-$$
-
-The coin proof derives $\mathsf{coinID}$ under a domain separator that names the kind of coin it proves:
-
-$$
-\mathsf{coinID}=
-\begin{cases}
-\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag}) & \text{for a coin sent by an account,}\\
-\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag}) & \text{for a deposit coin.}
-\end{cases}
-$$
-
-The domains are disjoint, so a coin sent by an account never carries the ID of a deposit coin, whatever $\mathsf{coinTag}$ its sender chose. Without this, anyone who learns a pending deposit’s outpoint could send a coin with the deposit’s ID to its recipient and make the deposit unreceivable.
+The account and deposit derivations have separate domains. Colliding an account coin with the identifier of a known deposit requires finding a hash collision or preimage.
 
 The coin proof supplies the publication root of a sigil that finalises the coin. This may be later than the publication that first finalised it. Outgoing entries never change or leave the account’s accumulator, so every later sigil of the same account finalises them too.
 
@@ -376,9 +361,9 @@ The receiver records the supplied anchor, but replay protection uses only $\math
 
 A **withdrawal commitment** $w=\mathsf{H}_{\mathsf{wd}}(\mathsf{len}(s)\,\|\,s\,\|\,r)$ is a hiding, binding commitment to a raw L1 output script $s$, using a uniformly random 32-byte salt $r$. It replaces an address in the coin’s $\mathsf{recipient}$ field. Domain separation from the address commitment prevents a value from opening as both.
 
-The **withdrawal key** $\mathsf{H}_{\mathsf{wk}}(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ is a domain-separated hash of the outgoing leaf. The bridge records paid coins under this key.
+The **withdrawal key** is $\mathsf{H}(0x0f\,\|\,\mathsf{coinID}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value}_{\mathrm{le64}})$, using the same byte-string hash as [Send](#send-outgoing-coin). It hashes the outgoing leaf’s fields under a dedicated tag. The binding commitment $w$ fixes the script. Independently valid debits with the same commitment and amount have distinct coin identifiers and withdrawal keys.
 
-The bridge pays each leaf once, using its hash as the withdrawal key. Using $\mathsf{coinID}=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$ instead would allow someone who learned a pending coin’s tag to withdraw a separate coin with the same tag first, blocking the original claim. The salt does not affect this attack. The binding commitment $w$ fixes the script; another leaf paying the same script requires another $\mathsf{Send}$.
+The bridge records paid coins under this key. A replacement handoff or a later proof of the same immutable leaf has the same key, so the bridge pays the debit at most once.
 
 #### Sigil
 
@@ -459,7 +444,7 @@ as the first accepted sigil of block $h$. It carries no signature: consensus pro
 
 #### Invoices and payment requests
 
-Invoices follow [Taproot Asset addresses](https://github.com/bitcoin/bips/pull/1489) as a [bech32m](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) string whose human-readable part names the network:
+Invoices follow [Taproot Asset addresses](https://github.com/bitcoin/bips/pull/1489) as a [bech32m](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) string whose human-readable part names the chain family:
 - `scsv` (mainnet)
 - `tscsv` (test networks)
 - `rscsv` (a local, in-memory ledger)
@@ -468,13 +453,14 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 
 | Type | Field | Value |
 |---|---|---|
-| 0 | version | `u8`, required, `0` |
+| 0 | version | `u8`, required, `1` |
 | 2 | address | 64 bytes, required: the public opening $Q\,\|\,b$ of the payee's diversified address, $Q$ x-only; the payer pays $\mathsf{H}_{\mathsf{addr}}(Q,b)$ |
 | 3 | courier | optional UTF-8 URL with no userinfo, query or fragment, `https` or, for a loopback host only, `http`, in the form of a courier’s public URL (lowercase, no default port, a path of unreserved characters with no empty or dot segments), since mailbox signatures cover its origin and path as written: where the payer delivers [courier messages](#courier-messages) |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
 | 8 | nonce | 16 bytes, required, random: tells two otherwise equal requests apart |
 | 10 | signature | 64 bytes, required: BIP340 signature by the key $Q$ of the address in type 2 |
+| 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
 
 Types appear in strictly increasing order, once each.
 
@@ -482,7 +468,7 @@ An unknown even type is refused and an unknown odd type skipped, so later versio
 
 Requests may contain up to 1023 characters. Exceeding 90 characters slightly reduces the checksum guarantees.
 
-A payer refuses a request for another network. A bare 32-byte address is not a request: it carries no address key, so the payer could neither check who made it nor encrypt the handoff. Parties share an address only as its public opening, in a request or a contact card; a deposit address, which the depositor writes to L1, is the one exception.
+Before debiting, the payer verifies the signature and requires the chain family and signed `NetworkId` to match the deployment configured in its wallet. It refuses version 0 requests. A recipient reissues older invoices and cards on the current deployment. A bare 32-byte address is not a request: it carries no address key, so the payer could neither check who made it nor encrypt the handoff. Parties share an address only as its public opening, in a request or a contact card; a deposit address, which the depositor writes to L1, is the one exception.
 
 Without a courier, the payer delivers the coin handoff directly, sealed as on a courier. A payee that runs the courier it names, or names one unique to a payer, learns that payer’s network origin whenever it delivers.
 
@@ -492,7 +478,7 @@ $$
 \mathsf{H}_{\mathsf{req}}(s),
 $$
 
-where $\mathsf{H}_{\mathsf{req}}$ is a domain-separated hash and $s$ is the request’s network human-readable part, length-prefixed, followed by the bytes of its records in order with the signature record left out. $s$ covers the network’s human-readable part and every other record as received, including unknown odd records. A request whose signature does not verify is refused. The signed hash $\mathsf{H}_{\mathsf{req}}(s)$ also names the request: it is the **request hash**, and the nonce makes it differ between requests that are otherwise the same.
+where $\mathsf{H}_{\mathsf{req}}$ is a domain-separated hash and $s$ is the request’s network human-readable part, length-prefixed, followed by the bytes of its records in order with the signature record left out. $s$ covers the network’s human-readable part and every other record as received, including the deployment ID and unknown odd records. A request whose signature does not verify is refused. The signed hash $\mathsf{H}_{\mathsf{req}}(s)$ also names the request: it is the **request hash**, and the nonce makes it differ between requests that are otherwise the same.
 
 The signature shows that the owner of the paid address made the request with exactly its fields: nobody can change its courier, amount or memo without that address’s key, so a party that learnt an address cannot send requests for it that route the handoff to a courier of its own. The signature names no sender. A request one contact sends another travels in an authenticated [courier message](#courier-messages), which proves its sender to the payer alone.
 
@@ -683,7 +669,7 @@ $$
 **Checks**
 
 1. $\Pi_{\mathsf{pub}}$ proves inclusion of the exact sigil in the $\mathsf{sigilRoot}$ at height $n$, where $n=h(\ell_{\mathsf{pub}}).$
-2. The history proof $\pi_t$ shows that $\ell_t$ is a prefix of $\ell_{\mathsf{pub}}$.
+2. The history proof $\pi_t$ shows that $\ell_t$ is a prefix of $\ell_{\mathsf{pub}}$. The authenticated prefix leaf count determines the ordinal $t$ of the exclusion endpoint.
 3. The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ The exclusion interval $\mathsf{PrepareSigil}$ proves and consensus’s uniqueness window then together cover every possible earlier publication, from the account anchor through publication.
 
 $\mathsf{verifySigil}$ reads no account state: its inputs are a sigil, two ledger roots and the proofs linking them. Anyone who holds $\pi_{\mathsf{prep}}$ can therefore run it once the sigil is published.
@@ -787,12 +773,18 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
 1. Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
 2. Check $\sigma.\mathsf{balance}\ge c.\mathsf{value}$.
 3. Check that $\mathsf{c.anchor}$ is unset.
-4. Set $\sigma'.\mathsf{balance} =\sigma.\mathsf{balance}-c.\mathsf{value}.$
-5. Prove that the outgoing coin is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
-6. Set the new authenticated length to $N+1$, without overflow.
-7. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
-
-The wallet must avoid reusing a coin tag for the same recipient. The recipient cannot consume both coins.
+4. Set $\sigma'.\mathsf{balance}=\sigma.\mathsf{balance}-c.\mathsf{value}$.
+5. Compute the coin identifier from the sender state after the debit and before the append, using the input’s authenticated sent count $N$.
+   $$
+   \begin{aligned}
+   d &= \mathsf{H}(0x21\,\|\,\sigma.\mathsf{id}\,\|\,\sigma'.\mathsf{balance}_{\mathrm{le64}}\,\|\,\sigma.\mathsf{pubkey}),\\
+   c.\mathsf{coinID} &= \mathsf{H}(0x22\,\|\,d\,\|\,N_{\mathrm{be64}}\,\|\,c.\mathsf{recipient}\,\|\,c.\mathsf{value}_{\mathrm{le64}}).
+   \end{aligned}
+   $$
+   $\mathsf{H}$ is the protocol’s [byte-string hash](protocol.md#hashing). The constants are one-byte tags. The account ID, x-only public key, recipient and digest $d$ are each 32 bytes. The balance, index and value are unsigned 64-bit integers with the indicated byte order.
+6. Prove that the outgoing coin, with this identifier, is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
+7. Set the new authenticated length to $N+1$, without overflow.
+8. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
 
 <a id="ratchet"></a>
 
@@ -856,7 +848,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 
 1. Recursively verify $\pi_c$, bound to the exact coin and supplied anchor.
 2. Verify that $\mathsf{c.recipient}=\mathsf{H}_{\mathsf{addr}}(Q,\mathsf{H}_{\mathsf{bid}}(\sigma.\mathsf{id},r))$.
-3. Verify that $\mathsf{c.coinID}$ is absent from $\sigma.\mathsf{receivedCoins}$.
+3. Verify that the coin identifier authenticated by $\pi_c$ is absent from $\sigma.\mathsf{receivedCoins}$. A new publication proof or anchor for the same debit uses the same key.
 4. Merge the ledger views:
    * If the account ledger root is a proper prefix of the coin anchor, invoke $\mathsf{updateLedgerState}$ with the coin anchor as target.
    * If the coin anchor is a proper prefix of the account ledger root, verify that history proof and preserve $\mathsf{ledgerState}$.
@@ -991,12 +983,12 @@ Both cases below expose the same public statement. The [account-coin case](#fina
 
 | Field | Meaning |
 | --- | --- |
-| $\mathsf{coinID}$ | Identifier derived from the private leaf’s coin tag. |
+| $\mathsf{coinID}$ | Identifier authenticated by account-coin leaf membership or derived from the proved deposit leaf. |
 | $\mathsf{value}$, $\mathsf{recipient}$ | Value and recipient of the opened coin. |
 | $\mathsf{anchor}$ | Supplied publication root under which the coin is finalised. |
 | $R$, $N$ | Sent-coin accumulator descriptor and authenticated length under which the leaf is opened. |
 
-$\mathsf{Receive}$ verifies a coin proof under a single verification key. The proof establishes one of the two cases below, each deriving $\mathsf{coinID}$ under its own domain separator (see [Coin](#coin)).
+$\mathsf{Receive}$ verifies a coin proof under a single verification key. The proof establishes one of the two cases below and binds the coin identifier and terms to its leaf (see [Coin](#coin)).
 
 $R$, $N$ and the anchor are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of that sigil’s coin proofs. This is why $R$ and $N$ are public: a batch payment costs the sender one proof over its state, and each recipient completes its own coin proof from a membership opening. Recipients can recognise coins paid in the same finalisation.
 
@@ -1015,14 +1007,14 @@ A recipient holding $\pi_{\mathsf{prep}}$ also learns the exact sigil $\xi$ and 
 > | $\pi_{\mathsf{prep}}$ | Prepared-sigil proof. |
 > | $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ | Publication proof and publication ledger root. |
 > | $\pi_t$ | History proof from the exclusion endpoint to the publication root. |
-> | Outgoing leaf, membership path, $i$ | Leaf $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$, its opening under $R$, and zero-based index. |
+> | Outgoing leaf, membership path, $i$ | Leaf $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$, its opening under $R$, and zero-based index. |
 >
 > **Constraints**
 >
 > 1. Recursively verify $\pi_{\mathsf{prep}}$, whose statement gives $\xi$, $\ell_t$, $R$ and $N$.
 > 2. Execute $\mathsf{verifySigil}(\xi,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)$.
-> 3. Verify membership of the immutable outgoing leaf $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ at zero-based index $i$ under $R$.
-> 4. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$.
+> 3. Verify membership of the immutable outgoing leaf $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$ at zero-based index $i$ under $R$.
+> 4. Check that the public identifier, recipient and value equal those in the opened leaf. The recursively certified account history enforces the identifier derivation at $\mathsf{Send}$.
 > 5. Constrain $0\le i<N$.
 > 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
 >
@@ -1256,6 +1248,25 @@ There are two modes:
 The outer envelope does not carry its mode. A wallet first tries base mode, then checks contact authentication only where the mailbox has a contact assignment. The courier can infer relationships from mailbox use, message sizes and network origins.
 
 Leaking a sender’s key reveals none of the messages it sent, since the ephemeral key behind each $\mathsf{enc}$ is discarded. A card key is also the key its owner receives under, so its leak reveals what the contact sent to that card, and lets its holder forge messages to that card and move the relationship to a card of its own with a contact update; the owner then has to introduce itself again. Every key derives from the seed, so a leaked seed reveals every message the wallet received.
+
+**Direct handoff files.** A detached handoff is the ASCII prefix
+`glass-handoff-v1:` followed by lowercase hexadecimal for
+`salt ‖ selector ‖ enc ‖ ct`. The salt is 16 fresh random bytes and the
+selector is the 32-byte BIP340 tagged SHA-256 hash with tag
+`scsv/direct-selector/v1` of the 32-byte deployment `NetworkId`, the
+32-byte recipient address and the salt, in that order. The receiver matches
+the selector against addresses it issued on its current network. Someone who
+already knows an address can test whether the file targets it. The salt prevents
+using the selector as a stable address. The file size and the fact that it
+contains a handoff remain visible.
+
+The cipher suite and plaintext message encoding are those of a courier coin
+handoff. The outer base-mode HPKE `info` uses the same network, address and
+salt preimage with tag `scsv/direct-handoff/v1`. Optional inner attribution
+uses `scsv/direct-attribution/v1` and the usual hash of the wire-encoded
+handoff. The receiver requires the coin's recipient to equal the address that
+opened the envelope and then checks the coin as usual. The envelope
+`enc ‖ ct` is at most 512 KiB. Direct imports require this sealed format.
 
 The messages are:
 

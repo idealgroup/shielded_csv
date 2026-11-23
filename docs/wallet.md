@@ -249,10 +249,10 @@ but it is not yet in the ledger, and the account makes no other transition until
 and is ratcheted on. Frontends label a published payment preconfirmed only while
 `WalletService::holds_receipt` is true. Under validator sequencing, `ratchet` advances each payment's independent
 `Transfer::confirmation` to `L2Confirmed`, and persists it, as soon as the publication proof matches the
-exact pending sigil and verifies under a validator-attested root, before it
-fetches the consistency proof and runs the ratchet relation; their confirmation becomes
-`Confirmed` when the ratchet completes. It also asks which DA transaction carried the sigil
-(`/publication/{nullifier}`) and keeps it on each payment (`Transfer::txid`),
+exact pending sigil, verifies under a validator-attested root, and chains from
+the sigil's exclusion endpoint within its admissible interval. Their confirmation
+becomes `Confirmed` when the ratchet completes. It also asks which DA transaction carried
+the sigil in the authenticated block (`/publication/{nullifier}?root={root}`) and keeps it on each payment (`Transfer::txid`),
 for the block-explorer link. Under validator sequencing the sigil's block
 reaches the DA layer only after the ratchet, in a batch, so the lookup finds
 nothing then, and a coin's proof usually arrives before its sender's block
@@ -384,12 +384,14 @@ the wallet fetches the publication proof under a root the validator attests
 and the consistency proof from the sigil's exclusion root to it, completes
 each coin's proof (`PendingCoin::complete`, the spec's account coin case) and
 credits it as a proof handed over whole — the payer need not have ratcheted,
-nor be online. A pending coin is dropped as expired only when a verified
-range from its exclusion root to a validator-attested root proves the key
-absent throughout and at least `A` blocks have elapsed: the next block cannot
-accept its anchor. The vRPC supplies that range, with the archive as fallback;
-unavailable evidence leaves the coin pending. A missing inclusion response or
-an unverified ordinal cannot establish expiry. The payer re-signs and hands
+nor be online. Inclusion lookup starts strictly after the exclusion root.
+The wallet authenticates the publication root and checks its append-only
+extension from the exclusion root. Only a same-key publication in the next
+`A` history blocks can complete or supersede the candidate. To expire an
+unpublished candidate, it verifies canonical absence through the last
+admissible block, using historical evidence even if the tip has moved on.
+The archive can fill retention gaps. Missing evidence leaves the candidate
+pending. The payer re-signs and hands
 the coins over again. Invalid node-supplied consistency or receiver-history
 proofs leave pending coins retryable, including after reload; only failures
 intrinsic to the coin consume it.
@@ -397,8 +399,9 @@ With the demo publisher key, whose secret is public, anyone can sign a
 receipt, so a pending coin is as good as the publisher behind it. A `409 in-ledger` means the key is spent: `publish` fetches
 the publication proof, under a root the validator attests, and when it shows this very sigil (landed after an
 attempt whose answer was lost) proceeds without a receipt; when it shows
-another sigil under the key — another copy of the wallet, such as one restored
-from an older backup, published first — the pending sigil can never land and
+another sigil under the key within the authenticated interval — another copy
+of the wallet, such as one restored from an older backup, published first —
+the pending sigil can never land and
 `publish` fails (`Error::SpentByAnotherCopy`); a vRPC that does not serve the
 publication yet leaves the sigil pending (`Error::NotOnLedger`). A
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
@@ -416,8 +419,9 @@ until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratche
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
-`Ledger::anchor_is_fresh`), and on that answer `publish` proves the sigil
-dead, drops it, and signs afresh in the same command. A root the publisher's
+`Ledger::anchor_is_fresh`). On that answer `publish` proves the sigil
+dead and proves the key absent from the account anchor through the authenticated
+tip before discarding the old signed state and signing afresh. A root the publisher's
 ledger has never had is a different answer (`SubmitError::UnknownAnchor`,
 HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
 sigil stays pending and `publish` says to resend later. While it is
@@ -537,9 +541,12 @@ the entry. This includes invalid history consistency proofs from a vRPC or
 archive: neither a failed sender-anchor check nor a failed receiver-history
 advance makes a valid payment invalid. Corrected proofs can credit it on the
 next pull in the same session. A payment to a request without a
-courier goes to a file (`Destination::File`) or the platform's download
-(`Destination::FileDownload`; in the web app the payer shares it from the
-payment's history row). A payer may also choose a file over the request's
+courier goes to a recipient-sealed file or download. The web app publishes
+the payment first and prepares the sealed file for the share action in the
+payment's history row. The CLI also accepts sealed handoff text, for example
+from `deliver <id> -`. A sender can export a sealed handoff for a payment
+the current wallet holds. Resolve handoffs from before version 19 on the
+earlier deployment before cutover. A payer may also choose a file over the request's
 courier: the payment's `courier` (where it delivers on its own) is then
 empty, and `request_courier` keeps the request's for a later `deliver` that
 names no destination.
@@ -584,7 +591,7 @@ that carries the account's secret.
   the coin goes to the courier, as it does for any payee (pending, right
   after the publisher's receipt, or as its proof), where the gift account
   pulls its address's mailbox. `gift_status` reports a pending coin `Ready`
-  only once its sigil is in the ledger, since a sweep cannot credit it before,
+  only once its exact sigil has a publication in its authenticated interval,
   and `sweep` reports `delivered` only once its own sigil landed, though it
   hands its coin over pending right after publishing. The caller makes and keeps the gift
   first, since a payment made but not confirmed published still belongs to that
@@ -1144,10 +1151,12 @@ transaction is signed. The wallet saves the record time and stops retrying the
 claim. The bridge's claim lookup exposes the signed transaction ID once available.
 For Lightning, the wallet shows a settled outcome only after the bridge reports
 `paid` and the wallet verifies the invoice's settlement preimage.
-An **expired** outcome means the bridge found no retained inclusion and the
-sigil's exclusion endpoint is too old for publication in the next L2 block.
-A **rejected** outcome means the bridge could not complete the proof from the
-landed sigil. See [bridge settlement](../API.md#payout-transactions).
+An **expired** outcome means canonical history covers the full admissible
+interval and contains no publication under the pending sigil's key. A
+**rejected** outcome means a competing sigil used the key in that interval
+or the associated proof failed verification. A pruned bridge keeps the claim
+acknowledged when it lacks complete evidence. See
+[bridge settlement](../API.md#payout-transactions).
 
 An unpaid pending claim, including an acknowledged or rejected one, may be
 replaced by a verified pending handoff at a later exclusion ordinal, or a
@@ -1302,9 +1311,10 @@ typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
 identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
-account proof statement. Format 31 adds the
-consensus window to proof statements. The wallet requires format 32, which
-holds state under consensus version 18's hashes. Older formats are refused and a wallet
+account proof statement. Format 31 added the consensus window to proof
+statements. Format 32 holds state under consensus version 18's hashes. The
+wallet requires format 33, which holds version-19 network state and
+deployment-bound requests. Older formats are refused and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1985,13 +1995,14 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 31 records the configured uniqueness window
-in account proof and handoff statements, with version-17 ledger roots.
-Opening or restoring a wallet through `WalletService` checks the proof window
-against the local network configuration. The wallet refuses earlier keyfiles
-and backups. Format 30 stored the complete account-state commitment and latest
-ledger root in the account validity proof. Format 29 introduced the compact
-publication proof and version-16 ledger roots.
+Wallet keyfile and backup format 33 holds version-19 ledger roots and signed
+requests that bind the deployment. Format 31 recorded the configured
+uniqueness window in account proof and handoff statements, with version-17
+ledger roots. Opening or restoring a wallet through `WalletService` checks the
+proof window against the local network configuration. The wallet refuses
+earlier keyfiles and backups. Format 30 stored the complete account-state
+commitment and latest ledger root in the account validity proof. Format 29
+introduced the compact publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
@@ -2009,7 +2020,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record.
+record and require format 33.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

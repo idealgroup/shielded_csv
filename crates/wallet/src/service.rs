@@ -41,7 +41,7 @@ use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::contacts::{ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
-use crate::message::{CourierMessage, open_message, verifies_attribution};
+use crate::message::{CourierMessage, DetachedHandoff, open_message, verifies_attribution};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
@@ -77,8 +77,22 @@ use glass_core::resource::{
     id::{Address, AddressOpening, PrivateKey, PublicKey},
     value::Value,
 };
-use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
+use glass_core::validator::{AttestedResponse, AttestedRoot};
+use glass_core::vrpc::{InclusionResponse, InclusionStart, RangeNonInclusionResponse};
+
+/// A publication bound to both authenticated history and the requested start.
+struct LocatedPublication {
+    proof: InclusionResponse,
+    attested: AttestedRoot,
+    provenance: Publication,
+    consistency: MmrConsistencyProof,
+}
+
+enum CandidateExpiry {
+    Live,
+    Expired,
+    Unavailable,
+}
 
 /// Progress for a delivery pass. Successful transfers are removed; prepared
 /// proofs survive failures so subsequent account changes cannot change retries.
@@ -133,7 +147,7 @@ pub struct Network {
     /// ([`WalletService::restore`]): the network's own, which unlike
     /// `courier` the user does not choose. `None` keeps no backup.
     pub backup: Option<String>,
-    /// The network payment requests are written for and checked against.
+    /// The chain family named by payment request prefixes.
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to; under
     /// validator sequencing also the network's publisher
@@ -390,7 +404,7 @@ pub struct Finalised {
     pub resigned: bool,
 }
 
-/// Where [`WalletService::deliver`] hands a payment's coin proof.
+/// How a payment's handoff reaches its recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
     /// Post it to this courier: the mailbox the payee pulls from.
@@ -401,6 +415,8 @@ pub enum Destination {
     /// Hand it back for the platform to download or share — a browser or
     /// phone app with no file of its own to write.
     FileDownload,
+    /// Publish now and let the platform prepare and share the handoff later.
+    Manual,
 }
 
 /// A coin handed over: its proof, or the coin pending its sigil's
@@ -412,8 +428,8 @@ pub enum Delivered {
     /// Written to this file.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
-    /// The handoff, for the platform to download or share.
-    Download(Box<CoinHandoff>),
+    /// A recipient-sealed handoff, for the platform to download or share.
+    Download(DetachedHandoff),
 }
 
 /// Where [`WalletService::receive`] takes coin proofs from.
@@ -421,9 +437,11 @@ pub enum Delivered {
 pub enum Origin {
     /// Every issued address's mailbox on this wallet's own courier.
     Courier,
-    /// A handoff the sender gave by hand.
+    /// Verified as usual, with transport and confidentiality handled by the caller.
     Handoff(Handoff),
-    /// A file holding the handoff.
+    /// A recipient-sealed handoff the sender gave by hand.
+    Direct(DetachedHandoff),
+    /// A file holding a recipient-sealed handoff.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
 }
@@ -450,8 +468,7 @@ pub struct Receipts {
 /// One payee of [`WalletService::pay`].
 #[derive(Debug, Clone)]
 pub struct Recipient {
-    /// The payment request, or a bare address as
-    /// [`PaymentRequest::new`].
+    /// The signed payment request from the recipient.
     pub to: PaymentRequest,
     /// Required when `to` names no amount; must equal it when it does
     /// ([`PaymentRequest::amount_to_pay`]).
@@ -758,7 +775,7 @@ pub enum Error {
     NoSuchPayment(u64),
     /// A bare coin code was handed over where only a coin proof credits.
     NeedsProof,
-    /// The handoff is neither a coin code nor a coin proof.
+    /// The detached handoff cannot be read or opened by this wallet.
     BadHandoff,
     /// A payee has no courier and no destination was given for its proof.
     NoDestination,
@@ -946,7 +963,7 @@ impl std::fmt::Display for Error {
             ),
             Error::NoOpening(id) => write!(
                 f,
-                "payment {id} was not made to a payment request, so only a file can hand it over"
+                "payment {id} has no recipient opening for sealing its handoff"
             ),
             Error::NoCourier => write!(
                 f,
@@ -987,8 +1004,7 @@ impl std::fmt::Display for Error {
             Error::AlreadySwept => write!(f, "this gift was already received"),
             Error::BadHandoff => write!(
                 f,
-                "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
-                 proof (from their `deliver`)"
+                "this wallet cannot open the sealed coin handoff on this network"
             ),
         }
     }
@@ -1384,6 +1400,7 @@ impl PreparedGiftSweep {
             range,
             recipient,
         } = self;
+        service.check_request(to)?;
         match recipient {
             Some(address) if address != to.address() => return Err(Error::GiftRecipientMismatch),
             Some(_) => {}
@@ -1862,12 +1879,13 @@ impl WalletService {
     /// `request`, one of this wallet's own, with the terms it now carries
     /// signed again under a fresh nonce by its address's key.
     pub fn resign(&self, request: &PaymentRequest) -> Result<PaymentRequest, Error> {
+        request.check_scope(self.network.chain, self.network.id())?;
         let index = self
             .wallet
             .index_of(request.address())
             .ok_or(Error::NotOurAddress)?;
         Ok(self.wallet.signed_request(
-            request.chain,
+            self.network.chain,
             index,
             request.courier.clone(),
             request.amount,
@@ -1903,7 +1921,15 @@ impl WalletService {
     /// Read what a payer was given to pay: a request for this wallet's
     /// network, its signature checked.
     pub fn parse_request(&self, s: &str) -> Result<PaymentRequest, Error> {
-        Ok(PaymentRequest::parse(s, self.network.chain)?)
+        Ok(PaymentRequest::parse(
+            s,
+            self.network.chain,
+            self.network.id(),
+        )?)
+    }
+
+    fn check_request(&self, request: &PaymentRequest) -> Result<(), Error> {
+        Ok(request.verify_for(self.network.chain, self.network.id())?)
     }
 
     pub fn balance(&self) -> Value {
@@ -2016,7 +2042,7 @@ impl WalletService {
         // The account's first nullifier in the ledger means another copy
         // of the account swept the gift: nothing this copy signs can publish.
         if let Some(proofs) = self.proofs()?
-            && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+            && Self::account_key_published(&proofs, &self.wallet).await?
         {
             return Err(Error::AlreadySwept);
         }
@@ -2085,6 +2111,9 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        if let Some(request) = to {
+            self.check_request(request)?;
+        }
         // Both publication paths authenticate inclusion under the pinned
         // validator before reporting a different sigil under this key.
         // Generic proof failures and unconfirmed conflicts are not final.
@@ -2203,11 +2232,10 @@ impl WalletService {
     ) -> Result<GiftStatus, Error> {
         let wallet = gift.checked_wallet(network)?;
         let proofs = Self::proofs_for(network, &transport)?;
-        if let Some(proofs) = &proofs {
-            let first = wallet.next_nullifier();
-            if Self::attested_inclusion(proofs, &first).await? {
-                return Ok(GiftStatus::Claimed);
-            }
+        if let Some(proofs) = &proofs
+            && Self::account_key_published(proofs, &wallet).await?
+        {
+            return Ok(GiftStatus::Claimed);
         }
         let url = network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to look for a gift's coin proof",
@@ -2247,7 +2275,17 @@ impl WalletService {
                 }
                 CoinHandoff::Pending(pending) if pending.coin.recipient == gift.address => {
                     if let Some(proofs) = &proofs
-                        && Self::attested_inclusion(proofs, &pending.nullifier()).await?
+                        && pending.prepared.sigil.anchor == pending.prepared.end.digest()
+                        && Self::candidate_publication(
+                            proofs,
+                            &pending.nullifier(),
+                            pending.prepared.end,
+                            network.consensus.max_anchor_age,
+                        )
+                        .await?
+                        .is_some_and(|publication| {
+                            publication.proof.matches_sigil(&pending.prepared.sigil)
+                        })
                     {
                         return Ok(GiftStatus::Ready {
                             amount: pending.coin.amount,
@@ -2282,6 +2320,7 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
+        self.check_request(to)?;
         // A request that names its amount is paid that amount, here as in
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
@@ -2402,6 +2441,9 @@ impl WalletService {
         F: Future<Output = ()>,
     {
         let mut waited = Duration::ZERO;
+        for recipient in &recipients {
+            self.check_request(&recipient.to)?;
+        }
         let mut deliveries = Vec::new();
         if self.wallet.ratchet_pending() {
             // A sigil the publisher never confirmed taking may not be with
@@ -2568,6 +2610,9 @@ impl WalletService {
         // proven, after the ratchet below, or by a later `deliver`.
         if allow_uploads && self.holds_receipt() {
             for (id, (_, destination)) in ids.iter().zip(&planned) {
+                if destination == &Destination::Manual {
+                    continue;
+                }
                 let delivered = self.deliver(*id, destination.clone()).await;
                 deliveries.push((*id, delivered));
             }
@@ -2586,6 +2631,9 @@ impl WalletService {
         };
         if allow_uploads && ratcheted.is_some() {
             for (id, (_, destination)) in ids.iter().zip(planned) {
+                if destination == Destination::Manual {
+                    continue;
+                }
                 if self.transfer(*id).is_some_and(|t| {
                     !t.proof_delivered
                         && (t.status != Status::Delivered
@@ -3232,7 +3280,7 @@ impl WalletService {
             Err(e) => {
                 // If the ledger holds a sigil under the key, the wallet is
                 // behind its own account and a retry cannot sign.
-                let spent = Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await;
+                let spent = Self::account_key_published(&proofs, &self.wallet).await;
                 Err(if matches!(spent, Ok(true)) {
                     Error::StaleWallet
                 } else {
@@ -3333,17 +3381,15 @@ impl WalletService {
                         "vrpc, validator and validator_url are required to confirm which sigil \
                          landed under the account's key",
                     ))?;
-                    let (publication, _) = Self::verified_inclusion(&proofs, &tx.sigil.nullifier())
-                        .await?
-                        .ok_or(Error::NotOnLedger)?;
-                    proofs
-                        .validator
-                        .attest_relayed(
-                            &publication.response.root,
-                            publication.attestation.as_ref(),
-                        )
-                        .await?;
-                    if !publication.response.matches_sigil(&tx.sigil) {
+                    let publication = Self::candidate_publication(
+                        &proofs,
+                        &tx.sigil.nullifier(),
+                        StateRoot(tx.sigil.anchor),
+                        self.network.consensus.max_anchor_age,
+                    )
+                    .await?
+                    .ok_or(Error::NotOnLedger)?;
+                    if !publication.proof.matches_sigil(&tx.sigil) {
                         return Err(Error::SpentByAnotherCopy);
                     }
                     break (tx, true);
@@ -3566,6 +3612,51 @@ impl WalletService {
             .validator
             .attest_relayed(&range.response.root, range.attestation.as_ref())
             .await?;
+        // Replacing a candidate requires absence over the entire lifetime of
+        // the account key, through the same authenticated tip. Keep the
+        // signed candidate intact if either history proof is unavailable.
+        let tip = attested.root();
+        let chain = Self::fetch_consistency(&proofs, &anchor, &tip).await?.0;
+        if !MmrAccumulator::verify_consistency(&tip.digest(), &anchor.digest(), &chain) {
+            return Err(Error::InvalidProof(
+                "invalid finalisation expiry consistency proof",
+            ));
+        }
+        let account_anchor = self.wallet.anchor();
+        if account_anchor != anchor {
+            let lifetime = match proofs
+                .vrpc
+                .range_non_inclusion_as_of(&nullifier, &account_anchor, &tip)
+                .await?
+            {
+                Some(range) => Some(range),
+                None => match &proofs.archive {
+                    Some(archive) => {
+                        archive
+                            .range_non_inclusion_as_of(&nullifier, &account_anchor, &tip)
+                            .await?
+                    }
+                    None => None,
+                },
+            }
+            .ok_or(Error::Pruned(
+                "no exclusion proof for the lifetime of the account key",
+            ))?;
+            self.wallet.verify_lifetime_uniqueness(
+                &lifetime.response,
+                &attested,
+                self.network.consensus.uniqueness_window,
+            )?;
+            let chain = Self::fetch_consistency(&proofs, &account_anchor, &tip)
+                .await?
+                .0;
+            if !MmrAccumulator::verify_consistency(&tip.digest(), &account_anchor.digest(), &chain)
+            {
+                return Err(Error::InvalidProof(
+                    "invalid account expiry consistency proof",
+                ));
+            }
+        }
         self.wallet.abandon_dead_finalisation(
             &attested,
             &range.response,
@@ -3594,18 +3685,36 @@ impl WalletService {
         match self.ratchet_with(&proofs).await {
             Ok(ratcheted) => Ok(RatchetOutcome::Landed(ratcheted)),
             Err(Error::NotOnLedger) => {
-                let anchor_block = self
+                let anchor = self
                     .wallet
                     .pending_prepared()
-                    .map(|prepared| prepared.end_ordinal)
+                    .map(|prepared| prepared.end)
                     .expect("a pending sigil is kept prepared");
                 let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-                let since_anchor = tip
-                    .response
-                    .proof
-                    .block
-                    .ordinal
-                    .saturating_sub(anchor_block);
+                let attested = proofs
+                    .validator
+                    .attest_relayed(&tip.response.root, tip.attestation.as_ref())
+                    .await?;
+                if !tip.response.verify(&Nullifier::RESERVED) {
+                    return Err(Error::InvalidProof("invalid publication tip proof"));
+                }
+                let since_anchor = if anchor == attested.root() {
+                    0
+                } else {
+                    match Self::fetch_consistency(&proofs, &anchor, &attested.root()).await {
+                        Ok((chain, _)) => MmrAccumulator::verified_extension(
+                            &attested.root().digest(),
+                            &anchor.digest(),
+                            &chain,
+                        )
+                        .ok_or(Error::InvalidProof(
+                            "invalid publication tip consistency proof",
+                        ))?,
+                        // A tip behind our anchor gives no elapsed-block count.
+                        Err(Error::Pruned(_)) => 0,
+                        Err(e) => return Err(e),
+                    }
+                };
                 Ok(RatchetOutcome::NotLanded {
                     blocks_until_stale: u64::from(self.network.consensus.max_anchor_age)
                         .saturating_sub(since_anchor),
@@ -3712,7 +3821,15 @@ impl WalletService {
                 .set_publication_cursor(((index + 1) % count) as u64);
             match key {
                 PublicationKey::Sent(nullifier) => {
-                    if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+                    let anchor = self.wallet.history().iter().find_map(|transfer| {
+                        (transfer.direction == Direction::Sent
+                            && transfer.nullifier == Some(nullifier))
+                        .then_some(transfer.anchor)
+                        .flatten()
+                    });
+                    if let Some(txid) =
+                        Self::locate_publication(proofs, &nullifier, anchor.as_ref()).await
+                    {
                         self.wallet.link_publication(&nullifier, &txid);
                         refreshed = PublicationRefresh::Linked;
                     }
@@ -3737,20 +3854,18 @@ impl WalletService {
     async fn ratchet_with(&mut self, proofs: &Proofs) -> Result<Ratcheted, Error> {
         let sigil = self.wallet.pending_sigil().ok_or(Error::NothingPending)?;
         let nullifier = sigil.nullifier();
-        let (publication, provenance) = Self::verified_inclusion(proofs, &nullifier)
-            .await?
-            .ok_or(Error::NotOnLedger)?;
-        // The wallet holds the root its sigil was signed against, which is
-        // before the sigil's block, so the advance onto the block's root is a
-        // real gap and its consistency proof is fetched.
-        let attested = proofs
-            .validator
-            .attest_relayed(&publication.response.root, publication.attestation.as_ref())
-            .await?;
+        let publication = Self::candidate_publication(
+            proofs,
+            &nullifier,
+            StateRoot(sigil.anchor),
+            self.network.consensus.max_anchor_age,
+        )
+        .await?
+        .ok_or(Error::NotOnLedger)?;
         // An inclusion under this key may belong to another wallet copy's
         // state. Authenticate that it is our pending sigil before recording
         // confirmation, even when the later ratchet cannot yet finish.
-        if !publication.response.matches_sigil(sigil) {
+        if !publication.proof.matches_sigil(sigil) {
             return Err(WalletError::NotOurPublication.into());
         }
         // The sigil is under a root the pinned validator attested: its
@@ -3760,18 +3875,15 @@ impl WalletService {
         {
             self.persist().await?;
         }
-        let published_at = attested.root();
-        // The prepared sigil's exclusion root is the ledger state held, so
-        // the proof that advances it onto the publication root also chains
-        // the exclusion evidence there.
-        let consistency = self.consistency_to(proofs, published_at).await?;
+        let published_at = publication.attested.root();
         self.wallet.ratchet(
-            &publication.response,
-            &attested,
-            &consistency,
+            &publication.proof,
+            &publication.attested,
+            &publication.consistency,
             self.network.consensus.uniqueness_window,
         )?;
-        if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+        if let Some(txid) = Self::locate_publication(proofs, &nullifier, Some(&published_at)).await
+        {
             self.wallet.link_publication(&nullifier, &txid);
         }
         self.persist().await?;
@@ -3783,7 +3895,7 @@ impl WalletService {
         }
         Ok(Ratcheted {
             nullifier,
-            publication: provenance,
+            publication: publication.provenance,
             anchored_at: published_at,
             confirmed,
         })
@@ -3840,13 +3952,61 @@ impl WalletService {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Destination::File(path) => {
-                std::fs::write(&path, handoff.to_string()).map_err(Error::Io)?;
+                let sealed = self.seal_handoff(&transfer, handoff)?;
+                std::fs::write(&path, sealed.to_string()).map_err(Error::Io)?;
                 Delivered::File(path)
             }
-            Destination::FileDownload => Delivered::Download(Box::new(handoff)),
+            Destination::FileDownload => {
+                Delivered::Download(self.seal_handoff(&transfer, handoff)?)
+            }
+            Destination::Manual => return Err(Error::NoDestination),
         };
         self.record_delivery(payment, true).await?;
         Ok(delivered)
+    }
+
+    fn seal_handoff(
+        &self,
+        transfer: &Transfer,
+        handoff: CoinHandoff,
+    ) -> Result<DetachedHandoff, Error> {
+        let opening = transfer
+            .recipient_opening
+            .ok_or(Error::NoOpening(transfer.id))?;
+        let sender = transfer
+            .sender_card
+            .map(|index| self.wallet.address_key(index));
+        DetachedHandoff::seal(self.network.id(), &opening, sender.as_ref(), handoff)
+            .ok_or(Error::BadHandoff)
+    }
+
+    /// Prepare a sealed download without marking it shared. The platform
+    /// can prepare the bytes before the user's share gesture.
+    pub fn detached_handoff_for(&self, payment: u64) -> Result<DetachedHandoff, Error> {
+        let transfer = self
+            .transfer(payment)
+            .filter(|t| t.direction == Direction::Sent)
+            .ok_or(Error::NoSuchPayment(payment))?;
+        let handoff = self.wallet.handoff(
+            &transfer.coin_code(),
+            self.network.consensus.uniqueness_window,
+        )?;
+        self.seal_handoff(&transfer, handoff)
+    }
+
+    /// Record a post-ratchet share acknowledged by the platform.
+    pub async fn record_detached_share(&mut self, payment: u64) -> Result<(), Error> {
+        let transfer = self
+            .transfer(payment)
+            .filter(|t| t.direction == Direction::Sent)
+            .ok_or(Error::NoSuchPayment(payment))?;
+        if transfer.confirmation != crate::Confirmation::Confirmed {
+            return Err(WalletError::NotFinalised.into());
+        }
+        if transfer.recipient_opening.is_none() {
+            return Err(Error::NoOpening(payment));
+        }
+        self.record_delivery(payment, true).await
     }
 
     /// Prepare an existing transfer's proof without network I/O. A caller
@@ -4253,7 +4413,9 @@ impl WalletService {
             }
             (Some(from), CourierMessage::Request { request }) => {
                 let hash = request.request_hash().map_err(Error::Request)?;
-                if request.chain != self.network.chain
+                if request
+                    .check_scope(self.network.chain, self.network.id())
+                    .is_err()
                     || self.wallet.contacts().is_tombstoned(&hash, from)
                 {
                     return Ok(Taken::Done(None));
@@ -4306,7 +4468,9 @@ impl WalletService {
                 Ok(Taken::Done(None))
             }
             (None, CourierMessage::Introduction { card }) if role == Role::Public => {
-                if card.chain != self.network.chain
+                if card
+                    .check_scope(self.network.chain, self.network.id())
+                    .is_err()
                     || card.courier.is_none()
                     || self.wallet.index_of(card.address()).is_some()
                 {
@@ -4415,21 +4579,19 @@ impl WalletService {
             Err(WalletError::IncomingFull) => {
                 // The queue bounds retained preconfirmations, not settled
                 // payments. A landed handoff needs no incoming slot.
-                let (publication, _) = Self::verified_inclusion(&proofs, &pending.nullifier())
-                    .await?
-                    .ok_or(WalletError::IncomingFull)?;
-                let attested = proofs
-                    .validator
-                    .attest_relayed(&publication.response.root, publication.attestation.as_ref())
-                    .await?;
-                let proof = Self::complete_pending_proof(
+                let publication = Self::candidate_publication(
                     &proofs,
-                    pending,
-                    publication.response,
-                    attested.root(),
-                    self.network.consensus.uniqueness_window,
+                    &pending.nullifier(),
+                    pending.prepared.end,
+                    self.network.consensus.max_anchor_age,
                 )
-                .await?;
+                .await?
+                .ok_or(WalletError::IncomingFull)?;
+                let proof = Self::complete_pending_proof(
+                    pending,
+                    &publication,
+                    self.network.consensus.uniqueness_window,
+                )?;
                 self.receive_handoff(Handoff::Proof(Box::new(proof)), None)
                     .await
                     .map(Some)
@@ -4491,34 +4653,18 @@ impl WalletService {
 
     /// Both queued completion and overflow use the same publication/history
     /// checks. Invalid node evidence remains retryable, unlike a bad handoff.
-    async fn complete_pending_proof(
-        proofs: &Proofs,
+    fn complete_pending_proof(
         pending: PendingCoin,
-        publication: InclusionResponse,
-        published_at: StateRoot,
+        publication: &LocatedPublication,
         uniqueness_window: u32,
     ) -> Result<CoinProof, Error> {
-        if !publication.matches_sigil(&pending.prepared.sigil) {
-            return Err(WalletError::CoinProofRejected.into());
-        }
-        let chain = if pending.prepared.end == published_at {
-            MmrConsistencyProof::identity()
-        } else {
-            Self::fetch_consistency(proofs, &pending.prepared.end, &published_at)
-                .await?
-                .0
-        };
-        if !MmrAccumulator::verify_consistency(
-            &published_at.digest(),
-            &pending.prepared.end.digest(),
-            &chain,
-        ) {
-            return Err(Error::InvalidProof(
-                "invalid pending-coin publication consistency proof",
-            ));
-        }
         pending
-            .complete(publication, published_at, chain, uniqueness_window)
+            .complete(
+                publication.proof.clone(),
+                publication.attested.root(),
+                publication.consistency.clone(),
+                uniqueness_window,
+            )
             .map_err(|_| WalletError::CoinProofRejected.into())
     }
 
@@ -4556,66 +4702,35 @@ impl WalletService {
         }
         for (sigil, end) in sigils {
             let nullifier = sigil.nullifier();
-            let Some((publication, _)) = Self::verified_inclusion(&proofs, &nullifier).await?
-            else {
-                // A missing inclusion response is not proof of absence. Only
-                // an authenticated range can establish that this candidate
-                // never landed and is too old for the next block.
-                let range = match proofs.vrpc.range_non_inclusion(&nullifier, &end).await? {
-                    Some(range) => Some(range),
-                    None => match &proofs.archive {
-                        Some(archive) => archive.range_non_inclusion(&nullifier, &end).await?,
-                        None => None,
-                    },
-                };
-                let Some(range) = range else {
-                    receipts.deferred += 1;
-                    continue;
-                };
-                let attested = match proofs
-                    .validator
-                    .attest_relayed(&range.response.root, range.attestation.as_ref())
-                    .await
-                {
-                    Ok(attested) => attested,
-                    Err(AttestError::Unknown) => {
-                        receipts.deferred += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                if !range.response.verify_against_root(
-                    &attested.root(),
-                    &nullifier,
-                    &end,
-                    self.network.consensus.uniqueness_window,
-                ) {
-                    return Err(Error::InvalidProof("invalid pending-coin expiry range"));
-                }
-                let range = &range.response.range;
-                let tip = range.tip_ordinal().expect("a verified range has tiles");
-                if tip - range.anchor_block.ordinal
-                    >= u64::from(self.network.consensus.max_anchor_age)
-                {
-                    receipts.rejected += self.wallet.drop_incoming(&sigil).len();
-                    self.persist().await?;
-                }
-                continue;
-            };
-            let attested = match proofs
-                .validator
-                .attest_relayed(&publication.response.root, publication.attestation.as_ref())
-                .await
+            let publication = match Self::candidate_publication(
+                &proofs,
+                &nullifier,
+                end,
+                self.network.consensus.max_anchor_age,
+            )
+            .await
             {
-                Ok(attested) => attested,
-                Err(AttestError::Unknown) => {
+                Ok(Some(publication)) => publication,
+                Ok(None) => {
+                    match Self::candidate_expiry(&proofs, &nullifier, end, self.network.consensus)
+                        .await?
+                    {
+                        CandidateExpiry::Expired => {
+                            receipts.rejected += self.wallet.drop_incoming(&sigil).len();
+                            self.persist().await?;
+                        }
+                        CandidateExpiry::Unavailable => receipts.deferred += 1,
+                        CandidateExpiry::Live => {}
+                    }
+                    continue;
+                }
+                Err(Error::Unattested | Error::Pruned(_)) => {
                     receipts.deferred += 1;
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             };
-            let published_at = attested.root();
-            if !publication.response.matches_sigil(&sigil) {
+            if !publication.proof.matches_sigil(&sigil) {
                 receipts.rejected += self.wallet.drop_incoming(&sigil).len();
                 self.persist().await?;
                 continue;
@@ -4629,19 +4744,11 @@ impl WalletService {
                 .collect();
             for pending in coins {
                 let proof = match Self::complete_pending_proof(
-                    &proofs,
                     pending.clone(),
-                    publication.response.clone(),
-                    published_at,
+                    &publication,
                     self.network.consensus.uniqueness_window,
-                )
-                .await
-                {
+                ) {
                     Ok(proof) => proof,
-                    Err(Error::Pruned(_)) => {
-                        receipts.deferred += 1;
-                        continue;
-                    }
                     Err(Error::Wallet(WalletError::CoinProofRejected)) => {
                         self.wallet.drop_incoming_coin(&pending);
                         self.persist().await?;
@@ -4704,20 +4811,6 @@ impl WalletService {
         Ok(LedgerStateAdvance::Advanced { to: new_root, via })
     }
 
-    /// The consistency proof from the wallet's ledger state to `root`: the
-    /// identity when they are one root.
-    async fn consistency_to(
-        &self,
-        proofs: &Proofs,
-        root: StateRoot,
-    ) -> Result<MmrConsistencyProof, Error> {
-        let held = self.wallet.ledger_state();
-        if held == root {
-            return Ok(MmrConsistencyProof::identity());
-        }
-        Ok(Self::fetch_consistency(proofs, &held, &root).await?.0)
-    }
-
     /// A root-consistency proof from root `from` to root `to`, addressed by
     /// the roots themselves: from the vRPC while both are within its
     /// retention, else from the archive, which retains everything.
@@ -4743,62 +4836,193 @@ impl WalletService {
         Ok((response.proof, Source::Archive))
     }
 
-    /// Whether the ledger holds `nullifier`, on a verified inclusion proof
-    /// whose root the pinned validator attests. No proof is `false`; one that
-    /// is invalid or unattested is an error, since it shows nothing.
-    async fn attested_inclusion(proofs: &Proofs, nullifier: &Nullifier) -> Result<bool, Error> {
-        let Some((proof, _)) = Self::verified_inclusion(proofs, nullifier).await? else {
-            return Ok(false);
-        };
-        proofs
-            .validator
-            .attest_relayed(&proof.response.root, proof.attestation.as_ref())
-            .await?;
-        Ok(true)
+    /// A publication blocks this account only within the lifetime of its key.
+    async fn account_key_published(proofs: &Proofs, wallet: &Wallet) -> Result<bool, Error> {
+        Ok(Self::qualified_publication(
+            proofs,
+            &wallet.next_nullifier(),
+            InclusionStart::At(wallet.anchor()),
+            None,
+        )
+        .await?
+        .is_some())
     }
 
-    /// A verified publication proof for `nullifier`: the vRPC's window
-    /// first, then the archive's full history. `None` if neither holds it.
-    async fn verified_inclusion(
+    async fn candidate_publication(
         proofs: &Proofs,
         nullifier: &Nullifier,
-    ) -> Result<Option<(AttestedResponse<InclusionResponse>, Publication)>, Error> {
-        if let Some(proof) = proofs.vrpc.inclusion(nullifier).await? {
-            if !proof.response.verify(nullifier) {
-                return Err(Error::InvalidProof(
-                    "vRPC returned an invalid inclusion proof",
-                ));
-            }
-            let publication = Publication {
-                via: Source::Vrpc,
-                height: proof.response.block.height,
-                tip_height: proof.response.tip_height,
+        end: StateRoot,
+        max_anchor_age: u32,
+    ) -> Result<Option<LocatedPublication>, Error> {
+        Self::qualified_publication(
+            proofs,
+            nullifier,
+            InclusionStart::After(end),
+            Some(max_anchor_age),
+        )
+        .await
+    }
+
+    /// Verify each response against the requested bounds under authenticated
+    /// history. A proof at another occurrence cannot establish terminality.
+    async fn qualified_publication(
+        proofs: &Proofs,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+        max_gap: Option<u32>,
+    ) -> Result<Option<LocatedPublication>, Error> {
+        for via in [Source::Vrpc, Source::Archive] {
+            let response = match via {
+                Source::Vrpc => proofs.vrpc.inclusion_from(nullifier, start).await?,
+                Source::Archive => match &proofs.archive {
+                    Some(archive) => archive.inclusion_from(nullifier, start).await?,
+                    None => return Ok(None),
+                },
             };
-            return Ok(Some((proof, publication)));
+            let Some(response) = response else { continue };
+            let proof = response.response;
+            if !proof.verify(nullifier) {
+                return Err(Error::InvalidProof("invalid publication inclusion proof"));
+            }
+            let attested = proofs
+                .validator
+                .attest_relayed(&proof.root, response.attestation.as_ref())
+                .await?;
+            let consistency = if start.root() == proof.root {
+                MmrConsistencyProof::identity()
+            } else {
+                match Self::fetch_consistency(proofs, &start.root(), &proof.root).await {
+                    Ok((proof, _)) => proof,
+                    Err(Error::Pruned(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            let Some(gap) = MmrAccumulator::verified_extension(
+                &proof.root.digest(),
+                &start.root().digest(),
+                &consistency,
+            ) else {
+                return Err(Error::InvalidProof("invalid publication consistency proof"));
+            };
+            if (matches!(start, InclusionStart::After(_)) && gap == 0)
+                || max_gap.is_some_and(|max| gap > u64::from(max))
+            {
+                continue;
+            }
+            let provenance = Publication {
+                via,
+                height: proof.block.height,
+                tip_height: proof.tip_height,
+            };
+            return Ok(Some(LocatedPublication {
+                proof,
+                attested,
+                provenance,
+                consistency,
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn candidate_expiry(
+        proofs: &Proofs,
+        nullifier: &Nullifier,
+        end: StateRoot,
+        consensus: Consensus,
+    ) -> Result<CandidateExpiry, Error> {
+        let primary = Self::check_candidate_expiry(
+            proofs,
+            nullifier,
+            end,
+            consensus,
+            proofs.vrpc.candidate_expiry(nullifier, &end).await?,
+        )
+        .await?;
+        if matches!(primary, CandidateExpiry::Expired) {
+            return Ok(primary);
         }
         let Some(archive) = &proofs.archive else {
-            return Ok(None);
+            return Ok(primary);
         };
-        let Some(proof) = archive.inclusion(nullifier).await? else {
-            return Ok(None);
+        let archived = match archive.candidate_expiry(nullifier, &end).await {
+            Ok(range) => {
+                Self::check_candidate_expiry(proofs, nullifier, end, consensus, range).await
+            }
+            Err(e) => Err(e.into()),
         };
-        if !proof.response.verify(nullifier) {
+        match archived {
+            Ok(CandidateExpiry::Expired) => Ok(CandidateExpiry::Expired),
+            _ if matches!(primary, CandidateExpiry::Live) => Ok(primary),
+            evidence => evidence,
+        }
+    }
+
+    async fn check_candidate_expiry(
+        proofs: &Proofs,
+        nullifier: &Nullifier,
+        end: StateRoot,
+        consensus: Consensus,
+        range: Option<AttestedResponse<RangeNonInclusionResponse>>,
+    ) -> Result<CandidateExpiry, Error> {
+        let Some(range) = range else {
+            return Ok(CandidateExpiry::Unavailable);
+        };
+        let attested = match proofs
+            .validator
+            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .await
+        {
+            Ok(attested) => attested,
+            Err(AttestError::Unknown) => return Ok(CandidateExpiry::Unavailable),
+            Err(e) => return Err(e.into()),
+        };
+        if !range.response.verify_against_root(
+            &attested.root(),
+            nullifier,
+            &end,
+            consensus.uniqueness_window,
+        ) {
+            return Err(Error::InvalidProof("invalid pending-coin expiry range"));
+        }
+        let range_proof = &range.response.range;
+        let tip = range_proof
+            .tip_ordinal()
+            .expect("a verified range has tiles");
+        let covered = tip - range_proof.anchor_block.ordinal;
+        let age = u64::from(consensus.max_anchor_age);
+        if covered < age {
+            return Ok(CandidateExpiry::Live);
+        }
+        if covered > age {
             return Err(Error::InvalidProof(
-                "archive returned an invalid inclusion proof",
+                "expiry proof extends beyond the deadline",
             ));
         }
-        let publication = Publication {
-            via: Source::Archive,
-            height: proof.response.block.height,
-            tip_height: proof.response.tip_height,
+        let consistency = match Self::fetch_consistency(proofs, &end, &attested.root()).await {
+            Ok((proof, _)) => proof,
+            Err(Error::Pruned(_)) => return Ok(CandidateExpiry::Unavailable),
+            Err(e) => return Err(e),
         };
-        Ok(Some((proof, publication)))
+        if !MmrAccumulator::verify_consistency(
+            &attested.root().digest(),
+            &end.digest(),
+            &consistency,
+        ) {
+            return Err(Error::InvalidProof(
+                "invalid pending-coin expiry consistency proof",
+            ));
+        }
+        Ok(CandidateExpiry::Expired)
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from the
     /// vRPC's index, falling back to the archive on a miss or failure.
     /// A link is a convenience: inability to answer never fails the flow.
-    async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
+    async fn locate_publication(
+        proofs: &Proofs,
+        nullifier: &Nullifier,
+        anchor: Option<&StateRoot>,
+    ) -> Option<String> {
         let usable = |location: Option<rpc::PublicationLocation>| {
             location
                 .filter(|location| is_txid(&location.txid))
@@ -4806,7 +5030,7 @@ impl WalletService {
         };
         if let Some(txid) = proofs
             .vrpc
-            .publication(nullifier)
+            .publication_at(nullifier, anchor)
             .await
             .ok()
             .and_then(usable)
@@ -4816,7 +5040,7 @@ impl WalletService {
         proofs
             .archive
             .as_ref()?
-            .publication(nullifier)
+            .publication_at(nullifier, anchor)
             .await
             .ok()
             .and_then(usable)
@@ -4910,29 +5134,91 @@ impl WalletService {
     /// is pulled and credited ([`Receipts`] counts the rest); a handoff given
     /// by hand, or a file holding one, is credited, kept or refused as one.
     pub async fn receive(&mut self, origin: Origin) -> Result<Receipts, Error> {
-        let handoff = match origin {
+        match origin {
             Origin::Courier => {
                 // Best effort: the update stays due until it is sent.
                 let _ = self.send_contact_updates().await;
                 let receipts = self.pull().await;
                 self.retry_rotations().await;
-                return receipts;
+                receipts
             }
-            Origin::Handoff(handoff) => handoff,
+            Origin::Handoff(handoff) => self.receive_by_hand(handoff, None, None).await,
+            Origin::Direct(sealed) => self.receive_detached(&sealed).await,
             #[cfg(not(target_arch = "wasm32"))]
-            Origin::File(path) => std::fs::read_to_string(&path)
-                .map_err(Error::Io)?
-                .parse()
-                .map_err(|_| Error::BadHandoff)?,
+            Origin::File(path) => {
+                use std::io::Read;
+                let mut text = String::new();
+                std::fs::File::open(path)
+                    .map_err(Error::Io)?
+                    .take(DetachedHandoff::MAX_TEXT_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(Error::Io)?;
+                let sealed = text.parse().map_err(|_| Error::BadHandoff)?;
+                self.receive_detached(&sealed).await
+            }
+        }
+    }
+
+    async fn receive_detached(&mut self, sealed: &DetachedHandoff) -> Result<Receipts, Error> {
+        let network = self.network.id();
+        let (index, address) = (0..self.wallet.addresses_issued())
+            .find_map(|index| {
+                let address = self.wallet.address_at(index);
+                sealed.is_to(network, address).then_some((index, address))
+            })
+            .ok_or(Error::BadHandoff)?;
+        let key = self.wallet.address_key(index);
+        let (handoff, attribution) = sealed
+            .open(network, address, &key)
+            .ok_or(Error::BadHandoff)?;
+        let sender = attribution.as_deref().and_then(|attribution| {
+            let contacts = self.wallet.contacts();
+            let Role::Contact(id) = contacts.role(index) else {
+                return None;
+            };
+            let contact = contacts.get(id)?;
+            contact
+                .cards()
+                .any(|card| {
+                    sealed.verifies_attribution(
+                        network,
+                        address,
+                        &key,
+                        &card.opening.key,
+                        &handoff,
+                        attribution,
+                    )
+                })
+                .then_some(id)
+        });
+        let handoff = match handoff {
+            CoinHandoff::Pending(pending) => Handoff::Pending(pending),
+            CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
+        self.receive_by_hand(handoff, Some(address), sender).await
+    }
+
+    async fn receive_by_hand(
+        &mut self,
+        handoff: Handoff,
+        recipient: Option<Address>,
+        sender: Option<ContactId>,
+    ) -> Result<Receipts, Error> {
         if let Handoff::Pending(pending) = handoff {
-            let received = self.keep_pending(*pending, None, None).await?;
+            let received =
+                self.keep_pending(*pending, None, recipient)
+                    .await?
+                    .map(|mut received| {
+                        received.from = sender;
+                        received
+                    });
             let mut receipts = self.complete_incoming().await?;
             receipts.received.extend(received);
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
-        let received = self.receive_handoff(handoff, None).await?;
+        let mut received = self.receive_handoff(handoff, recipient).await?;
+        received.from = sender;
         Ok(Receipts {
             received: vec![received],
             ..Receipts::default()

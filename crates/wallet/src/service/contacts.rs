@@ -109,9 +109,13 @@ impl WalletService {
     }
 
     fn check_card(&self, card: &PaymentRequest) -> Result<(), Error> {
-        if card.chain != self.network.chain {
+        if card
+            .check_scope(self.network.chain, self.network.id())
+            .is_err()
+        {
             return Err(Error::WrongNetwork);
         }
+        self.check_request(card)?;
         if card.amount.is_some() || card.memo.is_some() {
             return Err(Error::NotACard);
         }
@@ -617,7 +621,9 @@ impl WalletService {
             self.ensure_rotation_durable(from).await?;
             return Ok(Some(address));
         }
-        if card.chain != self.network.chain
+        if card
+            .check_scope(self.network.chain, self.network.id())
+            .is_err()
             || card.amount.is_some()
             || card.memo.is_some()
             || time <= contact.applied_at

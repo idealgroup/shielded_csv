@@ -810,21 +810,26 @@ function ShareButton({ data, onError, label = "Share" }) {
   );
 }
 
-// Small, one per sent transfer: each has its own proof, which exists only
-// once the transfer's sigil is on-chain. Until then the button is greyed and
-// a tap or hover says why. A payment with no courier (paid to a bare address)
-// reaches its payee only through this button, so its real proof is fetched
-// ahead: sharing must start within the tap.
+// A payment with no courier reaches its payee through this button. Prepare
+// its sealed handoff in advance so the share call starts within the tap.
 function ProofButton({ id, ready, handOver }) {
-  const [proof, setProof] = useState(null);
+  const [handoff, setHandoff] = useState(null);
+  const owner = wallet.metadata.identity;
+  const generation = wallet.metadata.generation;
   useEffect(() => {
-    if (ready && handOver) wallet.coinProof(id).then(setProof, () => {});
-  }, [ready, handOver, id]);
-  const shareable = ready && (!handOver || proof);
+    if (!ready || !handOver) return;
+    let active = true;
+    wallet.prepareHandoff(id).then((prepared) => {
+      if (active) setHandoff(prepared);
+    }, () => {});
+    return () => { active = false; };
+  }, [ready, handOver, id, owner, generation]);
+  const prepared = handOver && handoff?.id === id && handoff.owner === owner && handoff.generation === generation ? handoff : null;
+  const shareable = ready && (!handOver || prepared);
   return (
     <Swap id={shareable ? "ready" : "waiting"}>
       {shareable ? (
-        <PressDepth onClick={() => wallet.shareProof(id, proof)} aria-label="Share proof" className="h-8! w-8! px-0!">
+        <PressDepth onClick={() => wallet.shareHandoff(id, prepared)} aria-label="Share handoff" className="h-8! w-8! px-0!">
           <Icon path={SHARE_ICON} className="size-[14px]" />
         </PressDepth>
       ) : (
@@ -890,11 +895,11 @@ function ImportProof() {
       <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
         <span className="flex items-center gap-2">
           <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[16px]" />
-          Import a proof file
+          Import a handoff file
         </span>
         <Swap id={status}>{status && <span className="text-[12.5px] font-normal">{status}</span>}</Swap>
       </span>
-      <span className="w-full truncate text-[11.5px]">A payer with no courier hands their proof over as a file</span>
+      <span className="w-full truncate text-[11.5px]">A payer can share a sealed handoff directly</span>
     </PressDepth>
   );
 }
@@ -4124,7 +4129,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                         tx.withdrawal?.needsToken ? (
                           <PressDepth onClick={onUnlockWithdrawals}>Unlock</PressDepth>
                         ) : (
-                          !incoming && !tx.withdrawal && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                          !incoming && !tx.withdrawal && <ProofButton key={tx.coin} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                         )
                       )}
                       <div className="text-right tabular-nums">

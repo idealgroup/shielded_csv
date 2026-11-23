@@ -122,10 +122,10 @@ sender_pane() {
   local addr
   addr=$(cat bob.addr)
   # The sender does the proving: once the sigil is in the block the node pane
-  # is about to report, `pay` ratchets on it and writes the coin proof — the
-  # coin plus the exclusion and publication proofs — to the file Bob reads.
-  type_cmd "$w pay --to ${addr:0:16}… 3 coin.proof"
-  $w pay --to "$addr" 3 coin.proof
+  # is about to report, `pay` ratchets on it. Bob opens the handoff sealed
+  # to the address from his payment request.
+  type_cmd "$w pay --to ${addr:0:16}… 3 coin.handoff"
+  $w pay --to "$addr" 3 coin.handoff
   echo
   pause "$READ_OUTPUT"
   pass_turn 6
@@ -156,8 +156,8 @@ receiver_pane() {
   pass_turn 5
 
   await_turn 6
-  type_cmd "$w receive coin.proof"
-  $w receive coin.proof
+  type_cmd "$w receive coin.handoff"
+  $w receive coin.handoff
   echo
   pause "$READ_OUTPUT"
   pass_turn 7
@@ -188,7 +188,7 @@ warm_ledger() {
   for i in $(seq 1 "$blocks"); do
     # One sigil per bundle, so each payment becomes its own block once the
     # publisher flushes and the node scans it back in; `pay` waits for it.
-    $wallet pay --to "$addr" 1 "$dir/warmup.proof" >/dev/null 2>&1
+    $wallet pay --to "$addr" 1 "$dir/warmup.handoff" >/dev/null 2>&1
   done
 }
 

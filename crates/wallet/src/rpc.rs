@@ -194,6 +194,24 @@ impl HttpClient {
             .await
     }
 
+    pub async fn publication_at(
+        &self,
+        nullifier: &Nullifier,
+        root: Option<&StateRoot>,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        match root {
+            Some(root) => {
+                self.get_json_optional(&format!(
+                    "publication/{}?root={}",
+                    hex::encode(nullifier.0),
+                    hex::encode(root.digest()),
+                ))
+                .await
+            }
+            None => self.publication(nullifier).await,
+        }
+    }
+
     /// The publications of the block whose commit produced `root`
     /// (`GET /publications/{root}`); `Ok(None)` if the node has not indexed
     /// it (HTTP 404).

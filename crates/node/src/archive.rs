@@ -37,12 +37,12 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
@@ -151,6 +151,11 @@ pub fn router<A: ServedArchive>(
         .route("/health", get(health))
         .route("/status", get(status::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
+        .route("/inclusion/{nullifier}/{anchor}", get(inclusion_from::<A>))
+        .route(
+            "/non-inclusion-range/{nullifier}/{anchor}/deadline",
+            get(candidate_expiry::<A>),
+        )
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}/{end}",
             get(range_non_inclusion_as_of::<A>),
@@ -199,6 +204,58 @@ async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl 
         scan_start_height: config.scan_start_height,
         tip_height: archive.tip_height(),
     })
+}
+
+#[derive(Deserialize)]
+struct InclusionQuery {
+    #[serde(default)]
+    inclusive: bool,
+}
+
+async fn inclusion_from<A: ServedArchive>(
+    State(state): State<ArchiveState<A>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+    Query(query): Query<InclusionQuery>,
+) -> impl IntoResponse {
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let start = if query.inclusive {
+        vrpc::InclusionStart::At(anchor)
+    } else {
+        vrpc::InclusionStart::After(anchor)
+    };
+    let ledger = state.reader();
+    let response = reading(move || vrpc::canonical_inclusion_from(&ledger, nullifier, start)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no publication available from that root",
+        )
+            .into_response(),
+    }
+}
+
+async fn candidate_expiry<A: ServedArchive>(
+    State(state): State<ArchiveState<A>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let ledger = state.reader();
+    let response = proving(move || vrpc::candidate_expiry(&ledger, nullifier, &anchor)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no exclusion proof available through the deadline",
+        )
+            .into_response(),
+    }
 }
 
 async fn inclusion<A: ServedArchive>(

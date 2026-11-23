@@ -1,6 +1,8 @@
 //! Claim tools for the faucet page's direct claims. No wallet or browser storage bindings.
 
 use glass_core::hash::Digest;
+use glass_core::parameters::{Consensus, NetworkId, Sequencing, check_da_marker};
+use glass_core::resource::id::PublicKey;
 use glass_wallet::faucet_tokens::{self, DayKey};
 use glass_wallet::request::{Chain, PaymentRequest};
 use wasm_bindgen::prelude::*;
@@ -9,37 +11,77 @@ fn error(message: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&message.to_string())
 }
 
-/// The request a claim is paid to, from an address or request pasted for
-/// the network on `chain` ("main", "test" or "local", network.json's).
+#[derive(serde::Deserialize)]
+struct FaucetNetwork {
+    chain: String,
+    courier: String,
+    max_anchor_age: u32,
+    uniqueness_window: u32,
+    marker: Option<String>,
+    sequencing: Option<String>,
+    publisher_key: Option<String>,
+    validator: Option<String>,
+}
+
+fn public_key(hex: Option<&str>) -> Result<Option<PublicKey>, JsValue> {
+    hex.map(|hex| {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(hex.trim(), &mut bytes).map_err(error)?;
+        PublicKey::from_bytes(bytes).map_err(error)
+    })
+    .transpose()
+}
+
+/// The signed request a claim is paid to, checked against the site's
+/// deployment settings and the courier serving its faucet.
 #[wasm_bindgen]
-pub fn destination(input: &str, courier: &str, chain: &str) -> Result<String, JsValue> {
-    let chain = match chain {
+pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
+    let config: FaucetNetwork = serde_wasm_bindgen::from_value(network).map_err(error)?;
+    let chain = match config.chain.as_str() {
         "main" => Chain::Main,
         "test" => Chain::Test,
         "local" => Chain::Local,
         _ => return Err(error("chain must be \"main\", \"test\" or \"local\"")),
     };
-    let mut request = PaymentRequest::parse(input, chain).map_err(error)?;
+    let sequencing = config
+        .sequencing
+        .as_deref()
+        .unwrap_or("l1")
+        .parse()
+        .map_err(error)?;
+    let consensus =
+        Consensus::new(config.max_anchor_age, config.uniqueness_window).with_sequencing(sequencing);
+    consensus.check_bounds().map_err(error)?;
+    let marker = config.marker.as_deref().unwrap_or_default();
+    check_da_marker(marker).map_err(error)?;
+    let publisher = public_key(config.publisher_key.as_deref())?;
+    let validator = public_key(config.validator.as_deref())?;
+    match sequencing {
+        Sequencing::L1 if publisher.is_none() => return Err(error("publisher_key is required")),
+        Sequencing::Validator if validator.is_none() => return Err(error("validator is required")),
+        Sequencing::Validator if publisher.is_some() && publisher != validator => {
+            return Err(error("publisher_key must equal validator"));
+        }
+        _ => {}
+    }
+    let network = NetworkId::derive(
+        &consensus,
+        marker,
+        publisher.as_ref(),
+        validator.as_ref().map(|key| &key.0),
+    );
+    let request = PaymentRequest::parse(input, chain, network).map_err(error)?;
     if request.amount.is_some() {
         return Err(error(
             "Use an address or payment request with no fixed amount.",
         ));
     }
     match request.courier.as_deref() {
-        Some(request_courier) if request_courier == courier => return Ok(input.trim().to_owned()),
-        Some(_) => {
-            return Err(error(
-                "This payment request uses a different courier. Use an address from this network's wallet.",
-            ));
-        }
-        None if request.signature.is_some() => {
-            return Err(error(
-                "Use an unsigned address or a request that names this network's courier.",
-            ));
-        }
-        None => request.courier = Some(courier.to_owned()),
+        Some(request_courier) if request_courier == config.courier => Ok(input.trim().to_owned()),
+        _ => Err(error(
+            "This request uses a different courier or names none. Use a request from this network's wallet.",
+        )),
     }
-    request.encode().map_err(error)
 }
 
 #[wasm_bindgen]

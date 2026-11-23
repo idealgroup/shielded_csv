@@ -546,13 +546,15 @@ async fn pay_takes_a_group_per_recipient() {
     // Bob's to his file.
     assert!(ok, "{err}");
     assert!(err.contains("not on the ledger after 0s"), "{err}");
-    let carols: glass_wallet::service::Handoff = out.trim().parse().unwrap();
-    assert!(matches!(carols, glass_wallet::service::Handoff::Pending(_)));
-    let bobs: glass_wallet::service::Handoff = std::fs::read_to_string(dir.join("bob.proof"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(matches!(bobs, glass_wallet::service::Handoff::Pending(_)));
+    let bobs = std::fs::read_to_string(dir.join("bob.proof")).unwrap();
+    for sealed in [out.trim(), &bobs] {
+        assert!(
+            sealed
+                .parse::<glass_wallet::message::DetachedHandoff>()
+                .is_ok()
+        );
+        assert!(sealed.parse::<glass_wallet::service::Handoff>().is_err());
+    }
     let alice = load(&alice_key);
     assert_eq!(alice.history().len(), 2);
     assert!(

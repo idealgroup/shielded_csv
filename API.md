@@ -45,7 +45,7 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 18: origin-bound replay from version 9,
+This layer reports consensus version 19: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
 from version 12, validator batches that carry each block as a signed bundle
@@ -59,6 +59,7 @@ Version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements, and every verifier checks it
 against its own configured window. Version 18 hashes with SHA3-256 in the
 MORPS fresh-sponge format; it changes every hash, root and signature.
+Version 19 binds payment requests and detached handoffs to the deployment.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
@@ -84,9 +85,11 @@ Non-inclusion and inclusion proofs within retention `B'`; same routes for pruned
 | `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the vRPC's tip root — used by `receive` to obtain the root the validator is asked to attest and the sender's anchor is checked against; `publish` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `publish` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the newest leaf of the root it names. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it. For [PrepareSigil](docs/spec.md#prepare-sigil), `{end}` must be the sigil's signed anchor. |
-| `GET /inclusion/{nullifier}` | Inclusion of the `(sigil, publisher)` tuple within the retained blocks — what `ratchet` takes up: the publication proof of the wallet's own sigil, served under the root the ledger had right after the sigil's block (the account's anchor); `404` past `B'` (use archive). Same response type and verification as the archive's. |
+| `GET /inclusion/{nullifier}` | First retained occurrence of the nullifier, for inspection. |
+| `GET /inclusion/{nullifier}/{anchor}` | First retained publication strictly after the prepared sigil's exclusion root. Use `?inclusive=true` for an account-lifetime lookup starting at the anchor's block. The proof opens the accepting block as the newest leaf under its publication root. An earlier occurrence may have been pruned. Check the proof against the requested admissible interval and use the archive when the vRPC lacks the needed occurrence. |
+| `GET /non-inclusion-range/{nullifier}/{anchor}/deadline` | Range absence ending at the earlier of the tip and the candidate's last admissible history ordinal. To expire a candidate, authenticate the returned root and verify ancestry and coverage through ordinal `t+A`. `404` supplies no evidence of absence. |
 | `GET /consistency-roots/{from}/{to}` | History-MMR append-only proof between two roots — anchors a newer root to a trusted one; `404` if either root is not in the vRPC's history. The proof carries 32 bytes for every block between the roots and its span is not bounded, since a wallet crosses a gap in one proof or not at all ([status](docs/status.md)). |
-| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
+| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. With `?root={root}`, the result locates this nullifier's occurrence in that exact indexed block. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
 | `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the earliest DA block, among those still on the chain the node scanned, whose verified publisher-signed carriers contain the complete canonical ordered sigil set of the ledger block at `{root}`. Partial carriers remain queryable by nullifier but cannot establish whole-block publication, and locations orphaned by a DA reorganisation are removed, the next complete one then taking over. Under validator sequencing, the carried block's ordinal, ordered sigils, root and validator signature must match the node's accepted history. An exact copy of the carriers in a later DA block, which anyone can post, is a valid carrier but never replaces this location: it is what the bridge counts withdrawal depth from, so a copy cannot make a block look younger. `receive` uses this lookup to link a coin only when one transaction carries the complete block. `404` when no complete verified location is indexed, including legacy index entries whose completeness is unknown. |
 
 ## Archive
@@ -97,11 +100,13 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ consensus_version, uniqueness_window, max_anchor_age, sequencing, marker, scan_start_height, tip_height }` |
-| `GET /inclusion/{nullifier}` | Full-history inclusion of the *sigil* (ever accepted — finality). Two levels: a path from the leaf `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` to its block's sigil-tree root, then the block's history leaf at its ordinal. Carries the account-state commitment, anchor, public nonce and publisher the leaf is recomputed from, so it attests which transition landed, who published it, and in which block. The response's root is the one the ledger had right after that block, of which the block is the newest leaf — the root an account ratcheting on the sigil anchors at — however far the tip has moved since. The vRPC serves the same response within its retained blocks; the archive serves it over any gap. |
+| `GET /inclusion/{nullifier}` | First occurrence of the nullifier over full history, for inspection. Two levels: a path from the leaf `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` to its block's sigil-tree root, then the block's history leaf at its ordinal. Carries the account-state commitment, anchor, public nonce and publisher the leaf is recomputed from, so it attests which transition landed, who published it, and in which block. The response's root is the one the ledger had right after that block, of which the block is the newest leaf — the root an account ratcheting on the sigil anchors at — however far the tip has moved since. The vRPC serves the same response within its retained blocks; the archive serves it over any gap. |
+| `GET /inclusion/{nullifier}/{anchor}` | First publication strictly after the named root over all archived history. Use `?inclusive=true` to include the anchor's block. |
+| `GET /non-inclusion-range/{nullifier}/{anchor}/deadline` | Historical candidate expiry range, with the same verification as for vRPC. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Range non-inclusion from the anchor root, any gap. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | Range non-inclusion from the anchor root ending at `{end}`, any gap. |
 | `GET /consistency-roots/{from}/{to}` | History-MMR consistency between two roots, any gap. |
-| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
+| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. With `?root={root}`, the result locates this nullifier's occurrence in that exact indexed block. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
 | `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the earliest DA block, among those still on the chain the node scanned, whose verified publisher-signed carriers contain the complete canonical ordered sigil set of the ledger block at `{root}`. Partial carriers remain queryable by nullifier but cannot establish whole-block publication, and locations orphaned by a DA reorganisation are removed, the next complete one then taking over. Under validator sequencing, the carried block's ordinal, ordered sigils, root and validator signature must match the node's accepted history. An exact copy of the carriers in a later DA block, which anyone can post, is a valid carrier but never replaces this location: it is what the bridge counts withdrawal depth from, so a copy cannot make a block look younger. `receive` uses this lookup to link a coin only when one transaction carries the complete block. `404` when no complete verified location is indexed, including legacy index entries whose completeness is unknown. |
 
 ## Validator
@@ -364,14 +369,15 @@ leaves the transaction standing, and one that conflicts a logged payout's inputs
 needs an operator. On an RPC backend the bridge keeps its own watch-only wallet,
 `glass-coins-bridge`, for the address.
 
-A pending claim with no retained inclusion stays `acknowledged` while the
-ledger tip is fewer than `A` (`max_anchor_age`) L2 blocks past the sigil's
-exclusion endpoint. Once the tip is `A` or more L2 blocks past that endpoint,
-the sigil is ineligible for the next L2 block and the bridge marks the claim
-`expired`. A matching publication in the last eligible block, `A` blocks after
-the endpoint, still goes through proof completion and the confirmation depth
-check while its inclusion is retained. A pruned node can report `expired`
-after discarding an earlier publication.
+A pending claim stays `acknowledged` while its publication is unresolved. The
+bridge checks canonical occurrences strictly after the sigil's exclusion
+endpoint through its last admissible block, `A` (`max_anchor_age`) L2 blocks
+later. A matching publication in that last block still goes through proof
+completion and the confirmation depth check. A different sigil under the
+same key in that interval makes the attempt `rejected`. With no occurrence,
+the bridge marks the claim `expired` once the tip reaches the last admissible
+block and local history covers the entire interval. Missing history keeps the
+claim unresolved.
 Any unpaid pending claim can be replaced with a verified later pending handoff
 or a completed proof. A completed proof can be replaced only when its anchor
 lacks complete publication evidence and the replacement proof's anchor has it;

@@ -73,12 +73,13 @@ use wasm_bindgen_futures::JsFuture;
 use glass_core::claim::withdrawal::{
     L1Network, ScriptType, parse_lightning_invoice, script_of_address,
 };
+use glass_core::parameters::NetworkId;
 use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
-    Origin, PreparedGiftSweep, Publication, RatchetOutcome, Ratcheted, Recipient,
+    Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, LedgerStateAdvance, Origin,
+    PreparedGiftSweep, Publication, RatchetOutcome, Ratcheted, Recipient,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -279,6 +280,7 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
 pub struct GlassGiftSweep {
     prepared: Option<PreparedGiftSweep>,
     chain: Chain,
+    network: NetworkId,
 }
 
 #[wasm_bindgen]
@@ -293,7 +295,7 @@ impl GlassGiftSweep {
 
     /// Sign and save before releasing the receiving wallet's lock.
     pub async fn sign(&mut self, request: String) -> Result<(), JsValue> {
-        let to = PaymentRequest::parse(&request, self.chain).map_err(error)?;
+        let to = PaymentRequest::parse(&request, self.chain, self.network).map_err(error)?;
         let prepared = self
             .prepared
             .take()
@@ -697,7 +699,7 @@ impl From<&Ratcheted> for RatchetedView {
 }
 
 /// One delivery: `delivered` is `"courier"` or `"download"` (with the
-/// handoff in `proof`), or `error` says why it failed.
+/// sealed handoff text in `proof`), or `error` says why it failed.
 #[derive(Serialize)]
 struct DeliveredView {
     id: u64,
@@ -1303,8 +1305,10 @@ impl GlassWallet {
     /// `{ address, courier, amount, memo }`. Static, so reading one never
     /// waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
+        let network = parse_network(network)?;
+        network.require_identity().map_err(error)?;
         let request =
-            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+            PaymentRequest::parse(&request, network.chain, network.id()).map_err(error)?;
         #[derive(Serialize)]
         struct View {
             address: String,
@@ -1661,10 +1665,10 @@ impl GlassWallet {
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
-    /// `{ to, amount?, courier?, download?, tell_sender? }`: `to` a payment request or bare
-    /// address; `amount` required when the request names none; `courier`
-    /// where the proof goes, the request's own by default; `download: true`
-    /// to have the proof handed back instead; `tell_sender: true` authenticates the
+    /// `{ to, amount?, courier?, download?, manual?, tell_sender? }`. The signed
+    /// request supplies the default courier and may supply the amount.
+    /// `download: true` hands back sealed bytes. `manual: true` leaves
+    /// the handoff for a later share. `tell_sender: true` authenticates the
     /// handoff under this wallet's card for the payee when it is a contact
     /// (`to` its card or the request it sent), anonymous otherwise. Asks the ledger for up to
     /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
@@ -1678,6 +1682,8 @@ impl GlassWallet {
             courier: Option<String>,
             #[serde(default)]
             download: bool,
+            #[serde(default)]
+            manual: bool,
             /// Tell the payee, if it is a contact, who paid.
             #[serde(default)]
             tell_sender: bool,
@@ -1693,10 +1699,11 @@ impl GlassWallet {
                 Ok(Recipient {
                     to: service.borrow().parse_request(&input.to)?,
                     amount: input.amount.map(Value),
-                    destination: match (input.download, input.courier) {
-                        (true, _) => Some(Destination::FileDownload),
-                        (false, Some(courier)) => Some(Destination::Courier(courier)),
-                        (false, None) => None,
+                    destination: match (input.manual, input.download, input.courier) {
+                        (true, _, _) => Some(Destination::Manual),
+                        (false, true, _) => Some(Destination::FileDownload),
+                        (false, false, Some(courier)) => Some(Destination::Courier(courier)),
+                        (false, false, None) => None,
                     },
                     tell_sender: input.tell_sender,
                 })
@@ -1883,6 +1890,7 @@ impl GlassWallet {
     ) -> Result<Option<GlassGiftSweep>, JsValue> {
         let network = parse_network(network)?;
         let chain = network.chain;
+        let network_id = network.id();
         let gift = Gift::from_secret(&network, &secret).map_err(error)?;
         let storage = GiftStorage::new(&gift);
         let account = WalletService::open_gift(
@@ -1906,6 +1914,7 @@ impl GlassWallet {
             .map(|prepared| GlassGiftSweep {
                 prepared: Some(prepared),
                 chain,
+                network: network_id,
             }))
     }
 
@@ -2021,16 +2030,28 @@ impl GlassWallet {
         to_js(&LedgerStateView::from(advance))
     }
 
-    /// Sent payment `payment`'s handoff as text, without marking it
-    /// delivered: the coin pending its sigil while the receipt is held, the
-    /// whole proof once the finalisation is ratcheted on. The app hands it
-    /// on, then `deliver(payment, "download")` marks it.
-    pub async fn coin_proof(&self, payment: u64) -> Result<String, JsValue> {
+    /// Prepare a sent payment's recipient-sealed handoff, without marking it
+    /// delivered. The app does this ahead of the user's share gesture.
+    pub async fn prepare_handoff(&self, payment: u64) -> Result<String, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let handoff = service.borrow().handoff_for(payment).await;
+        let handoff = service.borrow().detached_handoff_for(payment);
         Ok(handoff.map_err(error)?.to_string())
+    }
+
+    /// Acknowledge that the app shared the settled payment's prepared file.
+    pub async fn mark_handoff_shared(&self, payment: u64) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let result = service.borrow_mut().record_detached_share(payment).await;
+        result.map_err(error)
+    }
+
+    /// Maximum file size of a supported detached handoff in bytes.
+    pub fn max_handoff_file_bytes() -> usize {
+        glass_wallet::message::DetachedHandoff::MAX_TEXT_BYTES
     }
 
     /// Hand sent payment `payment`'s coin over — pending its sigil while the
@@ -2435,7 +2456,7 @@ impl GlassWallet {
         service.borrow_mut().deliver_pending().await;
     }
 
-    /// Credit coins: from the sender's coin proof `handoff`, or — without
+    /// Receive coins from the sender's sealed `handoff`, or — without
     /// one — every new proof in this wallet's courier mailboxes. A bare coin
     /// code is refused. Returns `{ received: [{ amount, balance,
     /// ledger_state, transfer, from? }], rejected, deferred, unreachable }`, `from` the
@@ -2444,11 +2465,7 @@ impl GlassWallet {
     /// `requests` and `introductions`.
     pub async fn receive(&self, handoff: Option<String>) -> Result<JsValue, JsValue> {
         let origin = match handoff {
-            Some(handoff) => Origin::Handoff(
-                handoff
-                    .parse::<Handoff>()
-                    .map_err(|_| error("the handoff is neither a coin code nor a coin proof"))?,
-            ),
+            Some(handoff) => Origin::Direct(handoff.parse().map_err(error)?),
             None => Origin::Courier,
         };
         let turn = self.turn.clone();

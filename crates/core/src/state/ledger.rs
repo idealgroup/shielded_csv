@@ -10,11 +10,11 @@
 use crate::claim::sigil::PublisherKey;
 use crate::{
     claim::sigil::{Nullifier, Sigil, Signature, encode_bundle},
-    ledger::{Archival, HistoricalNonInclusion, Ledger},
+    ledger::{Archival, HistoricalNonInclusion, Ledger, StateRoot},
     resource::id::PublicKey,
     state::State,
     validator::{SignedRoot, ValidatorKey},
-    vrpc::InclusionResponse,
+    vrpc::{self, InclusionResponse, InclusionStart},
 };
 
 /// A validator: the full-state ledger paired with the key that signs its
@@ -105,25 +105,13 @@ impl State for Validator {
     /// the ledger had right after the sigil's block, as the vRPC and archive
     /// serve it.
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> InclusionResponse {
-        let (record, block_proof, block) = self
-            .ledger
-            .prove_nullifier_inclusion(&sigil.nullifier())
-            .expect("the sigil is in the ledger");
-        let root = self
-            .ledger
-            .root_after(block.ordinal)
-            .expect("the block is in the history");
-        InclusionResponse {
-            nullifier: record.nullifier,
-            commitment: record.commitment,
-            anchor: record.anchor,
-            nonce: record.nonce,
-            publisher: record.publisher,
-            block_proof,
-            block,
-            root,
-            tip_height: self.ledger.last_height(),
-        }
+        vrpc::canonical_inclusion_from(
+            &self.ledger,
+            sigil.nullifier(),
+            InclusionStart::After(StateRoot(sigil.anchor)),
+        )
+        .filter(|publication| publication.matches_sigil(sigil))
+        .expect("the exact sigil is in the ledger")
     }
 
     /// Prove the sigil's nullifier is *not* included in the ledger's recent

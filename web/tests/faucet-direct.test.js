@@ -33,14 +33,15 @@ test("direct claim destinations are the network's own signed requests", async ()
   try {
     const request = await wallet.new_request();
     assert.match(request, /^rscsv1/);
-    assert.equal(destination(request, courier, "local"), request);
-    assert.throws(() => destination(request, "https://another.example/courier", "local"), /different courier/);
+    assert.equal(destination(request, network), request);
+    assert.throws(() => destination(request, { ...network, courier: "https://another.example/courier" }), /different courier/);
     // A bare address is no payment destination, and neither is other text.
-    assert.throws(() => destination(address, courier, "local"), /encoding|checksum/);
-    assert.throws(() => destination("unrecognized address", courier, "local"), /encoding|checksum/);
-    // The chain is the deployment's: its own requests pass, another's do not.
-    assert.throws(() => destination(request, courier, "main"));
-    assert.throws(() => destination(request, courier, "signet"), /chain must be/);
+    assert.throws(() => destination(address, network), /encoding|checksum/);
+    assert.throws(() => destination("unrecognized address", network), /encoding|checksum/);
+    assert.throws(() => destination(request, { ...network, marker: "abcd" }), /deployment/);
+    // The chain prefix must also match.
+    assert.throws(() => destination(request, { ...network, chain: "main" }));
+    assert.throws(() => destination(request, { ...network, chain: "signet" }), /chain must be/);
   } finally { wallet.free(); }
 });
 
@@ -57,7 +58,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
         builder.onLoad({ filter: /.*/, namespace: "claim" }, ({ path }) => ({
           contents: path.endsWith(".wasm") ? "export default ''" : `
             export default () => {};
-            export const destination = (value, _courier, chain) => {
+            export const destination = (value, { chain }) => {
               if (value !== "${address}" || chain !== "test") throw Error("Invalid address");
               return value;
             };

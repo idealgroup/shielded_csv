@@ -216,7 +216,7 @@ export function createWalletDriver({
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
       const to = String(request).trim();
       const parsed = await parseRequest(to);
-      items = [{ to, amount, download: !parsed.courier, tell_sender: tellSender }];
+      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender }];
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
@@ -231,7 +231,7 @@ export function createWalletDriver({
       items = await Promise.all(
         recipients.map(async ({ to, amount, tellSender = false }) => {
           const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), download: !request.courier, tell_sender: tellSender };
+          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender };
         }),
       );
     } catch (error) {

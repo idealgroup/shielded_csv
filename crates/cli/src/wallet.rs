@@ -60,8 +60,8 @@ use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Handoff, Incoming, LedgerStateAdvance, Origin,
-    RatchetOutcome, Recipient,
+    Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, RatchetOutcome,
+    Recipient,
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
@@ -305,7 +305,7 @@ enum Commands {
     /// Move the trusted ledger state up to the vRPC's root, as the validator
     /// attests it: the spec's Update ledger state.
     UpdateLedgerState,
-    /// Hand a confirmed payment's coin proof over: to a courier
+    /// Hand a payment's recipient-sealed coin handoff over: to a courier
     /// (`http(s)://…`), into a file, or to stdout (`-`). Without a
     /// destination, to the courier its request named.
     Deliver {
@@ -362,9 +362,8 @@ enum Commands {
         #[arg(long, requires = "token")]
         payment: Option<u64>,
     },
-    /// Credit a coin someone sent to this account: from their coin proof —
-    /// the string itself or a file holding it — or, without one, every new
-    /// proof in this wallet's courier mailboxes.
+    /// Receive a coin from a sealed handoff string or file, or, without
+    /// one, from this wallet's courier mailboxes.
     ///
     /// The proof's anchor — the sender's — is checked to be a root
     /// `--validator` signed, or one such a root extends; this wallet moves
@@ -1368,7 +1367,12 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
     let origin = match proof {
         None => Origin::Courier,
         Some(proof) if std::path::Path::new(proof).is_file() => Origin::File(proof.into()),
-        Some(proof) => Origin::Handoff(proof.parse::<Handoff>().map_err(|_| Error::BadHandoff)?),
+        Some(proof) => {
+            if proof.parse::<CoinCode>().is_ok() {
+                return Err(Error::NeedsProof.into());
+            }
+            Origin::Direct(proof.parse()?)
+        }
     };
     let pulled = matches!(origin, Origin::Courier);
     let receipts = wallet.receive(origin).await?;
@@ -1475,7 +1479,7 @@ mod tests {
             binding: [0x22; 32],
         };
         assert!(
-            PaymentRequest::new(network.chain, opening, [0; 16])
+            PaymentRequest::new(network.chain, network.id(), opening, [0; 16])
                 .signed(&seed.address_key(0))
                 .unwrap()
                 .encode()

@@ -418,6 +418,7 @@ impl Contacts {
 mod tests {
     use super::*;
     use crate::request::Chain;
+    use glass_core::parameters::NetworkId;
     use glass_core::resource::id::{AddressOpening, IDSeed};
 
     fn card(n: u8) -> PaymentRequest {
@@ -426,7 +427,7 @@ mod tests {
             key: key.derive_pubkey(),
             binding: [n; 32],
         };
-        PaymentRequest::new(Chain::Local, opening, [n; 16])
+        PaymentRequest::new(Chain::Local, NetworkId::unbound(), opening, [n; 16])
             .signed(&key)
             .unwrap()
     }

@@ -5,7 +5,7 @@
 //! ```text
 //! tscsv1…   = bech32m(hrp, tlv*)
 //! tlv       = type ‖ length ‖ value      (type, length: BigSize)
-//! 0 version   u8, required (0)
+//! 0 version   u8, required (1)
 //! 2 address   64 bytes, required: the opening Q ‖ b of the payee's address,
 //!             Q x-only; the payer pays H_addr(Q, b)
 //! 3 courier   UTF-8 URL, https (http for a loopback host only), no userinfo,
@@ -16,6 +16,7 @@
 //! 7 memo      UTF-8
 //! 8 nonce     16 bytes, required, random: tells equal requests apart
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
+//! 12 network   32 bytes, required: the deployment NetworkId
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -48,10 +49,11 @@ use bech32::{Bech32m, Hrp};
 
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use glass_core::parameters::NetworkId;
 use glass_core::resource::id::{Address, AddressOpening, PrivateKey};
 use glass_core::resource::value::Value;
 
-/// The network a request is for, named by its human-readable part.
+/// The chain family named by the request's human-readable part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
     /// Bitcoin mainnet: `scsv`.
@@ -85,6 +87,7 @@ impl Chain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaymentRequest {
     pub chain: Chain,
+    pub network: NetworkId,
     pub opening: AddressOpening,
     /// Where the payer delivers the coin handoff; without one the payer
     /// delivers it directly.
@@ -108,6 +111,11 @@ pub enum RequestError {
     UnknownNetwork,
     /// A request for a different network than the wallet's.
     WrongNetwork { expected: Chain, found: Chain },
+    /// A request for a different deployment of the same chain family.
+    WrongDeployment {
+        expected: NetworkId,
+        found: NetworkId,
+    },
     /// A version this wallet does not know.
     UnknownVersion(u8),
     /// An even type this wallet does not know.
@@ -135,6 +143,10 @@ impl fmt::Display for RequestError {
                 found.hrp(),
                 expected.hrp()
             ),
+            Self::WrongDeployment { expected, found } => write!(
+                f,
+                "the request is for deployment {found}, this wallet is on {expected}"
+            ),
             Self::UnknownVersion(v) => write!(f, "unknown payment request version {v}"),
             Self::UnknownRequiredType(t) => {
                 write!(
@@ -155,7 +167,7 @@ impl fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
-const VERSION: u8 = 0;
+const VERSION: u8 = 1;
 const TYPE_VERSION: u64 = 0;
 const TYPE_ADDRESS: u64 = 2;
 const TYPE_COURIER: u64 = 3;
@@ -163,6 +175,7 @@ const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
 const TYPE_NONCE: u64 = 8;
 const TYPE_SIGNATURE: u64 = 10;
+const TYPE_NETWORK: u64 = 12;
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -279,9 +292,10 @@ impl PaymentRequest {
     }
 
     /// An unsigned request for `opening` with no courier, amount or memo.
-    pub fn new(chain: Chain, opening: AddressOpening, nonce: [u8; 16]) -> Self {
+    pub fn new(chain: Chain, network: NetworkId, opening: AddressOpening, nonce: [u8; 16]) -> Self {
         Self {
             chain,
+            network,
             opening,
             courier: None,
             amount: None,
@@ -315,6 +329,7 @@ impl PaymentRequest {
             (TYPE_VERSION, vec![VERSION]),
             (TYPE_ADDRESS, self.opening.to_bytes().to_vec()),
             (TYPE_NONCE, self.nonce.to_vec()),
+            (TYPE_NETWORK, self.network.0.to_vec()),
         ];
         if let Some(courier) = &self.courier {
             if !is_courier_url(courier) {
@@ -328,6 +343,9 @@ impl PaymentRequest {
         if let Some(memo) = &self.memo {
             records.push((TYPE_MEMO, memo.as_bytes().to_vec()));
         }
+        if let Some((kind, _)) = self.unknown.iter().find(|(kind, _)| kind % 2 == 0) {
+            return Err(RequestError::UnknownRequiredType(*kind));
+        }
         records.extend(self.unknown.iter().cloned());
         if with_signature {
             let signature = self
@@ -336,6 +354,9 @@ impl PaymentRequest {
             records.push((TYPE_SIGNATURE, signature.0.serialize().to_vec()));
         }
         records.sort_by_key(|(kind, _)| *kind);
+        if records.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(RequestError::Malformed("types out of order or repeated"));
+        }
         let mut out = Vec::new();
         for (kind, value) in &records {
             write_record(&mut out, *kind, value);
@@ -376,6 +397,7 @@ impl PaymentRequest {
         let mut covered = Vec::new();
         let (mut version, mut opening, mut nonce) = (None, None, None);
         let mut signature = None;
+        let mut network = None;
         let (mut courier, mut amount, mut memo) = (None, None, None);
         let mut unknown = Vec::new();
         while !rest.is_empty() {
@@ -438,6 +460,12 @@ impl PaymentRequest {
                         .map_err(|_| RequestError::Malformed("signature is not 64 bytes"))?;
                     signature = Some(Signature(parsed));
                 }
+                TYPE_NETWORK => {
+                    network =
+                        Some(NetworkId(value.try_into().map_err(|_| {
+                            RequestError::Malformed("network ID is not 32 bytes")
+                        })?));
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 kind => unknown.push((kind, value.to_vec())),
             }
@@ -446,11 +474,13 @@ impl PaymentRequest {
         let opening = opening.ok_or(RequestError::Malformed("no address"))?;
         let nonce = nonce.ok_or(RequestError::Malformed("no nonce"))?;
         let signature = signature.ok_or(RequestError::Malformed("no signature"))?;
+        let network = network.ok_or(RequestError::Malformed("no network ID"))?;
         if !verify(&opening.key, &signing_hash(chain, &covered), &signature) {
             return Err(RequestError::BadSignature);
         }
         Ok(Self {
             chain,
+            network,
             opening,
             courier,
             amount,
@@ -461,11 +491,39 @@ impl PaymentRequest {
         })
     }
 
+    /// Check the deployment and signature of a typed request before accepting
+    /// it from a caller. The public terms can be edited before re-signing.
+    pub fn verify_for(&self, chain: Chain, network: NetworkId) -> Result<(), RequestError> {
+        self.check_scope(chain, network)?;
+        let signature = self.signature.ok_or(RequestError::BadSignature)?;
+        if !verify(&self.opening.key, &self.request_hash()?, &signature) {
+            return Err(RequestError::BadSignature);
+        }
+        Ok(())
+    }
+
+    /// Check the deployment of a request whose signature was already checked.
+    pub(crate) fn check_scope(&self, chain: Chain, network: NetworkId) -> Result<(), RequestError> {
+        if self.chain != chain {
+            return Err(RequestError::WrongNetwork {
+                expected: chain,
+                found: self.chain,
+            });
+        }
+        if self.network != network {
+            return Err(RequestError::WrongDeployment {
+                expected: network,
+                found: self.network,
+            });
+        }
+        Ok(())
+    }
+
     /// What a payer types or scans: a request for `chain` — optionally behind
     /// the `scsv:` link scheme, or `web+scsv:` as browser-registered links
     /// carry it. A bare address is no request: it has no key to check or
     /// encrypt to.
-    pub fn parse(s: &str, chain: Chain) -> Result<Self, RequestError> {
+    pub fn parse(s: &str, chain: Chain, network: NetworkId) -> Result<Self, RequestError> {
         let s = s.trim();
         let s = match s.split_once(':') {
             Some((scheme, rest))
@@ -477,12 +535,7 @@ impl PaymentRequest {
             _ => s,
         };
         let request = Self::decode(s)?;
-        if request.chain != chain {
-            return Err(RequestError::WrongNetwork {
-                expected: chain,
-                found: request.chain,
-            });
-        }
+        request.check_scope(chain, network)?;
         Ok(request)
     }
 }
@@ -491,6 +544,8 @@ impl PaymentRequest {
 mod tests {
     use super::*;
     use glass_core::resource::id::IDSeed;
+
+    const DEPLOYMENT: NetworkId = NetworkId([0x45; 32]);
 
     fn key(seed: u8) -> PrivateKey {
         IDSeed([seed; 32]).address_key(0)
@@ -509,14 +564,14 @@ mod tests {
             courier: Some("https://89.167.40.38/courier".into()),
             amount: Some(Value(21)),
             memo: Some("coffee".into()),
-            ..PaymentRequest::new(Chain::Test, opening(7), [0x33; 16])
+            ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0x33; 16])
         }
         .signed(&key(7))
         .unwrap()
     }
 
     fn bare() -> PaymentRequest {
-        PaymentRequest::new(Chain::Local, opening(7), [0x44; 16])
+        PaymentRequest::new(Chain::Local, DEPLOYMENT, opening(7), [0x44; 16])
             .signed(&key(7))
             .unwrap()
     }
@@ -540,9 +595,11 @@ mod tests {
     fn sealed(chain: Chain, unsigned: &[(u64, &[u8])], key: &PrivateKey) -> String {
         let mut s = vec![chain.hrp().len() as u8];
         s.extend_from_slice(chain.hrp().as_bytes());
-        s.extend_from_slice(&records(unsigned));
+        let mut unsigned = unsigned.to_vec();
+        unsigned.sort_by_key(|(kind, _)| *kind);
+        s.extend_from_slice(&records(&unsigned));
         let signature = sign(key, &tagged_hash(TAG_REQUEST, &s)).0.serialize();
-        let mut all = unsigned.to_vec();
+        let mut all = unsigned;
         all.push((TYPE_SIGNATURE, &signature));
         all.sort_by_key(|(kind, _)| *kind);
         raw(chain.hrp(), &records(&all))
@@ -552,9 +609,14 @@ mod tests {
         opening(seed).to_bytes().to_vec()
     }
 
-    /// Records 0, 2 and 8, the ones every request has.
+    /// Records 0, 2, 8 and 12, the ones every request has.
     fn required<'a>(address: &'a [u8], nonce: &'a [u8]) -> Vec<(u64, &'a [u8])> {
-        vec![(0, &[0]), (2, address), (8, nonce)]
+        vec![
+            (0, &[VERSION]),
+            (2, address),
+            (8, nonce),
+            (12, &DEPLOYMENT.0),
+        ]
     }
 
     /// Regression pins. The bech32m layer and the records were checked
@@ -565,18 +627,20 @@ mod tests {
     fn encodings_are_pinned() {
         assert_eq!(
             bare().encode().unwrap(),
-            "rscsv1qqqsqqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
+            "rscsv1qqqszqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsgzpzyg3zyg3zyg3zyg3zyg3zyg3\
-             zq5sqgtal4xnqzuqh0ce8us8mt2v6avknjc2xdp9s5qxvcygx28lqpple4x2yajal9ud7tqm\
-             lzwdrqv79sjlyjeldw52tzjtn8jrz44pkl5u5cuvy"
+             zq5sryp25pphcceqg9780wy4ld4tnrejadg822mjk023zdezvhyqm97sfzsndyg2cgwjym2m\
+             nhnaxxtn4rveexfxrkj09006dwfzzrza8ucrpqg4z52329g4z52329g4z52329g4z52329g4\
+             z52329g4z52329g4zsyuf9tq"
         );
         assert_eq!(
             full().encode().unwrap(),
-            "tscsv1qqqsqqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
+            "tscsv1qqqszqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsrr358garswvaz7tec8yhrzd3h9c\
              6rqt3n8qhkxmm4wf5k2us9pqqqqqqqqqqqq9g8qe3k7enxv4jssypnxvenxvenxvenxvenxv\
-             enxvenpfq8mnuzrtyt5l394xlskhqemkpken9elxzmgcw2pm6zsfp66a9j63w70vra5j437l\
-             wyzhzw9weyhvhfavgkk5vum0dld3ke7xh78ngh6ca4uk8f"
+             enxvenpfq8rs7qy4uncjfjtpvqck9sxxkkjqmt2nhgtuwq72fal2t49er9jt5ly6a4zkvefw\
+             s7tdg9h90z5rawqyxwljxqa9sf5vc3p9vz8zauugxzq329g4z52329g4z52329g4z52329g4\
+             z52329g4z52329g4z52329hcy5t5"
         );
     }
 
@@ -588,12 +652,13 @@ mod tests {
         let address = opening_bytes(7);
         let amount = 21u64.to_be_bytes();
         let unsigned = records(&[
-            (0, &[0]),
+            (0, &[VERSION]),
             (2, &address),
             (3, b"https://89.167.40.38/courier"),
             (5, &amount),
             (7, b"coffee"),
             (8, &[0x33; 16]),
+            (12, &DEPLOYMENT.0),
         ]);
         let mut s = vec![5];
         s.extend_from_slice(b"tscsv");
@@ -610,6 +675,26 @@ mod tests {
         assert_ne!(
             other.request_hash().unwrap(),
             request.request_hash().unwrap()
+        );
+        let wrong_deployment = PaymentRequest {
+            network: NetworkId([0x46; 32]),
+            ..request.clone()
+        };
+        assert_ne!(wrong_deployment.request_hash(), request.request_hash());
+        assert_eq!(
+            wrong_deployment.verify_for(Chain::Test, wrong_deployment.network),
+            Err(RequestError::BadSignature)
+        );
+        assert_eq!(
+            PaymentRequest::parse(
+                &request.encode().unwrap(),
+                Chain::Test,
+                wrong_deployment.network
+            ),
+            Err(RequestError::WrongDeployment {
+                expected: wrong_deployment.network,
+                found: DEPLOYMENT,
+            })
         );
         // The signature is not part of it.
         assert_eq!(
@@ -633,7 +718,7 @@ mod tests {
         for request in [
             full(),
             bare(),
-            PaymentRequest::new(Chain::Main, opening(9), [1; 16])
+            PaymentRequest::new(Chain::Main, DEPLOYMENT, opening(9), [1; 16])
                 .signed(&key(9))
                 .unwrap(),
         ] {
@@ -722,6 +807,10 @@ mod tests {
                 ..signed.clone()
             },
             PaymentRequest {
+                network: NetworkId([0x46; 32]),
+                ..signed.clone()
+            },
+            PaymentRequest {
                 courier: None,
                 ..signed.clone()
             },
@@ -748,11 +837,11 @@ mod tests {
         // A wallet signs for its own address key only, and an unsigned
         // request has no encoding.
         assert_eq!(
-            PaymentRequest::new(Chain::Test, opening(7), [0; 16]).signed(&key(8)),
+            PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0; 16]).signed(&key(8)),
             Err(RequestError::Malformed("not the key of the address"))
         );
         assert_eq!(
-            PaymentRequest::new(Chain::Test, opening(7), [0; 16]).encode(),
+            PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0; 16]).encode(),
             Err(RequestError::Malformed("request is not signed"))
         );
     }
@@ -791,15 +880,15 @@ mod tests {
     fn parse_takes_links_and_checks_the_network() {
         let s = full().encode().unwrap();
         assert_eq!(
-            PaymentRequest::parse(&format!("scsv:{s}"), Chain::Test),
+            PaymentRequest::parse(&format!("scsv:{s}"), Chain::Test, DEPLOYMENT),
             Ok(full())
         );
         assert_eq!(
-            PaymentRequest::parse(&format!("web+scsv:{s}"), Chain::Test),
+            PaymentRequest::parse(&format!("web+scsv:{s}"), Chain::Test, DEPLOYMENT),
             Ok(full())
         );
         assert_eq!(
-            PaymentRequest::parse(&s, Chain::Local),
+            PaymentRequest::parse(&s, Chain::Local, DEPLOYMENT),
             Err(RequestError::WrongNetwork {
                 expected: Chain::Local,
                 found: Chain::Test
@@ -807,7 +896,7 @@ mod tests {
         );
         // A bare address carries no key: it is no request.
         assert_eq!(
-            PaymentRequest::parse(&hex::encode([0xab; 32]), Chain::Local),
+            PaymentRequest::parse(&hex::encode([0xab; 32]), Chain::Local, DEPLOYMENT),
             Err(RequestError::Bech32)
         );
     }
@@ -872,7 +961,7 @@ mod tests {
         }
         let request = PaymentRequest {
             courier: Some("https://user:pass@host".into()),
-            ..PaymentRequest::new(Chain::Test, opening(7), [0; 16])
+            ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0; 16])
         };
         assert_eq!(
             request.request_hash(),
@@ -890,51 +979,82 @@ mod tests {
             (
                 sealed(
                     Chain::Test,
-                    &[(0, &[0]), (2, address), (4, b"x"), (8, nonce)],
+                    &[(0, &[VERSION]), (2, address), (4, b"x"), (8, nonce)],
                     &k,
                 ),
                 RequestError::UnknownRequiredType(4),
             ),
             (
-                sealed(Chain::Test, &[(0, &[1]), (2, address), (8, nonce)], &k),
-                RequestError::UnknownVersion(1),
+                sealed(Chain::Test, &[(0, &[0]), (2, address), (8, nonce)], &k),
+                RequestError::UnknownVersion(0),
             ),
             (
-                raw("tscsv", &records(&[(2, address), (0, &[0])])),
+                raw("tscsv", &records(&[(2, address), (0, &[VERSION])])),
                 RequestError::Malformed("types out of order or repeated"),
             ),
             (
-                raw("tscsv", &records(&[(0, &[0]), (2, address), (2, address)])),
+                raw(
+                    "tscsv",
+                    &records(&[(0, &[VERSION]), (2, address), (2, address)]),
+                ),
                 RequestError::Malformed("types out of order or repeated"),
             ),
             (
-                sealed(Chain::Test, &[(0, &[0]), (8, nonce)], &k),
+                sealed(Chain::Test, &[(0, &[VERSION]), (8, nonce)], &k),
                 RequestError::Malformed("no address"),
             ),
             (
-                sealed(Chain::Test, &[(0, &[0]), (2, address)], &k),
+                sealed(Chain::Test, &[(0, &[VERSION]), (2, address)], &k),
                 RequestError::Malformed("no nonce"),
+            ),
+            (
+                sealed(
+                    Chain::Test,
+                    &[(0, &[VERSION]), (2, address), (8, nonce)],
+                    &k,
+                ),
+                RequestError::Malformed("no network ID"),
+            ),
+            (
+                sealed(
+                    Chain::Test,
+                    &[(0, &[VERSION]), (2, address), (8, nonce), (12, &[0; 31])],
+                    &k,
+                ),
+                RequestError::Malformed("network ID is not 32 bytes"),
             ),
             (
                 raw("tscsv", &records(&required(address, nonce))),
                 RequestError::Malformed("no signature"),
             ),
             (
-                sealed(Chain::Test, &[(0, &[0]), (2, &[0xab; 32]), (8, nonce)], &k),
+                sealed(
+                    Chain::Test,
+                    &[(0, &[VERSION]), (2, &[0xab; 32]), (8, nonce)],
+                    &k,
+                ),
                 RequestError::Malformed("address is not an opening"),
             ),
             (
-                sealed(Chain::Test, &[(0, &[0]), (2, &[0xff; 64]), (8, nonce)], &k),
+                sealed(
+                    Chain::Test,
+                    &[(0, &[VERSION]), (2, &[0xff; 64]), (8, nonce)],
+                    &k,
+                ),
                 RequestError::Malformed("address is not an opening"),
             ),
             (
-                sealed(Chain::Test, &[(0, &[0]), (2, address), (8, &[0; 15])], &k),
+                sealed(
+                    Chain::Test,
+                    &[(0, &[VERSION]), (2, address), (8, &[0; 15])],
+                    &k,
+                ),
                 RequestError::Malformed("nonce is not 16 bytes"),
             ),
             (
                 sealed(
                     Chain::Test,
-                    &[(0, &[0]), (2, address), (3, b"ftp://x"), (8, nonce)],
+                    &[(0, &[VERSION]), (2, address), (3, b"ftp://x"), (8, nonce)],
                     &k,
                 ),
                 RequestError::Malformed("courier is not a courier URL"),
@@ -943,7 +1063,7 @@ mod tests {
                 sealed(
                     Chain::Test,
                     &[
-                        (0, &[0]),
+                        (0, &[VERSION]),
                         (2, address),
                         (3, b"http://example.com"),
                         (8, nonce),
@@ -955,12 +1075,12 @@ mod tests {
             (
                 raw(
                     "tscsv",
-                    &records(&[(0, &[0]), (2, address), (8, nonce), (10, &[1; 63])]),
+                    &records(&[(0, &[VERSION]), (2, address), (8, nonce), (10, &[1; 63])]),
                 ),
                 RequestError::Malformed("signature is not 64 bytes"),
             ),
             (
-                raw("tscsv", &[0, 1, 0, 2, 40, 0xab]),
+                raw("tscsv", &[0, 1, VERSION, 2, 40, 0xab]),
                 RequestError::Malformed("record longer than the request"),
             ),
             (

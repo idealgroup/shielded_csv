@@ -399,7 +399,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 23 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 32 and refuse older keyfiles without migration.
+Wallets require keyfile format 33 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -472,6 +472,9 @@ and public nonces in inclusion leaves. Version 17 checks the configured
 uniqueness window at every proof verification boundary in both modes.
 Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
 tag, the node merge included; it changes every hash, root and signature.
+Version 19 binds payment requests to the full deployment and requires
+recipient sealing for detached handoffs. Its genesis differs in both
+sequencing modes.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -734,6 +737,17 @@ memory, measured at about 5 ns a record, which on a node sharing a full
 ledger is all of them; and the root index and the sigil log's index each
 hold an entry per leaf or nullifier in memory.
 
+The prepared-coin lookup starts strictly after the history root where the
+sigil's exclusion proof ended. The vRPC returns the first retained occurrence,
+including when the interval begins before retention. The archive indexes every
+occurrence of a recurring nullifier.
+The in-memory recurrence index is rebuilt from the existing sigil log, including
+after reopen, and follows truncation. Clients verify that an included block
+extends the requested root by one through `A` history leaves before treating
+an occurrence as matching or superseding a candidate. Expiry proofs cap their
+historical range at that deadline so a later occurrence cannot obscure absence
+during the candidate's admissible interval.
+
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
 BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in
 `ledger/mod.rs` — the unbounded `Vec` of window tiles, `verify` opening the
@@ -911,7 +925,7 @@ root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
 truncates uncheckpointed tails. The sidecar still uses layout 23 and refuses
-checkpoints from before consensus version 17. Version 16 introduced compact BIP 458 publication bundles and
+checkpoints from before consensus version 19. Version 16 introduced compact BIP 458 publication bundles and
 anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
 the sidecar, which is why the sidecar format moved with it. Version 16 also carries each block in a batch as its anchor groups alone,
@@ -958,6 +972,9 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 19 binds signed payment requests and detached handoffs to
+the deployment. Wallet keyfile and backup format 33 holds its network and
+signed requests.
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements and passes it through every
 verification call. Wallet keyfile and backup format 31 and bridge store

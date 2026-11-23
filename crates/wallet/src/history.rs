@@ -74,9 +74,9 @@ pub struct Transfer {
     /// between two ratchets share one. `None` for a received coin.
     pub nullifier: Option<Nullifier>,
     /// For a received coin, its time ([`Coin::anchor`]): the ledger root
-    /// whose block carries the sender's finalising sigil, so the block's DA
-    /// transaction can be looked up after the fact. `None` for a sent
-    /// payment, whose sigil is looked up by `nullifier`.
+    /// whose block carries the sender's finalising sigil. For a sent
+    /// payment, the verified publication root once the wallet ratchets.
+    /// The wallet uses this root when locating the block's DA transaction.
     ///
     /// [`Coin::anchor`]: glass_core::claim::coin::Coin::anchor
     pub anchor: Option<StateRoot>,
@@ -95,7 +95,7 @@ pub struct Transfer {
     /// carries exactly one publication.
     pub txid: Option<String>,
     /// For a sent payment, the courier its proof goes to — the one its
-    /// request named, or the payer's choice for a bare address. `None` for a
+    /// request named, or the payer's choice if it names none. `None` for a
     /// received coin, or a payment whose proof the sender hands over itself.
     /// What delivers on its own: every confirmed payment with one goes there.
     pub courier: Option<String>,
@@ -104,9 +104,8 @@ pub struct Transfer {
     /// names no destination. Nothing delivers to it on its own.
     pub request_courier: Option<String>,
     /// For a sent payment made to a request, the opening of the address it
-    /// paid, which a post to a courier must carry. `None` for a received coin
-    /// and for a payment with no request, which only a file or download can
-    /// hand over.
+    /// paid, used to seal the handoff through any transport. `None` for a
+    /// received coin or a payment made to a bare address by the account API.
     pub recipient_opening: Option<AddressOpening>,
     /// For a sent payment, the blind index of the payer's card for the payee
     /// whose key authenticates its handoff, telling a contact who paid.

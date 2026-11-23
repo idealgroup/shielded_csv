@@ -66,6 +66,13 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
 
     const made = await GlassWallet.create(before);
     wallets.push(made.wallet);
+    const request = await made.wallet.new_request();
+    assert.match(request, /^rscsv1/);
+    assert.ok(GlassWallet.parse_request(before, request).address);
+    assert.throws(() => GlassWallet.parse_request(after, request), /deployment/);
+    await made.wallet.mint(5n);
+    await made.wallet.create_outgoing_coin(request, 1n);
+    assert.equal(made.wallet.balance(), 4n);
     const exported = made.wallet.export_keyfile();
     assert.equal(GlassWallet.stored_on_other_network(before), false, "made on this network");
     // The stored keyfile says whose it is without being opened, and only on
@@ -99,6 +106,11 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
     useStorage();
     const other = await GlassWallet.create(after);
     wallets.push(other.wallet);
+    await other.wallet.mint(5n);
+    const beforeRefusal = other.wallet.export_keyfile();
+    await assert.rejects(other.wallet.create_outgoing_coin(request, 1n), /deployment/);
+    assert.equal(other.wallet.balance(), 5n);
+    assert.deepEqual(other.wallet.export_keyfile(), beforeRefusal);
     const otherBytes = other.wallet.export_keyfile();
     saved.clear();
     for (const [key, value] of elsewhere) saved.set(key, value);

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, State},
+    extract::{Path as UrlPath, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::get,
@@ -659,15 +659,28 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PublicationQuery {
+    root: Option<String>,
+}
+
 async fn publication(
     State(index): State<PublicationIndex>,
     UrlPath(nullifier): UrlPath<String>,
+    Query(query): Query<PublicationQuery>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
         Err(response) => return response,
     };
-    match index.publication(&nullifier) {
+    let location = match query.root {
+        Some(root) => match parse_nullifier(&root) {
+            Ok(root) => index.publication_in_block(&StateRoot(root), &nullifier),
+            Err(response) => return response,
+        },
+        None => index.publication(&nullifier),
+    };
+    match location {
         Some(location) => Json(location).into_response(),
         None => (
             StatusCode::NOT_FOUND,

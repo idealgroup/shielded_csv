@@ -320,6 +320,80 @@ impl ArchiveApi for FullVrpc {
     }
 }
 
+/// Root-qualified lower bound of an inclusion lookup.
+#[derive(Clone, Copy)]
+pub enum InclusionStart {
+    /// The first block at or after the account anchor.
+    At(StateRoot),
+    /// The first block strictly after a prepared sigil's exclusion endpoint.
+    After(StateRoot),
+}
+
+impl InclusionStart {
+    pub fn root(self) -> StateRoot {
+        match self {
+            Self::At(root) | Self::After(root) => root,
+        }
+    }
+
+    pub fn ordinal<I: SigilStore>(self, ledger: &Ledger<I>) -> Option<u64> {
+        let count = ledger.history_leaf_count_of(&self.root().digest())?;
+        match self {
+            Self::At(_) => count.checked_sub(1),
+            Self::After(_) => Some(count),
+        }
+    }
+}
+
+/// First retained occurrence from a known root, even when early occurrences
+/// could have been pruned.
+pub fn recent_inclusion_from<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    start: InclusionStart,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located = ledger.recent_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
+        inclusion_response(ledger, nullifier, located)
+    })
+}
+
+/// First occurrence from a known root, using all available sigil history.
+pub fn canonical_inclusion_from<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    start: InclusionStart,
+) -> Option<InclusionResponse> {
+    ledger.with_ledger(|ledger| {
+        let located =
+            ledger.canonical_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
+        inclusion_response(ledger, nullifier, located)
+    })
+}
+
+/// Range absence through the last admissible publication block of a
+/// candidate, even if the current tip has since advanced past that deadline.
+pub fn candidate_expiry<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    anchor: &StateRoot,
+) -> Option<RangeNonInclusionResponse> {
+    let (end, window) = ledger.with_ledger(|ledger| {
+        let ordinal = InclusionStart::At(*anchor).ordinal(ledger)?;
+        let consensus = ledger.config().consensus;
+        let deadline = ordinal.checked_add(u64::from(consensus.max_anchor_age))?;
+        let tip = ledger.history_leaf_count().checked_sub(1)?;
+        Some((
+            ledger.root_after(deadline.min(tip))?,
+            consensus.uniqueness_window,
+        ))
+    })?;
+    let response = range_non_inclusion(ledger, nullifier, anchor, Some(&end))?;
+    response
+        .verify(&nullifier, anchor, window)
+        .then_some(response)
+}
+
 /// The inclusion response for a located sigil: its record, its path in its
 /// block's sigil tree and the block's commitment, under the root the ledger
 /// had right after that block.
@@ -634,6 +708,111 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_candidate_stays_locatable_when_only_its_lookup_start_was_pruned() {
+        use crate::testing::{bundle, sigil_anchored};
+
+        let mut service = Vrpc::new(VrpcConfig {
+            uniqueness_window: 2,
+            max_anchor_age: 2,
+            retention: 2,
+        });
+        let end = service.ledger().lock().unwrap().root();
+        let candidate = sigil_anchored(1, end);
+        assert_eq!(
+            service
+                .ingest_block(1, [bundle(&[sigil_anchored(2, end)])])
+                .accepted,
+            1
+        );
+        assert_eq!(service.ingest_block(2, [bundle(&[candidate])]).accepted, 1);
+        let published = service.ledger().lock().unwrap().root();
+        assert_eq!(
+            service
+                .ingest_block(3, [bundle(&[sigil_anchored(3, published)])])
+                .accepted,
+            1
+        );
+
+        let ledger = service.ledger().lock().unwrap();
+        let start = InclusionStart::After(end);
+        assert_eq!(start.ordinal(&ledger), Some(1));
+        assert_eq!(ledger.first_retained_ordinal(), 2);
+        assert!(!ledger.covers_sigil_history_from(1));
+        let result = recent_inclusion_from(&*ledger, candidate.nullifier(), start).unwrap();
+        assert_eq!(result.root, published);
+        assert!(result.matches_sigil(&candidate));
+        assert_eq!(
+            canonical_inclusion_from(&*ledger, candidate.nullifier(), start),
+            Some(result),
+        );
+    }
+
+    #[test]
+    fn bounded_candidate_lookup_skips_old_occurrences_and_proves_expiry_before_a_late_one() {
+        use crate::testing::{bundle, sigil_anchored};
+
+        let config = VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 12,
+        };
+        let mut service = FullVrpc::new(config);
+        let land = |service: &mut FullVrpc, height, key| {
+            let root = service.ledger().lock().unwrap().root();
+            let outcome = service.ingest_block(height, [bundle(&[sigil_anchored(key, root)])]);
+            assert_eq!(outcome.accepted, 1);
+            service.ledger().lock().unwrap().root()
+        };
+        let old = land(&mut service, 1, 5);
+        for height in 2..5 {
+            land(&mut service, height, u128::from(height) + 100);
+        }
+        let endpoint = land(&mut service, 5, 105);
+        let nullifier = sigil_anchored(5, endpoint).nullifier();
+        let inclusive =
+            canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::At(old))
+                .expect("account lookup includes the account anchor's block");
+        assert_eq!(inclusive.block.ordinal, 1);
+        assert!(
+            canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::After(old))
+                .is_none()
+        );
+        assert!(
+            recent_inclusion_from(service.ledger(), nullifier, InclusionStart::After(endpoint))
+                .is_none()
+        );
+        service.ingest_block(6, [b"unrelated"]);
+        land(&mut service, 7, 107);
+        let deadline = land(&mut service, 8, 108);
+        land(&mut service, 9, 5);
+        let (recent, archive) = (
+            recent_inclusion_from(service.ledger(), nullifier, InclusionStart::After(endpoint))
+                .unwrap(),
+            canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::After(endpoint))
+                .unwrap(),
+        );
+        assert_eq!(recent, archive);
+        assert_eq!(archive.block.ordinal, 8);
+        assert_eq!(archive.block.height, 9);
+        let expiry = candidate_expiry(service.ledger(), nullifier, &endpoint).unwrap();
+        assert_eq!(expiry.root, deadline);
+        assert_eq!(expiry.range.tip_ordinal(), Some(7));
+        assert!(expiry.verify(&nullifier, &endpoint, config.uniqueness_window));
+
+        for height in 10..25 {
+            land(&mut service, height, u128::from(height) + 100);
+        }
+        let start = InclusionStart::After(endpoint);
+        assert!(recent_inclusion_from(service.ledger(), nullifier, start).is_none());
+        assert_eq!(
+            canonical_inclusion_from(service.ledger(), nullifier, start)
+                .unwrap()
+                .root,
+            archive.root
+        );
+    }
+
     /// Receiving a payment chains the sender's anchor to the tip in one
     /// consistency proof, and a wallet cannot cross a gap in steps, so a
     /// bound on served proofs would expire every payment older than it.

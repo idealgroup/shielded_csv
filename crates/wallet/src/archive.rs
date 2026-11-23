@@ -14,7 +14,7 @@ use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::InclusionResponse;
+use glass_core::vrpc::{InclusionResponse, InclusionStart};
 use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// A thin HTTP client for an archive endpoint, pinned to the wallet's
@@ -60,11 +60,56 @@ impl ArchiveClient {
     /// The publications of the block whose commit produced `root`
     /// (`GET /publications/{root}`); `Ok(None)` if the archive has not indexed
     /// it (HTTP 404).
+    pub async fn publication_at(
+        &self,
+        nullifier: &Nullifier,
+        root: Option<&StateRoot>,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        self.http.publication_at(nullifier, root).await
+    }
+
     pub async fn publications_at(
         &self,
         root: &StateRoot,
     ) -> Result<Option<BlockPublications>, ClientError> {
         self.http.publications_at(root).await
+    }
+
+    /// Fetch the first publication from a root-qualified lower bound.
+    pub async fn inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
+        self.http
+            .get_attested_optional(
+                &format!(
+                    "inclusion/{}/{}?inclusive={}",
+                    hex::encode(nullifier.0),
+                    hex::encode(start.root().digest()),
+                    matches!(start, InclusionStart::At(_)),
+                ),
+                &self.consensus,
+            )
+            .await
+    }
+
+    /// Fetch absence through this candidate's last admissible block.
+    pub async fn candidate_expiry(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
+        self.http
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}/deadline",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest()),
+                ),
+                &self.consensus,
+            )
+            .await
     }
 
     /// Fetch a full-history inclusion proof for `nullifier`

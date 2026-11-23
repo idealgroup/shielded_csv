@@ -41,12 +41,12 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
@@ -136,6 +136,11 @@ where
             get(range_non_inclusion::<S>),
         )
         .route("/inclusion/{nullifier}", get(inclusion::<S>))
+        .route("/inclusion/{nullifier}/{anchor}", get(inclusion_from::<S>))
+        .route(
+            "/non-inclusion-range/{nullifier}/{anchor}/deadline",
+            get(candidate_expiry::<S>),
+        )
         .route(
             "/consistency-roots/{from}/{to}",
             get(consistency_roots::<S>),
@@ -247,6 +252,64 @@ where
             StatusCode::NOT_FOUND,
             "a root is not in this ledger's history, the end precedes the anchor, or an older \
              hop is pruned beyond retention (try an archive)",
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct InclusionQuery {
+    #[serde(default)]
+    inclusive: bool,
+}
+
+async fn inclusion_from<S>(
+    State(state): State<VrpcState<S>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+    Query(query): Query<InclusionQuery>,
+) -> impl IntoResponse
+where
+    S: SigilStore + Send + 'static,
+{
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let start = if query.inclusive {
+        vrpc::InclusionStart::At(anchor)
+    } else {
+        vrpc::InclusionStart::After(anchor)
+    };
+    let ledger = state.ledger().await;
+    let response = reading(move || vrpc::recent_inclusion_from(&ledger, nullifier, start)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no publication available from that root",
+        )
+            .into_response(),
+    }
+}
+
+async fn candidate_expiry<S>(
+    State(state): State<VrpcState<S>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+) -> impl IntoResponse
+where
+    S: SigilStore + Send + 'static,
+{
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let ledger = state.ledger().await;
+    let response = proving(move || vrpc::candidate_expiry(&ledger, nullifier, &anchor)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no exclusion proof available through the deadline",
         )
             .into_response(),
     }

@@ -882,41 +882,47 @@ function stopBackground() {
   backgroundTimer = null;
 }
 
-// Save a coin proof as a file the payer hands the payee, who receives it.
-function downloadProof(id, proof) {
-  const url = URL.createObjectURL(new Blob([proof], { type: "text/plain" }));
+function downloadHandoff(file) {
+  const url = URL.createObjectURL(file);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `glass-coin-proof-${id}.txt`;
+  link.download = file.name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
 
-// Share a transfer's coin proof as a file, or save it where files cannot be
+// Share a transfer's sealed handoff as a file, or save it where files cannot be
 // shared. A payment whose courier has the proof shares a ~200 KB placeholder
-// (recursive proofs are stubs); one with no courier shares its real proof,
-// `proof` (fetched ahead with `coinProof`), and counts as delivered once it
+// (recursive proofs are stubs). A payment with no courier shares its handoff,
+// fetched ahead with `prepareHandoff`, and counts as delivered once it
 // is shared or saved. The file is made synchronously: share() must run within
 // the tap, before any await, or Safari refuses it.
 const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
 
-async function shareProof(id, proof = null) {
+async function shareHandoff(id, handoff = null) {
+  if (handoff && (handoff.owner !== metadata.identity || handoff.generation !== metadata.generation || handoff.id !== id)) return;
   const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
-  const content = proof ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
-  const file = new File([content], `glass-coin-proof-${id}.txt`, { type: "text/plain" });
+  const content = handoff?.text ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
+  const filename = handoff ? "glass-handoff.txt" : `glass-coin-proof-${id}.txt`;
+  const file = new File([content], filename, { type: "text/plain" });
   if (!navigator.canShare?.({ files: [file] })) {
-    downloadProof(id, file);
+    downloadHandoff(file);
   } else {
     try {
       await navigator.share({ files: [file] });
     } catch (e) {
       if (e.name === "AbortError") return;
-      downloadProof(id, file);
+      downloadHandoff(file);
     }
   }
-  if (proof) await serialized(() => requireWallet().deliver(BigInt(id), "download"));
+  if (handoff) await serialized(() => {
+    const wallet = requireWallet();
+    if (wallet.identity() === handoff.owner && metadata.generation === handoff.generation) {
+      return wallet.mark_handoff_shared(BigInt(id));
+    }
+  });
 }
 
 async function openStored() {
@@ -1764,18 +1770,26 @@ function subscribeEvents(listener) {
   };
 }
 
-// A sent payment's coin proof as text, without marking it delivered.
-function coinProof(paymentId) {
-  return serialized(() => requireWallet().coin_proof(BigInt(paymentId)));
+// Prepare a sealed share while the wallet is available, before the gesture.
+function prepareHandoff(id) {
+  return serialized(async () => {
+    const wallet = requireWallet();
+    const owner = wallet.identity();
+    const generation = metadata.generation;
+    const text = await wallet.prepare_handoff(BigInt(id));
+    return { id, owner, generation, text };
+  });
 }
 
 function receive(handoff) {
   return serialized(() => requireWallet().receive(String(handoff || "").trim()));
 }
 
-// Credit the coin a payer's proof file carries. A shared placeholder carries
+// Receive the coin a payer's sealed handoff carries. A shared placeholder carries
 // none: that coin arrives through the courier.
 async function importProof(file) {
+  await ensureReady();
+  if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Handoff file is too large");
   const text = await file.text();
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
   return receive(text);
@@ -1790,7 +1804,7 @@ export {
   metadata,
   cleanupMetadata,
   backupError,
-  coinProof,
+  prepareHandoff,
   createLightningInvoice,
   createRequest,
   courier,
@@ -1826,7 +1840,7 @@ export {
   deliverPending,
   contactBook,
   pay,
-  shareProof,
+  shareHandoff,
   takeWallet,
   requireRequestHeld,
   handOutRequest,

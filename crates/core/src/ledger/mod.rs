@@ -2096,8 +2096,36 @@ impl Ledger<Archival> {
         &self,
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
-        let log = self.sigils.log();
-        let (ordinal, index, record) = log.find(nullifier)?;
+        self.archived_nullifier_inclusion_from(nullifier, 0)
+    }
+}
+
+impl<I: SigilStore> Ledger<I> {
+    /// First occurrence at or after `start`; consult complete records on archival ledgers.
+    pub fn canonical_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        if self.sigils.archival_log().is_some() {
+            self.archived_nullifier_inclusion_from(nullifier, start)
+        } else {
+            self.recent_nullifier_inclusion_from(nullifier, start)
+        }
+    }
+
+    /// Whether every occurrence from `start` to the tip would be available.
+    pub fn covers_sigil_history_from(&self, start: u64) -> bool {
+        self.sigils.archival_log().is_some() || start >= self.first_retained_ordinal()
+    }
+
+    fn archived_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        let log = self.sigils.archival_log()?;
+        let (ordinal, index, record) = log.find_from(nullifier, start)?;
         let (height, smt_root) = log.block_meta(ordinal)?;
         let leaves: Vec<Digest> = log
             .block_records(ordinal)?
@@ -2160,12 +2188,9 @@ impl<I: SigilStore> Ledger<I> {
     /// Locate the sigil that spent `nullifier` within the retained blocks
     /// (`B'` reach) and prove its inclusion: the record, its path in the
     /// block's sigil tree, and the block's commitment at its history ordinal,
-    /// under [`Self::root_after`] the block. The earliest retained occurrence,
-    /// as the archive's full-history lookup answers: a nullifier can recur
-    /// once out of the uniqueness window, but its first landing is the
-    /// finalisation, and a later sigil under the same key is only ever its
-    /// owner forking the account. `None` if no retained block accepted it —
-    /// the caller falls back to an archive.
+    /// under [`Self::root_after`] the block. This inspection query looks
+    /// for the earliest retained occurrence. A payment lookup uses
+    /// [`Self::recent_nullifier_inclusion_from`] with its history bound.
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
@@ -2173,8 +2198,25 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
-        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
-        for (idx, entry) in self.blocks.iter().enumerate() {
+        self.recent_nullifier_inclusion_from(nullifier, self.first_retained_ordinal())
+    }
+
+    /// The first ordinal whose sigil records are retained in the live deque.
+    pub fn first_retained_ordinal(&self) -> u64 {
+        self.history_leaf_count() - self.blocks.len() as u64
+    }
+
+    /// First retained occurrence at or after `start`. A positive result is
+    /// useful even if the requested start predates retention. A miss only
+    /// shows absence from the retained blocks.
+    pub fn recent_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        let deque_start = self.first_retained_ordinal();
+        let skip = usize::try_from(start.saturating_sub(deque_start)).ok()?;
+        for (idx, entry) in self.blocks.iter().enumerate().skip(skip) {
             let Some(position) = entry
                 .records
                 .iter()

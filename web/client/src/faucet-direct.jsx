@@ -181,7 +181,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
         resume,
         cancelRetry: () => saveLogin(null),
         submit: (action, provider, value) => run(async () => {
-          candidate = destination(destinationInput(value.trim(), network.faucet_wallet_origin), network.courier, network.chain);
+          candidate = destination(destinationInput(value.trim(), network.faucet_wallet_origin), network);
           if (action === "signin") {
             // A key no sign-in has used, kept before the page leaves with
             // it, and never used for another: the faucet may have recorded

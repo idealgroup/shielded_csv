@@ -16,33 +16,22 @@ use crate::{
 /// A coin's unique identifier (a 32-byte digest).
 pub type CoinId = Digest;
 
-/// Derive a coin's identifier from the sending account state, the coin's index
-/// within that state's outgoing coins, and **the payee and amount**:
+/// Derive an account coin's identifier from the post-debit state hash, the
+/// zero-based index at which the coin will be appended, and the payment terms.
 ///
 /// ```text
-/// identifier = H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
-///            //  32                 ‖ 8          ‖ 32        ‖ 8
+/// hash_bytes(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
 /// ```
 ///
-/// **This preimage and its ordering are protocol format** — a future circuit
-/// must recompute it — so it is documented here rather than left implicit.
+/// This preimage is protocol format. The Send relation recomputes it before
+/// appending the coin. [`AccountState::hash`](crate::account::AccountState::hash)
+/// binds the sender identity, balance and current public key. The sender
+/// identity distinguishes accounts and the append index distinguishes sends
+/// along one account history, even when the payment terms match.
 ///
-/// # Why recipient and amount are in the preimage
-///
-/// The identifier names the coin in the sender's `sent_coins`, which
-/// [`AccountState::commit`](crate::account::AccountState::commit) binds into
-/// `cm(σ)` and the sigil signs onto the DA layer. Folding the payee and
-/// amount in ties the name to its terms, so the eventual coin proof (inclusion
-/// of the coin in the sender's outgoing set, opened against `cm(σ)`) enforces
-/// both for free. Without it a future circuit would have nothing to check them
-/// against: the recipient and amount would remain purely receiver-asserted.
-///
-/// The base construction is `hash(account_state_hash ‖ index)`, extended here
-/// with the payee and amount. Note the spec instead calls a coinID a "random
-/// string" whose
-/// "construction does not need to be checked by the circuit"; deriving it is a
-/// deliberate departure — it is what carries the payee binding, and the
-/// per-state `index` keeps identifiers distinct within one account state.
+/// The coin proof opens the immutable leaf, binding the same identifier,
+/// recipient and amount across all proofs of that leaf. The sender's account
+/// proof certifies the derivation using the private account state.
 pub fn coin_identifier(
     account_state_hash: Digest,
     index: u64,
