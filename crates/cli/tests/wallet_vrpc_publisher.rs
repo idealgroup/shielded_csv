@@ -117,9 +117,10 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
 
     // A funded wallet and a recipient.
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let mut wallet = Wallet::generate(&mut rng);
+    let mut wallet = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), WINDOW);
     wallet.mint(Value(10)).unwrap();
-    let mut recipient_wallet = Wallet::generate(&mut rng);
+    let mut recipient_wallet =
+        Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), WINDOW);
     let recipient = recipient_wallet.address();
 
     // Anchoring comes first: the wallet moves its ledger state onto the vRPC's
@@ -191,7 +192,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // A nullifier that never hit the ledger has no inclusion proof — the
     // recipient of a fabricated coin refuses to credit it.
     let (_c, phantom) = {
-        let mut w = Wallet::generate(&mut rng);
+        let mut w = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), WINDOW);
         w.mint(Value(2)).unwrap();
         pay(
             &mut w,
@@ -236,7 +237,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // Alice's account is created against that root, so her identity binds it
     // and her exclusion range starts at leaf 1. She then spends her genesis key.
     let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
-    let mut alice = Wallet::generate_at(&mut rng, root);
+    let mut alice = Wallet::generate_at_with_window(&mut rng, root, B);
     alice.mint(Value(10)).unwrap();
     let probe = vrpc.non_inclusion(alice.next_nullifier());
     alice
@@ -309,7 +310,8 @@ async fn filler_block(
     scanner: &mut MemoryScanner,
     rng: &mut rand::rngs::StdRng,
 ) {
-    let mut w = Wallet::generate(rng);
+    let mut w =
+        Wallet::generate_at_with_window(rng, StateRoot::genesis(), vrpc.uniqueness_window());
     w.mint(Value(2)).unwrap();
     anchor(&mut w, vrpc, tip(vrpc));
     let (_coin, tx) = pay(&mut w, &*vrpc, Wallet::generate(rng).address(), Value(1));
@@ -368,9 +370,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     );
 
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let mut alice = Wallet::generate(&mut rng);
+    let mut alice = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), B);
     alice.mint(Value(10)).unwrap();
-    let mut bob = Wallet::generate(&mut rng);
+    let mut bob = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), B);
 
     // Alice consults the vRPC (anchor + unspent check), pays Bob, and hands over
     // one coin code. Anchoring comes first: a genesis account's first ephemeral
@@ -407,7 +409,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
 
     // Two more nullifier-bearing blocks push the spend out of the B=2 window.
     for _ in 0..2 {
-        let mut w = Wallet::generate(&mut rng);
+        let mut w = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), B);
         w.mint(Value(2)).unwrap();
         anchor(&mut w, &vrpc, tip(&vrpc));
         // The range from the genesis root, which the pruned vRPC no longer
@@ -440,7 +442,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // Push the spend past the vRPC's retention B': only now does its
     // inclusion reach end, and the archive is the fallback.
     for _ in 0..2 {
-        let mut w = Wallet::generate(&mut rng);
+        let mut w = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), B);
         w.mint(Value(2)).unwrap();
         anchor(&mut w, &vrpc, tip(&vrpc));
         // The range from the genesis root, which the pruned vRPC no longer
@@ -508,7 +510,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     assert_eq!(publisher.publisher_pubkey(), identity);
 
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let mut alice = Wallet::generate(&mut rng);
+    let mut alice = Wallet::generate_at_with_window(&mut rng, StateRoot::genesis(), WINDOW);
     alice.mint(Value(10)).unwrap();
     // A fresh archive is at the genesis root, which the wallet already holds.
     assert_eq!(alice.ledger_state(), archive.ledger().root());

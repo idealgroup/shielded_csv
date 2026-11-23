@@ -694,7 +694,7 @@ $\mathsf{verifySigil}$ reads no account state: its inputs are a sigil, two ledge
 
 Each account transition exposes the commitment to its complete output state and that state’s ledger root. The tables below list these public statements explicitly. Other account fields remain private unless explicitly exposed. Public fields of a recursively verified predecessor proof are private witnesses to the enclosing proof unless its own statement exposes them.
 
-Protocol parameters, including the uniqueness window $B$, are verifier-supplied configuration, never prover-chosen witnesses. Root authentication remains external to these relations (see [Root authentication](#root-authentication)).
+Protocol parameters, including the uniqueness window $B$, are verifier-supplied configuration. Each recursive verification of an account, prepared sigil, or coin proof uses the same configured $B$ as its enclosing verifier. In particular, the $B$ used to check exclusion snapshot coverage must equal the ledger’s actual uniqueness window. Authenticated snapshots establish their contents, so the verifier still needs the configured window to determine how many blocks they cover. $B$ is thus a public input to every such verification, fixed by the verifier’s configuration. The statement tables below list the fields a proof exposes and do not repeat it. Root authentication remains external to these relations (see [Root authentication](#root-authentication)).
 
 These relations produce a new account state. Genesis is the base case; every other transition verifies a predecessor proof.
 
@@ -1143,8 +1143,8 @@ Under validator sequencing it is also the admitting party (see [Preconfirmations
 
 **Publisher**
 
-In consensus version 16 the independently submitted account signatures are
-aggregated using BIP 458. Under L1 sequencing the publisher aggregates each
+Since consensus version 16, publishers aggregate independently submitted
+account signatures using BIP 458. Under L1 sequencing the publisher aggregates each
 bundle: the DA bundle carries each public nonce and one response scalar over
 its complete ordered list, and consensus rejects the whole bundle if the
 aggregate fails. Under validator sequencing each block carries its sigils'

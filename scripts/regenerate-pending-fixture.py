@@ -45,8 +45,11 @@ fn main() {
     let validator = publisher.0;
     let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
     let network = NetworkId::derive(&consensus, "", Some(&publisher), Some(&validator));
-    let mut wallet =
-        Wallet::generate_at(&mut rng, StateRoot::genesis_of(&network)).on_network(network);
+    let mut wallet = Wallet::generate_at_with_window(
+        &mut rng,
+        StateRoot::genesis_of(&network),
+        consensus.uniqueness_window,
+    ).on_network(network);
     wallet.mint(Value(5)).unwrap();
     let archive = Archive::with_config(LedgerConfig {
         consensus,

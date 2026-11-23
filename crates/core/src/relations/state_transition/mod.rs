@@ -29,13 +29,20 @@ enum RelationProof {
 }
 
 impl RelationProof {
-    fn verify(&self, commitment: AccountStateCommitment, ledger_state: StateRoot) -> bool {
+    fn verify(
+        &self,
+        commitment: AccountStateCommitment,
+        ledger_state: StateRoot,
+        uniqueness_window: u32,
+    ) -> bool {
         match self {
-            Self::Genesis(proof) => proof.verify(commitment, ledger_state),
-            Self::UpdateLedgerState(proof) => proof.verify(commitment, ledger_state),
-            Self::Ratchet(proof) => proof.verify(commitment, ledger_state),
-            Self::IncomingCoin(proof) => proof.verify(commitment, ledger_state),
-            Self::OutgoingCoin(proof) => proof.verify(commitment, ledger_state),
+            Self::Genesis(proof) => proof.verify(commitment, ledger_state, uniqueness_window),
+            Self::UpdateLedgerState(proof) => {
+                proof.verify(commitment, ledger_state, uniqueness_window)
+            }
+            Self::Ratchet(proof) => proof.verify(commitment, ledger_state, uniqueness_window),
+            Self::IncomingCoin(proof) => proof.verify(commitment, ledger_state, uniqueness_window),
+            Self::OutgoingCoin(proof) => proof.verify(commitment, ledger_state, uniqueness_window),
         }
     }
 }
@@ -47,6 +54,10 @@ impl RelationProof {
 ///
 /// The current stub carries separate metadata for the existing host checks.
 /// That metadata is outside the recursive proof statement.
+///
+/// The statement also carries the consensus uniqueness window `B` every
+/// predecessor was verified under. A verifier checks it against its own
+/// configured window rather than reading `B` off the proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
     relation: RelationProof,
@@ -57,13 +68,19 @@ pub struct AccountValidityProof {
     pub(crate) anchor: StateRoot,
     pub(crate) sent_root: CoinAccumulatorRoot,
     pub(crate) finalised_index: u64,
+    /// The consensus uniqueness window the proof chain was verified under.
+    pub uniqueness_window: u32,
 }
 
 impl AccountValidityProof {
-    /// Verify the recursive proof against the statement. The PCD verifier is
-    /// currently a stub.
-    pub fn verify(&self) -> bool {
-        self.relation.verify(self.commitment, self.ledger_state)
+    /// Verify the recursive proof against the statement under the verifier's
+    /// configured `uniqueness_window`: a statement for another window, or a
+    /// zero window, is rejected. The PCD verifier is currently a stub.
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.uniqueness_window == uniqueness_window
+            && self
+                .relation
+                .verify(self.commitment, self.ledger_state, uniqueness_window)
     }
 }
 
@@ -96,7 +113,12 @@ impl Account {
         }
     }
 
-    fn from_transition(state: AccountState, blind: u128, relation: RelationProof) -> Self {
+    fn from_transition(
+        state: AccountState,
+        blind: u128,
+        relation: RelationProof,
+        uniqueness_window: u32,
+    ) -> Self {
         let proof = AccountValidityProof {
             relation,
             commitment: state.commit(blind),
@@ -104,19 +126,20 @@ impl Account {
             anchor: state.anchor,
             sent_root: state.sent_root(),
             finalised_index: state.finalised_index,
+            uniqueness_window,
         };
         Self::new(state, blind, proof)
     }
 
-    /// Run the current proof stub and check the state against the proof: its
-    /// ledger root against the statement's, and its anchor, sent root and
-    /// finalised index against the stub's legacy metadata. The statement's
-    /// commitment is not opened here, since the demo mint changes the balance
-    /// without a transition. When a relation recursively consumes an account
-    /// proof, PCD must also require that its input state opens the verified
-    /// commitment.
-    pub fn verify(&self) -> bool {
-        self.proof.verify()
+    /// Run the current proof stub under the verifier's `uniqueness_window`
+    /// and check the state against the proof: its ledger root against the
+    /// statement's, and its anchor, sent root and finalised index against the
+    /// stub's legacy metadata. The statement's commitment is not opened here,
+    /// since the demo mint changes the balance without a transition. When a
+    /// relation recursively consumes an account proof, PCD must also require
+    /// that its input state opens the verified commitment.
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.proof.verify(uniqueness_window)
             && self.proof.ledger_state == self.state.ledger_state
             && self.proof.anchor == self.state.anchor
             && self.proof.sent_root == self.state.sent_root()
@@ -187,7 +210,6 @@ fn check_advance(
     ledger_consistency: &MmrConsistencyProof,
     uniqueness_window: u32,
 ) -> Result<(), RelationError> {
-    ensure(prepared.verify(), "prepared sigil proof does not verify")?;
     // Σ is the state the prepared sigil is about: it opens the commitment
     // the sigil carries.
     let sigil = &prepared.sigil;

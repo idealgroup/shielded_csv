@@ -21,8 +21,9 @@ impl IncomingCoinProof {
         &self,
         _commitment: crate::claim::sigil::AccountStateCommitment,
         _ledger_state: crate::ledger::StateRoot,
+        uniqueness_window: u32,
     ) -> bool {
-        true
+        uniqueness_window != 0
     }
 }
 
@@ -103,6 +104,7 @@ fn check_coin_anchor(
 ///
 /// A ledger-state update can happen at any time, including on receipt, so a
 /// receiver behind the coin's anchor advances onto it in the same step.
+#[allow(clippy::too_many_arguments)]
 pub fn update_incoming_coin_accumulator(
     state: super::Account,
     claimed: AccountState,
@@ -111,9 +113,16 @@ pub fn update_incoming_coin_accumulator(
     blind: Digest,
     absence: CompiledNonInclusionProof,
     ledger_consistency: impl Into<MmrConsistencyProof>,
+    uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
-    ensure(state.verify(), "account validity proof does not verify")?;
-    ensure(coin_proof.verify(), "coin proof does not verify")?;
+    ensure(
+        state.verify(uniqueness_window),
+        "account validity proof does not verify",
+    )?;
+    ensure(
+        coin_proof.verify(uniqueness_window),
+        "coin proof does not verify",
+    )?;
     let coin = coin_proof.credited();
 
     ensure(
@@ -160,6 +169,7 @@ pub fn update_incoming_coin_accumulator(
         claimed,
         state.blind,
         super::RelationProof::IncomingCoin(IncomingCoinProof),
+        uniqueness_window,
     ))
 }
 
@@ -175,6 +185,8 @@ mod tests {
         resource::{id::IDSeed, value::Value},
         vrpc::FullVrpc,
     };
+
+    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
 
     /// A vRPC two nullifier-bearing blocks in, so there are two real roots to
     /// place a coin's anchor against and a real consistency proof between
@@ -222,6 +234,7 @@ mod tests {
             sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
             sent_count: 1,
             anchor,
+            uniqueness_window: B,
             proof: CoinRelationProof,
         }
     }
@@ -257,6 +270,22 @@ mod tests {
             ..proof.coin
         };
         let absence = absence(&[], &proof);
+        let mut other_window = proof.clone();
+        other_window.uniqueness_window = B + 1;
+        assert!(matches!(
+            update_incoming_coin_accumulator(
+                state.clone(),
+                claimed.clone(),
+                other_window,
+                key(),
+                blind,
+                absence.clone(),
+                crate::ledger::mmr::MmrConsistencyProof::identity(),
+                B,
+            ),
+            Err(RelationError::Violated("coin proof does not verify"))
+        ));
+
         let account = update_incoming_coin_accumulator(
             state,
             claimed.clone(),
@@ -265,10 +294,11 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
 
-        assert!(account.proof.verify());
+        assert!(account.proof.verify(B));
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.balance, Value(5));
         // What is credited is the finalised coin — time set — not the bare
@@ -313,6 +343,7 @@ mod tests {
             blind,
             absence,
             consistency,
+            B,
         )
         .unwrap();
 
@@ -349,6 +380,7 @@ mod tests {
             blind,
             absence,
             consistency,
+            B,
         )
         .unwrap();
 
@@ -377,6 +409,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -409,6 +442,7 @@ mod tests {
             blind,
             absence,
             consistency,
+            B,
         )
         .unwrap();
 
@@ -439,8 +473,17 @@ mod tests {
             .unwrap();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(state, claimed, proof, key(), blind, absence, consistency)
-            .unwrap();
+        update_incoming_coin_accumulator(
+            state,
+            claimed,
+            proof,
+            key(),
+            blind,
+            absence,
+            consistency,
+            B,
+        )
+        .unwrap();
     }
 
     /// The identity proof chains nothing: a receiver behind the coin's anchor
@@ -468,6 +511,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -501,6 +545,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -522,6 +567,7 @@ mod tests {
             [9u8; 32],
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -550,6 +596,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -582,6 +629,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }
@@ -609,6 +657,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
+            B,
         )
         .unwrap();
     }

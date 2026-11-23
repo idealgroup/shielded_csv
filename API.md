@@ -45,7 +45,7 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 16: origin-bound replay from version 9,
+This layer reports consensus version 17: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
 from version 12, validator batches that carry each block as a signed bundle
@@ -55,6 +55,9 @@ validator's root and block signatures. Version 15 commits each address to
 its own key. Version 16 half-aggregates the account
 signatures, per bundle under L1 sequencing and per batch under validator
 sequencing, and binds the anchor and public nonce in each inclusion leaf.
+Version 17 binds the configured uniqueness window in the account,
+prepared-sigil and coin proof statements, and every verifier checks it
+against its own configured window.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
@@ -492,9 +495,12 @@ their evidence with its opaque withdrawal key at `GET /claims/{key}`.
 Invoice expiry after spending leaves an unpaid claim requiring bridge-operator
 recovery. There is no automatic refund or replacement invoice. Routing failures
 retain the same claim and can be retried while the invoice is valid. A timed-out
-request never proves payment failed. Bridge logs created before format 1's typed
-openings are refused; use a fresh data directory rather than deleting individual
-payment records.
+request never proves payment failed. The bridge store is format 2, whose
+claims carry window-bound coin proofs; the bridge re-verifies a stored
+completed proof under its configured window before paying it. Stores of any
+other format are refused, including format-1 stores (even with no claims) and
+logs created before format 1's typed openings; use a fresh data directory
+rather than deleting individual payment records.
 
 ## Courier
 

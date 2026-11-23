@@ -462,6 +462,7 @@ mod tests {
             sent_root: CoinAccumulatorRoot(mmr.get_root()),
             sent_count: 1,
             anchor: StateRoot([3; 32]),
+            uniqueness_window: glass_core::parameters::UNIQUENESS_WINDOW,
             proof: CoinRelationProof,
         }))
     }

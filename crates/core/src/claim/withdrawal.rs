@@ -575,14 +575,19 @@ impl WithdrawalClaim {
     /// against the key its network pins, which no relation holds) and its
     /// paid set: the handoff verifies as a payee would verify it, the
     /// opening is of the coin's recipient, and the destination and value pass
-    /// `policy`. Lightning syntax, canonical encoding and safe value conversion
+    /// `policy`. The handoff is checked against the bridge's consensus window.
+    /// Lightning syntax, canonical encoding and safe value conversion
     /// are checked here; runtime admission separately checks network and expiry.
     /// This is necessary proof/policy validation, not evidence that a payout
     /// has succeeded or that a Lightning route remains available.
-    pub fn verify(&self, policy: &WithdrawalPolicy) -> Result<(), ClaimError> {
+    pub fn verify(
+        &self,
+        policy: &WithdrawalPolicy,
+        uniqueness_window: u32,
+    ) -> Result<(), ClaimError> {
         let verifies = match &self.handoff {
-            CoinHandoff::Proof(proof) => proof.verify(),
-            CoinHandoff::Pending(pending) => pending.verify(),
+            CoinHandoff::Proof(proof) => proof.verify(uniqueness_window),
+            CoinHandoff::Pending(pending) => pending.verify(uniqueness_window),
         };
         if !verifies {
             return Err(ClaimError::HandoffRejected);
@@ -909,12 +914,12 @@ mod tests {
             ..WithdrawalPolicy::default()
         };
         assert_eq!(
-            claim.verify(&policy),
+            claim.verify(&policy, B),
             Ok(()),
             "Lightning has no L1 dust floor"
         );
         assert_eq!(
-            claim.verify(&WithdrawalPolicy::default()),
+            claim.verify(&WithdrawalPolicy::default(), B),
             Err(ClaimError::Policy(PolicyError::BelowMinimum {
                 min: Value(1_000)
             }))
@@ -931,7 +936,7 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
             opening: amounted,
         };
-        assert_eq!(claim.verify(&policy), Ok(()));
+        assert_eq!(claim.verify(&policy, B), Ok(()));
         for (text, value, expected) in [
             (
                 invoice(Currency::Signet, Some(1_000), 3_600),
@@ -963,7 +968,10 @@ mod tests {
                 handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
                 opening,
             };
-            assert_eq!(claim.verify(&policy), Err(ClaimError::Lightning(expected)));
+            assert_eq!(
+                claim.verify(&policy, B),
+                Err(ClaimError::Lightning(expected))
+            );
         }
     }
 
@@ -1141,7 +1149,11 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 1))),
             opening: opening.clone(),
         };
-        assert_eq!(claim.verify(&policy), Ok(()));
+        assert_eq!(claim.verify(&policy, B), Ok(()));
+        assert_eq!(
+            claim.verify(&policy, B + 1),
+            Err(ClaimError::HandoffRejected)
+        );
         assert_eq!(claim.coin(), &coins[1]);
         assert_eq!(claim.key(), withdrawal_key(&coins[1]));
 
@@ -1156,7 +1168,7 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
             opening: opening.clone(),
         };
-        assert_eq!(not_ours.verify(&policy), Err(ClaimError::WrongOpening));
+        assert_eq!(not_ours.verify(&policy, B), Err(ClaimError::WrongOpening));
 
         // Another salt for the same script opens nothing either.
         let other_salt = WithdrawalClaim {
@@ -1166,7 +1178,7 @@ mod tests {
             },
             ..claim.clone()
         };
-        assert_eq!(other_salt.verify(&policy), Err(ClaimError::WrongOpening));
+        assert_eq!(other_salt.verify(&policy, B), Err(ClaimError::WrongOpening));
 
         // A script the bridge does not pay fails the policy, with the right
         // opening.
@@ -1180,7 +1192,7 @@ mod tests {
             opening: legacy,
         };
         assert_eq!(
-            unpayable.verify(&policy),
+            unpayable.verify(&policy, B),
             Err(ClaimError::Policy(PolicyError::ScriptNotPayable))
         );
 
@@ -1190,7 +1202,7 @@ mod tests {
         if let CoinHandoff::Pending(pending) = &mut forged.handoff {
             pending.coin.amount = Value(3_000);
         }
-        assert_eq!(forged.verify(&policy), Err(ClaimError::HandoffRejected));
+        assert_eq!(forged.verify(&policy, B), Err(ClaimError::HandoffRejected));
     }
 
     #[test]

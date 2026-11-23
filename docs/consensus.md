@@ -394,10 +394,12 @@ when the DA marker is empty.
 
 **Compatibility.** The identity changes the genesis leaf, so every ledger
 root, account identity, address, commitment and signed root differs from
-consensus version 13, with the other format changes of version 14. Nodes
+consensus version 13, with the other format changes of version 14. The
+network identity also covers the consensus version, so each later version
+change gives a new genesis leaf and history. Nodes
 require sidecar format 23 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 30 and refuse older keyfiles without migration.
+Wallets require keyfile format 31 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -466,7 +468,8 @@ to its own key. Version 16 half-aggregates account
 signatures, per bundle under L1 sequencing and per batch under validator
 sequencing (whose blocks carry only their sigils' anchor groups, the
 validator being their publisher and their only signer), and binds anchors
-and public nonces in inclusion leaves; both modes now report version 16.
+and public nonces in inclusion leaves. Version 17 checks the configured
+uniqueness window at every proof verification boundary in both modes.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -905,8 +908,8 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 23 and consensus version 16 refuse
-older data. Version 16 introduced compact BIP 458 publication bundles and
+truncates uncheckpointed tails. The sidecar still uses layout 23 and refuses
+checkpoints from before consensus version 17. Version 16 introduced compact BIP 458 publication bundles and
 anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
 the sidecar, which is why the sidecar format moved with it. Version 16 also carries each block in a batch as its anchor groups alone,
@@ -950,8 +953,12 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 17 binds the configured uniqueness window in the account,
+prepared-sigil and coin proof statements and passes it through every
+verification call. Wallet keyfile and backup format 31 and bridge store
+format 2 hold the updated account proofs and handoffs.
 Consensus version 16 half-aggregates sigil signatures. Wallet keyfile and
-backup format 29 introduced its compact publication proofs. Format 30 stores
+backup format 29 introduced its compact publication proofs. Format 30 stored
 the complete account proof statement in the wallet record under the same
 consensus version.
 Consensus version 15 commits each address to its own key,

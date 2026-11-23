@@ -261,7 +261,8 @@ impl Network {
     /// Require `wallet` to have been made on this network. A keyfile or a
     /// backup can be from a different network. Opened here it would
     /// issue addresses and take payments it can never spend, since no root
-    /// of this network extends its own.
+    /// of this network extends its own. Check the wallet's proof window
+    /// against configured consensus before accepting its saved state.
     ///
     /// Settings no network runs under say nothing of the wallet: missing
     /// keys or windows out of bounds are the settings' own error, never
@@ -273,14 +274,18 @@ impl Network {
         self.require_identity()?;
         self.consensus.check_bounds()?;
         let (made_on, configured) = (wallet.network(), self.id());
-        if made_on == configured {
-            Ok(())
-        } else {
-            Err(Error::OtherNetwork {
+        if made_on != configured {
+            return Err(Error::OtherNetwork {
                 wallet: made_on,
                 configured,
-            })
+            });
         }
+        if wallet.uniqueness_window() != self.consensus.uniqueness_window {
+            return Err(Error::InvalidProof(
+                "wallet proof uses a different consensus uniqueness window",
+            ));
+        }
+        Ok(())
     }
 
     /// The root the network's ledger starts from, which no other network
@@ -1279,8 +1284,13 @@ impl Gift {
     }
 
     /// A fresh gift account on `network`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `network` has invalid consensus window bounds.
     pub fn generate(network: &Network) -> Self {
-        Self::from_secret(network, &Self::new_secret()).expect("32 hex digits")
+        Self::from_secret(network, &Self::new_secret())
+            .expect("32 hex digits and valid consensus window bounds")
     }
 
     /// The gift account `secret` names on `network`: its keys derive from
@@ -1294,13 +1304,20 @@ impl Gift {
     }
 
     fn wallet(network: &Network, secret: &str) -> Result<Wallet, Error> {
+        network.consensus.check_bounds()?;
         let entropy = hex::decode(secret)
             .ok()
             .filter(|e| e.len() == 16)
             .ok_or(Error::BadGift)?;
         let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
         let mut rng: rand::rngs::StdRng = rand::make_rng();
-        Ok(Wallet::from_mnemonic(&mut rng, &mnemonic, network.genesis()).on_network(network.id()))
+        Ok(Wallet::from_mnemonic_with_window(
+            &mut rng,
+            &mnemonic,
+            network.genesis(),
+            network.consensus.uniqueness_window,
+        )
+        .on_network(network.id()))
     }
 
     fn checked_wallet(&self, network: &Network) -> Result<Wallet, Error> {
@@ -1453,16 +1470,13 @@ impl WalletService {
             None => Err(None),
         };
         let mut rng: rand::rngs::StdRng = rand::make_rng();
-        let (wallet, binding) = match bound {
-            Ok(root) => (
-                Wallet::generate_at(&mut rng, root).on_network(network.id()),
-                Binding::Root { root },
-            ),
-            Err(reason) => (
-                Wallet::generate_at(&mut rng, network.genesis()).on_network(network.id()),
-                Binding::Offline { reason },
-            ),
+        let (root, binding) = match bound {
+            Ok(root) => (root, Binding::Root { root }),
+            Err(reason) => (network.genesis(), Binding::Offline { reason }),
         };
+        let wallet =
+            Wallet::generate_at_with_window(&mut rng, root, network.consensus.uniqueness_window)
+                .on_network(network.id());
         let mut service = Self::new(wallet, network, transport, storage);
         // A fresh seed has no backup yet.
         service.backed_up = Some(ZERO_DIGEST);
@@ -4441,6 +4455,10 @@ impl WalletService {
     /// receipt that got a handoff this far is no one's alone.
     fn check_prepared(&mut self, pending: &PendingCoin) -> Result<(), Error> {
         let prepared = &pending.prepared;
+        let uniqueness_window = self.network.consensus.uniqueness_window;
+        if prepared.uniqueness_window != uniqueness_window {
+            return Err(WalletError::CoinProofRejected.into());
+        }
         if let Some((root, count)) = self.proofs_seen.verified(&prepared.sigil) {
             // A full verify checks that the sigil's anchor is the exclusion
             // endpoint, which the cache, keyed by the sigil alone, does not.
@@ -4459,7 +4477,7 @@ impl WalletService {
         {
             return Err(WalletError::CoinProofRejected.into());
         }
-        if !prepared.verify() {
+        if !prepared.verify(uniqueness_window) {
             self.proofs_seen.verify_failed(proof);
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -4958,12 +4976,16 @@ impl WalletService {
         if self.wallet.has_received(&proof.coin.identifier) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
+        let uniqueness_window = self.network.consensus.uniqueness_window;
+        if proof.uniqueness_window != uniqueness_window {
+            return Err(WalletError::CoinProofRejected.into());
+        }
         let hash = hash_bytes(&glass_core::wire::encode(&proof));
         if self.proofs_seen.failed(&hash) {
             return Err(WalletError::CoinProofRejected.into());
         }
         let ledger_state = self.attest_anchor(&proof).await?;
-        if !proof.verify() {
+        if !proof.verify(uniqueness_window) {
             self.proofs_seen.verify_failed(hash);
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -5224,20 +5246,74 @@ mod tests {
             validator: None,
             publisher_key: None,
             validator_url: None,
-            consensus: Consensus::new(2, 1),
+            consensus: Consensus::new(1, 1),
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
             bridge: None,
             bridge_key: None,
         };
-        let wallet = Wallet::generate(&mut rand::make_rng::<StdRng>());
+        let wallet = Wallet::generate_at_with_window(
+            &mut rand::make_rng::<StdRng>(),
+            network.genesis(),
+            network.consensus.uniqueness_window,
+        );
         WalletService::new(
             wallet,
             network,
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    #[test]
+    fn stored_wallet_proof_must_use_the_configured_window() {
+        let service = service();
+        assert!(service.network.check(&service.wallet).is_ok());
+
+        let wrong = Wallet::generate_at_with_window(
+            &mut rand::make_rng::<StdRng>(),
+            service.network.genesis(),
+            service.network.consensus.uniqueness_window + 1,
+        )
+        .on_network(service.network.id());
+        let loaded = Wallet::from_keyfile(&wrong.to_keyfile()).unwrap();
+        assert!(matches!(
+            service.network.check(&loaded),
+            Err(Error::InvalidProof(_))
+        ));
+    }
+
+    /// A fresh account restored from a mnemonic on a network with a
+    /// non-default window passes the network check only when its proof is
+    /// made under that window.
+    #[test]
+    fn mnemonic_restore_uses_the_networks_window() {
+        let mut network = service().network.clone();
+        network.consensus = Consensus::new(100, 200);
+        assert_ne!(
+            network.consensus.uniqueness_window,
+            glass_core::parameters::UNIQUENESS_WINDOW
+        );
+        let mnemonic = bip39::Mnemonic::from_entropy(&[7u8; 16]).unwrap();
+        let mut rng = rand::make_rng::<StdRng>();
+
+        let restored = Wallet::from_mnemonic_with_window(
+            &mut rng,
+            &mnemonic,
+            network.genesis(),
+            network.consensus.uniqueness_window,
+        )
+        .on_network(network.id());
+        assert!(network.check(&restored).is_ok());
+
+        let default_window =
+            Wallet::from_mnemonic(&mut rng, &mnemonic, network.genesis()).on_network(network.id());
+        assert_eq!(default_window.address(), restored.address());
+        assert!(matches!(
+            network.check(&default_window),
+            Err(Error::InvalidProof(_))
+        ));
     }
 
     /// A pending coin to `service`'s first address under `sigil`, whose
@@ -5256,6 +5332,7 @@ mod tests {
                 sigil,
                 end,
                 end_ordinal: 0,
+                uniqueness_window: service.network.consensus.uniqueness_window,
                 sent_root: CoinAccumulatorRoot(mmr.get_root()),
                 sent_count: 1,
                 proof: PrepareSigilProof,
@@ -5302,8 +5379,15 @@ mod tests {
         let mut cheap = pending(&service, sigil, end, 1);
         assert!(service.check_prepared(&cheap).is_ok());
         cheap = pending(&service, sigil, StateRoot([9; 32]), 1);
-        assert!(!cheap.prepared.verify());
+        assert!(
+            !cheap
+                .prepared
+                .verify(service.network.consensus.uniqueness_window)
+        );
         assert!(service.check_prepared(&cheap).is_err());
+        let mut wrong_window = genuine.clone();
+        wrong_window.prepared.uniqueness_window += 1;
+        assert!(service.check_prepared(&wrong_window).is_err());
         // One naming another `R`, here of another coin, is refused.
         cheap = pending(&service, sigil, end, 2);
         assert!(service.check_prepared(&cheap).is_err());

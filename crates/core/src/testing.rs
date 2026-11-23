@@ -99,8 +99,13 @@ pub fn genesis_account_at(
     ledger_state: StateRoot,
 ) -> (ID, crate::relations::state_transition::Account) {
     let (id, state) = genesis_account_state_at(seed, ledger_state);
-    let account = crate::relations::state_transition::genesis::genesis(seed.salt(), state, 0)
-        .expect("fixture satisfies Genesis");
+    let account = crate::relations::state_transition::genesis::genesis(
+        seed.salt(),
+        state,
+        0,
+        crate::parameters::UNIQUENESS_WINDOW,
+    )
+    .expect("fixture satisfies Genesis");
     (id, account)
 }
 

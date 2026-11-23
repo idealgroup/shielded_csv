@@ -131,7 +131,7 @@ use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
 use glass_core::ledger::mmr::MmrInclusionProof;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
-use glass_core::parameters::NetworkId;
+use glass_core::parameters::{NetworkId, UNIQUENESS_WINDOW};
 use glass_core::relations::RelationError;
 use glass_core::relations::coin::{CoinHandoff, CoinWitness, PendingCoin};
 use glass_core::relations::prepare_sigil::{PreparedSigil, prepare_sigil};
@@ -243,7 +243,10 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 30 stores the account proof statement for the PCD interface.
+// Format 31 adds the consensus uniqueness window to the account, prepared
+// sigil and coin proof statements, so a proof verifies only under the window
+// it was made for.
+// Format 30 stored the account proof statement for the PCD interface.
 // Format 29 uses compact publication proofs and the corresponding ledger roots.
 // Format 28 persists contact-card rotations, the first card held for each
 // contact and restored lookahead courier routes.
@@ -264,7 +267,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 30;
+const KEYFILE_FORMAT: u32 = 31;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
@@ -487,12 +490,35 @@ impl Wallet {
     /// bytes of the BIP39 seed (empty passphrase). Only the keys are
     /// deterministic; the state is a fresh genesis, so this restores an
     /// account that never spent or received.
+    ///
+    /// The account proof is made under the default consensus window
+    /// [`UNIQUENESS_WINDOW`]. On a network configured with another window,
+    /// use [`Self::from_mnemonic_with_window`]: `Network::check` refuses a
+    /// wallet whose proof window differs from the network's.
     pub fn from_mnemonic(rng: &mut StdRng, mnemonic: &Mnemonic, root: StateRoot) -> Self {
+        Self::from_mnemonic_with_window(rng, mnemonic, root, UNIQUENESS_WINDOW)
+    }
+
+    /// As [`Self::from_mnemonic`], with the account proof made under the
+    /// verifier's configured consensus window `uniqueness_window`, which must
+    /// be the window of the network the wallet is restored on. The caller
+    /// authenticates `root` as for [`Self::generate_at`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `uniqueness_window` is zero, or when `mnemonic` is not 12
+    /// words.
+    pub fn from_mnemonic_with_window(
+        rng: &mut StdRng,
+        mnemonic: &Mnemonic,
+        root: StateRoot,
+        uniqueness_window: u32,
+    ) -> Self {
         let mut entropy = [0u8; 16];
         let (bytes, len) = mnemonic.to_entropy_array();
         assert_eq!(len, 16, "a 12-word mnemonic");
         entropy.copy_from_slice(&bytes[..16]);
-        Self::generate_with(rng, entropy, root)
+        Self::generate_with(rng, entropy, root, uniqueness_window)
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
@@ -513,15 +539,39 @@ impl Wallet {
     /// Any real root is sound; a stale one only lengthens the genesis range.
     /// Nothing here needs connectivity — the caller resolves where `root`
     /// came from.
+    ///
+    /// The account proof is made under the default consensus window
+    /// [`UNIQUENESS_WINDOW`]. On a network configured with another window,
+    /// use [`Self::generate_at_with_window`]: `Network::check` refuses a
+    /// wallet whose proof window differs from the network's.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot) -> Self {
-        let entropy: [u8; 16] = rng.random();
-        Self::generate_with(rng, entropy, root)
+        Self::generate_at_with_window(rng, root, UNIQUENESS_WINDOW)
     }
 
-    /// [`Self::generate_at`] with the seed derived from `entropy` — the 12
+    /// Generate a wallet using the verifier's configured consensus window.
+    /// The caller authenticates `root` as for [`Self::generate_at`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `uniqueness_window` is zero.
+    pub fn generate_at_with_window(
+        rng: &mut StdRng,
+        root: StateRoot,
+        uniqueness_window: u32,
+    ) -> Self {
+        let entropy: [u8; 16] = rng.random();
+        Self::generate_with(rng, entropy, root, uniqueness_window)
+    }
+
+    /// [`Self::generate_at_with_window`] with the seed derived from `entropy` — the 12
     /// words' worth [`Self::mnemonic`] shows for backup — as the first 32
     /// bytes of the BIP39 seed (empty passphrase).
-    fn generate_with(rng: &mut StdRng, entropy: [u8; 16], root: StateRoot) -> Self {
+    fn generate_with(
+        rng: &mut StdRng,
+        entropy: [u8; 16],
+        root: StateRoot,
+        uniqueness_window: u32,
+    ) -> Self {
         let (id_accumulator, ledger_state) = (root.digest(), root);
         let seed = seed_of(entropy);
         let state = AccountState::genesis(
@@ -535,8 +585,9 @@ impl Wallet {
             ledger_state,
         );
         let state_blind = rng.random();
-        let Account { state, proof, .. } = genesis(IDSeed(seed).salt(), state, state_blind)
-            .expect("a fresh genesis state satisfies Genesis");
+        let Account { state, proof, .. } =
+            genesis(IDSeed(seed).salt(), state, state_blind, uniqueness_window)
+                .expect("a fresh genesis state with a positive window satisfies Genesis");
         Self::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
@@ -664,7 +715,7 @@ impl Wallet {
                 || prepared.end != wallet.state.ledger_state
                 || prepared.sent_root != wallet.state.sent_root()
                 || prepared.sent_count != wallet.state.sent_count()
-                || !prepared.verify())
+                || !prepared.verify(wallet.uniqueness_window()))
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -673,7 +724,7 @@ impl Wallet {
         if let Some(finalisation) = &wallet.finalisation
             && (finalisation.publication.root != wallet.state.anchor
                 || finalisation.prepared.sent_count != wallet.state.finalised_index
-                || !finalisation.prepared.verify())
+                || !finalisation.prepared.verify(wallet.uniqueness_window()))
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -698,7 +749,8 @@ impl Wallet {
         }
         // Every pending incoming coin verifies and is addressed here.
         if wallet.incoming.iter().any(|incoming| {
-            !incoming.pending.verify() || wallet.index_of(incoming.pending.coin.recipient).is_none()
+            !incoming.pending.verify(wallet.uniqueness_window())
+                || wallet.index_of(incoming.pending.coin.recipient).is_none()
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -715,8 +767,10 @@ impl Wallet {
         }) {
             return Err(WalletError::BadKeyfile);
         }
-        // Retain the stub proof checks on the saved account.
-        if !wallet.account().verify() {
+        // Retain the stub proof checks on the saved account, under the window
+        // its statement carries. Network::check compares that window to the
+        // locally configured consensus when opening a service.
+        if !wallet.account().verify(wallet.uniqueness_window()) {
             return Err(WalletError::BadKeyfile);
         }
         Ok(wallet)
@@ -887,6 +941,12 @@ impl Wallet {
         self.network
     }
 
+    /// The window used by this wallet's account proof. A wallet read from
+    /// storage must be checked against the configured network before use.
+    pub(crate) fn uniqueness_window(&self) -> u32 {
+        self.proof.uniqueness_window
+    }
+
     /// This freshly made account as one of `network`, whose root the caller
     /// bound it to ([`Self::generate_at`]). The constructors leave the
     /// unbound identity of test ledgers.
@@ -978,8 +1038,14 @@ impl Wallet {
         }
         let mut advanced = self.state.clone();
         advanced.ledger_state = new_root;
+        let uniqueness_window = self.uniqueness_window();
         self.advance(advanced, |account, claimed| {
-            update_ledger_state::update_ledger_state(account, claimed, consistency.clone())
+            update_ledger_state::update_ledger_state(
+                account,
+                claimed,
+                consistency.clone(),
+                uniqueness_window,
+            )
         })
     }
 
@@ -1312,7 +1378,8 @@ impl Wallet {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        if !proof.verify() {
+        let uniqueness_window = self.uniqueness_window();
+        if !proof.verify(uniqueness_window) {
             return Err(WalletError::CoinProofRejected);
         }
         let placed = self
@@ -1341,6 +1408,7 @@ impl Wallet {
                 blind,
                 absence,
                 consistency.clone(),
+                uniqueness_window,
             )
         });
         if checked.is_err() {
@@ -1369,7 +1437,9 @@ impl Wallet {
         pending: PendingCoin,
         posted_at: Option<u64>,
     ) -> Result<bool, WalletError> {
-        if !pending.opens_under(&pending.prepared.sent_root, pending.prepared.sent_count) {
+        if pending.prepared.uniqueness_window != self.uniqueness_window()
+            || !pending.opens_under(&pending.prepared.sent_root, pending.prepared.sent_count)
+        {
             return Err(WalletError::CoinProofRejected);
         }
         if self.index_of(pending.coin.recipient).is_none() {
@@ -1499,7 +1569,8 @@ impl Wallet {
             return Err(WalletError::NothingToRatchet);
         };
         let anchor = StateRoot(sigil.anchor);
-        if exclusion.root != attested.root()
+        if uniqueness_window != self.uniqueness_window()
+            || exclusion.root != attested.root()
             || !exclusion.verify(&sigil.nullifier(), &anchor, uniqueness_window)
         {
             return Err(WalletError::ExclusionRejected);
@@ -1550,8 +1621,9 @@ impl Wallet {
         let coin = debited
             .send(recipient, amount)
             .map_err(WalletError::Balance)?;
+        let uniqueness_window = self.uniqueness_window();
         self.advance(debited, |account, claimed| {
-            update_outgoing_coin_accumulator(account, claimed, coin)
+            update_outgoing_coin_accumulator(account, claimed, coin, uniqueness_window)
         })?;
         self.sent_coins.push(coin);
         self.record(Transfer {
@@ -2026,9 +2098,11 @@ impl Wallet {
                 .coin_proof(code, uniqueness_window)
                 .map(|proof| CoinHandoff::Proof(Box::new(proof)));
         }
-        self.pending_coin(code)?
-            .map(|pending| CoinHandoff::Pending(Box::new(pending)))
-            .ok_or(WalletError::NotFinalised)
+        let pending = self.pending_coin(code)?.ok_or(WalletError::NotFinalised)?;
+        if pending.prepared.uniqueness_window != uniqueness_window {
+            return Err(WalletError::CoinProofRejected);
+        }
+        Ok(CoinHandoff::Pending(Box::new(pending)))
     }
 
     /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
@@ -2045,7 +2119,8 @@ impl Wallet {
         attested: &AttestedRoot,
         uniqueness_window: u32,
     ) -> Result<(), WalletError> {
-        (response.root == attested.root()
+        (uniqueness_window == self.uniqueness_window()
+            && response.root == attested.root()
             && response.verify(
                 &self.next_nullifier(),
                 &self.state.anchor,
@@ -2114,7 +2189,9 @@ impl Wallet {
             .expect("wallet serialises")
     }
 
-    /// Parse a wallet from its keyfile bytes.
+    /// Parse a wallet from its keyfile bytes and validate its stored proof
+    /// statements for consistency. Use [`crate::service::Network::check`]
+    /// before using the wallet on a configured network.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
         glass_core::wire::decode_exact::<Persisted>(bytes)
             .filter(|p| p.format == KEYFILE_FORMAT)
@@ -2170,6 +2247,7 @@ impl Wallet {
     /// can neither ratchet nor sign again.
     pub fn precedes(&self, later: &Wallet) -> bool {
         self.id_accumulator == later.id_accumulator
+            && self.uniqueness_window() == later.uniqueness_window()
             && self.revision < later.revision
             && later.ratcheted.starts_with(&self.ratcheted)
             && later.received_coins.starts_with(&self.received_coins)
@@ -2249,8 +2327,10 @@ impl Wallet {
 
     /// Restore the wallet `mnemonic` backed up in `backup`: the account the
     /// backup holds, with identity, keys and addresses derived from the seed
-    /// and the backup's ID accumulator, checked as a keyfile is. It counts
-    /// two more addresses issued than the backup does ([`RESTORE_LOOKAHEAD`]).
+    /// and the backup's ID accumulator, checked as a keyfile is. Use
+    /// [`crate::service::Network::check`] before using it on a configured
+    /// network. It counts two more addresses issued than the backup does
+    /// ([`RESTORE_LOOKAHEAD`]).
     pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
         let entropy = entropy_of(mnemonic)?;
         let mut wallet = Self::restore(seed_of(entropy), Some(entropy), backup)?;
@@ -2582,7 +2662,16 @@ mod tests {
     use glass_core::hash::ZERO_DIGEST;
 
     fn wallet(secret: u8) -> Wallet {
-        build_at([secret; 32], secret as u128, StateRoot::genesis().digest())
+        wallet_with_window(secret, B)
+    }
+
+    fn wallet_with_window(secret: u8, uniqueness_window: u32) -> Wallet {
+        build_at_with_window(
+            [secret; 32],
+            secret as u128,
+            StateRoot::genesis().digest(),
+            uniqueness_window,
+        )
     }
 
     #[test]
@@ -2638,7 +2727,7 @@ mod tests {
         /// range from their own ledger ([`Ranges::range_as_of`]).
         fn sign(&mut self) -> Result<Transaction, WalletError> {
             let range = stand_in_range(self);
-            self.finalise(range, B)
+            self.finalise(range, self.uniqueness_window())
         }
 
         /// [`Wallet::finalise`] with the range `ranges` serves for the
@@ -2661,7 +2750,7 @@ mod tests {
                 .expect("the sigil's anchor is in the archive's history")
         }
         fn window(&self) -> u32 {
-            8
+            self.ledger().config().consensus.uniqueness_window
         }
     }
 
@@ -2699,7 +2788,7 @@ mod tests {
     /// root: real evidence for a wallet still at the genesis root, which is
     /// where every test wallet starts.
     fn stand_in_range(w: &Wallet) -> RangeNonInclusionResponse {
-        glass_core::testing::range_vrpc()
+        glass_core::archive::Archive::new_for_testing(w.uniqueness_window())
             .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
             .expect("an empty ledger tiles its genesis leaf")
     }
@@ -2771,13 +2860,22 @@ mod tests {
     }
 
     fn test_archive() -> glass_core::archive::Archive {
-        glass_core::archive::Archive::new_for_testing(8)
+        glass_core::archive::Archive::new_for_testing(B)
     }
 
     /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
     /// the state's identity and key material, so this passes the genesis state
     /// through the same construction [`Wallet::generate_at`] uses.
     fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
+        build_at_with_window(seed, state_blind, accumulator, B)
+    }
+
+    fn build_at_with_window(
+        seed: [u8; 32],
+        state_blind: u128,
+        accumulator: Digest,
+        uniqueness_window: u32,
+    ) -> Wallet {
         let Account { state, proof, .. } = genesis(
             IDSeed(seed).salt(),
             AccountState::genesis(
@@ -2791,6 +2889,7 @@ mod tests {
                 StateRoot(accumulator),
             ),
             state_blind,
+            uniqueness_window,
         )
         .unwrap();
         Wallet::build(Persisted {
@@ -3341,6 +3440,7 @@ mod tests {
             sent_root: glass_core::claim::coin::CoinAccumulatorRoot(senders_coins.get_root()),
             sent_count: 1,
             anchor: root1,
+            uniqueness_window: B,
             proof: glass_core::relations::coin::CoinRelationProof,
         };
         let incoming = coin_proof.credited();
@@ -3413,7 +3513,7 @@ mod tests {
 
         // --- relations 0, 4, 5, 3 --------------------------------------
         let absence = received_coin_absence(&[], &incoming.identifier).expect("not yet received");
-        let account = genesis(salt, genesis_state, blind).unwrap();
+        let account = genesis(salt, genesis_state, blind, B).unwrap();
         let account = update_incoming_coin_accumulator(
             account,
             received_state,
@@ -3422,11 +3522,12 @@ mod tests {
             address_blind,
             absence,
             genesis_to_root1,
+            B,
         )
         .unwrap();
-        let account = update_outgoing_coin_accumulator(account, sent_state, sent).unwrap();
+        let account = update_outgoing_coin_accumulator(account, sent_state, sent, B).unwrap();
         let account =
-            update_outgoing_coin_accumulator(account, sent_more_state, sent_more).unwrap();
+            update_outgoing_coin_accumulator(account, sent_more_state, sent_more, B).unwrap();
         // --- relation PrepareSigil, then 2: the ratchet ------------------
         let first_prepared = prepare_sigil(
             &account,
@@ -3460,7 +3561,7 @@ mod tests {
             .expect("a real gap");
         w.update_ledger_state(root3, &advance.proof).unwrap();
         let advanced_state = w.state.clone();
-        let account = update_ledger_state(account, advanced_state, advance).unwrap();
+        let account = update_ledger_state(account, advanced_state, advance, B).unwrap();
         assert_eq!(account.state, w.state);
         assert_eq!(account.proof.commitment, w.commitment());
         assert_eq!(account.proof.ledger_state, root3);
@@ -3499,7 +3600,7 @@ mod tests {
         .unwrap();
 
         let account =
-            update_outgoing_coin_accumulator(account, sent_again_state, sent_again).unwrap();
+            update_outgoing_coin_accumulator(account, sent_again_state, sent_again, B).unwrap();
         let second_prepared = prepare_sigil(
             &account,
             blind,
@@ -3875,7 +3976,6 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        const B: u32 = 2;
         let mut archive = Archive::new_for_testing(B);
         let mut roots = Vec::new();
         for i in 1..=4u128 {
@@ -3938,7 +4038,11 @@ mod tests {
         let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
 
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, root1);
+        let mut w = Wallet::generate_at_with_window(
+            &mut rng,
+            root1,
+            ledger.config().consensus.uniqueness_window,
+        );
         assert_eq!(w.state.ledger_state, root1);
 
         // A root that does not prove itself a successor is refused outright.
@@ -4018,7 +4122,7 @@ mod tests {
         // that root, the account's anchor, where the range starts.
         let anchor = archive.ledger().root();
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, anchor);
+        let mut w = Wallet::generate_at_with_window(&mut rng, anchor, B);
         w.mint(Value(10)).unwrap();
         assert_eq!(w.anchor(), anchor);
 
@@ -4130,7 +4234,7 @@ mod tests {
 
         let anchor = archive.ledger().root();
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, anchor);
+        let mut w = Wallet::generate_at_with_window(&mut rng, anchor, B);
         w.mint(Value(10)).unwrap();
         w.update_ledger_state(
             anchor,
@@ -4248,13 +4352,13 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        const B: u32 = 2;
+        const B: u32 = 3;
         let mut archive = Archive::new_for_testing(B);
 
-        // Two filler blocks, then the spend lands in block 3 (ordinal 2).
+        // Two filler blocks, then the spend lands in block 3 (ordinal 3).
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
-        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        let (mut alice, mut bob) = (wallet_with_window(1, B), wallet_with_window(2, B));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(3, [bundle(&[tx.sigil])]);
@@ -4296,7 +4400,7 @@ mod tests {
         // the validator's signed root, then credits the coin.
         let wire: CoinProof = proof.to_string().parse().unwrap();
         assert_eq!(wire, proof);
-        assert!(wire.verify());
+        assert!(wire.verify(B));
         assert!(wire.anchor_is_attested(
             &attest(publication.root),
             &glass_core::ledger::mmr::MmrConsistencyProof::identity()
@@ -4344,7 +4448,10 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
-        let (mut alice, bob) = (wallet(1), wallet(2));
+        let (mut alice, bob) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
         let (_coin, tx) = pay_on(&mut alice, &archive, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
@@ -4388,7 +4495,10 @@ mod tests {
         use glass_core::testing::bundle;
 
         let mut archive = Archive::new_for_testing(2);
-        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        let (mut alice, mut bob) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
 
         // First payment, confirmed at root 1.
@@ -4434,7 +4544,7 @@ mod tests {
         assert_eq!(proof.sent_root, alice.state.sent_root());
         assert_eq!(proof.sent_count, 2);
         assert_eq!(proof.index, 0);
-        assert!(proof.verify());
+        assert!(proof.verify(archive.window()));
         // The coin credited is the old coin, timed at root 2.
         assert_eq!(proof.credited(), old_coin.anchored(root2));
         bob.receive(&proof.credited()).unwrap();
@@ -4468,7 +4578,7 @@ mod tests {
                 &publication,
                 &attest(publication.root),
                 &MmrConsistencyProof::identity(),
-                8,
+                archive.window(),
             ),
             Err(WalletError::NotOurPublication)
         );
@@ -4494,7 +4604,7 @@ mod tests {
                 &publication,
                 &attest(StateRoot::genesis()),
                 &MmrConsistencyProof::identity(),
-                8,
+                archive.window(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -4504,7 +4614,7 @@ mod tests {
                 &someone_elses,
                 &attest(someone_elses.root),
                 &MmrConsistencyProof::identity(),
-                8,
+                archive.window(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -4527,7 +4637,10 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
-        let (mut alice, bob) = (wallet(1), wallet(2));
+        let (mut alice, bob) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
@@ -4554,7 +4667,7 @@ mod tests {
                 &again,
                 &attest(again.root),
                 &MmrConsistencyProof::identity(),
-                8,
+                archive.window(),
             ),
             Err(WalletError::AlreadyRatcheted)
         );
@@ -4738,7 +4851,7 @@ mod tests {
                 &publication,
                 &attest(publication.root),
                 &MmrConsistencyProof::identity(),
-                8,
+                archive.window(),
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -4746,7 +4859,12 @@ mod tests {
             .root_consistency_between(&StateRoot::genesis(), &root1)
             .unwrap();
         assert_eq!(
-            w.ratchet(&publication, &attest(publication.root), &unrelated.proof, 8),
+            w.ratchet(
+                &publication,
+                &attest(publication.root),
+                &unrelated.proof,
+                archive.window(),
+            ),
             Err(WalletError::UnchainableRoot)
         );
         assert!(w.ratchet_pending());
@@ -4776,7 +4894,10 @@ mod tests {
         let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = archive.ledger().root();
-        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        let (mut alice, mut bob) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
         alice.set_ledger_state(root1);
         bob.mint(Value(5)).unwrap();
@@ -4856,7 +4977,11 @@ mod tests {
         let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = archive.ledger().root();
-        let (mut alice, mut bob, mut carol) = (wallet(1), wallet(2), wallet(3));
+        let (mut alice, mut bob, mut carol) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+            wallet_with_window(3, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(2, [bundle(&[tx.sigil])]);
@@ -4923,7 +5048,10 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
-        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        let (mut alice, mut bob) = (
+            wallet_with_window(1, archive.window()),
+            wallet_with_window(2, archive.window()),
+        );
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
@@ -4962,6 +5090,14 @@ mod tests {
             Err(WalletError::UnchainableRoot)
         );
         let right = archive.root_consistency_between(&root1, &root2).unwrap();
+        let mut wrong_window = proof.clone();
+        wrong_window.uniqueness_window += 1;
+        assert_eq!(
+            bob.receive_proof(&wrong_window, &right.proof),
+            Err(WalletError::CoinProofRejected)
+        );
+        assert_eq!(bob.balance(), Value(0));
+        assert_eq!(bob.ledger_state(), root2);
         bob.receive_proof(&proof, &right.proof).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(bob.state.ledger_state, root2);
@@ -4980,7 +5116,7 @@ mod tests {
         assert_eq!(bob.balance(), Value(3));
 
         // A wallet exactly at the coin's time needs no proof.
-        let mut carol = wallet(3);
+        let mut carol = wallet_with_window(3, archive.window());
         let (coin_c, tx_c) = pay_on(&mut alice, &archive, carol.address(), Value(2));
         archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
         let publication_c = archive.inclusion(tx_c.sigil.nullifier()).unwrap();
@@ -5031,7 +5167,11 @@ mod tests {
         assert_eq!(pending.prepared, *alice.pending_prepared().unwrap());
         assert_eq!(pending.coin, coin);
         assert_eq!(pending.receipt, receipt);
-        assert!(pending.verify());
+        assert!(pending.verify(B));
+        assert_eq!(
+            alice.handoff(&code, B + 1),
+            Err(WalletError::CoinProofRejected)
+        );
         assert!(matches!(
             alice.handoff(&code, B),
             Ok(CoinHandoff::Pending(ref p)) if **p == pending
@@ -5112,7 +5252,7 @@ mod tests {
         );
         let mut inflated = pending.clone();
         inflated.coin.amount = Value(99);
-        assert!(!inflated.verify());
+        assert!(!inflated.verify(B));
         assert_eq!(
             bob.receive_pending(inflated, None),
             Err(WalletError::CoinProofRejected)

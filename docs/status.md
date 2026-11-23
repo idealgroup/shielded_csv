@@ -33,9 +33,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   state's `ledger_state` to the exclusion endpoint. Combined with the
   publication consistency proof, this binds the sender's entire ledger view
   to the coin's publication history; checking the account anchor alone would
-  leave received value from another history unbound. The prepared statement
-  and physical formats are unchanged. Root authentication remains external,
-  and recursive proof verification remains a stub.
+  leave received value from another history unbound. Root authentication
+  remains external, and recursive proof verification remains a stub.
 - Prepared sigils bind the signed sigil anchor to the exclusion endpoint.
   Receivers authenticate that endpoint before persisting a pending handoff,
   retain replacement candidates separately, and drop only the candidate whose
@@ -97,8 +96,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the account's ledger root, anchor, sent root and finalised index. It does
   not open the statement's commitment. A real verifier must authenticate the
   account and prepared-sigil proof statements. Its circuits must bind the
-  complete predecessor state and enforce the transition constraints. See the
-  [proof boundary](relations.md#proof-boundary).
+  complete predecessor state and enforce the transition constraints.
+  Account, prepared-sigil and coin proof wrappers check their declared
+  window against the verifier's configuration. A serialized stub proof can
+  claim any window, so a real proof backend still needs to bind the configured
+  window to every recursive verification and to the exclusion coverage checks.
+  See the [proof boundary](relations.md#proof-boundary).
 - **Window consensus is not lifetime account validity.** The ledger enforces
   uniqueness within `B`. The wallet checks a range from its own account anchor;
   the publisher cannot authenticate a client-chosen account anchor without PCD.
