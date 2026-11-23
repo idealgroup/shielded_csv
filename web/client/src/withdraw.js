@@ -374,7 +374,7 @@ export async function claimWithdrawals({ list, gate, tokens, lock = (fn) => fn()
 export const WITHDRAWAL_LABELS = {
   unclaimed: "Withdrawing",
   acknowledged: "Withdrawing",
-  paid: "Withdrawn to Bitcoin",
+  paid: "Payout recorded",
   expired: "Withdrawal expired",
   rejected: "Withdrawal rejected",
 };
