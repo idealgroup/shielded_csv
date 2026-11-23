@@ -1128,20 +1128,21 @@ valid outcomes for the other withdrawals, then returns the first error. A save
 failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
-The recorded outcome is **paid**, with
+A **paid** outcome includes
 the time the bridge recorded the payout (the bridge does not tell where on the
 ledger the coin was finalised: a paid claim's key is public, in the payout's
-`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone);
-**expired**,
-no retained inclusion was found and the anchor is now stale (on a pruned
-node the sigil may have landed earlier); or **rejected**, the bridge could not
-complete the proof from the landed sigil. An unpaid pending claim, including an
-acknowledged or rejected one, may be replaced by a verified pending handoff at a
-later exclusion ordinal, or a completed proof of the same coin. The ordinal is
-the bridge's own ledger's for the handoff's exclusion root: a pending claim
-whose root that ledger has not had, or whose stated ordinal differs from the
-ledger's, is refused, so a later handoff takes a sigil signed over a later root
-and its receipt, and an unlanded claim expires by the ledger's count. A held completed
+`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone).
+An **expired** outcome means the bridge found no retained inclusion and the
+sigil's exclusion endpoint is too old for publication in the next L2 block.
+A **rejected** outcome means the bridge could not complete the proof from the
+landed sigil. See [bridge settlement](../API.md#payout-transactions).
+
+An unpaid pending claim, including an acknowledged or rejected one, may be
+replaced by a verified pending handoff at a later exclusion ordinal, or a
+completed proof of the same coin. The bridge uses the ordinal of the exclusion
+root in its own ledger. It refuses a pending claim if the ledger has never had
+that root or if the stated ordinal differs. A later handoff takes a sigil signed
+over a later root and its receipt. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
