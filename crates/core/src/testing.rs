@@ -99,16 +99,20 @@ pub fn genesis_account_at(
     ledger_state: StateRoot,
 ) -> (ID, crate::relations::state_transition::Account) {
     let (id, state) = genesis_account_state_at(seed, ledger_state);
-    let proof = crate::relations::state_transition::AccountValidityProof {
-        relation: crate::relations::state_transition::RelationProof::Genesis(
-            crate::relations::state_transition::genesis::GenesisProof,
-        ),
-        anchor: state.anchor,
-        sent_root: state.sent_root(),
-        finalised_index: state.finalised_index,
-    };
-    let account = crate::relations::state_transition::Account { state, proof };
+    let account = crate::relations::state_transition::genesis::genesis(seed.salt(), state, 0)
+        .expect("fixture satisfies Genesis");
     (id, account)
+}
+
+/// Refresh the statement of a stub proof after a test sets up a synthetic
+/// state directly. Use checked transitions when the fixture is testing the
+/// account chain itself.
+pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Account) {
+    account.proof.commitment = account.state.commit(account.blind);
+    account.proof.ledger_state = account.state.ledger_state;
+    account.proof.anchor = account.state.anchor;
+    account.proof.sent_root = account.state.sent_root();
+    account.proof.finalised_index = account.state.finalised_index;
 }
 
 /// The state [`crate::relations::state_transition::ratchet::ratchet`] should

@@ -46,7 +46,7 @@ use crate::{
 pub struct PrepareSigilProof;
 
 impl PrepareSigilProof {
-    pub fn verify(&self) -> bool {
+    fn verify(&self, _statement: &PreparedSigil) -> bool {
         true
     }
 }
@@ -80,7 +80,7 @@ impl PreparedSigil {
     /// (still the PCD stub). Every relation taking a prepared predecessor
     /// makes this check first.
     pub fn verify(&self) -> bool {
-        self.sigil.anchor == self.end.digest() && self.proof.verify()
+        self.sigil.anchor == self.end.digest() && self.proof.verify(self)
     }
 }
 
@@ -88,12 +88,16 @@ impl PreparedSigil {
 /// finalises the account `account` (Σ) once it lands, with `blind` opening
 /// ξ's commitment and `range` the exclusion evidence for Σ's key.
 ///
-/// - Σ's validity proof verifies: the predecessor, recursively.
+/// - The current Rust checks validate Σ's ledger root against the account
+///   proof statement, and the legacy account proof metadata.
+///   PCD must recursively verify the predecessor statement and check that Σ
+///   opens its commitment and matches its ledger root.
 /// - `ξ.pubkey == Σ.pubkey` — ξ nullifies exactly this state. The two are
 ///   independently suppliable witnesses, so the equality needs checking.
 /// - `ξ.msg == cm(Σ, blind)` — ξ's commitment opens to Σ's plaintext fields,
 ///   which is what ties every field of Σ, not just its pubkey, to what is
-///   published on-chain.
+///   published on-chain. PCD must use the same Σ for both openings. The
+///   account and sigil commitments may use different blinds.
 /// - `ξ.anchor == range.root` — consensus freshness and exclusion freshness
 ///   refer to the same root.
 /// - `range` proves Σ's key absent from Σ's own anchor through the newest

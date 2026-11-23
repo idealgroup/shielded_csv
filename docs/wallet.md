@@ -101,22 +101,25 @@ Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`): genesis at creation, the
 outgoing-coin relation on a send, the incoming-coin relation on a receive,
 update ledger state, and ratchet, plus the spec's PrepareSigil at
-`finalise`. The wallet keeps the account validity proof the last relation
-returned for the next one to verify; with the recursive proofs stubbed it only
-carries the anchor, sent root and finalised index, and `Wallet::build` checks
-they are the state's own. `mint` runs no relation and leaves the proof as it
-is, since the balance is not one of its public inputs. The pending sigil is
-kept **prepared** (`PreparedSigil`: the sigil, the exclusion root `ℓ_t` and
-its ordinal, the sent root and count): `prepare_sigil` verified the account
-proof, the sigil's key and commitment and the exclusion range when the sigil
-was signed. It also checked a private MMR consistency proof from the state's
-`ledger_state` to the exclusion endpoint, so value received on another
-history cannot be hidden in the prepared state. `Wallet::finalise` requires
-these roots to be equal and supplies an identity proof. The prepared
-statement is unchanged; root authentication remains external and recursive
-verification remains a stub. The ratchet relation and every pending coin's
-proof need only the publication (`verify_sigil`). A payee never holds the
-account proof.
+`finalise`. The wallet persists the latest account proof, whose statement
+carries the complete output commitment and latest ledger root of that
+transition. With recursive verification stubbed, `Wallet::build` checks the
+stored proof's ledger root, anchor, sent root and finalised index against the
+state, and does not open its commitment.
+The demo's `mint` changes the balance directly and keeps the last proof.
+The next checked transition records its own output commitment and ledger root.
+
+The pending sigil is kept **prepared** in a `PreparedSigil`, which contains
+the sigil, exclusion root `ℓ_t` and its ordinal, and sent root and count.
+`prepare_sigil` checks the account proof with the stub and opens the sigil's
+commitment to the state using the wallet's stored blind. It also checks the
+key, exclusion range, and a private MMR consistency proof from the state's
+`ledger_state` to `ℓ_t`. `Wallet::finalise` requires those two roots to be equal
+and supplies an identity proof. The future PCD prover must open the verified
+account proof's commitment and the sigil commitment to the same state.
+Ratchet opens the input state against the sigil in the prepared proof and
+checks its publication. A payee uses the prepared proof and publication
+evidence to complete a pending coin.
 
 Pending-payment failure regressions run in both sequencing modes. The L1
 cases are in `crates/cli/tests/wallet_service.rs`; the validator-sequencing
@@ -1294,9 +1297,10 @@ directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
 drops the DA height and confirmations from a paid outcome. Format 23 adds
 typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
-identifier and root a keyfile holds. Format 29 holds the compact publication
-proofs of consensus version 16; older formats are refused, and a wallet
-is created anew.
+identifier and root a keyfile holds. Format 29 introduced the compact
+publication proofs of consensus version 16. The wallet requires format 30,
+which stores the complete account proof statement. Older formats are refused
+and a wallet is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -1976,8 +1980,10 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 29 holds the compact publication proof and
-version-16 ledger roots.
+Wallet keyfile and backup format 30 stores the complete account-state
+commitment and latest ledger root in the account validity proof. The wallet
+refuses earlier keyfiles and backups. Format 29 introduced the compact
+publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
@@ -1995,7 +2001,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 29.
+record.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

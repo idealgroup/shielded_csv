@@ -4,11 +4,13 @@ pub mod outgoing_coin;
 pub mod ratchet;
 pub mod update_ledger_state;
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::coin::CoinAccumulatorRoot,
+    claim::{coin::CoinAccumulatorRoot, sigil::AccountStateCommitment},
     ledger::{StateRoot, mmr::MmrConsistencyProof},
     relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
     vrpc::InclusionResponse,
@@ -18,7 +20,7 @@ use crate::{
 /// account. Which relation ran is part of the proof, so a later relation
 /// checking it can see the shape of what it is trusting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RelationProof {
+enum RelationProof {
     Genesis(genesis::GenesisProof),
     UpdateLedgerState(update_ledger_state::UpdateLedgerStateProof),
     Ratchet(ratchet::RatchetProof),
@@ -27,107 +29,95 @@ pub enum RelationProof {
 }
 
 impl RelationProof {
-    pub fn verify(&self) -> bool {
+    fn verify(&self, commitment: AccountStateCommitment, ledger_state: StateRoot) -> bool {
         match self {
-            Self::Genesis(proof) => proof.verify(),
-            Self::UpdateLedgerState(proof) => proof.verify(),
-            Self::Ratchet(proof) => proof.verify(),
-            Self::IncomingCoin(proof) => proof.verify(),
-            Self::OutgoingCoin(proof) => proof.verify(),
+            Self::Genesis(proof) => proof.verify(commitment, ledger_state),
+            Self::UpdateLedgerState(proof) => proof.verify(commitment, ledger_state),
+            Self::Ratchet(proof) => proof.verify(commitment, ledger_state),
+            Self::IncomingCoin(proof) => proof.verify(commitment, ledger_state),
+            Self::OutgoingCoin(proof) => proof.verify(commitment, ledger_state),
         }
     }
 }
 
-/// An account's validity proof: the [`RelationProof`] of the transition that
-/// last advanced it, together with three fields of the state it attests as
-/// the proof's **public inputs** — the account's **anchor**
-/// ([`AccountState::anchor`]), the root of its sent coins
-/// ([`AccountState::sent_root`]) and its finalised index
-/// ([`AccountState::finalised_index`]).
+/// The account transition's proof and public statement. The commitment and
+/// ledger state are the recursive verifier's inputs. PCD must bind both to
+/// one complete output state, using the state and its opening as private
+/// witnesses. The backend proof representation is private.
 ///
-/// They are public to the next proof only: a transition, which reads them as
-/// its predecessor's, or [`prepare_sigil`](crate::relations::prepare_sigil),
-/// which exposes the sent root and count in its own statement. A payee never
-/// holds an account validity proof: it gets a prepared sigil and, once the
-/// sigil lands, a coin proof ([`crate::relations::coin::CoinProof`]), whose
-/// statement carries the publication root as the coin's time.
-///
-/// Inside the circuit each public input is constrained equal to the field of
-/// the state being attested; [`Account::verify`] is that constraint, made on
-/// the stub. Every relation produces the same proof type, so every one
-/// carries all three: [`genesis::genesis`] sets them, [`ratchet::ratchet`]
-/// moves the anchor and the index, [`outgoing_coin`] moves the root, and the rest pass them
-/// through ([`Self::advanced_by`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The current stub carries separate metadata for the existing host checks.
+/// That metadata is outside the recursive proof statement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
-    pub relation: RelationProof,
-    /// The attested state's `anchor`: the root its finalising sigil's
-    /// publication proof was verified under, or, for an account that has never
-    /// published, the accumulator its ID is bound to. The time of every coin
-    /// a proof at this anchor hands over.
-    pub anchor: StateRoot,
-    /// The attested state's sent-coins root: what a coin proof opens the
-    /// coin's leaf against. The all-zero digest until the account has sent a
-    /// coin.
-    pub sent_root: CoinAccumulatorRoot,
-    /// How many leading sent coins the attested state has finalised: a coin
-    /// proof's coin must sit below this index.
-    pub finalised_index: u64,
+    relation: RelationProof,
+    /// Commitment to the complete output state of the transition.
+    pub commitment: AccountStateCommitment,
+    /// The latest ledger root of that same state. Callers authenticate it separately.
+    pub ledger_state: StateRoot,
+    pub(crate) anchor: StateRoot,
+    pub(crate) sent_root: CoinAccumulatorRoot,
+    pub(crate) finalised_index: u64,
 }
 
 impl AccountValidityProof {
-    /// The recursive verification of the proof itself — the PCD stub.
+    /// Verify the recursive proof against the statement. The PCD verifier is
+    /// currently a stub.
     pub fn verify(&self) -> bool {
-        self.relation.verify()
-    }
-
-    /// The proof of a transition that leaves every public input where it is.
-    pub fn advanced_by(self, relation: RelationProof) -> Self {
-        Self { relation, ..self }
-    }
-
-    /// The proof of a transition that appended a sent coin, moving the sent
-    /// root and nothing else.
-    pub fn with_sent_root(self, relation: RelationProof, sent_root: CoinAccumulatorRoot) -> Self {
-        Self {
-            relation,
-            sent_root,
-            ..self
-        }
+        self.relation.verify(self.commitment, self.ledger_state)
     }
 }
 
-/// An account state together with the proof of its own validity — the unit
-/// every relation here consumes and produces. Each relation takes the prior
-/// `Account`, recursively verifies its `proof`, and returns the next one
-/// wrapping its own freshly-minted proof.
-///
-/// `state.anchor` and `proof.anchor` are set together: by
-/// [`genesis::genesis`] to the root the account's ID binds, and by
-/// [`ratchet::ratchet`] to the root the publication verifies under — the one the ledger had right after the
-/// sigil's block, which
-/// [`crate::vrpc::InclusionResponse::verify_against_root`] proves that
-/// root's newest leaf. `proof.finalised_index` likewise tracks
-/// `state.finalised_index`, which only a ratchet changes, and
-/// `proof.sent_root` tracks `state.sent_root()`, which only
-/// [`outgoing_coin`] changes. Every other relation passes all of it through
-/// untouched.
-/// Where a later relation needs the anchor's place in history — the start of
-/// an exclusion range — it takes a proof locating the root, never a number.
-#[derive(Debug, Clone)]
+/// The private state and opening that a relation uses with its account proof.
+#[derive(Clone)]
 pub struct Account {
     pub state: AccountState,
     pub proof: AccountValidityProof,
+    pub(crate) blind: u128,
+}
+
+impl fmt::Debug for Account {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Account")
+            .field("state", &self.state)
+            .field("proof", &self.proof)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Account {
-    /// Whether this account is fit to be advanced: its proof verifies, and
-    /// the public inputs the proof carries — anchor, sent root and finalised
-    /// index — are the state's own. They are set together by every relation,
-    /// but each is a witness on its own, and the proof's are the ones a
-    /// third party reads.
+    /// Assemble the private witness and its proof, for example on wallet reload.
+    /// The current host checks are in [`Self::verify`].
+    pub fn new(state: AccountState, blind: u128, proof: AccountValidityProof) -> Self {
+        Self {
+            state,
+            proof,
+            blind,
+        }
+    }
+
+    fn from_transition(state: AccountState, blind: u128, relation: RelationProof) -> Self {
+        let proof = AccountValidityProof {
+            relation,
+            commitment: state.commit(blind),
+            ledger_state: state.ledger_state,
+            anchor: state.anchor,
+            sent_root: state.sent_root(),
+            finalised_index: state.finalised_index,
+        };
+        Self::new(state, blind, proof)
+    }
+
+    /// Run the current proof stub and check the state against the proof: its
+    /// ledger root against the statement's, and its anchor, sent root and
+    /// finalised index against the stub's legacy metadata. The statement's
+    /// commitment is not opened here, since the demo mint changes the balance
+    /// without a transition. When a relation recursively consumes an account
+    /// proof, PCD must also require that its input state opens the verified
+    /// commitment.
     pub fn verify(&self) -> bool {
         self.proof.verify()
+            && self.proof.ledger_state == self.state.ledger_state
             && self.proof.anchor == self.state.anchor
             && self.proof.sent_root == self.state.sent_root()
             && self.proof.finalised_index == self.state.finalised_index
@@ -186,9 +176,6 @@ impl Account {
 /// `uniqueness_window` is the consensus uniqueness window `B`, the one public
 /// input the evidence checks need: the ledger's rule, held by the verifier,
 /// never read off a witness.
-///
-/// Returns the new state's [`AccountValidityProof`], or the first violated
-/// constraint.
 #[allow(clippy::too_many_arguments)]
 fn check_advance(
     finalised: &AccountState,
@@ -199,8 +186,7 @@ fn check_advance(
     sigil_chain: &MmrConsistencyProof,
     ledger_consistency: &MmrConsistencyProof,
     uniqueness_window: u32,
-    relation: RelationProof,
-) -> Result<AccountValidityProof, RelationError> {
+) -> Result<(), RelationError> {
     ensure(prepared.verify(), "prepared sigil proof does not verify")?;
     // Σ is the state the prepared sigil is about: it opens the commitment
     // the sigil carries.
@@ -249,12 +235,5 @@ fn check_advance(
     ensure(
         *claimed == expected,
         "claimed state does not match the transition's constraints",
-    )?;
-
-    Ok(AccountValidityProof {
-        relation,
-        anchor: published_at,
-        sent_root: claimed.sent_root(),
-        finalised_index: claimed.finalised_index,
-    })
+    )
 }

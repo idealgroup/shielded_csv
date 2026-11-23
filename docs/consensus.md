@@ -394,11 +394,12 @@ when the DA marker is empty.
 
 **Compatibility.** The identity changes the genesis leaf, so every ledger
 root, account identity, address, commitment and signed root differs from
-consensus version 13, with the other format changes of version 14. Data
-directories and keyfiles written before the current version are refused (the
-sidecar is format 23, the keyfile format 29) and are not migrated: the ledger is re-synced and
-wallets are created anew. In both sequencing modes a wallet needs the
-network's `marker`, windows and sequencing mode, and its publisher key: under
+consensus version 13, with the other format changes of version 14. Nodes
+require sidecar format 23 and refuse incompatible data directories (exit 65),
+which are then re-synced.
+Wallets require keyfile format 30 and refuse older keyfiles without migration.
+In both sequencing modes a wallet needs the network's `marker`, windows and
+sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
 the validator key, which is the publisher there (`Network::pinned_publisher`;
 a separate `publisher_key` is then optional and must equal `validator`).
@@ -949,8 +950,10 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Consensus version 16 half-aggregates sigil signatures; wallet keyfile and
-backup format 29 holds its compact publication proofs under version 16's roots.
+Consensus version 16 half-aggregates sigil signatures. Wallet keyfile and
+backup format 29 introduced its compact publication proofs. Format 30 stores
+the complete account proof statement in the wallet record under the same
+consensus version.
 Consensus version 15 commits each address to its own key,
 `H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
 relation that is only hashed; wallet keyfile format 25 and later follow it.

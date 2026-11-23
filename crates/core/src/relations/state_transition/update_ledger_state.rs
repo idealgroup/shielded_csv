@@ -15,7 +15,11 @@ use crate::{
 pub struct UpdateLedgerStateProof;
 
 impl UpdateLedgerStateProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -86,15 +90,11 @@ pub fn update_ledger_state(
         "claimed state changes a field other than ledgerState",
     )?;
 
-    Ok(super::Account {
-        state: claimed,
-        // ledgerState moves; anchor does not.
-        proof: prior
-            .proof
-            .advanced_by(super::RelationProof::UpdateLedgerState(
-                UpdateLedgerStateProof,
-            )),
-    })
+    Ok(super::Account::from_transition(
+        claimed,
+        prior.blind,
+        super::RelationProof::UpdateLedgerState(UpdateLedgerStateProof),
+    ))
 }
 
 #[cfg(test)]
@@ -155,6 +155,8 @@ mod tests {
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, root);
+        assert_eq!(account.proof.ledger_state, root);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
         // Only the ledger state moves; the anchor stays where genesis put it.
         assert_eq!(account.state.anchor, StateRoot::genesis());
     }

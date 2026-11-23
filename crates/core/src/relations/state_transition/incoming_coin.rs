@@ -17,7 +17,11 @@ use crate::{
 pub struct IncomingCoinProof;
 
 impl IncomingCoinProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -152,12 +156,11 @@ pub fn update_incoming_coin_accumulator(
         "claimed state does not match the incoming-coin update",
     )?;
 
-    Ok(super::Account {
-        state: claimed,
-        proof: state
-            .proof
-            .advanced_by(super::RelationProof::IncomingCoin(IncomingCoinProof)),
-    })
+    Ok(super::Account::from_transition(
+        claimed,
+        state.blind,
+        super::RelationProof::IncomingCoin(IncomingCoinProof),
+    ))
 }
 
 #[cfg(test)]
@@ -315,6 +318,8 @@ mod tests {
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
+        assert_eq!(account.proof.ledger_state, second);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
     /// The receiver is ahead of the coin's anchor. The same proof places that

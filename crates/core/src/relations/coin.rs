@@ -430,7 +430,7 @@ mod tests {
         for coin in coins {
             account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
         }
-        account.proof.sent_root = account.state.sent_root();
+        crate::testing::refresh_account_stub(&mut account);
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
         let range = vrpc

@@ -16,9 +16,11 @@ run from the repo root.
    constructor/caller. For Ratchet, inspect `check_advance` plus the exclusion
    and publication checks before editing it.
 3. Classify evidence: Rust witness assertions, hash/Merkle verification, external
-   validator authentication, or the recursive PCD stub. `AccountValidityProof`
-   currently exposes three fields; it does not cryptographically certify the
-   complete account state required by the spec. Do not claim otherwise.
+   validator authentication, or the recursive PCD stub. The
+   `AccountValidityProof` statement carries the complete output-state
+   commitment and its ledger root, but `Account::verify` checks only the
+   ledger root and three metadata fields; nothing cryptographically certifies
+   the complete account state required by the spec. Do not claim otherwise.
 4. For each claimed mismatch, give the local spec heading, source symbol, impact,
    and a small violating witness or existing regression. Label unresolved design
    choices and missing proof-system work separately.

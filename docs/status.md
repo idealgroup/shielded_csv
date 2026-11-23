@@ -11,9 +11,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   MMR roots bind their leaf count, so the block ordinals proofs name are
   bound by the signed root. All ledger shapes maintain the same root. Persistence has checkpoint/reopen
   and crash-recovery tests. See [consensus](consensus.md).
-- The account relations check concrete witnesses and output states in Rust,
-  and the wallet runs them on its own transitions and keeps the account proof
-  they return.
+- The account relations check concrete witnesses and output states in Rust.
+  Each account proof statement carries the complete output-state commitment
+  and its latest ledger root. The wallet runs the relation checks and stores
+  the resulting account proof.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
   an SMT keyed by identifier; sent coins occupy an append-only MMR with a
   `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
@@ -92,12 +93,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Missing security and functionality
 
-- **Recursive PCD remains a stub.** `TxProof` and relation proof markers do not
-  cryptographically prove account validity. `Account::verify` compares three
-  exposed fields (`anchor`, `sent_root`, `finalised_index`) and calls the stub.
-  The spec requires a recursive proof bound to the **complete account state**.
-  A valid coin opening or a signed ledger root does not supply this missing
-  binding. See [the proof types](../crates/core/src/relations/state_transition/mod.rs).
+- **Recursive PCD remains a stub.** `Account::verify` calls the stub and checks
+  the account's ledger root, anchor, sent root and finalised index. It does
+  not open the statement's commitment. A real verifier must authenticate the
+  account and prepared-sigil proof statements. Its circuits must bind the
+  complete predecessor state and enforce the transition constraints. See the
+  [proof boundary](relations.md#proof-boundary).
 - **Window consensus is not lifetime account validity.** The ledger enforces
   uniqueness within `B`. The wallet checks a range from its own account anchor;
   the publisher cannot authenticate a client-chosen account anchor without PCD.

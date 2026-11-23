@@ -193,13 +193,11 @@ impl AccountState {
         self.sent.leaf_count()
     }
 
-    /// Commitment to this account state, hidden by `blind`: a Keccak hash
-    /// binding every committed field — the **identity**, the current
-    /// (post-transition) public key, the balance, the two ledger roots, the roots of the two coin accumulators
-    /// ([`Self::received_root`], [`Self::sent_root`]) and the finalised
-    /// index. This is the value a
-    /// [`Sigil`](crate::claim::sigil::Sigil) signs, and the value a
-    /// state-transition proof will eventually open.
+    /// Commitment to this account state, hidden by `blind`. It binds the
+    /// identity, balance, current and successor public keys, latest ledger
+    /// root, account anchor, received and sent coin roots, and finalised index.
+    /// A sigil signs this commitment, and an account transition uses it in
+    /// its output proof statement.
     ///
     /// Every field is fixed-width, so the preimage needs no framing beyond
     /// its tag ([`tag::ACCOUNT_COMMITMENT`]) and the length prefix the hash

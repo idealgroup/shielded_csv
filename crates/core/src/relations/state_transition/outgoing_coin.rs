@@ -11,7 +11,11 @@ use crate::{
 pub struct OutgoingCoinProof;
 
 impl OutgoingCoinProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
@@ -71,16 +75,11 @@ pub fn update_outgoing_coin_accumulator(
         "claimed state does not match the outgoing-coin update",
     )?;
 
-    // Appending a coin moves the sent root, the one public input this
-    // relation changes.
-    let sent_root = claimed.sent_root();
-    Ok(super::Account {
-        state: claimed,
-        proof: state.proof.with_sent_root(
-            super::RelationProof::OutgoingCoin(OutgoingCoinProof),
-            sent_root,
-        ),
-    })
+    Ok(super::Account::from_transition(
+        claimed,
+        state.blind,
+        super::RelationProof::OutgoingCoin(OutgoingCoinProof),
+    ))
 }
 
 #[cfg(test)]
@@ -122,6 +121,8 @@ mod tests {
             )
         );
         assert_eq!(account.proof.sent_root, claimed.sent_root());
+        assert_eq!(account.proof.ledger_state, claimed.ledger_state);
+        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
     }
 
     #[test]

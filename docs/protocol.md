@@ -152,10 +152,12 @@ startup.
 
 Consensus version 16 changes bundle verification, inclusion leaves, and
 publication proof fields. Nodes require a fresh version-16 history. Ledger
-sidecars use format 23 and wallet keyfiles use format 29. Historical v15
-publications and pending wallet state belong to the earlier network. The
-validator-sequenced demo and staging both set `scan_start_height`, so their
-version-16 nodes scan again from that origin, not from the tip. The
+sidecars use format 23. Wallet keyfile format 29 introduced the compact
+publication proofs, and format 30 stores the complete account proof statement
+in the wallet record. Historical v15 publications and pending wallet state
+belong to the earlier network. The validator-sequenced demo and staging both
+set `scan_start_height`, so their version-16 nodes scan again from that
+origin, not from the tip. The
 L1-sequenced demo scans under a new marker and sees none of the earlier
 publications; the validator-sequenced demo and staging, on their retained
 markers, read the earlier batches and reject them.

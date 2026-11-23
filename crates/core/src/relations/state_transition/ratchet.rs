@@ -12,19 +12,23 @@ use crate::{
 pub struct RatchetProof;
 
 impl RatchetProof {
-    pub fn verify(&self) -> bool {
+    pub fn verify(
+        &self,
+        _commitment: crate::claim::sigil::AccountStateCommitment,
+        _ledger_state: crate::ledger::StateRoot,
+    ) -> bool {
         true
     }
 }
 
 /// Check that `claimed` is `finalised` (Σ_i) correctly ratcheted, from the
 /// prepared sigil (ξ_i) that published it, with `blind` opening ξ_i's
-/// commitment to Σ_i's plaintext fields. The state constraints themselves
-/// are `check_advance`.
+/// commitment to Σ_i's plaintext fields. The output statement uses the
+/// account's proof blind to commit to `ratcheted`.
 ///
-/// `prepared` is the predecessor proof: the spec's `PrepareSigil`, which
-/// verified Σ_i's own validity proof and the exclusion evidence for its key
-/// before the sigil was published. `publication` is the evidence that ξ_i
+/// PCD must verify `prepared` as Ratchet's recursive predecessor and open its
+/// exact sigil commitment to the input state. The host also runs its existing
+/// account sanity check. `publication` is the evidence that ξ_i
 /// landed, checked against the consensus window `uniqueness_window` (`B`, a
 /// public input) by `verify_sigil`, which `check_advance` runs. `sigil_chain`
 /// proves the publication root extends the root the exclusion evidence ended
@@ -46,7 +50,7 @@ pub fn ratchet(
         "finalised account validity proof does not verify",
     )?;
 
-    let proof = super::check_advance(
+    super::check_advance(
         &finalised.state,
         &ratcheted,
         prepared,
@@ -55,12 +59,12 @@ pub fn ratchet(
         &sigil_chain.into(),
         &ledger_consistency.into(),
         uniqueness_window,
-        super::RelationProof::Ratchet(RatchetProof),
     )?;
-    Ok(super::Account {
-        state: ratcheted,
-        proof,
-    })
+    Ok(super::Account::from_transition(
+        ratcheted,
+        finalised.blind,
+        super::RelationProof::Ratchet(RatchetProof),
+    ))
 }
 
 #[cfg(test)]
@@ -330,7 +334,7 @@ mod tests {
         let (id, first) = crate::testing::genesis_account_at(seed, root);
         let mut twin = first.state.clone();
         twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
-        let twin = super::super::genesis::genesis(seed.salt(), twin).unwrap();
+        let twin = super::super::genesis::genesis(seed.salt(), twin, 0).unwrap();
         assert_eq!(twin.state.identity, first.state.identity);
         assert_eq!(twin.state.pubkey, first.state.pubkey);
 
@@ -400,11 +404,9 @@ mod tests {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
         let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
-        finalised.proof = finalised
-            .proof
-            .advanced_by(super::super::RelationProof::IncomingCoin(
-                super::super::incoming_coin::IncomingCoinProof,
-            ));
+        finalised.proof.relation = super::super::RelationProof::IncomingCoin(
+            super::super::incoming_coin::IncomingCoinProof,
+        );
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -539,7 +541,7 @@ mod tests {
         let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
         let coin = unfinalised_coin();
         finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
-        finalised.proof.sent_root = finalised.state.sent_root();
+        crate::testing::refresh_account_stub(&mut finalised);
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -590,6 +592,8 @@ mod tests {
         assert_eq!(claimed.finalised_index, prepared.sent_count);
         assert_eq!(account.proof.finalised_index, 1);
         assert_eq!(account.proof.sent_root, claimed.sent_root());
+        assert_eq!(account.proof.ledger_state, publication_root);
+        assert_eq!(account.proof.commitment, claimed.commit(finalised.blind));
     }
 
     #[test]
@@ -600,7 +604,7 @@ mod tests {
         let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
         let coin = unfinalised_coin();
         finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
-        finalised.proof.sent_root = finalised.state.sent_root();
+        crate::testing::refresh_account_stub(&mut finalised);
 
         let (mut vrpc, range) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
