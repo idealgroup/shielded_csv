@@ -336,7 +336,7 @@ $$
 
 where $\mathsf{H}_{\mathsf{addr}}$ and $\mathsf{H}_{\mathsf{bid}}$ are domain-separated hashes and $r$ is secret blinding randomness. Multiple diversified addresses may commit to the same ID using different keys and blinding randomness. An address is 32 bytes.
 
-The pair $(Q,b)$ is the address’s **public opening**. Anyone who holds it recomputes the address and so knows that $Q$ is that address’s key, while the **blinded ID** $b$ hides the account. A BIP340 signature by $Q$ therefore authenticates the address’s owner without revealing which account owns it.
+The pair $(Q,b)$ is the address’s **public opening**. Anyone who holds it can recompute the address and verify that it commits to $Q$. The **blinded ID** $b$ hides the account ID. A BIP340 signature under $Q$ authenticates control of the committed key. A repeated $Q$ can link openings, as described in [Address keys](#address-keys).
 
 To receive a coin, the recipient proves that its address opens to the receiving account’s ID. $Q$ is a free witness in that opening: the check is two hash evaluations, and no constraint involves the key as a curve point.
 
@@ -594,7 +594,7 @@ A ledger-history proof establishes that one root is a prefix of another. Prefix 
 * **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks. A nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
 * **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
   * Consider a sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation under L1 sequencing. It is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
-  * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could require a new $\mathsf{PrepareSigil}$ proof, over fresher exclusion evidence, before its coins can be proved or it can be ratcheted. The bound guarantees that the original evidence remains usable through the last admissible publication block. It does not assert that a later publication is permanently unratchetable.
+  * Let $t$ be the height of the sigil’s signed anchor. $\mathsf{PrepareSigil}$ requires the exclusion endpoint to be that same root. Consensus requires $1\le n-t\le A$, and $\mathsf{verifySigil}$ requires $1\le n-t\le B$. With $A\le B$, the original preparation meets the publication-gap check through the last admissible block. If $A>B$ were permitted, a sigil landing at $B<n-t\le A$ would fail that check in both the coin proof and ratchet relations. A later endpoint requires a different signed sigil and a publication of that sigil, subject to the [replacement rules](#signing-and-retries).
 * **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. Keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots. It changes neither sigil acceptance nor ledger roots. Historical proof availability needs each snapshot's whole $B$-block window, or snapshots stored separately, so $B'$ retained blocks do not imply $B'$ blocks of snapshot availability.
 
 ## Relations
@@ -922,7 +922,7 @@ $R$ and $N$ are public so that the sender proves its state once per sigil, howev
 
 Everything else about $\Sigma$ stays private. That includes $\Sigma.\mathsf{anchor}$, the publication root of the account’s previous sigil. Exposing it would name the block of the sender’s previous finalisation to every recipient.
 
-Hiding the account anchor does not make an account’s finalisations unlinkable to its recipients. $N$ is the account’s lifetime count of sent coins. For an MMR, $R$ includes the peaks (see [Account](#account)), and a peak persists from one finalisation to the next until later appends merge it. Parties who hold the statements of two finalisations by one account can therefore link them through a peak the descriptors share, or through a peak of the earlier descriptor that appears in a membership path under the later one. They may be one recipient paid in both, or recipients comparing what they hold. $N$ also tells them how many coins the account has sent, in total and between the two.
+Across finalisations, a matching MMR subtree hash at the same position is evidence of shared sent-coin history when recipients can see or reconstruct it. For an MMR, $R$ includes the peaks (see [Account](#account)). A peak may remain visible in both descriptors or, after it merges, appear in a later membership path. Which hashes recipients can compare depends on the appends and the descriptors and openings they hold. $N$ is the account’s lifetime sent-coin count at that finalisation. Once two finalisations are linked and ordered, the difference in $N$ gives the number of coins appended between those snapshots.
 
 <a id="publication-proofs"></a>
 
@@ -1000,9 +1000,9 @@ $\mathsf{Receive}$ verifies a coin proof under a single verification key. The pr
 
 $R$, $N$ and the anchor are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of that sigil’s coin proofs. This is why $R$ and $N$ are public: a batch payment costs the sender one proof over its state, and each recipient completes its own coin proof from a membership opening. Recipients can recognise coins paid in the same finalisation.
 
-$R$ and $N$ also let recipients paid in different finalisations link those payments to one sender (see [Prepare sigil](#1-prepare-sigil)).
+Across finalisations, recipients can correlate payments when the accumulator data they hold exposes or lets them reconstruct a matching subtree hash at the same position (see [Prepare sigil](#1-prepare-sigil)).
 
-A recipient holding $\pi_{\mathsf{prep}}$ also learns $\xi$ and $\ell_t$. These reveal no further links: $\ell_t$ is $\xi.\mathsf{anchor}$, and $\ell_{\mathsf{pub}}$ already identifies the publication block. The sender’s remaining state, including its account anchor, stays private.
+A recipient holding $\pi_{\mathsf{prep}}$ also learns the exact sigil $\xi$ and its signed anchor $\ell_t$. The sigil identifies which publication to look for in the block at $\ell_{\mathsf{pub}}$. The sender’s remaining state, including its account anchor, stays private.
 
 > <a id="finalised-account-coin-proof"></a>
 >
@@ -1200,11 +1200,11 @@ The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should deri
 
 #### Address keys
 
-The wallet derives each address’s secret key $q$ as a domain-separated hash of its seed and the address’s index, and its blinding randomness $r$ likewise under another domain; $Q$ is the BIP340 x-only public key of $q$. Recovery from seed therefore restores every address together with its key. Since each $q$ is a hash of the seed, the openings of several addresses show no relation between them. The wallet never uses an address key as a publication key.
+The wallet derives the address secret key $q$ and blinding randomness $r$ from its seed and address index under separate hash domains. $Q$ is the BIP340 x-only public key of $q$. Seed recovery for the same account restores both derivations. Distinct accounts using the same seed and index repeat $Q$ and $r$, even across deployments. Their different account IDs produce different blinded IDs and address commitments. Anyone comparing their public openings can link them by the repeated $Q$. The wallet never uses an address key as a publication key.
 
 One key serves two purposes, under distinct domain separation: BIP340 signatures, and elliptic-curve Diffie–Hellman (ECDH) whose output is the $x$-coordinate of the shared point, the same for either point with that $x$-coordinate. No circuit enforces either use; both are wallet and service rules.
 
-A party verifying a signature or encrypting to an address learns $Q$ and $b$, which identify one address and nothing of its account; a signature by $Q$ is transferable evidence that the address’s owner signed. $b$ is not secret: anyone can form $\mathsf{H}_{\mathsf{addr}}(Q',b)$ for a key $Q'$ of their own, an address whose coins the owner of $b$ could receive but whose messages go to the holder of $Q'$. A wallet therefore treats as its own only the addresses it issued, and never recognises one by $b$.
+A party verifying a signature or encrypting to an address learns its public opening $(Q,b)$. The blinded ID $b$ hides the account ID, and $Q$ is visible for comparison with other openings. A signature under $Q$ is transferable evidence that the holder of the address key signed. $b$ is not secret: anyone can form $\mathsf{H}_{\mathsf{addr}}(Q',b)$ for a key $Q'$ of their own, an address whose coins the owner of $b$ could receive but whose messages go to the holder of $Q'$. A wallet therefore treats as its own only the addresses it issued, and never recognises one by $b$.
 
 **Mailbox access.** A wallet lists, reads or deletes the contents of its address’s mailbox at a [courier](#courier) with a request carrying the address’s public opening $(Q,b)$, a time $t$ in seconds, and a BIP340 signature by $Q$ over
 
@@ -1307,11 +1307,11 @@ Clients verify every proof they accept; proof-serving services are not trusted f
 
 A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients verify self-contained coin proofs and need no further sender participation after the handoff.
 
-On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator descriptor $R$, its length $N$ and the publication root. The recipients of one finalisation share these and can recognise each other. Recipients paid in different finalisations can also find out, by comparing their coin proofs, that the same sender paid them and how many coins it sent in between (see [Prepare sigil](#1-prepare-sigil)). The rest of the sender’s state, including its account anchor, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
+On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator descriptor $R$, its length $N$ and the publication root. Recipients can compare these fields to recognise coins proved under the same finalisation. Across finalisations, recipients can correlate payments when the accumulator data they hold exposes or lets them reconstruct a matching subtree at the same position. Once linked and ordered, the difference in $N$ gives the number of coins appended between the finalisations (see [Prepare sigil](#1-prepare-sigil)). The rest of the sender’s state, including its account anchor, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
 
 The bridge learns the coin proof’s public fields; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 
-A [courier](#courier) cannot read courier messages, but sees every mailbox’s address and opening, the size and time of every post, read and delete, and every client’s network origin. A wallet collects all its addresses from its courier and keeps its backup there under one key, so the courier can link the wallet’s addresses, including the cards it keeps for each contact, and the wallets that post to them. An operator that also runs the publisher or a vRPC can tie a payment’s sigil to both its parties. Hiding this needs network-level anonymity, which this version does not provide. An anonymous coin handoff hides its sender only at the envelope: its coin proof’s $R$ and $N$ let a payee recognise every payment from one account, and one authenticated payment names all of them.
+A [courier](#courier) cannot read courier messages, but sees every mailbox’s address and opening, the size and time of every post, read and delete, and every client’s network origin. A wallet collects all its addresses from its courier and keeps its backup there under one key, so the courier can link the wallet’s addresses, including the cards it keeps for each contact, and the wallets that post to them. An operator that also runs the publisher or a vRPC can tie a payment’s sigil to both its parties. Hiding this needs network-level anonymity, which this version does not provide. A payee can associate an anonymous handoff with an authenticated sender when it can link that payment to an attributed handoff. Across finalisations, that association depends on the available accumulator evidence.
 
 ## Future work
 

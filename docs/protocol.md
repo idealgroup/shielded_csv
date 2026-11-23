@@ -185,13 +185,14 @@ publication awaits `ratchet`, every transition on the account — a new coin,
 `publish`, `receive`, updating the ledger state — is refused, since the sigil
 commits to the state as it stands). It returns a
 `CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
-with `deliver` once the sigil is published. `publish` does not just sign the
-sigil: it proves the spec's **PrepareSigil** over it (`prepare_sigil`,
-`crates/core/src/relations/prepare_sigil.rs`) — the state it commits to is
-valid, the key it exposes is unpublished from the account anchor through the
-root `ℓ_t` the exclusion range ends at — and keeps the statement, a
+with `deliver` once the sigil is published. When `publish` signs the sigil,
+it runs the spec's **PrepareSigil** relation (`prepare_sigil` in
+`crates/core/src/relations/prepare_sigil.rs`). Preparation checks the
+commitment to the account state and verifies that the key is unpublished from
+the account anchor through the exclusion endpoint `ℓ_t`. That endpoint must
+equal the sigil's signed anchor. The wallet keeps the resulting statement
 `PreparedSigil { sigil, end: ℓ_t, end_ordinal: t, sent_root: R, sent_count: N,
-proof }`. Two handoffs build on it (`crates/core/src/relations/coin.rs`):
+proof }`, which both handoffs use (`crates/core/src/relations/coin.rs`).
 
 - A **pending coin** (`PendingCoin`): the prepared sigil, the untimed outgoing
   coin, its MMR opening and index under `R`, and the publisher's receipt. The
@@ -213,14 +214,21 @@ proof }`. Two handoffs build on it (`crates/core/src/relations/coin.rs`):
 
 Both go over the wire as a `CoinHandoff`, a tagged bincode enum (`Proof` or
 `Pending`), so neither reads as the other, and as a hex string for a manual
-handoff. Every coin one sigil finalises shares `R`, `N` and the time, so the
-payees of one finalisation can see they were paid together. Payees of
-different finalisations by one account can link those too: `N` is the
-account's lifetime sent count, and a peak of the earlier accumulator stays a
-node of the later one, so openings under the two roots can contain the same
-MMR nodes. `R` and `N` are exposed so that one prepared sigil serves every
-coin it finalises. The rest of the sender's state stays out of the handoff,
-including its account anchor, the previous sigil's publication root. The receiver
+handoff. Here `R` is the count-bound digest of the bagged MMR peaks, and
+`N` is the account's sent-coin count at preparation. Every coin one sigil
+finalises shares `R`, `N` and the time, so payees can tell they were paid
+together. One prepared sigil serves every coin it finalises.
+
+Payees comparing handoffs from different finalisations can find evidence of
+shared sent-coin history if their openings expose or let them reconstruct a
+matching MMR subtree hash at the same position. An earlier peak can remain
+visible as a peak or appear in a later membership path after merging. Which
+hashes are visible depends on the appends and the opened coins. Once the
+finalisations are linked and ordered, the difference in `N` gives the
+number of coins appended between the two snapshots.
+
+The rest of the sender's state stays out of the handoff, including its
+account anchor, the previous sigil's publication root. The receiver
 checks the time is a root the pinned validator attested, or one such a root
 extends (`CoinProof::anchor_is_attested` over an `AttestedRoot`, a check made
 outside the relations), moves its own ledger state up to that root, and then

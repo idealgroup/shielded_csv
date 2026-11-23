@@ -193,18 +193,20 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   A root signature alone cannot establish continuity. Clients still trust the
   validator to enforce consensus and avoid equivocation.
 
-- **Coin proofs expose more than the spec's statement.** The spec's account
-  coin proof exposes the coin, the sent-coin root and length, and the
-  publication root. The implementation also exposes the coin's index and
-  opening, and the prepared sigil a pending coin carries exposes the sigil,
-  the exclusion root and its ordinal, so that the receiver can redo the
-  hash-only checks the stubbed recursive proof would make. Recipients paid in
-  the same finalisation can link their coins under either, and recipients of
-  different finalisations by one sender can link them through the sent count
-  and the MMR nodes their openings share, as the spec states. A pending
-  coin's receipt is a promise checked under a pinned key,
-  not evidence; with the demo publisher key, whose secret is public, anyone
-  can sign one.
+- **Coin proof statements and handoffs.** The spec's account coin proof
+  exposes the coin's public fields, the sent-coin descriptor and length, and
+  the publication root. The spec's MMR descriptor includes its peaks. The
+  implementation sends a count-bound bagged root and the count. Both pending
+  and completed handoffs carry the coin's index and opening so the receiver
+  can redo the hash-only membership check. The pending handoff also carries
+  the prepared sigil with the signed sigil, exclusion root and its ordinal.
+  Recipients can compare the sent-coin commitment, count and publication root
+  to recognise coins proved under the same finalisation. Across finalisations,
+  a matching subtree hash that recipients can see or reconstruct at the same
+  position is evidence of shared sent-coin history. A pending coin's receipt
+  is a promise checked under a pinned key. Publication evidence comes from
+  the ledger. Anyone can sign a demo receipt because the demo publisher's
+  secret key is public.
 
 ## Deliberate differences and unresolved work
 
