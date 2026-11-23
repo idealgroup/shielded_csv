@@ -2031,7 +2031,8 @@ impl GlassWallet {
     }
 
     /// Prepare a sent payment's recipient-sealed handoff, without marking it
-    /// delivered. The app does this ahead of the user's share gesture.
+    /// delivered. The app does this ahead of the user's share gesture, once
+    /// the payment is ratcheted: a pending coin has no file to prepare.
     pub async fn prepare_handoff(&self, payment: u64) -> Result<String, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;

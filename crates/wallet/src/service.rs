@@ -3981,20 +3981,28 @@ impl WalletService {
     }
 
     /// Prepare a sealed download without marking it shared. The platform
-    /// can prepare the bytes before the user's share gesture.
+    /// can prepare the bytes before the user's share gesture. Only a
+    /// ratcheted payment has one: the file carries the completed proof, so
+    /// the acknowledgement ([`Self::record_detached_share`]), which names
+    /// the payment and not the file, can only be for a completed proof even
+    /// when the wallet ratchets between the two calls.
     pub fn detached_handoff_for(&self, payment: u64) -> Result<DetachedHandoff, Error> {
         let transfer = self
             .transfer(payment)
             .filter(|t| t.direction == Direction::Sent)
             .ok_or(Error::NoSuchPayment(payment))?;
-        let handoff = self.wallet.handoff(
+        if transfer.confirmation != crate::Confirmation::Confirmed {
+            return Err(WalletError::NotFinalised.into());
+        }
+        let proof = self.wallet.coin_proof(
             &transfer.coin_code(),
             self.network.consensus.uniqueness_window,
         )?;
-        self.seal_handoff(&transfer, handoff)
+        self.seal_handoff(&transfer, CoinHandoff::Proof(Box::new(proof)))
     }
 
-    /// Record a post-ratchet share acknowledged by the platform.
+    /// Record a post-ratchet share acknowledged by the platform: every file
+    /// [`Self::detached_handoff_for`] prepares carries the completed proof.
     pub async fn record_detached_share(&mut self, payment: u64) -> Result<(), Error> {
         let transfer = self
             .transfer(payment)

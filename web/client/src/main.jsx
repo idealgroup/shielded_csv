@@ -881,7 +881,7 @@ function ImportProof() {
     timer.current = setTimeout(() => setStatus(""), 2000);
   };
   const pick = async () => {
-    const file = await pickFile(".txt,text/plain");
+    const file = await pickFile(".txt,.handoff,text/plain");
     if (!file) return;
     try {
       const result = await wallet.importProof(file);

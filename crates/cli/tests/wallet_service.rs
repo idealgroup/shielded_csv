@@ -394,6 +394,13 @@ async fn manual_payment_waits_for_the_platform_to_share_its_sealed_handoff() {
     let id = paid.ids[0];
     assert!(paid.deliveries.is_empty());
     assert!(!sender.history()[0].handoff_delivered);
+    // No file is prepared from the pending coin: sharing is acknowledged by
+    // payment, so a ratchet before the acknowledgement would record a
+    // pending artifact as the completed proof's delivery.
+    assert!(matches!(
+        sender.detached_handoff_for(id),
+        Err(Error::Wallet(WalletError::NotFinalised))
+    ));
     nodes.flush_and_scan().await;
     assert!(matches!(
         sender.ratchet().await.unwrap(),
