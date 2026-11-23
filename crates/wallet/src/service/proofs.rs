@@ -1,0 +1,981 @@
+//! Where the wallet gets its proofs: one place that asks the proof services
+//! for each kind of evidence, so that no caller chooses a service, and none
+//! decides alone what a service's silence means.
+//!
+//! A wallet has a vRPC and may have an archive. Both serve the same proofs
+//! over the same history; the vRPC within its retention, the archive over
+//! all of it. Every proof is verified by the wallet, under a root the
+//! validator attests, so which service a proof came from never matters to
+//! whether it is believed. What matters is what to do when a service has no
+//! usable answer, and that is decided here, once ([`Asked`]):
+//!
+//! - **Evidence** that passes the caller's checks is used, whichever service
+//!   it is from.
+//! - A service that has **none** (`404`) settles nothing while a more
+//!   complete one is still to be asked. The archive's "none" is the last
+//!   word; the vRPC's is only where no archive is configured.
+//! - An answer the wallet **cannot use yet** — a proof under a root the
+//!   validator has not attested, or roots no service chains — leaves the
+//!   next service to be asked, and is what the caller is told if no service
+//!   does better: the lookup is to be retried, not concluded.
+//! - A service that is **out** (unreachable, or a server error) has said
+//!   nothing. The next is asked; the outage is the caller's error only if
+//!   nothing more complete answered after it.
+//! - A **wrong** answer — one that does not decode, a proof that does not
+//!   verify, a service on another consensus — takes nothing from what
+//!   another service proves. The next is asked, and the wrong answer is the
+//!   caller's error if no service has evidence: ahead of anything unusable
+//!   or out, and in place of "none".
+//!
+//! Two things follow that a caller cannot be left to work out for itself.
+//!
+//! A **current root is only one the wallet can move onto**. Services lag one
+//! another, and a wallet that took a root from the archive may be ahead of
+//! its vRPC. So a root is offered ([`Proofs::tip`],
+//! [`Proofs::range_extending`]) only together with the chain from the root
+//! the wallet holds ([`Extension`]): a service whose root is behind that one,
+//! or on another history, has no usable answer, and the next is asked.
+//!
+//! **No evidence is not an answer.** Whether a sigil was published has three
+//! outcomes, not two ([`Sought`]): found, not there, and unknown, when the
+//! services that could say were out or could not be used yet. What may be
+//! done without knowing differs by flow (sending the same signed sigil again
+//! is safe, replacing it or dropping a coin is not), so the caller is made
+//! to say. Where the outcome reaches a caller as an error, [`inconclusive`]
+//! tells the same thing.
+//!
+//! [`Proofs`] keeps its clients to itself: the wallet's flows name what they
+//! need ([`Proofs::tip`], [`Proofs::consistency`], [`Proofs::range`],
+//! [`Proofs::publication`], [`Proofs::candidate_expiry`]) and get it
+//! verified, with the root it stands under attested.
+
+use super::{CandidateExpiry, Error, LocatedPublication, Publication, Source, is_txid};
+use crate::archive::ArchiveClient;
+use crate::rpc::{self, BoundedConsistency, ClientError};
+use crate::validator::{AttestError, ValidatorClient};
+use crate::vrpc::VrpcClient;
+use glass_core::claim::sigil::Nullifier;
+use glass_core::ledger::{
+    StateRoot,
+    mmr::{MmrAccumulator, MmrConsistencyProof},
+};
+use glass_core::parameters::Consensus;
+use glass_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
+use glass_core::vrpc::{
+    CandidateExpiryResponse, InclusionResponse, InclusionStart, NonInclusionResponse,
+    RangeNonInclusionResponse,
+};
+
+/// A root the wallet can move onto: one a service has now, attested by the
+/// validator, with the chain to it from the root the wallet holds.
+pub(super) struct Extension {
+    /// The root, attested.
+    pub(super) tip: AttestedRoot,
+    /// The consistency proof from the root held to `tip`: the identity when
+    /// they are the same root. Verified, as [`Proofs::consistency`]'s is.
+    pub(super) consistency: MmrConsistencyProof,
+    /// The service the consistency proof is from.
+    pub(super) via: Source,
+}
+
+/// A range non-inclusion proof from a root to an attested one, verified
+/// ([`Proofs::ranges_to_tips`], [`Proofs::range_to`]).
+pub(super) struct VerifiedRange {
+    pub(super) range: RangeNonInclusionResponse,
+    /// The root the range ends at, attested.
+    pub(super) attested: AttestedRoot,
+    pub(super) via: Source,
+    /// How many blocks past the anchor's the range reaches.
+    pub(super) blocks: u64,
+}
+
+impl VerifiedRange {
+    /// `range` if it proves `nullifier` absent from `anchor` to the
+    /// attested root, over windows of `uniqueness_window`.
+    fn verified(
+        range: RangeNonInclusionResponse,
+        attested: AttestedRoot,
+        via: Source,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<Self, Error> {
+        if range.root != attested.root() || !range.verify(nullifier, anchor, uniqueness_window) {
+            return Err(Error::InvalidProof(
+                "a range non-inclusion proof does not verify under its attested root",
+            ));
+        }
+        let blocks = range.range.tip_ordinal().map_or(0, |tip| {
+            tip.saturating_sub(range.range.anchor_block.ordinal)
+        });
+        Ok(Self {
+            range,
+            attested,
+            via,
+            blocks,
+        })
+    }
+}
+
+/// What a lookup for one thing found.
+pub(super) enum Sought<T> {
+    /// Evidence, verified.
+    Found(T),
+    /// The most complete service asked has none.
+    None,
+    /// No service settled it: the ones that could were out, or their
+    /// answers cannot be used yet. The error says which.
+    Unknown(Error),
+}
+
+impl<T> Sought<T> {
+    /// For a caller that can do nothing without knowing: not knowing is its
+    /// error.
+    pub(super) fn settled(self) -> Result<Option<T>, Error> {
+        match self {
+            Self::Found(found) => Ok(Some(found)),
+            Self::None => Ok(None),
+            Self::Unknown(e) => Err(e),
+        }
+    }
+}
+
+/// What a service's current root is to the root a wallet holds.
+enum Reach {
+    Extends(Extension),
+    /// Further ahead than the caller's bound.
+    TooFar,
+}
+
+/// The proof services, and the validator that attests the roots their
+/// proofs verify under.
+pub(super) struct Proofs {
+    vrpc: VrpcClient,
+    archive: Option<ArchiveClient>,
+    validator: ValidatorClient,
+}
+
+/// One proof service, asked the same questions whichever it is.
+#[derive(Clone, Copy)]
+pub(super) enum Service<'a> {
+    Vrpc(&'a VrpcClient),
+    Archive(&'a ArchiveClient),
+}
+
+impl Service<'_> {
+    fn source(self) -> Source {
+        match self {
+            Self::Vrpc(_) => Source::Vrpc,
+            Self::Archive(_) => Source::Archive,
+        }
+    }
+
+    async fn inclusion_from(
+        self,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.inclusion_from(nullifier, start).await,
+            Self::Archive(archive) => archive.inclusion_from(nullifier, start).await,
+        }
+    }
+
+    async fn candidate_expiry(
+        self,
+        nullifier: &Nullifier,
+        end: &StateRoot,
+    ) -> Result<Option<AttestedResponse<CandidateExpiryResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.candidate_expiry(nullifier, end).await,
+            Self::Archive(archive) => archive.candidate_expiry(nullifier, end).await,
+        }
+    }
+
+    async fn range_non_inclusion(
+        self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.range_non_inclusion(nullifier, anchor).await,
+            Self::Archive(archive) => archive.range_non_inclusion(nullifier, anchor).await,
+        }
+    }
+
+    async fn range_non_inclusion_as_of(
+        self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.range_non_inclusion_as_of(nullifier, anchor, end).await,
+            Self::Archive(archive) => {
+                archive
+                    .range_non_inclusion_as_of(nullifier, anchor, end)
+                    .await
+            }
+        }
+    }
+
+    async fn root_consistency_between(
+        self,
+        from: &StateRoot,
+        to: &StateRoot,
+    ) -> Result<Option<MmrConsistencyProof>, ClientError> {
+        let response = match self {
+            Self::Vrpc(vrpc) => vrpc.root_consistency_between(from, to).await,
+            Self::Archive(archive) => archive.root_consistency_between(from, to).await,
+        }?;
+        Ok(response.map(|response| response.proof))
+    }
+
+    async fn root_consistency_within(
+        self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<BoundedConsistency, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.root_consistency_within(from, to, max_leaves).await,
+            Self::Archive(archive) => archive.root_consistency_within(from, to, max_leaves).await,
+        }
+    }
+
+    async fn publication_at(
+        self,
+        nullifier: &Nullifier,
+        root: Option<&StateRoot>,
+    ) -> Result<Option<rpc::PublicationLocation>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.publication_at(nullifier, root).await,
+            Self::Archive(archive) => archive.publication_at(nullifier, root).await,
+        }
+    }
+
+    async fn publications_at(
+        self,
+        root: &StateRoot,
+    ) -> Result<Option<rpc::BlockPublications>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.publications_at(root).await,
+            Self::Archive(archive) => archive.publications_at(root).await,
+        }
+    }
+
+    /// The service's current root with the attestation it relays, in a
+    /// response no longer for a longer history: the vRPC's probe of its
+    /// window, the archive's tip route.
+    async fn tip(self) -> Result<Option<(StateRoot, Option<SignedRoot>)>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => {
+                let probe = vrpc.non_inclusion(&Nullifier::RESERVED).await?;
+                Ok(Some((probe.response.root, probe.attestation)))
+            }
+            Self::Archive(archive) => Ok(archive
+                .tip()
+                .await?
+                .map(|tip| (tip.response.root, tip.attestation))),
+        }
+    }
+}
+
+/// Whether a proof service failed to answer at all (unreachable, or a
+/// server error), as opposed to answering something wrong.
+fn unavailable(error: &ClientError) -> bool {
+    matches!(error, ClientError::Http(_) | ClientError::Status(500..=599))
+}
+
+/// Whether `error` is a proof service or the validator being out
+/// ([`unavailable`]): no evidence either way, and worth a retry.
+pub(super) fn is_out(error: &Error) -> bool {
+    matches!(error, Error::Rpc(out) if unavailable(out))
+}
+
+/// Whether `error` is a lookup that settled nothing ([`Sought::Unknown`]):
+/// the services were out ([`is_out`]), or what they had cannot be used yet
+/// ([`Error::Unattested`], [`Error::Pruned`]). Never a proof that failed to
+/// verify.
+pub(super) fn inconclusive(error: &Error) -> bool {
+    is_out(error) || matches!(error, Error::Unattested | Error::Pruned(_))
+}
+
+impl Proofs {
+    pub(super) fn new(
+        vrpc: VrpcClient,
+        archive: Option<ArchiveClient>,
+        validator: ValidatorClient,
+    ) -> Self {
+        Self {
+            vrpc,
+            archive,
+            validator,
+        }
+    }
+
+    /// The services in the order they are asked: the vRPC, then the archive
+    /// if there is one.
+    fn services(&self) -> impl Iterator<Item = Service<'_>> {
+        std::iter::once(Service::Vrpc(&self.vrpc))
+            .chain(self.archive.as_ref().map(Service::Archive))
+    }
+
+    /// The validator's attestation of `root`: the signature a service
+    /// relayed beside its proof if it is one, else the validator's own
+    /// answer.
+    async fn attested(
+        &self,
+        root: &StateRoot,
+        relayed: Option<&SignedRoot>,
+    ) -> Result<AttestedRoot, Error> {
+        Ok(self.validator.attest_relayed(root, relayed).await?)
+    }
+
+    /// The validator's own attestation of `root`, which no service relayed.
+    pub(super) async fn attest(&self, root: &StateRoot) -> Result<AttestedRoot, Error> {
+        self.attested(root, None).await
+    }
+
+    /// The vRPC's own tip probe, unattested, for creating an account: there
+    /// is no root held yet for a tip to extend, and a vRPC that does not
+    /// answer leaves the account to be created offline.
+    pub(super) async fn vrpc_tip(
+        &self,
+    ) -> Result<AttestedResponse<NonInclusionResponse>, ClientError> {
+        self.vrpc.non_inclusion(&Nullifier::RESERVED).await
+    }
+
+    /// The attestation of [`Self::vrpc_tip`]'s answer, keeping the
+    /// validator's own error for the caller to tell apart.
+    pub(super) async fn attest_vrpc_tip(
+        &self,
+        probe: &AttestedResponse<NonInclusionResponse>,
+    ) -> Result<AttestedRoot, AttestError> {
+        self.validator
+            .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+            .await
+    }
+
+    /// A current root of the ledger that is `held` or extends it, attested
+    /// by the validator, with the chain from `held`: the vRPC's tip, or the
+    /// archive's when the vRPC is out, ahead of the validator, or behind
+    /// `held`.
+    pub(super) async fn tip(&self, held: &StateRoot) -> Result<Extension, Error> {
+        match self.tip_reached(held, None).await? {
+            Reach::Extends(extension) => Ok(extension),
+            Reach::TooFar => unreachable!("no bound was given"),
+        }
+    }
+
+    /// [`Self::tip`] if it is at most `max_leaves` blocks past `held`, and
+    /// `None` if it is further ([`Self::consistency_within`]).
+    pub(super) async fn tip_within(
+        &self,
+        held: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<Option<Extension>, Error> {
+        Ok(match self.tip_reached(held, Some(max_leaves)).await? {
+            Reach::Extends(extension) => Some(extension),
+            Reach::TooFar => None,
+        })
+    }
+
+    async fn tip_reached(&self, held: &StateRoot, max: Option<u64>) -> Result<Reach, Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let reach = self.tip_from(service, held, max).await;
+            if let Some(reach) = asked.answer(reach) {
+                return Ok(reach);
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service names a current root that extends the one this wallet holds",
+        ))
+    }
+
+    async fn tip_from(
+        &self,
+        service: Service<'_>,
+        held: &StateRoot,
+        max: Option<u64>,
+    ) -> Result<Option<Reach>, Error> {
+        let Some((root, relayed)) = service.tip().await? else {
+            return Ok(None);
+        };
+        let tip = self.attested(&root, relayed.as_ref()).await?;
+        self.reach(held, tip, max).await.map(Some)
+    }
+
+    /// The chain from `held` to the attested root `tip`, from whichever
+    /// service has it. None having it is [`Error::Pruned`]: `tip` is behind
+    /// `held` or not on its history, and so not a root to offer.
+    async fn reach(
+        &self,
+        held: &StateRoot,
+        tip: AttestedRoot,
+        max: Option<u64>,
+    ) -> Result<Reach, Error> {
+        let (consistency, via) = if tip.root() == *held {
+            (MmrConsistencyProof::identity(), Source::Vrpc)
+        } else if let Some(max) = max {
+            match self.consistency_within(held, &tip.root(), max).await? {
+                Some(chain) => chain,
+                None => return Ok(Reach::TooFar),
+            }
+        } else {
+            self.consistency(held, &tip.root()).await?
+        };
+        Ok(Reach::Extends(Extension {
+            tip,
+            consistency,
+            via,
+        }))
+    }
+
+    /// A root-consistency proof from root `from` to root `to`, addressed by
+    /// the roots themselves, and which service it is from. Verified here,
+    /// on each service's answer: a proof that does not connect the two
+    /// roots costs that service's answer alone, and is the error only if no
+    /// service has one that does.
+    pub(super) async fn consistency(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+    ) -> Result<(MmrConsistencyProof, Source), Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let proof = service
+                .root_consistency_between(from, to)
+                .await
+                .map_err(Error::from)
+                .and_then(|proof| match proof {
+                    Some(proof) => connecting(from, to, &proof).map(|_| Some(proof)),
+                    None => Ok(None),
+                });
+            if let Some(proof) = asked.answer(proof) {
+                return Ok((proof, service.source()));
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service has both roots in its history, in that order; a vRPC keeps recent \
+             roots only, an archive all of them",
+        ))
+    }
+
+    /// [`Self::consistency`] if the roots are at most `max_leaves` blocks
+    /// apart, and `None` if they are further: the services refuse a longer
+    /// proof rather than send it. A proof carries a hash for every block
+    /// between its roots, so one to a root far past a limit the caller is
+    /// about to apply could outgrow what a response may hold, and would fail
+    /// the caller instead of answering it. A service's refusal is passed
+    /// over like its having none: another may hold a proof within the bound.
+    /// The refusal is the answer if none does, including when the service
+    /// asked after it is out. Each proof is verified as
+    /// [`Self::consistency`]'s is. One that verifies and spans more than
+    /// `max_leaves` blocks, which a service should have refused, shows the
+    /// roots are that far apart, and is read as the refusal.
+    pub(super) async fn consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<Option<(MmrConsistencyProof, Source)>, Error> {
+        let mut asked = Asked::default();
+        let mut too_far = false;
+        for service in self.services() {
+            let proof = match service.root_consistency_within(from, to, max_leaves).await {
+                Ok(BoundedConsistency::Proof(proof)) => match connecting(from, to, &proof) {
+                    Ok(gap) if gap > max_leaves => return Ok(None),
+                    Ok(_) => Ok(Some(proof)),
+                    Err(e) => Err(e),
+                },
+                Ok(BoundedConsistency::Unknown) => Ok(None),
+                Ok(BoundedConsistency::TooFar) => {
+                    too_far = true;
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            };
+            if let Some(proof) = asked.answer(proof) {
+                return Ok(Some((proof, service.source())));
+            }
+        }
+        match asked.none() {
+            Ok(()) if too_far => Ok(None),
+            Err(e) if too_far && is_out(&e) => Ok(None),
+            Ok(()) => Err(Error::Pruned(
+                "no proof service has both roots in its history, in that order",
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The range non-inclusion proofs for `nullifier` from the root `anchor`
+    /// to each service's tip, each verified under that tip attested, with
+    /// how many blocks past the anchor it reaches; furthest first.
+    /// Services lag one another, and the first range to be had may end
+    /// short of what the caller has to show, at a root that is already old,
+    /// or at one the publisher has not reached; so every service is asked,
+    /// and the caller chooses. That is for the caller that signs at the root
+    /// it picks, not for one any root serves. A range is verified before it
+    /// is ranked, so one that is longer and proves nothing cannot displace
+    /// one that verifies; a service's bad answer costs that service's range
+    /// alone, and is the error only if no service has a good one.
+    pub(super) async fn ranges_to_tips(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<Vec<VerifiedRange>, Error> {
+        let mut asked = Asked::default();
+        let mut ranges: Vec<VerifiedRange> = Vec::new();
+        for service in self.services() {
+            let range = self
+                .range_from(service, nullifier, anchor)
+                .await
+                .and_then(|range| {
+                    let Some((range, attested)) = range else {
+                        return Ok(None);
+                    };
+                    VerifiedRange::verified(
+                        range,
+                        attested,
+                        service.source(),
+                        nullifier,
+                        anchor,
+                        uniqueness_window,
+                    )
+                    .map(Some)
+                });
+            if let Some(range) = asked.answer(range) {
+                ranges.push(range);
+            }
+        }
+        if ranges.is_empty() {
+            asked.none()?;
+            return Err(Error::Pruned(
+                "no proof service tiles the range from that root to the tip; a vRPC serves it \
+                 within its retention, an archive over any gap",
+            ));
+        }
+        // Stable: of two that reach as far, the service asked first.
+        ranges.sort_by_key(|range| std::cmp::Reverse(range.blocks));
+        Ok(ranges)
+    }
+
+    /// The range non-inclusion proof for `nullifier` from the root `anchor`
+    /// to the root `end`, verified under `end` attested by the validator:
+    /// for a caller that has to end at a root no service's tip is. The
+    /// attestation is the one the service relays with its range, as for a
+    /// range to a tip, and the validator is asked only if it relays none
+    /// that verifies. As there, a service's bad answer costs that service's
+    /// range alone, and is the error only if no service has a good one.
+    pub(super) async fn range_to(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<VerifiedRange, Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let range = async {
+                let Some(range) = service
+                    .range_non_inclusion_as_of(nullifier, anchor, end)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if range.response.root != *end {
+                    return Err(Error::InvalidProof(
+                        "a range non-inclusion proof ends at a root other than the one asked for",
+                    ));
+                }
+                let attested = self.attested(end, range.attestation.as_ref()).await?;
+                VerifiedRange::verified(
+                    range.response,
+                    attested,
+                    service.source(),
+                    nullifier,
+                    anchor,
+                    uniqueness_window,
+                )
+                .map(Some)
+            }
+            .await;
+            if let Some(range) = asked.answer(range) {
+                return Ok(range);
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service tiles the range between those roots",
+        ))
+    }
+
+    /// The range from `anchor` to a service's tip, as
+    /// [`Self::ranges_to_tips`]' are, where that tip is `held` or extends
+    /// it, with the chain from `held` ([`Self::tip`]): the range a wallet
+    /// signs over, which moves onto the root it ends at. The range is
+    /// verified before its service is the one chosen, so one that proves
+    /// nothing asked leaves the next service to be asked.
+    pub(super) async fn range_extending(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        held: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<(RangeNonInclusionResponse, Extension, Source), Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let range = self
+                .range_extending_from(service, nullifier, anchor, held, uniqueness_window)
+                .await;
+            if let Some((range, extension)) = asked.answer(range) {
+                return Ok((range, extension, service.source()));
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service tiles the range from that root to a tip that extends the root \
+             this wallet holds; a vRPC serves it within its retention, an archive over any gap",
+        ))
+    }
+
+    async fn range_extending_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        held: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<Option<(RangeNonInclusionResponse, Extension)>, Error> {
+        let Some((range, attested)) = self.range_from(service, nullifier, anchor).await? else {
+            return Ok(None);
+        };
+        let verified = VerifiedRange::verified(
+            range,
+            attested,
+            service.source(),
+            nullifier,
+            anchor,
+            uniqueness_window,
+        )?;
+        match self.reach(held, verified.attested, None).await? {
+            Reach::Extends(extension) => Ok(Some((verified.range, extension))),
+            Reach::TooFar => unreachable!("no bound was given"),
+        }
+    }
+
+    async fn range_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+    ) -> Result<Option<(RangeNonInclusionResponse, AttestedRoot)>, Error> {
+        let Some(range) = service.range_non_inclusion(nullifier, anchor).await? else {
+            return Ok(None);
+        };
+        let attested = self
+            .attested(&range.response.root, range.attestation.as_ref())
+            .await?;
+        Ok(Some((range.response, attested)))
+    }
+
+    /// The range non-inclusion proof for `nullifier` from the root `anchor`
+    /// to the root `end`, which the caller holds attested. `proves` is the
+    /// caller's check of the range for what it needs it to show, made here
+    /// on each service's answer: one that does not decode or does not pass
+    /// costs that service's answer alone, and is the error only if no
+    /// service has one that does.
+    pub(super) async fn range_as_of(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+        proves: impl Fn(&RangeNonInclusionResponse) -> bool,
+    ) -> Result<(RangeNonInclusionResponse, Source), Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let range = service
+                .range_non_inclusion_as_of(nullifier, anchor, end)
+                .await
+                .map_err(Error::from)
+                .and_then(|range| match range {
+                    Some(range) if !proves(&range.response) => Err(Error::InvalidProof(
+                        "a range non-inclusion proof does not verify between the roots asked for",
+                    )),
+                    range => Ok(range),
+                });
+            if let Some(range) = asked.answer(range) {
+                return Ok((range.response, service.source()));
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service tiles the range between those roots",
+        ))
+    }
+
+    /// The first publication of `nullifier` from `start` that is evidence:
+    /// its inclusion proof verified, its root attested, and that root shown
+    /// to extend `start`'s by a consistency proof, over at most `max_gap`
+    /// blocks if that is given. A proof at another occurrence cannot
+    /// establish terminality, so an occurrence outside those bounds is not
+    /// an answer, and the next service is asked.
+    ///
+    /// A candidate's limit bounds the consistency proof before it is
+    /// fetched ([`Self::consistency_within`]): an occurrence past the limit
+    /// is not this candidate's whatever the proof says, and one late enough
+    /// has no proof a response holds.
+    pub(super) async fn publication(
+        &self,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+        max_gap: Option<u32>,
+    ) -> Result<Sought<LocatedPublication>, Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let publication = self
+                .publication_from(service, nullifier, start, max_gap)
+                .await;
+            if let Some(publication) = asked.answer(publication) {
+                return Ok(Sought::Found(publication));
+            }
+        }
+        Ok(match asked.none() {
+            Ok(()) => Sought::None,
+            Err(unknown) => Sought::Unknown(unknown),
+        })
+    }
+
+    async fn publication_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+        max_gap: Option<u32>,
+    ) -> Result<Option<LocatedPublication>, Error> {
+        let Some(response) = service.inclusion_from(nullifier, start).await? else {
+            return Ok(None);
+        };
+        let proof = response.response;
+        if !proof.verify(nullifier) {
+            return Err(Error::InvalidProof("invalid publication inclusion proof"));
+        }
+        let attested = self
+            .attested(&proof.root, response.attestation.as_ref())
+            .await?;
+        let chained = if start.root() == proof.root {
+            Ok(Some(MmrConsistencyProof::identity()))
+        } else if let Some(max) = max_gap {
+            self.consistency_within(&start.root(), &proof.root, max.into())
+                .await
+                .map(|chain| chain.map(|(proof, _)| proof))
+        } else {
+            self.consistency(&start.root(), &proof.root)
+                .await
+                .map(|(proof, _)| Some(proof))
+        };
+        // An occurrence no service chains to the start, or one past the
+        // limit, is not the one sought: this service has none.
+        let consistency = match chained {
+            Ok(Some(consistency)) => consistency,
+            Ok(None) | Err(Error::Pruned(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(gap) = MmrAccumulator::verified_extension(
+            &proof.root.digest(),
+            &start.root().digest(),
+            &consistency,
+        ) else {
+            return Err(Error::InvalidProof("invalid publication consistency proof"));
+        };
+        if (matches!(start, InclusionStart::After(_)) && gap == 0)
+            || max_gap.is_some_and(|max| gap > u64::from(max))
+        {
+            return Ok(None);
+        }
+        let provenance = Publication {
+            via: service.source(),
+            height: proof.block.height,
+            tip_height: proof.tip_height,
+        };
+        Ok(Some(LocatedPublication {
+            proof,
+            attested,
+            provenance,
+            consistency,
+        }))
+    }
+
+    /// The publication of the candidate whose exclusion proof ended at
+    /// `end`: one in the next `max_anchor_age` blocks, the only ones it can
+    /// land in.
+    pub(super) async fn candidate_publication(
+        &self,
+        nullifier: &Nullifier,
+        end: StateRoot,
+        max_anchor_age: u32,
+    ) -> Result<Sought<LocatedPublication>, Error> {
+        self.publication(nullifier, InclusionStart::After(end), Some(max_anchor_age))
+            .await
+    }
+
+    /// Whether the candidate whose exclusion proof ended at `end` can still
+    /// land: expired only on a proof, verified under a root the validator
+    /// attests, of absence from every block it could be published in. A
+    /// service proving absence from fewer blocks shows it live; one with no
+    /// proof, one that is out, or one whose proof is under a root not
+    /// attested yet shows nothing, and the next is asked.
+    pub(super) async fn candidate_expiry(
+        &self,
+        nullifier: &Nullifier,
+        end: StateRoot,
+        consensus: Consensus,
+    ) -> Result<CandidateExpiry, Error> {
+        let mut asked = Asked::default();
+        let mut live = false;
+        let age = u64::from(consensus.max_anchor_age);
+        for service in self.services() {
+            let covered = self
+                .absence_from(service, nullifier, &end, consensus.uniqueness_window)
+                .await;
+            match asked.answer(covered) {
+                // Absence from more blocks than the admissible `A` includes
+                // all of those: a service that can no longer make the proof
+                // ending at the deadline answers with one ending at its tip.
+                Some(covered) if covered >= age => return Ok(CandidateExpiry::Expired),
+                Some(_) => live = true,
+                None => {}
+            }
+        }
+        // With no service proving anything, a wrong answer is the error:
+        // the caller is not told a proof was merely unavailable.
+        match asked.bad {
+            _ if live => Ok(CandidateExpiry::Live),
+            Some(bad) => Err(bad),
+            None => Ok(CandidateExpiry::Unavailable),
+        }
+    }
+
+    /// How many of the blocks after `end` a service proves `nullifier`
+    /// absent from, under a root the validator attests. The response chains
+    /// that root to `end` itself, so the count needs no other fetch.
+    async fn absence_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        end: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<Option<u64>, Error> {
+        let Some(expiry) = service.candidate_expiry(nullifier, end).await? else {
+            return Ok(None);
+        };
+        let attested = self
+            .attested(&expiry.response.root, expiry.attestation.as_ref())
+            .await?;
+        match expiry.response.verify_against_root(
+            &attested.root(),
+            nullifier,
+            end,
+            uniqueness_window,
+        ) {
+            Some(covered) => Ok(Some(covered)),
+            None => Err(Error::InvalidProof("invalid pending-coin expiry proof")),
+        }
+    }
+
+    /// The DA transaction carrying the sigil with `nullifier`, from a
+    /// service's index. A link is a convenience: a service that cannot
+    /// answer is passed over, and none answering never fails the flow.
+    pub(super) async fn publication_link(
+        &self,
+        nullifier: &Nullifier,
+        anchor: Option<&StateRoot>,
+    ) -> Option<String> {
+        for service in self.services() {
+            let location = service.publication_at(nullifier, anchor).await;
+            if let Some(location) = location
+                .ok()
+                .flatten()
+                .filter(|location| is_txid(&location.txid))
+            {
+                return Some(location.txid);
+            }
+        }
+        None
+    }
+
+    /// The DA transaction carrying the block at root `anchor`, when it is
+    /// the only one; a convenience as [`Self::publication_link`] is.
+    pub(super) async fn block_link(&self, anchor: &StateRoot) -> Option<String> {
+        for service in self.services() {
+            let block = service.publications_at(anchor).await.ok().flatten();
+            if let Some(block) = block
+                && let [txid] = block.txids.as_slice()
+                && is_txid(txid)
+            {
+                return Some(txid.clone());
+            }
+        }
+        None
+    }
+}
+
+/// How many blocks `proof` shows root `to` to be past root `from`. A proof
+/// that does not connect the two is a wrong answer.
+fn connecting(from: &StateRoot, to: &StateRoot, proof: &MmrConsistencyProof) -> Result<u64, Error> {
+    MmrAccumulator::verified_extension(&to.digest(), &from.digest(), proof).ok_or(
+        Error::InvalidProof("a consistency proof does not connect the roots asked for"),
+    )
+}
+
+/// What the services asked so far have left unsettled: the rules this
+/// module states, applied to one answer at a time.
+#[derive(Default)]
+struct Asked {
+    /// The first answer that could not be used yet.
+    unusable: Option<Error>,
+    /// An outage no later service has answered past.
+    out: Option<Error>,
+    /// The first answer that was wrong: one that did not decode or verify.
+    bad: Option<Error>,
+}
+
+impl Asked {
+    /// Take one service's answer: `Some` is evidence that passed the
+    /// caller's checks, to use at once. Anything else leaves the next
+    /// service to be asked: a service with none, one that is out
+    /// ([`is_out`]), an answer that cannot be used yet
+    /// ([`Error::Unattested`], [`Error::Pruned`]), and a wrong one, which
+    /// takes nothing from what another service proves.
+    fn answer<T>(&mut self, answer: Result<Option<T>, Error>) -> Option<T> {
+        match answer {
+            Ok(Some(found)) => return Some(found),
+            Ok(None) => self.out = None,
+            Err(e) if is_out(&e) => self.out = Some(e),
+            Err(e @ (Error::Unattested | Error::Pruned(_))) => {
+                self.unusable.get_or_insert(e);
+            }
+            Err(e) => {
+                self.bad.get_or_insert(e);
+            }
+        }
+        None
+    }
+
+    /// No service had evidence. That is an answer only if the most complete
+    /// service asked said so and none answered wrongly: a wrong answer from
+    /// any service comes first, then an unusable one, and an outage stands
+    /// unless a later service answered.
+    fn none(self) -> Result<(), Error> {
+        match self.bad.or(self.unusable).or(self.out) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}

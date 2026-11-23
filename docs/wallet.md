@@ -93,9 +93,11 @@ a prefix of the new one. Its **account anchor** stays at the last finalisation
 (or the ID's bound root before its first ratchet). Each flow fetches its evidence:
 `publish` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
 publication; `receive` needs the sender's coin proof and a history connection to
-the receiver's ledger state. Services supply proofs within vRPC retention, with
-archive fallback beyond it. See `crates/wallet/src/wallet.rs` and
-`crates/wallet/src/service.rs` (`update_ledger_state`, `fetch_consistency`, `Wallet::update_ledger_state`).
+the receiver's ledger state. The vRPC supplies proofs within its retention and
+the archive over all history; the wallet asks both through one layer (see
+"Where proofs come from" below). See `crates/wallet/src/wallet.rs`,
+`crates/wallet/src/service.rs` (`update_ledger_state`) and
+`crates/wallet/src/service/proofs.rs` (`Proofs::consistency`).
 
 Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`): genesis at creation, the
@@ -387,9 +389,122 @@ credits it as a proof handed over whole — the payer need not have ratcheted,
 nor be online. Inclusion lookup starts strictly after the exclusion root.
 The wallet authenticates the publication root and checks its append-only
 extension from the exclusion root. Only a same-key publication in the next
-`A` history blocks can complete or supersede the candidate. To expire an
-unpublished candidate, it verifies canonical absence through the last
-admissible block, using historical evidence even if the tip has moved on.
+`A` history blocks can complete or supersede the candidate; the wallet asks
+for that extension proof bounded to `A` blocks, so a later occurrence of the
+key is set aside without fetching a proof as long as the gap. To expire an
+unpublished candidate, it verifies canonical absence from every block after
+the exclusion root through the last admissible one, using historical evidence
+even if the tip has moved on; the proof counts those blocks from the two
+roots, so a vRPC that has pruned the exclusion root's own block still serves it.
+Absence from more blocks than those, in a proof ending at a later tip, expires
+the candidate too. When no usable publication is found the wallet still asks
+for the expiry proof before deferring, and drops the coins only on verified
+coverage. Crediting a landed coin needs no second attestation: the publication
+root's attestation, verified when the publication was found, is carried into
+crediting, and the wallet ties its own root to that one, advancing onto it or
+showing that it already extends it. That holds for a landed coin credited past
+a full queue as for one completed from the queue. A proof handed over whole has
+no such attestation, and is checked against a current root the validator
+attests that extends the root the wallet holds. When no service names such a
+root (they are out, ahead of the validator, or behind the wallet), or the one
+named is behind the coin's anchor, the wallet first checks whether the root it
+holds already extends the anchor, by a consistency proof: the anchor is then
+part of a history it took attested, and nothing more is asked. Failing that
+the validator is asked to attest the anchor itself, and the wallet advances
+onto it. Whichever way the anchor is tied, the consistency proof that ties it
+is the one the coin is credited by: it is fetched once, so a service that goes
+out between the check and the credit cannot leave the coin uncredited. The
+sender's countdown to a
+stale anchor asks for a proof of at most `A` blocks and reads a refusal as
+stale, so the countdown itself never keeps `pay` from publishing again.
+Publishing again with a stale anchor is not bounded the same way: replacing
+the signed sigil needs the authenticated proof that it is dead and the
+account's range proof to the new tip, and those grow with the history since
+the account's anchor. The proof that it is dead is a range reaching `A` blocks
+past the sigil's anchor, and the root it ends at is where the state is signed
+again. A service behind the publisher that refused the sigil may have a range
+too short to prove it dead, or one that proves it at a root the publisher
+would refuse as stale in turn; one ahead of the publisher ends at a root the
+publisher has not reached and would refuse until it has. So the layer asks
+every service, verifying each range before weighing it, and the wallet asks
+the publisher for the root it admits sigils against (`/status.root`). The
+publisher takes its last `A` roots, its tip among them. Of the services'
+ranges the wallet takes the furthest that proves the sigil dead and ends at a
+root the publisher's extends by fewer than `A` blocks, by a verified
+consistency proof. If none does, it asks for a range ending at the publisher's
+root itself, with that root attested by the validator: by the signature the
+service relays with the range, or by the validator directly if it relays none.
+Here too one service's bad answer leaves the other's to be used. The publisher's root is
+its word and only ever picks a root the validator attests; without it, or if
+no such range is to be had, the furthest is taken. A range that does not
+decode or verify costs its service's answer alone. The wallet moves onto the
+chosen root and signs the state again over the lifetime range to that root
+that it has just verified: asking for the range again could end at another
+service's newer root, which the publisher may not have. The
+replacement is saved only once signed, so the keyfile goes from the dead sigil
+to its replacement with no unsigned state between, and a wallet reopened at
+any point holds one or the other; if signing or the save fails, the wallet is
+put back as the keyfile has it. The keyfile is read back to tell, since a save
+can fail after writing: a replacement that reached it is kept and sent by the
+next attempt. A caller that does not sign (a gift sweep)
+still gets the state saved unsigned.
+Every proof is fetched before the wallet changes: the sigil is
+dropped and the root taken together, with no request between them, so a
+caller that stops waiting leaves the wallet as its keyfile has it.
+
+**Where proofs come from.** Every flow above, the sender's as much as the
+receiver's, gets its proofs through one layer (`Proofs`, in
+`crates/wallet/src/service/proofs.rs`), which asks the vRPC and then the
+archive, if one is configured, for each kind of evidence: a current root, a
+consistency proof, a range proof, a publication, an expiry proof. No flow
+names a service. Each proof is verified by the wallet under a root the
+validator attests, so its source never bears on whether it is believed; the
+layer decides only what a service without a usable answer means, by one rule
+for all of them:
+
+- Evidence that passes the checks is used, whichever service it is from.
+- A service that has none settles nothing while a more complete one is still
+  to be asked. The archive's "none" is the last word; the vRPC's is only
+  where no archive is configured.
+- An answer that cannot be used yet (a proof under a root the validator has
+  not attested, roots no service chains, roots a service reports further
+  apart than the bound asked for) leaves the next service to be asked, and is
+  what the flow is told if none does better, so the lookup is retried, not
+  concluded.
+- A service that is unreachable or answers a server error has said nothing.
+  The next is asked, and the outage is the flow's error only if no more
+  complete service answered after it.
+- A wrong answer (one that does not decode, a proof that does not verify, a
+  service on another consensus) takes nothing from what another service
+  proves. The next is asked, and the wrong answer is the flow's error if no
+  service has evidence, in place of "none".
+
+An answer is checked before its service is the one chosen, for every kind of
+evidence: a range proof for the nullifier and roots asked for, a consistency
+proof for the two roots it was asked between, within the bound if one was
+given. A service whose proof fails that check has answered wrongly, and the
+next is asked.
+
+Two things are settled in the layer because no flow can be left to work them
+out alone. A current root is offered only together with the consistency proof
+from the root the wallet holds: services lag one another, a wallet that took a
+root from the archive may be ahead of its vRPC, and a root behind the wallet's
+is not one it can move onto, so the next service is asked. Each service names
+its root in a response of fixed size (the vRPC's window probe, the archive's
+`GET /tip`). And whether a sigil was published has three outcomes: found, not
+there, and unknown, when the services that could say were out or had nothing
+usable yet. The flow decides what it may do without knowing. `pay` sends a
+saved sigil the publisher may never have taken again, since the same signed
+sigil needs no proof to send; confirming a payment, replacing a signed sigil
+and dropping a pending coin each still need verified evidence. While `pay`
+waits for a sigil to land, a lookup the services were out for is asked again
+until the caller's timeout, and the outage is the error only if it outlasts
+the wait.
+
+So a payment is made, published, ratcheted on, received and expired with
+either service out or behind the other, and fails for retrying only when
+neither can supply a proof. Creating an account is the one flow that asks the
+vRPC alone: without the vRPC it creates the account offline.
 The archive can fill retention gaps. Missing evidence leaves the candidate
 pending. The payer re-signs and hands
 the coins over again. Invalid node-supplied consistency or receiver-history

@@ -17,7 +17,7 @@ use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
     CandidateExpiryResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
-use glass_core::vrpc::{InclusionResponse, InclusionStart};
+use glass_core::vrpc::{InclusionResponse, InclusionStart, TipResponse};
 
 /// A thin HTTP client for an archive endpoint, pinned to the wallet's
 /// consensus.
@@ -75,6 +75,14 @@ impl ArchiveClient {
         root: &StateRoot,
     ) -> Result<Option<BlockPublications>, ClientError> {
         self.http.publications_at(root).await
+    }
+
+    /// The archive's current root (`GET /tip`), with the attestation it
+    /// relays. `Ok(None)` from an archive that does not serve the route.
+    pub async fn tip(&self) -> Result<Option<AttestedResponse<TipResponse>>, ClientError> {
+        self.http
+            .get_attested_optional("tip", &self.consensus)
+            .await
     }
 
     /// Fetch the first publication from a root-qualified lower bound.

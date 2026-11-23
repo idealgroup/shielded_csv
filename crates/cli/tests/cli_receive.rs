@@ -422,10 +422,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     )
     .await;
     assert!(!ok);
-    assert!(
-        err.contains("does not have both roots in its history"),
-        "{err}"
-    );
+    assert!(err.contains("has both roots in its history"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     let _ = std::fs::remove_dir_all(&dir);

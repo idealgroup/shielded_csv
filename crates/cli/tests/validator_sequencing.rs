@@ -1043,6 +1043,9 @@ async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen()
     node.servers.push(task);
     let mut network = node.network.clone();
     network.vrpc = Some(url);
+    // An archive would supply the proof the vRPC cannot: here no service
+    // does, and nothing short of the proof confirms the payment.
+    network.archive = None;
     let mut alice = open_wallet(&network, &keyfile).await;
     assert!(alice.ratchet().await.is_err());
     assert_eq!(alice.history()[0].status, Status::Published);

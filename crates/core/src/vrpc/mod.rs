@@ -534,6 +534,17 @@ pub struct NonInclusionResponse {
     pub tip_height: Option<u32>,
 }
 
+/// The root a service's ledger has now, and nothing else: what a client asks
+/// for when it wants a current root to have attested and to chain its own
+/// to, without a proof that grows with the history between them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipResponse {
+    /// The ledger's root when it was served.
+    pub root: StateRoot,
+    /// The last ingested DA height (freshness), or `None`.
+    pub tip_height: Option<u32>,
+}
+
 /// A consistency proof between two roots the client named — hash-only, and
 /// checked by the client against roots it already holds and has verified by
 /// other means ([`Wallet::update_ledger_state`](crate::wallet::Wallet::update_ledger_state)),

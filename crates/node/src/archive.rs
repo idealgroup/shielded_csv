@@ -19,6 +19,8 @@
 //! Routes:
 //! - `GET /health`          — liveness probe.
 //! - `GET /status`          — consensus, DA marker and tip height (JSON).
+//! - `GET /tip`             — an `AttestedResponse<`[`TipResponse`](glass_core::vrpc::TipResponse)`>`:
+//!   the ledger's current root (bincode).
 //! - `GET /inclusion/{hex}` — an `AttestedResponse<`[`InclusionResponse`](glass_core::vrpc::InclusionResponse)`>`
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — an
@@ -150,6 +152,7 @@ pub fn router<A: ServedArchive>(
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<A>))
+        .route("/tip", get(tip::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
         .route("/inclusion/{nullifier}/{anchor}", get(inclusion_from::<A>))
         .route(
@@ -204,6 +207,21 @@ async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl 
         scan_start_height: config.scan_start_height,
         tip_height: archive.tip_height(),
     })
+}
+
+/// The ledger's current root, with the validator's signature over it when
+/// the node has one. A wallet whose vRPC cannot name a root it can use asks
+/// here for one; the response is the same size whatever the history.
+async fn tip<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl IntoResponse {
+    let ledger = state.reader();
+    let response = reading(move || {
+        ledger.with_ledger(|ledger| vrpc::TipResponse {
+            root: ledger.root(),
+            tip_height: ledger.last_height(),
+        })
+    })
+    .await;
+    state.serve(&response, &response.root).await
 }
 
 #[derive(Deserialize)]

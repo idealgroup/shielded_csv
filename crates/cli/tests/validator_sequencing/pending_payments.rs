@@ -119,6 +119,7 @@ impl Payments {
                             uniqueness_window: CONSENSUS.uniqueness_window,
                             max_anchor_age: CONSENSUS.max_anchor_age,
                             sequencing: CONSENSUS.sequencing,
+                            root: None,
                         })
                     }),
                 )
