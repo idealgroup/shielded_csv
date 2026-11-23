@@ -190,27 +190,23 @@ uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight 
   at `n'` after a DA reorganisation (see below) is refused as spent while
   `n' − n < B` and as stale once `n' − a > A`. With `n − a ≥ 1` the two cover
   every `n'` exactly when `A ≤ B`.
-- **Ratchetability.** The wallet anchors its sigil at the root `t` its exclusion
-  evidence ends at. Ingest admits the sigil into block `n` while `n − t ≤ A`;
-  the ratchet relation composes evidence and publication only while
-  `n − t ≤ B`. With `A > B` a sigil could land too late to ratchet with the
-  evidence its wallet stored, though fresher evidence may still work.
+- **Ratchetability.** `PrepareSigil` requires the exclusion range to end at
+  the sigil's signed anchor, at height `t`. Ingest admits the sigil in block
+  `n` only if `1 ≤ n − t ≤ A`. The coin-proof and ratchet relations both
+  require `1 ≤ n − t ≤ B`. If `A > B` were allowed, a sigil landing with
+  `B < n − t ≤ A` would fail both relation checks. Using a later exclusion
+  endpoint would require signing a different sigil and proving that sigil's
+  publication, subject to the [replacement rules](spec.md#signing-and-retries).
 
 Both upper bounds are inclusive. The publication check rejects `gap ≥ B`, but
 the gap counts only the blocks in between (`gap = n − t − 1`), so `n − t = B`
 passes.
 
-The relations bound the gap between an exclusion range's end and the block a
-sigil lands in by `B`: within `B` blocks the window still covers the gap, so
-consensus itself rules out a publication there. A sigil that lands later than
-that is not stuck in the relation — a prover can fetch a range reaching further,
-ending at any root within `B` of the landing block and chained to the anchor the
-claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
-though, ratchets with the range it stored when it signed, which ends at the
-sigil's anchor, and consensus admits a landing up to `A` blocks after that
-anchor — the ratchetability bound above. There is no
-rangeless case: an account bound to the genesis root ranges from the genesis
-leaf, like any other account from its anchor's newest leaf.
+The exclusion range covers the account anchor's newest leaf through the sigil's
+signed anchor, inclusive. For an account bound to the genesis root, the range
+starts at the genesis leaf. When block `n` contains the sigil and `n − t ≤ B`,
+consensus's uniqueness window rules out any publication of the same key in
+the blocks between the range end and block `n`.
 
 ### Sequencing modes
 

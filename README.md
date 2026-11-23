@@ -40,7 +40,7 @@ BOB="./target/release/glass wallet --keyfile .data/bob.bin"
 
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
-$BOB address --new                # a payment request on a fresh, unlinkable address
+$BOB address --new                # a payment request on a fresh diversified address
 $ALICE pay --to <request> 3             # one sigil for every --to; waits for the block,
                                         # ratchets and delivers to Bob's courier
 $BOB receive                            # pull proofs from the courier

@@ -147,7 +147,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address key | `H(0x15 ‖ seed ‖ i_le)` | per-address secret key `q_i`; signs that address's requests |
+| address key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests |
 | address binding | `H(0x14 ‖ identity ‖ blind_i)` | binds an address to the account |
 | address | `H(0x04 ‖ Q_i ‖ binding_i)` | a diversified address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
@@ -484,15 +484,21 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the ID and to a per-address key** — the spec's "commitment to an
-account ID, blinded for recipient privacy". Varying `i` gives **diversified
-addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
-link it to payments made to another. Blinds and keys derive from the seed, so the keyfile
-persists only an issued counter (`addresses_issued`) and a seed-plus-counter
-recovery with the same ID accumulator restores every address.
-An address is `H_addr(Q_i, H_bid(identity, blind_i))`; the receive relation takes `Q_i` and
-the blind as witnesses and only hashes them. `AccountState.identity` pins the one identity;
-`Wallet::new_address` issues; `wallet address --new` on the CLI.
+**Addresses commit to the account ID and to an address key.** Varying `i`
+gives diversified addresses with independent-looking keys and blinds, all
+valid at once. The key and blind depend only on the seed and index. Distinct
+accounts using the same seed and index therefore share `Q_i` and `blind_i`.
+Their different account IDs give different blinded IDs and address
+commitments. Anyone comparing the public openings can link the addresses
+by the repeated `Q_i`, while the blinded IDs still hide the account IDs.
+
+For address recovery the keyfile stores the issued counter
+(`addresses_issued`). The same seed, counter and ID accumulator restore
+every issued address. An address is `H_addr(Q_i, H_bid(identity, blind_i))`.
+The receive relation uses `Q_i` and the blind as witnesses and checks the
+commitment against `AccountState.identity`. The CLI command
+`wallet address --new` issues an address through `Wallet::new_address`.
+
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
 naming its own courier; the payer's sent `Transfer` keeps that courier, and
 `WalletService::deliver` posts the coin there — pending, as soon as the
