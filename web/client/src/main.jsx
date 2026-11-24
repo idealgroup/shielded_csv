@@ -3895,7 +3895,7 @@ function BarAction({ icon, label, name, onClick, disabled, primary }) {
       wrapperClassName="min-w-0 flex-1"
       className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
     >
-      <Icon path={icon} className="size-[18px]" />
+      <Icon path={icon} className="size-[20px]" />
       <span className="w-full truncate text-center">{label}</span>
     </PressDepth>
   );
