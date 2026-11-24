@@ -1466,6 +1466,37 @@ For an on-chain withdrawal, the CLI and browser show **Payout recorded** once
 the bridge reports `payout_recorded`. This can happen before the Bitcoin
 transaction is signed. The wallet saves the record time and stops retrying the
 claim. The bridge's claim lookup exposes the signed transaction ID once available.
+
+The spec has the wallet report a withdrawal as paid once an L1 transaction
+carrying the withdrawal key pays the script
+([spec](spec.md#withdrawals)). This wallet never reports an on-chain
+withdrawal as paid: `payout_recorded` (`Withdrawal::state_name`; "payout
+recorded" in the CLI, "Payout recorded" in the browser) says what the bridge
+said, in an unsigned reply the wallet matched to its own key, script and
+amount, and nothing about L1. The wallet has no view of L1: it talks to the
+publisher, the proof services, the validator, couriers and the bridge, holds
+no L1 endpoint (`Network::explorer` only builds links), and by default this
+demo's bridge broadcasts nothing, so there is no transaction to see. Reporting
+`paid` as the spec means it would need all of:
+
+- the payout's `txid`, which `GET /claims/{key}` already gives once the
+  transaction is signed and which the wallet's client does not read;
+- an L1 data source reachable from the CLI and from a browser (an
+  Esplora-style REST endpoint, with CORS), named in `Network`, to fetch the
+  transaction and its block;
+- the transaction decoded and checked: output 0 pays the withdrawal's script
+  the coin's value less the 1 sat/vB fee, and an `OP_RETURN` output carries
+  the withdrawal key ([API](../API.md#payout-transactions));
+- that transaction authenticated as in the L1 chain, at some depth. Without
+  it the L1 endpoint is a second unsigned source saying what the bridge says.
+  It takes a Merkle proof to a block header and the header tied to the chain
+  the wallet follows: a header chain checked for work (or for the signet
+  challenge on Mutinynet), or an L1 block hash the validator-attested ledger
+  commits to, which no ledger leaf does today.
+
+The first three are a bounded addition; the last is new light-client
+machinery or a protocol change, and is why the wallet stops at the bridge's
+word. Users can check the payout in their own Bitcoin wallet.
 For Lightning, the wallet shows a settled outcome only after the bridge reports
 `paid` and the wallet verifies the invoice's settlement preimage.
 An **expired** outcome requires evidence covering the full admissible interval
