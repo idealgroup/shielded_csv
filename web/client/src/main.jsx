@@ -4017,7 +4017,7 @@ function HistoryRow({ ref, title, meta, right, label, open, onToggle, notes, act
             onAnimationComplete={(state) => state.height === "auto" && reveal()}
             style={{ overflow: "hidden" }}
           >
-            <div className="flex flex-col gap-2 border-t border-black p-3 dark:border-white">
+            <div className="flex flex-col gap-2 border-t border-dotted border-black p-3 dark:border-white">
               {notes}
               <AnimatePresence initial={false}>
                 {form && (
