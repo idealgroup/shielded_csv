@@ -3215,7 +3215,7 @@ function Switch({ on, onClick, label, children }) {
 
 // The message the payer sees with the request, in a box of two lines under
 // a floating label (the field's own look), Paste inside it while empty
-// and × to clear. Up to 60 characters.
+// and × to clear, with the characters used of 60 in its corner.
 function MessageBox({ value, onChange }) {
   const [focused, setFocused] = useState(false);
   const raised = focused || !!value;
@@ -3252,6 +3252,9 @@ function MessageBox({ value, onChange }) {
               ) : null}
             </Swap>
           </div>
+          <span aria-live="polite" className="pointer-events-none absolute bottom-1.5 right-2.5 text-[11px] tabular-nums opacity-60">
+            {value.length}/60
+          </span>
         </div>
         <label
           className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-black transition-[top,font-size] duration-150 dark:text-white ${
