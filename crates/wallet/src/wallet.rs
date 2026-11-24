@@ -119,7 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Contacts, ReceivedRequest};
+use crate::contacts::{Card, Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +252,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 39 adds the share-card setting and the cards given with payments,
+// and a transfer's attached or received card.
 // Format 38 adds the opaque application data a front end keeps with the
 // wallet (bounded by `MAX_APP_DATA_BYTES`), in the keyfile and the backup.
 // Format 37 adds the outcomes of requests sent and listed, and the declines
@@ -294,7 +296,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 38;
+const KEYFILE_FORMAT: u32 = 39;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1264,6 +1266,8 @@ impl<P: AccountProver> Wallet<P> {
             recipient_opening: None,
             sender_card: None,
             intent: None,
+            card_shared: false,
+            payer_card: None,
         });
         Ok(())
     }
@@ -1385,12 +1389,30 @@ impl<P: AccountProver> Wallet<P> {
         requested: Option<String>,
         recipient: MailboxOpening,
         sender_card: Option<u32>,
+        card_shared: bool,
     ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
             last.recipient_opening = Some(recipient);
             last.sender_card = sender_card;
+            last.card_shared = card_shared;
+        }
+    }
+
+    /// Keep `card`, which the payer of the received coin `coin` attached, with
+    /// its transfer, unless one is kept already. Whether a card was kept.
+    pub fn attach_payer_card(&mut self, coin: &Digest, card: Card) -> bool {
+        match self
+            .history
+            .iter_mut()
+            .find(|t| t.direction == Direction::Received && t.coin == *coin)
+        {
+            Some(transfer) if transfer.payer_card.is_none() => {
+                transfer.payer_card = Some(card);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1904,6 +1926,8 @@ impl<P: AccountProver> Wallet<P> {
             recipient_opening: None,
             sender_card: None,
             intent: None,
+            card_shared: false,
+            payer_card: None,
         });
         Ok(coin)
     }
@@ -4789,8 +4813,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1788,
-                "97de411d3590339cb5129cb8aa3e8982cb027541b59b8462f03f8f8856a04dc0".to_string()
+                1794,
+                "2ea361c30b6ca7269494d9596cf936f6f9376d3a32184c18134c5fed19218cf7".to_string()
             )
         );
     }

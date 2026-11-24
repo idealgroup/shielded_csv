@@ -253,11 +253,30 @@ pub struct Contacts {
     /// The requests listed to this wallet, oldest first, the newest
     /// [`RECEIVED_KEPT`] kept.
     received: Vec<ReceivedRequest>,
+    /// Whether a payment to a payee that is no contact carries a card of this
+    /// wallet's for the payee (off by default).
+    share_card: bool,
+    /// The blind indices of the cards given with payments: like the public
+    /// card, they take introductions.
+    shared: Vec<u32>,
 }
 
 impl Contacts {
     pub fn public_card(&self) -> Option<u32> {
         self.public
+    }
+
+    /// Whether payments to non-contacts carry a card.
+    pub fn share_card(&self) -> bool {
+        self.share_card
+    }
+
+    pub(crate) fn set_share_card(&mut self, on: bool) {
+        self.share_card = on;
+    }
+
+    pub(crate) fn add_shared_card(&mut self, index: u32) {
+        self.shared.push(index);
     }
 
     pub(crate) fn set_public_card(&mut self, index: u32) {
@@ -341,7 +360,7 @@ impl Contacts {
 
     /// What the mailbox of the address at blind index `index` is kept for.
     pub fn role(&self, index: u32) -> Role {
-        if self.public == Some(index) {
+        if self.public == Some(index) || self.shared.contains(&index) {
             return Role::Public;
         }
         self.contacts

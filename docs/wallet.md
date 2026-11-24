@@ -1199,6 +1199,32 @@ cancellations and updates to such a contact fail with `Error::NoCourier` (the
 update stays due), and a payment to it is handed over directly, by file or
 download; a later update that names a courier restores messaging.
 
+**Sharing a card with payments.** `set_share_card(true)` (off by default, kept
+in the keyfile with the contacts) makes a payment to a payee that is no contact
+carry a card of this wallet's for the payee, so the payee can add this wallet as a
+contact from the received payment. `pay` issues a fresh address as that card
+(before the payments are signed, so unmaking one does not unissue it), records its
+index with the contacts, and keeps it as the transfer's `sender_card` with
+`card_shared`; for a contact that has not accepted yet it attaches the card the
+wallet already made for it, and for an accepted contact nothing is attached
+(`tell_sender` decides, as before). The payer records no contact for the payee: its
+only handle on the payee is the request or card it paid, which names no public
+card, and a contact per payee would link them. A courier delivery, the pending
+handoff and the later proof alike, sends a `CardedHandoff { handoff, card,
+attribution }`, sealed in base mode to the payee's address, whose `attribution`
+is an HPKE-authenticated seal (purpose `2`) under the card's key of the hash of
+the handoff and the card. A direct file carries no card. The receiver checks the
+attribution against the carried card in `open_entry`, and treats an unverified
+message as a plain handoff, so nobody can attach a card to a payment that is not
+authenticated under that card's key; the coin is credited either way. A verified
+card for this network, naming no amount or memo and not one of the wallet's own, is
+saved with the received transfer (`Transfer::payer_card`, also when it arrives with
+a later handoff of a coin already credited), and `payer_card(transfer)` returns it.
+`add_contact(name, card)` takes it as it takes any public card: the payer's address
+behind it takes introductions like a public card (`Contacts::shared`), so asking the
+new contact reaches the payer as an introduction with the request, to accept or
+dismiss as usual. It proves that the payer holds the card's key, not who the payer is.
+
 **Opening entries.** A pull groups the issued addresses by the courier they are
 collected at, cards kept for contacts first, so that an update is applied before
 messages sealed under the card it brings. The mailboxes where contacts are told to
@@ -1820,10 +1846,10 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 38; format 36 adds the record of a payment a `pay` is making and the
-intent each sent payment was made under. Format 35
-is for consensus version 21. Older
-formats are refused and a wallet
+format 39, which adds the share-card setting and the cards given with payments
+(see Contacts) to format 38; format 36 adds the record of a payment a `pay` is
+making and the intent each sent payment was made under. Format 35 is for
+consensus version 21. Older formats are refused and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -2518,7 +2544,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 38 adds the application data a front end keeps
+Wallet keyfile and backup format 39 adds the share-card setting, the cards
+given with payments, and a transfer's attached or received card. Format 38
+adds the application data a front end keeps
 with the wallet. Format 37 adds the outcomes of requests sent and listed and
 the declines owed to contacts. Format 36 adds the record of a payment a `pay`
 is making, kept until it has returned, and the intent each sent payment was
@@ -2551,7 +2579,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 38.
+record and require format 39.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

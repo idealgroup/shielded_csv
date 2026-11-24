@@ -630,6 +630,10 @@ struct TransferView {
     /// `counterparty`, the address `b`, can be paired with anyone's mailbox.
     /// `null` for a received coin or a payment to no request.
     recipient_mailbox: Option<String>,
+    /// For a received coin, the card its payer attached (authenticated under
+    /// its own key): the contact card to `add_contact` the payer with, or
+    /// `null`.
+    payer_card: Option<String>,
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
     withdrawal: Option<WithdrawalView>,
@@ -711,6 +715,7 @@ impl From<&Transfer> for TransferView {
             courier: t.courier.clone(),
             request_courier: t.request_courier.clone(),
             recipient_mailbox: t.recipient_opening.map(|o| hex::encode(o.mailbox().0)),
+            payer_card: t.payer_card.as_ref().and_then(|c| c.0.encode().ok()),
             withdrawal: None,
         }
     }
@@ -1697,6 +1702,25 @@ impl GlassWallet {
             .rename_contact(id, name)
             .await
             .map_err(error)
+    }
+
+    /// Whether payments to payees that are no contact carry a card of this
+    /// wallet's for the payee (off by default), which the payee can add this
+    /// wallet as a contact from: see `payer_card` of a received transfer.
+    pub fn share_card(&self) -> Result<bool, JsValue> {
+        Ok(self.service()?.share_card())
+    }
+
+    /// Turn sharing a card with payments to non-contacts on or off.
+    pub async fn set_share_card(&self, on: bool) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .set_share_card(on)
+            .await
+            .map_err(service_error)
     }
 
     /// The introductions waiting for a decision, oldest first, as the last

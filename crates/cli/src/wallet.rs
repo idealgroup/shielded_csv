@@ -14,6 +14,7 @@
 //! wallet contact add <name> <card>             # add the owner of a public card
 //! wallet contact list｜introductions            # contacts, and who asked to be one
 //! wallet contact accept <address> <name>｜dismiss <address>
+//! wallet contact share-card [on｜off]          # card with payments to non-contacts
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
 //! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
 //! wallet request cancel <contact> <hash>｜list [--all]｜dismiss <hash>
@@ -429,6 +430,14 @@ enum ContactCommand {
     },
     /// Change the name of a contact.
     Rename { contact: u32, name: String },
+    /// Show, or turn on or off, attaching a card to payments to payees that
+    /// are no contact, so that they can add this wallet as a contact (off by
+    /// default). A received payment's card is listed by `history`; add it
+    /// with `contact add`.
+    ShareCard {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new())]
+        on: Option<bool>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -785,6 +794,12 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             }
         },
         ContactCommand::Rename { contact, name } => wallet.rename_contact(contact, name).await?,
+        ContactCommand::ShareCard { on } => {
+            if let Some(on) = on {
+                wallet.set_share_card(on).await?;
+            }
+            println!("{}", if wallet.share_card() { "on" } else { "off" });
+        }
     }
     Ok(())
 }
@@ -893,6 +908,9 @@ fn history(wallet: &WalletService) {
         }
         if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
             println!("{:>3}  courier {courier}", "");
+        }
+        if let Some(Ok(card)) = t.payer_card.as_ref().map(|c| c.0.encode()) {
+            println!("{:>3}  payer's card {card}", "");
         }
     }
 }
