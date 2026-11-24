@@ -27,6 +27,7 @@ use crate::{
         id::{Address, tag},
         value::Value,
     },
+    validator::AttestedRoot,
     vrpc::InclusionResponse,
 };
 
@@ -172,6 +173,24 @@ impl Coin {
     /// as (`check_advance` in `crate::relations::state_transition`).
     pub fn anchored(&self, anchor: StateRoot) -> Coin {
         Coin { anchor, ..*self }
+    }
+}
+
+impl CoinProof {
+    /// Whether the coin's `anchor` is a root the ledger's validator stands
+    /// behind: `consistency` must prove the attested `tip` an append-only
+    /// extension of it — the identity proof when the two are the same root.
+    ///
+    /// This is a receiver's own check, made outside the relations: it rests
+    /// on a validator's attestation, which none of them do. The relations tie
+    /// the anchor to the receiving account's own ledger state instead
+    /// ([`crate::relations::state_transition::incoming_coin`]).
+    pub fn anchor_is_attested(
+        &self,
+        tip: &AttestedRoot,
+        consistency: &MmrConsistencyProof,
+    ) -> bool {
+        MmrAccumulator::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
     }
 }
 
@@ -345,6 +364,7 @@ impl std::str::FromStr for PendingCoin {
 mod tests {
     use super::*;
     use crate::relations::coin::tests::{B, coin, landed};
+    use crate::testing::{attested, bundle, sigil, validator_key};
 
     /// A pending coin is checked on delivery the way its proof will be, and
     /// completes into exactly the proof the sender would have made.
@@ -402,5 +422,86 @@ mod tests {
                 .parse::<CoinHandoff>()
                 .is_err()
         );
+    }
+
+    /// A receiver holds roots, not their points, and asks the ledger for a
+    /// consistency proof by root: a root the ledger has had is answered with
+    /// the proof that attests it, and one it never had is not.
+    #[test]
+    fn a_consistency_proof_is_served_by_root() {
+        let key = validator_key(5);
+        let mut landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        landed.vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
+        let tip = landed.vrpc.non_inclusion(Nullifier::RESERVED);
+
+        let served = landed
+            .vrpc
+            .root_consistency_between(&proof.anchor, &tip.root)
+            .expect("the anchor is in this ledger's history");
+        assert!(proof.anchor_is_attested(&attested(&key, tip.root), &served.proof));
+
+        // The same root twice is the identity.
+        let same = landed
+            .vrpc
+            .root_consistency_between(&tip.root, &tip.root)
+            .expect("a root chains to itself");
+        assert_eq!(same.proof, MmrConsistencyProof::identity());
+
+        // A root the ledger never had cannot be chained, and the order is
+        // fixed.
+        assert!(
+            landed
+                .vrpc
+                .root_consistency_between(&StateRoot([0xab; 32]), &tip.root)
+                .is_none()
+        );
+        assert!(
+            landed
+                .vrpc
+                .root_consistency_between(&tip.root, &proof.anchor)
+                .is_none()
+        );
+    }
+
+    /// The anchor is attested once a root the pinned validator signed either
+    /// is that anchor or provably extends it; a forged anchor, a stranger's
+    /// signature, or a missing consistency proof all fail.
+    #[test]
+    fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
+        let key = validator_key(5);
+        let mut landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let at_anchor = proof.anchor;
+
+        // The anchor is the signed root itself; a stranger's signature
+        // attests nothing.
+        assert!(
+            proof.anchor_is_attested(&attested(&key, at_anchor), &MmrConsistencyProof::identity())
+        );
+        assert!(
+            key.sign(&crate::parameters::NetworkId::unbound(), at_anchor)
+                .attested(
+                    &validator_key(6).public(),
+                    &crate::parameters::NetworkId::unbound()
+                )
+                .is_none()
+        );
+
+        // The ledger moves on: the tip is signed, and extends the anchor.
+        landed.vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
+        let tip = attested(&key, landed.vrpc.non_inclusion(Nullifier::RESERVED).root);
+        let consistency = landed
+            .vrpc
+            .root_consistency_between(&at_anchor, &tip.root())
+            .expect("a real gap");
+        let identity = MmrConsistencyProof::identity();
+        assert!(proof.anchor_is_attested(&tip, &consistency.proof));
+        assert!(!proof.anchor_is_attested(&tip, &identity));
+
+        // An anchor the ledger never had is not extended by any real proof.
+        let mut forged = proof.clone();
+        forged.anchor = StateRoot([0xab; 32]);
+        assert!(!forged.anchor_is_attested(&tip, &consistency.proof));
     }
 }
