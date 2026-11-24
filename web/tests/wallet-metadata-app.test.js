@@ -282,7 +282,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
-        WalletCorners: () => null, ExplorerLink: () => null, EXPLORE_ICON: "", BackupWordsButton: () => null, WithdrawButton: () => null,
+        ActivityFoot: ({ more }) => more ?? null, HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "", BackupWordsButton: () => null, WithdrawButton: () => null,
       };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
