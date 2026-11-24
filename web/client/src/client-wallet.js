@@ -1691,6 +1691,9 @@ const contactBook = {
   sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
   cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
   dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),
+  // Whether payments to non-contacts carry a card for the payee to add this wallet from.
+  shareCard: () => serialized(() => requireWallet().share_card()),
+  setShareCard: (on) => serialized(() => requireWallet().set_share_card(!!on)),
   newCard: (id) => serialized(() => requireWallet().new_contact_card(id)),
   setCourier: setContactCourier,
   // The contacts, their sent requests and the introductions waiting.

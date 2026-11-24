@@ -1289,10 +1289,10 @@ function ContactModal({ modal, book, nameField, actions, onClose, onPay }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
-  const title = shown?.card ? "My contact card" : shown?.introduction ? "Introduction" : shown?.contact ? "Contact" : "Add contact";
+  const title = shown?.card === true ? "My contact card" : shown?.introduction ? "Introduction" : shown?.contact ? "Contact" : "Add contact";
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
-      {shown?.card ? (
+      {shown?.card === true ? (
         <MyCard actions={actions} onBack={onClose} />
       ) : shown?.contact ? (
         <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
@@ -1410,6 +1410,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
   const [tell, setTell] = useState(false);
+  // Whether payments to non-contacts carry this wallet's card (a wallet setting).
+  const [shareCard, setShareCard] = useState(false);
+  useEffect(() => {
+    actions.shareCard().then(setShareCard, () => {});
+  }, []);
+  const toggleShareCard = () => {
+    const next = !shareCard;
+    setShareCard(next);
+    actions.setShareCard(next).catch(() => setShareCard(!next));
+  };
   // The contact modals (`ContactModal`).
   const [modal, setModal] = useState(null);
   const nameField = useRef(null);
@@ -2297,6 +2307,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
             {sendError && <p role="alert" className="pb-2 text-[12.5px] text-red-600 dark:text-red-400">{sendError}</p>}
             <div inert={submitting || undefined}>
+              {mode === "pad" && recipient && (!recipient.contact || recipient.contact.pending) && (
+                <div className="flex pb-2">
+                  <TextAction icon={shareCard ? CHECK_ICON : PERSON_ICON} onClick={toggleShareCard} label="Share my card with payments" pressed={shareCard}>
+                    Share my card with payments
+                  </TextAction>
+                </div>
+              )}
               {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
                 <div className="flex pb-2">
                   <TextAction icon={tell ? CHECK_ICON : PERSON_ICON} onClick={() => setTell(!tell)} label={`Tell ${recipient.contact.name} it was me`} pressed={tell}>
@@ -4067,7 +4084,7 @@ function RequestedRow({ entry, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, gifts, requests, requested, price, nameOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
+function History({ transfers, queued, gifts, requests, requested, price, nameOf, contactOf, contactCards, onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onRetryFaucet, onUnlockWithdrawals }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -4143,6 +4160,11 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                       </div>
                       {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
                       <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
+                      {incoming && tx.payerCard && !contactCards.has(tx.payerCard) && (
+                        <div className="pt-1">
+                          <TextAction icon={PERSON_ICON} onClick={() => onAddContact(tx.payerCard)}>Add as contact</TextAction>
+                        </div>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
                       {/* Only the payer hands a proof on. */}
@@ -4407,6 +4429,9 @@ export function App() {
     return entry;
   };
   // The contact calls, each followed by a refresh so the screen shows them.
+  // Add as contact on a received payment: the payer's card, in the add form.
+  const [addFrom, setAddFrom] = useState(null);
+  const addNameField = useRef(null);
   const contactActions = useMemo(() => {
     const contactBook = wallet.contactBook;
     const act = (call) => async (...args) => {
@@ -4425,6 +4450,8 @@ export function App() {
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
       dismissRequest: act(contactBook.dismissRequest),
+      shareCard: contactBook.shareCard,
+      setShareCard: act(contactBook.setShareCard),
       setContactCourier: act(contactBook.setCourier),
     };
   }, []);
@@ -5439,6 +5466,8 @@ export function App() {
                                   price={price}
                                   nameOf={nameOf}
                                   contactOf={contactOf}
+                                  contactCards={new Set(book.contacts.map((c) => c.card))}
+                                  onAddContact={(card) => setAddFrom(card)}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
@@ -5516,6 +5545,7 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
+            <ContactModal modal={addFrom ? { add: true, card: addFrom } : null} book={book} nameField={addNameField} actions={contactActions} onClose={() => setAddFrom(null)} onPay={(request) => openSend(request)} />
           </motion.div>
         )}
       </AnimatePresence>

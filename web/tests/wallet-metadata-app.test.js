@@ -166,6 +166,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     holds: () => true,
     checkStored: async () => ({ owner: await wallet.storedOwner(), holds: request => wallet.holds(request), take: () => wallet.issuedAhead() }),
     contactBook: {
+      shareCard: async () => false,
+      setShareCard: async () => {},
       publicCard: async () => { contactCalls.push({ name: "publicCard", args: [] }); return "tscsv1publiccard"; },
       rotatePublicCard: async () => { contactCalls.push({ name: "rotatePublicCard", args: [] }); return "tscsv1rotatedcard"; },
       add: async (name, card) => {
@@ -2484,6 +2486,19 @@ test("real App: an introduction with a request is accepted and paid, or only add
       assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "acceptIntroduction").args), '["intro-address","Dana"]');
     } finally { await app.close(); }
   }
+});
+
+test("real App: a received payment that carries a card offers Add as contact, with the card in the form", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+  app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Add as contact");
+    await app.fill("Name", "Payer");
+    await app.click("Add");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Payer","tscsv1payer"]');
+  } finally { await app.close(); }
 });
 
 test("real App: a request is sent to a contact and taken back", async () => {
