@@ -28,12 +28,20 @@
 //!
 //! # Domain separation
 //!
-//! The first byte of every string passed to [`hash_bytes`] is its own tag
-//! from [`crate::resource::id::tag`]. [`hash_pair`], the node merge of the
-//! accumulators, is the string `0x2f ‖ left ‖ right`, so a node is never
-//! also another protocol hash. The tag, the layout and the string tags are
-//! consensus format: every node must compute the same digest for the same
-//! input.
+//! [`hash_bytes`] does not tell one string from another; its callers do.
+//! The first byte of every protocol preimage is its own tag from
+//! [`crate::resource::id::tag`]. [`hash_pair`], the node merge of the
+//! accumulators, is the string `0x2f ‖ left ‖ right`: the caller applies the
+//! reserved node tag, so a node is never also another protocol hash. The
+//! tag, the layout and the string tags are consensus format: every node must
+//! compute the same digest for the same input.
+//!
+//! Some callers outside the protocol hash strings with no registry tag:
+//! identifiers a service keeps for itself (a courier message's id, a
+//! publisher's bundle id) and the wallet's token and post-code secrets. Such
+//! a string of 65 bytes opening with `0x2f` has a node's digest, so none of
+//! these digests may be taken where a proof or a signature expects a
+//! protocol hash.
 
 use sparse_merkle_tree::{H256, traits::Hasher};
 

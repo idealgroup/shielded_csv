@@ -63,9 +63,12 @@ impl ID {
 /// them hash the seed — the salt, the address blinds and the key-schedule
 /// master — so without distinct tags two different quantities could collide.
 ///
-/// **These tags are protocol format.** They are inside the byte string that
-/// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
-/// byte-string hash from an accumulator node merge (see [`crate::hash`]).
+/// **These tags are protocol format.** Each is the first byte of the string
+/// [`hash_bytes`] absorbs. The hash itself tells no two strings apart: an
+/// accumulator node merge is kept from every other preimage by a tag of this
+/// registry, [`tag::NODE`], which [`hash_pair`] applies (see [`crate::hash`]).
+///
+/// [`hash_pair`]: crate::hash::hash_pair
 pub(crate) mod tag {
     /// [`identity`] — the account id addresses are built on.
     pub const IDENTITY: u8 = 0x01;
