@@ -163,3 +163,18 @@ test("what the wallet owns is read from the raw wasm history, where a payment is
   a.gifts.add({ secret: "fedcba9876543210fedcba9876543210", address: "addr-foreign", created: "2026-11-20T10:00:00.000Z" });
   assert.deepEqual(decodeAppData(a.appData.encode(owned)).glass_given_gifts.map((gift) => gift.secret), [SECRET]);
 });
+
+test("a removed gift is not brought back by a blob that still holds it", async () => {
+  const a = browser();
+  const gift = a.gifts.add({ secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100 });
+  const blob = a.appData.encode(mine);
+  a.gifts.remove(gift.id);
+  await a.metadata.bind().transact((view) => view.setItem("glass_removed_gifts", JSON.stringify([`addr-${SECRET}`])));
+  assert.equal(await a.restore(blob), false);
+  assert.equal(a.gifts.list().length, 0);
+  // The removal travels with the blob, so another browser restoring both blobs skips it too.
+  const b = browser();
+  await b.restore(a.appData.encode(mine));
+  await b.restore(blob);
+  assert.equal(b.gifts.list().length, 0);
+});

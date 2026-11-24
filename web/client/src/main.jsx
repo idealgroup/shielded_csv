@@ -68,6 +68,7 @@ const PAYEES_KEPT = 200;
 // Settled requests between contacts removed from Activity (their hashes):
 // local, the wallet keeps their outcome.
 const HIDDEN_REQUESTS_KEY = "glass_hidden_requests";
+const REMOVED_GIFTS_KEY = "glass_removed_gifts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 // Each giver gift and its status have independent storage entries, so no
@@ -4530,6 +4531,16 @@ export function App() {
   };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
+  // A removed gift's address is kept with the wallet's app data, so the
+  // backup that still holds the gift does not bring it back.
+  const forgetGift = (g) => {
+    givenGiftStore.remove(g.id);
+    if (!g.address || !metadata.identity) return;
+    metadata.bind().transact((view) => {
+      const saved = JSON.parse(view.getItem(REMOVED_GIFTS_KEY) ?? "[]");
+      if (!saved.includes(g.address)) view.setItem(REMOVED_GIFTS_KEY, JSON.stringify([...saved, g.address].slice(-PAYEES_KEPT)));
+    }).catch(() => {});
+  };
   // Which network a gift was made on is known once the wasm has loaded: its
   // row is drawn again then.
   useEffect(() => {
@@ -5923,7 +5934,7 @@ export function App() {
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
-                                  onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
+                                  onRemoveGift={(g) => { forgetGift(g); syncGifts(); }}
                                   onShowRequest={(entry) => {
                                     showRequest(entry.request);
                                     openRequest("qr");
