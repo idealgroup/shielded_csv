@@ -3899,14 +3899,6 @@ function NameForm({ current, onSave, onDone }) {
   );
 }
 
-// Where a DA transaction id links: the DA chain's explorer, as the explorer
-// page links it, or null.
-function daExplorer() {
-  const text = document.getElementById("network")?.textContent;
-  const network = text ? JSON.parse(text) : {};
-  return network.explorer ?? (network.chain === "test" ? "https://mutinynet.com" : null);
-}
-
 // A history row: its title and one meta line on the left, what it is worth
 // (or its state) on the right, the same height whatever the kind. A tap opens
 // its `actions` in place (`open`, one row at a time) below a line: `notes`
@@ -4208,11 +4200,10 @@ function History({ transfers: paying, queued, gifts, requests, requested, price,
             } else {
               const explorer = tx.nullifier && <BarAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
               if (incoming) {
-                // The sender's sigil: the DA transaction that carries it, once
-                // a node located it (only where its block carries one
-                // publication). Who sent it stays unknown.
-                const da = tx.txid && daExplorer();
-                actions = da ? <BarAction icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil on the DA chain" onClick={() => window.open(`${da}/tx/${tx.txid}`, "_blank", "noreferrer")} /> : null;
+                // The sender's sigil: the explorer's block that carries it,
+                // and its DA transaction once a node located it (only where
+                // the block carries one publication). Who sent it stays unknown.
+                actions = tx.anchor ? <BarAction icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} /> : null;
               } else {
                 const list = [
                   explorer,

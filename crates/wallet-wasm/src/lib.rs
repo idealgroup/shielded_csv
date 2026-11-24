@@ -528,6 +528,9 @@ struct TransferView {
     /// The DA transaction carrying the sigil (hex), once located; see
     /// `explorer_url`.
     txid: Option<String>,
+    /// The ledger root (hex) whose block carries the sigil, for a received
+    /// coin.
+    anchor: Option<String>,
     /// For a sent payment, the courier its request named; `null` when the
     /// proof is the sender's to hand over.
     courier: Option<String>,
@@ -611,6 +614,7 @@ impl From<&Transfer> for TransferView {
             handoff_delivered: t.handoff_delivered,
             timestamp: t.timestamp,
             txid: t.txid.clone(),
+            anchor: t.anchor.map(|a| hex::encode(a.digest())),
             courier: t.courier.clone(),
             request_courier: t.request_courier.clone(),
             withdrawal: None,

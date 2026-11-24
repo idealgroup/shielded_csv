@@ -44,6 +44,10 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       // The key the sigil finalising a sent payment exposes: public, on
       // chain, and how the explorer finds this wallet's own sigils.
       nullifier: t.nullifier ?? null,
+      // A received payment's time: the ledger root of the block carrying the
+      // sender's sigil, and the DA transaction once a node located it.
+      anchor: t.anchor ?? null,
+      txid: t.txid ?? null,
       type: "TRANSFER",
       created: t.timestamp ? isoTime(t.timestamp) : null,
       memo: transferProgress(t, receipt).memo,
