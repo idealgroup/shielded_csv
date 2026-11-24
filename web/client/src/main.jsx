@@ -2684,11 +2684,7 @@ const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
 // Digits and delete; `onAdd` puts a + key in the corner beside 0, styled
 // like delete: Send's next payment.
-// Its keys grow with the screen's height, from 36 px to 64 px: Send's pad
-// from the height of a 667 px screen, whose payment list takes the rest,
-// Request's from a 568 px one, which has no list to take it.
-function Keypad({ onPress, onAdd, roomy }) {
-  const tall = roomy ? "h-[clamp(36px,calc(36px_+_(100dvh_-_568px)/4.5),64px)]!" : "h-[clamp(36px,calc(36px_+_(100dvh_-_667px)/6),64px)]!";
+function Keypad({ onPress, onAdd }) {
   const pad = useRef(null);
   useKeypadKeyboard(pad, onPress);
   return (
@@ -2699,12 +2695,12 @@ function Keypad({ onPress, onAdd, roomy }) {
             key={key}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
-            wrapperClassName="h-full w-full" className={`${tall} w-full text-[20px]! font-normal`}
+            className="h-9! w-full text-[20px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
         ) : onAdd ? (
-          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className={`${tall} w-full`}>
+          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full">
             <Icon path={ADD_ICON} className="size-6" />
           </PressDepth>
         ) : (
@@ -2960,9 +2956,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     ) : view === "courier" ? (
       <>
         <span />
-        <TextAction icon={ADD_ICON} onClick={() => setCourierModal(true)}>
-          Add a courier
-        </TextAction>
       </>
     ) : null;
   useEffect(() => onFoot(!!footContent), [!!footContent]);
@@ -3037,21 +3030,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         }
         className="min-w-0 flex-1"
       />
-    ) : view === "pad" ? (
-      // The request's tag, as the QR card has it, over the pad it is typed on.
-      <div className="flex min-h-10 min-w-0 flex-1 items-center self-start rounded-[6px] bg-black px-3 py-2 text-[14px] leading-[18px] text-white dark:bg-white dark:text-black" style={{ marginTop: 20 }}>
-        <span className="min-w-0 truncate">
-          <span className="mr-1.5 whitespace-nowrap text-[17px] font-semibold">{amount.sats ? formatBtc(amount.sats) : "₿ 0"}</span>
-          {memo ? (
-            <>
-              <Icon path={MESSAGE_ICON} className="mr-1 inline size-[13px] align-[-2px]" />
-              <span className="font-semibold">{memo}</span>
-            </>
-          ) : (
-            <span>{amount.sats ? formatUsd(amount.sats, price) || "" : "Any amount"}</span>
-          )}
-        </span>
-      </div>
     ) : (
       <span className="min-w-0 flex-1" />
     );
@@ -3103,10 +3081,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           {view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
               {/* The message is the pad's first row and takes the height the keys
-                  leave; the pad scrolls on short screens. */}
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
-                <div className="flex min-h-full flex-col">
-                  {!picked?.faucet ? <div className="flex min-h-[80px] flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
+                  leave; nothing scrolls. */}
+              <div className="flex min-h-0 flex-1 flex-col">
+                <div className="flex min-h-0 flex-1 flex-col">
+                  {!picked?.faucet ? <div className="flex min-h-0 flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
                   <div className="shrink-0 pt-2">
                     <AmountLine
                       amount={amount}
@@ -3121,7 +3099,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                     />
                   </div>
                   <div className="shrink-0">
-                    <Keypad onPress={amount.press} roomy />
+                    <Keypad onPress={amount.press} />
                     <div className="mt-2">
                       {picked ? (
                         <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
@@ -3149,6 +3127,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
             <Slide key="courier" dir={turn} className="flex min-h-0 flex-1 flex-col">
               <CourierList
                 courier={courier}
+                onAdd={() => setCourierModal(true)}
                 onPick={async (url) => {
                   await wallet.setCourier(url);
                   setCourierState(wallet.courier());
@@ -3479,7 +3458,7 @@ function SettingsList({ courier, onCourier }) {
 // The couriers known to this browser, the current one inverted: this
 // network's, any added here, and none, when each payer hands the proof
 // over as a file, for Import.
-function CourierList({ courier, onPick }) {
+function CourierList({ courier, onPick, onAdd }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pick = async (choice) => {
@@ -3523,6 +3502,11 @@ function CourierList({ courier, onPick }) {
       ))}
       <Row value={null} title="No courier" hint="Payers hand proofs over as files" />
       {error && <p className="px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      <div className="border-b border-black last:border-b-0 dark:border-white">
+        <PressDepth depth={0} onClick={onAdd} disabled={busy} aria-label="Add a courier" wrapperClassName="w-full" className="h-12! w-full border-0! font-normal!">
+          <Icon path={ADD_ICON} className="size-6" />
+        </PressDepth>
+      </div>
     </div>
   );
 }
