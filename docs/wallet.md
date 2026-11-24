@@ -415,7 +415,10 @@ roots, so a vRPC that has pruned the exclusion root's own block still serves it.
 Absence from more blocks than those, in a proof ending at a later tip, expires
 the candidate too. When no usable publication is found the wallet still asks
 for the expiry proof before deferring, and drops the coins only on verified
-coverage. Crediting a landed coin needs no second attestation: the publication
+coverage. If the vRPC retains only a later recurrence, an archive can
+recover an earlier publication or prove absence over the admissible interval.
+Without either proof the candidate stays pending across reloads.
+Crediting a landed coin needs no second attestation: the publication
 root's attestation, verified when the publication was found, is carried into
 crediting, and the wallet ties its own root to that one, advancing onto it or
 showing that it already extends it. That holds for a landed coin credited past
@@ -1282,11 +1285,13 @@ transaction is signed. The wallet saves the record time and stops retrying the
 claim. The bridge's claim lookup exposes the signed transaction ID once available.
 For Lightning, the wallet shows a settled outcome only after the bridge reports
 `paid` and the wallet verifies the invoice's settlement preimage.
-An **expired** outcome means canonical history covers the full admissible
-interval and contains no publication under the pending sigil's key. A
-**rejected** outcome means a competing sigil used the key in that interval
-or the associated proof failed verification. A pruned bridge keeps the claim
-acknowledged when it lacks complete evidence. See
+An **expired** outcome requires evidence covering the full admissible interval
+under the bridge's own canonical ledger. The bridge verifies a window proof
+or checks the retained sigil records against the history commitments for those
+blocks. A **rejected** outcome means a verified competing publication used the
+key in that interval or the associated coin proof failed verification. A pruned
+or unreadable publication leaves the claim acknowledged until the bridge can
+verify the original publication or receives a completed coin proof. See
 [bridge settlement](../API.md#payout-transactions).
 
 An unpaid pending claim, including an acknowledged or rejected one, may be

@@ -2136,11 +2136,6 @@ impl<I: SigilStore> Ledger<I> {
         }
     }
 
-    /// Whether every occurrence from `start` to the tip would be available.
-    pub fn covers_sigil_history_from(&self, start: u64) -> bool {
-        self.sigils.archival_log().is_some() || start >= self.first_retained_ordinal()
-    }
-
     fn archived_nullifier_inclusion_from(
         &self,
         nullifier: &Nullifier,
@@ -2162,11 +2157,9 @@ impl<I: SigilStore> Ledger<I> {
             sigil_root: block_tree::root(&leaves),
             history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
         };
-        debug_assert_eq!(
-            self.window.history().retrieve(&ordinal),
-            Some(block.leaf()),
-            "the sigil log's block must open the history leaf at its ordinal"
-        );
+        if self.window.history().retrieve(&ordinal) != Some(block.leaf()) {
+            return None;
+        }
         Some((record, block_proof, block))
     }
 }
@@ -2226,6 +2219,33 @@ impl<I: SigilStore> Ledger<I> {
     /// The first ordinal whose sigil records are retained in the live deque.
     pub fn first_retained_ordinal(&self) -> u64 {
         self.history_leaf_count() - self.blocks.len() as u64
+    }
+
+    /// Whether a nullifier is absent from every block in the inclusive
+    /// interval `first..=last`. All of those blocks must still be retained,
+    /// and each block's full sigil tree must open its canonical history leaf.
+    pub fn retained_nullifier_absent(&self, nullifier: &Nullifier, first: u64, last: u64) -> bool {
+        let retained = self.first_retained_ordinal();
+        if first < retained || first > last || last >= self.history_leaf_count() {
+            return false;
+        }
+        (first..=last).all(|ordinal| {
+            let Some(entry) = self.blocks.get((ordinal - retained) as usize) else {
+                return false;
+            };
+            if entry.records.iter().any(|r| &r.nullifier == nullifier) {
+                return false;
+            }
+            let leaves: Vec<_> = entry
+                .records
+                .iter()
+                .map(SigilRecord::inclusion_leaf)
+                .collect();
+            let sigil_root = block_tree::root(&leaves);
+            sigil_root == entry.sigil_root
+                && self.window.history().retrieve(&ordinal)
+                    == Some(history_leaf(entry.height, &entry.smt_root, &sigil_root))
+        })
     }
 
     /// First retained occurrence at or after `start`. A positive result is
@@ -2645,6 +2665,40 @@ mod tests {
         assert_eq!(recent.ordinal, 1);
         assert_eq!(archived.ordinal, 1);
         assert_eq!(recent, archived);
+    }
+
+    #[test]
+    fn retained_nullifier_absence_requires_complete_committed_records() {
+        let mut node = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(2, 4),
+            ..LedgerConfig::new(4)
+        });
+        for height in 1..=5 {
+            let anchor = node.root().digest();
+            let sigils = [
+                fresh_sigil(u128::from(height), anchor),
+                fresh_sigil(100 + u128::from(height), anchor),
+            ];
+            assert_eq!(node.ingest_block(height, [bundle(&sigils)]).accepted, 2);
+        }
+
+        assert_eq!(node.first_retained_ordinal(), 2);
+        let absent = sigil(1000).nullifier();
+        assert!(node.retained_nullifier_absent(&absent, 2, 3));
+        assert!(!node.retained_nullifier_absent(&absent, 1, 3));
+        assert!(!node.retained_nullifier_absent(&absent, 3, 6));
+        assert!(!node.retained_nullifier_absent(&absent, 3, 2));
+
+        let spent = sigil(2).nullifier();
+        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
+        node.blocks[0]
+            .records
+            .retain(|record| record.nullifier != spent);
+        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
+        assert!(node.retained_nullifier_absent(&spent, 3, 3));
+
+        node.blocks[1].height += 1;
+        assert!(!node.retained_nullifier_absent(&spent, 3, 3));
     }
 
     #[test]

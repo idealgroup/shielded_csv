@@ -1074,7 +1074,7 @@ mod tests {
         let start = InclusionStart::After(end);
         assert_eq!(start.ordinal(&ledger), Some(1));
         assert_eq!(ledger.first_retained_ordinal(), 2);
-        assert!(!ledger.covers_sigil_history_from(1));
+        assert!(ledger.first_retained_ordinal() > 1);
         let result = recent_inclusion_from(&*ledger, candidate.nullifier(), start).unwrap();
         assert_eq!(result.root, published);
         assert!(result.matches_sigil(&candidate));

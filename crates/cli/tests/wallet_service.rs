@@ -7067,6 +7067,111 @@ async fn pending_expiry_requires_authenticated_historical_absence() {
 }
 
 #[tokio::test]
+async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier_recurs() {
+    use glass_core::claim::sigil::AccountStateCommitment;
+    use glass_core::resource::id::IDSeed;
+    use glass_core::testing::{bundle, sigil_anchored};
+
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = signed_request(&bob, None, None);
+    alice.create_outgoing_coin(&to, Value(5)).await.unwrap();
+    alice.publish().await.unwrap();
+    let candidate = *alice.wallet().pending_sigil().unwrap();
+    let handoff = alice.handoff_for(alice.history()[0].id).await.unwrap();
+    bob.receive(Origin::Handoff(handoff.to_string().parse().unwrap()))
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+
+    let nullifier = candidate.nullifier();
+    let original = nodes.vrpc.lock().await.inclusion(nullifier).unwrap();
+    assert!(original.matches_sigil(&candidate));
+    // Publish a different transition under Alice's genesis key at the first
+    // block where consensus allows the nullifier to recur.
+    let mnemonic = alice.wallet().mnemonic().unwrap();
+    let seed = IDSeed(mnemonic.to_seed("")[..32].try_into().unwrap());
+    let key = seed.genesis_privkey(&StateRoot::genesis().digest());
+    let recurrence_height = original.block.height + B;
+    let mut root = original.root;
+    for height in original.block.height + 1..=recurrence_height {
+        let sigil = if height == recurrence_height {
+            let sigil = key.sign_account_state(&AccountStateCommitment([7; 32]), root.digest());
+            assert_eq!(sigil.nullifier(), nullifier);
+            sigil
+        } else {
+            sigil_anchored(81_000 + u128::from(height), root)
+        };
+        let payload = bundle(&[sigil]);
+        assert_eq!(
+            nodes
+                .vrpc
+                .lock()
+                .await
+                .ingest_block(height, [&payload])
+                .accepted,
+            1
+        );
+        let mut archive = nodes.archive.lock().await;
+        assert_eq!(archive.ingest_block(height, [&payload]).accepted, 1);
+        root = archive.ledger().root();
+    }
+    {
+        let vrpc = nodes.vrpc.lock().await;
+        let recent = vrpc.inclusion(nullifier).unwrap();
+        assert_eq!(recent.block.ordinal, original.block.ordinal + u64::from(B));
+        assert!(!recent.matches_sigil(&candidate));
+        assert!(vrpc.ledger().lock().unwrap().first_retained_ordinal() > original.block.ordinal);
+    }
+
+    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let pruned_only = Network {
+        archive: None,
+        ..nodes.network.clone()
+    };
+    for _ in 0..2 {
+        let mut receiver = WalletService::open(
+            pruned_only.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        let receipts = receiver.complete_incoming().await.unwrap();
+        assert_eq!(
+            (receipts.pending, receipts.deferred, receipts.rejected),
+            (1, 1, 0)
+        );
+        assert!(receipts.received.is_empty());
+        assert_eq!(receiver.balance(), Value(0));
+    }
+
+    let mut receiver = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    let receipts = receiver.complete_incoming().await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (0, 0));
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.received[0].transfer.anchor, Some(original.root));
+    assert_eq!(receiver.balance(), Value(5));
+    assert!(
+        receiver
+            .complete_incoming()
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn pending_node_consistency_failures_survive_retry_and_reload() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut nodes = Nodes::start().await;

@@ -375,10 +375,11 @@ bridge checks canonical occurrences strictly after the sigil's exclusion
 endpoint through its last admissible block, `A` (`max_anchor_age`) L2 blocks
 later. A matching publication in that last block still goes through proof
 completion and the confirmation depth check. A different sigil under the
-same key in that interval makes the attempt `rejected`. With no occurrence,
-the bridge marks the claim `expired` once the tip reaches the last admissible
-block and local history covers the entire interval. Missing history keeps the
-claim unresolved.
+same key in that interval makes the attempt `rejected` once its inclusion
+proof verifies. The bridge marks the claim `expired` when a window proof or
+the committed sigil records establish absence in every admissible block. If
+pruning or a read failure leaves the evidence unavailable, the claim stays
+`acknowledged` for retry.
 Any unpaid pending claim can be replaced with a verified later pending handoff
 or a completed proof. A completed proof can be replaced only when its anchor
 lacks complete publication evidence and the replacement proof's anchor has it;
