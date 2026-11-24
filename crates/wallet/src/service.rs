@@ -1574,6 +1574,11 @@ impl WalletService {
         let wallet = Wallet::from_backup(mnemonic, &backup)?;
         network.check(&wallet)?;
         let mut service = Self::new(wallet, network, transport, storage);
+        // The restored wallet is not the backup's: it counts two more
+        // addresses issued. So it is saved as a later revision, which is
+        // what lets it replace that backup ([`Wallet::precedes`]) from a
+        // session that has to read it back, as every one after this does.
+        service.wallet.count_revision();
         service.storage.save(&service.wallet.to_keyfile()).await?;
         service.backed_up = Some(backup_digest(&backup));
         service.backup_due = false;

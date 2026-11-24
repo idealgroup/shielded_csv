@@ -1191,6 +1191,10 @@ later rotation. A pending sigil in the earlier state must have ratcheted here
 or still be pending under the same key. Only the ledger distinguishes a
 re-sign from a diverging copy's sigil. If one of these checks fails, the wallet
 returns `Error::BackupConflict` and the stored backup stays in place.
+A wallet restored from its backup counts two more addresses issued than the
+backup does, so `restore` saves it as the next revision: it is then a later
+state of that backup, and the sessions after the restore, which read the
+held backup back, replace it.
 `precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
