@@ -938,10 +938,13 @@ range. The validator signs each block, and each root, together with the
 which covers the consensus version, so none of them verifies under the new
 version whatever else the version changed, and the rescan rejects and skips
 them: the new ledger cannot take up the old history, and no wallet of the new
-network takes an old root as signed. A receipt names no network, so a
-receipt of the old network still verifies under the key the new one pins.
+network takes an old root as signed. A receipt names no network, so after
+a rebuild under the same consensus version a receipt of the old network
+still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
-network, which the new ledger refuses as stale. The L1-sequenced demo, which
+network, which the new ledger refuses as stale. A version that changes the
+hash, as version 18 does, changes the digest a receipt signs, and an earlier
+receipt then fails verification outright. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
 publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
