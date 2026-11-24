@@ -17,8 +17,9 @@ test("a sent request reads You asked <Name> and shows how it ended", () => {
   assert.deepEqual([open.label, open.muted], ["Open", false]);
   assert.equal(requestTitle(paid), "Alice paid");
   assert.deepEqual([paid.label, paid.muted], ["Paid", false]);
-  assert.equal(requestTitle(declined), "You asked Alice");
-  assert.deepEqual([declined.label, declined.muted], ["Declined", true]);
+  assert.equal(requestTitle(declined), "Alice deleted your request");
+  assert.deepEqual([declined.label, declined.muted], ["Deleted", true]);
+  assert.equal(requestTitle(cancelled), "You asked Alice");
   assert.equal(requestMeta(declined), "Never paid · Rent");
   assert.deepEqual([cancelled.label, cancelled.muted], ["Cancelled", true]);
   assert.equal(requestMeta(cancelled), "Never paid · Rent");
@@ -31,7 +32,9 @@ test("a received request reads <Name> requests and shows how it ended", () => {
   assert.deepEqual([open.label, open.muted, paid.label, paid.muted], ["Open", false, "Paid", false]);
   assert.deepEqual([dismissed.label, dismissed.muted], ["Declined", true]);
   assert.equal(requestMeta(dismissed), "Never paid · Pizza");
-  assert.deepEqual([cancelled.label, cancelled.muted], ["Cancelled", true]);
+  assert.equal(requestTitle(dismissed), "Alice requests");
+  assert.equal(requestTitle(cancelled), "Alice deleted their request");
+  assert.deepEqual([cancelled.label, cancelled.muted], ["Deleted", true]);
   assert.equal(requestMeta(cancelled), "Never paid · Pizza");
 });
 
