@@ -139,6 +139,21 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   bridge's UTXO set at the spammer's L1 fee cost alone. No minimum deposit value
   is specified; the alternatives are a consensus minimum or one deposit account
   per deposit output at one sigil per deposit.
+- **A bridge payout is a deposit output as specified.** The spec defines a
+  [deposit output](spec.md#deposit-coin) as an output paying `BRIDGE_SCRIPT` in
+  a transaction with exactly one `OP_RETURN` whose data is a single 32-byte
+  push. A payout, in the [spec's withdrawal flow](spec.md#withdrawal-flow) and
+  as built (`crates/node/src/payout.rs`), spends from the bridge script, returns
+  its change there, and carries one `OP_RETURN` with a single 32-byte push, the
+  withdrawal key. Its change output therefore meets the definition. Once
+  deposits exist, consensus would mint a deposit coin for every payout's
+  change, addressed to the withdrawal key, which opens as no account's
+  address, so the coin is unreceivable; and the audit that compares credited
+  deposits with payments to `BRIDGE_SCRIPT` would count bridge change as
+  inflow. Nothing is affected today, because deposits are not implemented and
+  the demo does not support them. Before they are, either the deposit-output
+  definition must exclude transactions that spend from `BRIDGE_SCRIPT`, or the
+  payout marker must stop being a lone 32-byte push.
 - **A consistency proof is as long as the history it spans.** It carries a
   hash for every block between its two roots, and the vRPC and the archive
   serve one over any gap: 32 bytes and a hash per block, for anyone who names
