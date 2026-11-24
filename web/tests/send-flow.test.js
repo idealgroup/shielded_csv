@@ -1077,13 +1077,12 @@ test("Send: the opt-in belongs to its own payment among several", async () => {
   } finally { await app.close(); }
 });
 
-test("Send: a contact still waiting to accept is not offered for payment", async () => {
+test("Send: a contact that has not accepted yet is paid like any other", async () => {
   const pending = { ...alice, pending: true };
   const app = await harness({ book: { contacts: [pending], introductions: [] } });
   try {
-    assert.equal(app.button("Pay Alice"), undefined);
-    assert.ok(app.button("Edit Alice"));
-    assert.match(app.host.textContent, /Waiting for them to accept/);
+    assert.ok(app.button("Pay Alice"));
+    assert.match(app.host.textContent, /Added/);
   } finally { await app.close(); }
 });
 

@@ -983,8 +983,9 @@ function Scanner({ onBack, onResult, onCancel }) {
 
 // The wallet's contacts (docs/wallet.md, Contacts and authenticated
 // messages) are kept in its keyfile and backup, not in this browser. A
-// contact is added from its public card, and is pending until it accepts;
-// requests are sent to, and cancelled from, the contact itself.
+// contact is added from its public card and sends nothing; it is pending
+// until it accepts, which asking it for a payment lets it do; requests are
+// sent to, and cancelled from, the contact itself.
 
 // Whether another contact than `except` has `name`.
 function nameTaken(contacts, name, except) {
@@ -993,8 +994,8 @@ function nameTaken(contacts, name, except) {
 }
 
 // Add a contact from its public card, scanned or pasted, under a name; or,
-// with `introduction`, accept the one who introduced themselves under a name,
-// or dismiss them.
+// with `introduction`, accept the one who introduced themselves under a name
+// (with its first request paid at once, if it came with one), or dismiss them.
 function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onBack }) {
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
@@ -1006,12 +1007,12 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     setCard(normalizeScannedPayment(value));
     setCardError("");
   };
-  const save = async () => {
+  const save = async (pay = false) => {
     if (!name.trim()) return setNameError("Give the contact a name");
     if (nameTaken(contacts, name)) return setNameError(`Another contact is called ${name.trim()}`);
     setBusy(true);
     try {
-      if (introduction) await onAccept(name.trim());
+      if (introduction) await onAccept(name.trim(), pay);
       else {
         try {
           await wallet.parseRequest(card);
@@ -1046,11 +1047,18 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        save();
+        save(!!introduction?.requests.length);
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.address)} asked to be your contact. Name them to accept.</p>}
+      {introduction && !introduction.requests.length && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.address)} asked to be your contact. Name them to accept.</p>}
+      {introduction?.requests.map((r) => (
+        <p key={r.hash} className="pb-1 text-[12.5px] leading-snug">
+          Someone with the card {shortAddress(introduction.address)} sent you a request for {r.amount ? formatBtc(r.amount) : "a payment"}
+          {r.memo ? `: ${r.memo}` : ""}.
+        </p>
+      ))}
+      {introduction?.requests.length > 0 && <p className="pb-1 text-[12px] leading-snug">Accepting trusts that card. Name them to accept and pay, or only add them as a contact.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1087,11 +1095,18 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
         />
       )}
       <div className="flex gap-2 pt-1">
-        <PressDepth type="submit" disabled={busy}>
-          {introduction ? "Accept" : "Add"}
-        </PressDepth>
+        {introduction?.requests.length ? (
+          <PressDepth type="submit" disabled={busy}>Accept and pay</PressDepth>
+        ) : (
+          <PressDepth type="submit" disabled={busy}>
+            {introduction ? "Accept" : "Add"}
+          </PressDepth>
+        )}
         {introduction ? (
-          <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+          <>
+            {introduction.requests.length > 0 && <PressDepth onClick={() => save(false)} disabled={busy}>Add contact</PressDepth>}
+            <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+          </>
         ) : (
           <PressDepth onClick={() => setScanning(true)} aria-label="Scan a contact card">Scan</PressDepth>
         )}
@@ -1149,7 +1164,7 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
       >
         <FloatingLabelInput label="Name" value={name} inputRef={nameField} onChange={(value) => { setName(value); setError(""); }} maxLength={40} autoComplete="off" />
         <p className="text-[12px] leading-snug">
-          {contact.pending ? "Waiting for them to accept. Requests can be sent once they have." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
+          {contact.pending ? "Added. They hear of you when you ask them for a payment, and can accept then." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
         </p>
         {!contact.pending && !contact.card_courier && (
           <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
@@ -1169,15 +1184,18 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
       {contact.requests.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
+          {contact.pending && <p className="text-[12px] leading-snug">They can be cancelled once they have accepted.</p>}
           {contact.requests.map((r) => (
             <div key={r.hash} className="flex items-center justify-between gap-2 text-[12.5px]">
               <span className="min-w-0 truncate">
                 {r.amount ? formatBtc(r.amount) : "Any amount"}
                 {r.memo ? ` · ${r.memo}` : ""}
               </span>
-              <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[11.5px]!">
-                Cancel
-              </PressDepth>
+              {!contact.pending && (
+                <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${r.amount ? formatBtc(r.amount) : "any amount"}`} className="h-8! shrink-0 px-2! text-[11.5px]!">
+                  Cancel
+                </PressDepth>
+              )}
             </div>
           ))}
         </div>
@@ -1267,7 +1285,7 @@ function MyCard({ actions, onBack }) {
 // The contact modals: `modal` is `{ card: true }`, `{ add: true, card? }`,
 // `{ contact }` or `{ introduction }`, or null; the last one shown stays
 // through the modal's exit animation, so it fades out whole.
-function ContactModal({ modal, book, nameField, actions, onClose }) {
+function ContactModal({ modal, book, nameField, actions, onClose, onPay }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
@@ -1283,9 +1301,10 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
           introduction={shown.introduction}
           contacts={book.contacts}
           nameField={nameField}
-          onAccept={async (name) => {
+          onAccept={async (name, pay) => {
             await actions.acceptIntroduction(shown.introduction.address, name);
             onClose();
+            if (pay) onPay(shown.introduction.requests[0].request);
           }}
           onDismiss={async () => {
             await actions.dismissIntroduction(shown.introduction.address);
@@ -2329,7 +2348,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         )}
       </AnimatePresence>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={(request) => resolve(request)} />
       <Modal open={typing} onClose={() => { if (!start.withdraw) cancelRead(); setTyping(false); }} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
         <form
           onSubmit={(event) => {
@@ -2643,7 +2662,7 @@ const CARD_PAD = 8;
 const CARD_DEPTH = 4;
 const NOTCH = { width: 2 * 48 + 6 + CARD_PAD, height: 36 + CARD_DEPTH + CARD_PAD };
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, onPay, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -3060,7 +3079,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           }}
         />
       </Modal>
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={onPay} />
     </>
   );
 }
@@ -3304,9 +3323,9 @@ function MessageBox({ value, onChange }) {
 }
 
 // The contacts as rows in Activity's frame, for Request and Send: a tap
-// picks one to ask or pay (`verb`; one still pending cannot be, and opens its
-// page instead), its pen opens its page. `introductions` come first, each
-// opening its own page to accept or dismiss. `faucet`: the faucet's row,
+// picks one to ask or pay (`verb`; one still pending can be), its pen opens
+// its page. `introductions` come first, each opening its own page to accept
+// or dismiss; one that came with a request shows it. `faucet`: the faucet's row,
 // `{ first, line }`, first while it has something to pay and last otherwise,
 // with no pen.
 function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit, onIntroduction }) {
@@ -3335,8 +3354,14 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
-            <span className="w-full truncate text-[14px] font-semibold">Wants to be your contact</span>
-            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.address)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[14px] font-semibold">
+              {intro.requests.length === 0
+                ? "Wants to be your contact"
+                : intro.requests.length > 1
+                  ? `Someone sent you ${intro.requests.length} requests`
+                  : `Someone sent you a request${intro.requests[0].amount ? ` · ${formatBtc(intro.requests[0].amount)}` : ""}`}
+            </span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{intro.requests[0]?.memo ? `${intro.requests[0].memo} · ` : ""}{shortAddress(intro.address)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
           </PressDepth>
         </div>
       ))}
@@ -3345,15 +3370,15 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
         <div key={c.id} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
           <PressDepth
             depth={0}
-            onClick={() => (c.pending ? onEdit(c) : onPick(c))}
-            aria-label={c.pending ? `Edit ${c.name}` : `${verb} ${c.name}`}
-            disabled={!c.pending && !c.card_courier && verb === "Ask"}
+            onClick={() => onPick(c)}
+            aria-label={`${verb} ${c.name}`}
+            disabled={!c.card_courier && verb === "Ask"}
             wrapperClassName="min-w-0 flex-1"
-            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending || (!c.card_courier && verb === "Ask") ? "opacity-50" : ""}`}
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${!c.card_courier && verb === "Ask" ? "opacity-50" : ""}`}
           >
             <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
             <span className="w-full truncate text-[11.5px]">
-              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : "Contact"}
+              {!c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : c.pending ? "Added" : "Contact"}
             </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
@@ -3871,7 +3896,7 @@ function GiftButton({ secret, received, unverified, onRemove }) {
 function PayeeLabel({ tx, nameOf, contact, onPay }) {
   const [open, setOpen] = useState(false);
   const label = historyLabel(tx, nameOf);
-  const again = tx.direction === "OUTGOING" && contact && !contact.pending;
+  const again = tx.direction === "OUTGOING" && contact;
   if (tx.direction !== "OUTGOING" || !(tx.nullifier || again)) return <Swap id={label}>{label}</Swap>;
   return (
     <Popover
@@ -5463,6 +5488,7 @@ export function App() {
                         }}
                         actions={contactActions}
                         onAsk={askContact}
+                        onPay={(request) => openSend(request)}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}

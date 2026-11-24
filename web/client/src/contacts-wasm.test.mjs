@@ -57,18 +57,24 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     // A bare address is not a payment.
     assert.throws(() => GlassWallet.parse_request(network, address));
 
-    // Adding a contact sends an introduction and leaves the contact pending.
+    // Adding a contact sends nothing (a post to a mailbox is a post to its address) and leaves the contact pending.
+    const mailboxPosts = () => posts.filter((post) => /^POST \/[0-9a-f]{64}$/.test(post)).length;
     assert.deepEqual(wallet.contacts(), []);
+    const before = mailboxPosts();
     const id = await wallet.add_contact("Bob", othersCard);
     const [bob] = wallet.contacts();
     assert.deepEqual([bob.id, bob.name, bob.pending, bob.requests.length], [id, "Bob", true, 0]);
-    assert.ok(posts.some((post) => post.startsWith("POST")), "the introduction is posted to the courier");
+    assert.equal(mailboxPosts(), before, "adding a contact posts no introduction");
     await wallet.rename_contact(id, "Robert");
     assert.equal(wallet.contacts()[0].name, "Robert");
     assert.deepEqual(wallet.introductions(), []);
     assert.deepEqual(wallet.requests(), []);
-    // A request cannot be sent to a contact that has not accepted.
-    await assert.rejects(wallet.send_contact_request(id, 5n, "dinner"), /pending|accept/i);
+    // A request to a contact that has not accepted travels in an introduction, and is kept with it.
+    const sent = await wallet.send_contact_request(id, 5n, "dinner");
+    assert.equal(mailboxPosts(), before + 1);
+    assert.deepEqual(wallet.contacts()[0].requests.map((r) => r.hash), [sent.hash]);
+    // It cannot be taken back until the contact has accepted.
+    await assert.rejects(wallet.cancel_contact_request(id, sent.hash), /accepted/i);
   } finally {
     wallet.free();
   }
