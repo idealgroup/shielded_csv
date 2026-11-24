@@ -1990,7 +1990,9 @@ impl GlassWallet {
     /// Ratchet on the pending finalisation's publication. Returns
     /// `{ landed: true, ratcheted: { nullifier, publication, anchored_at,
     /// confirmed } }`, or `{ landed: false, blocks_until_stale }` while the
-    /// sigil has not landed.
+    /// sigil has not landed; with `replaced: true` when a sigil that could
+    /// no longer land was proven dead here and the state signed again and
+    /// submitted, the new sigil then being the one pending.
     pub async fn ratchet(&self) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -2001,17 +2003,26 @@ impl GlassWallet {
             landed: bool,
             ratcheted: Option<RatchetedView>,
             blocks_until_stale: Option<u64>,
+            replaced: bool,
         }
         to_js(&match outcome {
             RatchetOutcome::Landed(ratcheted) => View {
                 landed: true,
                 ratcheted: Some((&ratcheted).into()),
                 blocks_until_stale: None,
+                replaced: false,
             },
             RatchetOutcome::NotLanded { blocks_until_stale } => View {
                 landed: false,
                 ratcheted: None,
                 blocks_until_stale: Some(blocks_until_stale),
+                replaced: false,
+            },
+            RatchetOutcome::Replaced { .. } => View {
+                landed: false,
+                ratcheted: None,
+                blocks_until_stale: None,
+                replaced: true,
             },
         })
     }

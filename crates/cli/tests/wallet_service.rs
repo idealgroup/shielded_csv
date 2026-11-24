@@ -1085,13 +1085,9 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
         nodes.flush_and_scan().await;
     }
 
+    // Sent again, the publisher refuses it as stale, and `publish` replaces
+    // it. (`ratchet` would too, unasked, once it saw the anchor too old.)
     let mut alice = reopen(nodes.network.clone(), alice.wallet().to_keyfile()).await;
-    assert!(matches!(
-        alice.ratchet().await,
-        Ok(RatchetOutcome::NotLanded {
-            blocks_until_stale: 0
-        })
-    ));
     let finalised = alice.publish().await.unwrap();
     assert!(finalised.resigned);
     assert!(finalised.checks.is_some());
@@ -11597,6 +11593,163 @@ async fn a_wallet_backup_does_not_lose_contact_rotations_to_a_stale_copy() {
     assert_ne!(later.contact(alice_id).unwrap().my_card(), rotated_index);
     later.back_up().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A publisher on this consensus that signs a receipt for every sigil and
+/// keeps none of them, counting the submissions.
+async fn forgetful_publisher() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let router = axum::Router::new()
+        .route(
+            "/status",
+            axum::routing::get(async || {
+                axum::Json(PublisherStatus {
+                    consensus_version: CONSENSUS.version,
+                    pending: 0,
+                    uniqueness_window: CONSENSUS.uniqueness_window,
+                    max_anchor_age: CONSENSUS.max_anchor_age,
+                    sequencing: CONSENSUS.sequencing,
+                    root: None,
+                })
+            }),
+        )
+        .route(
+            "/tx",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tx = glass_core::transaction::Transaction::from_bytes(&body).unwrap();
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                        .receipt(&tx.sigil)
+                        .0
+                        .serialize()
+                        .to_vec()
+                }
+            }),
+        );
+    (spawn_router(router).await, hits)
+}
+
+/// A publisher that gives its receipt and then loses the sigil leaves the
+/// account pending on a sigil no block will take. With the receipt held
+/// nothing sends it again, so `ratchet` itself replaces it once its anchor
+/// is `A` blocks old: proven dead, signed again and submitted. While the
+/// sigil can still land it is kept, and resent as the same bytes.
+#[tokio::test]
+async fn a_receipted_sigil_the_publisher_lost_is_replaced_by_the_ratchet() {
+    let mut nodes = Nodes::start().await;
+    let (mut funded, _) = nodes.wallet().await;
+    funded.mint(Value(10)).await.unwrap();
+    let (bob, _) = nodes.wallet().await;
+    let to = signed_request(&bob, None, None);
+    let (forgetful, hits) = forgetful_publisher().await;
+    let mut alice = open_saved_wallet(
+        Network {
+            publisher: forgetful,
+            ..nodes.network.clone()
+        },
+        &funded.wallet().to_keyfile(),
+    )
+    .await;
+    alice
+        .pay(
+            vec![recipient(&to, Some(1), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.holds_receipt());
+    let lost = *alice.wallet().pending_sigil().unwrap();
+
+    // One block short of `A` past its anchor, the sigil could still land:
+    // it is kept, and sending it again sends the same signed bytes.
+    let mut mined = 0u32;
+    let mut mine = async |nodes: &mut Nodes, blocks: u32| {
+        for _ in 0..blocks {
+            let root = nodes
+                .vrpc
+                .lock()
+                .await
+                .non_inclusion(Nullifier::RESERVED)
+                .root;
+            nodes
+                .publisher
+                .lock()
+                .await
+                .submit(glass_core::testing::sigil_anchored(
+                    30_000 + u128::from(mined),
+                    root,
+                ))
+                .unwrap();
+            nodes.flush_and_scan().await;
+            mined += 1;
+        }
+    };
+    mine(&mut nodes, glass_core::parameters::MAX_ANCHOR_AGE - 1).await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded {
+            blocks_until_stale: 1
+        })
+    ));
+    assert_eq!(alice.wallet().pending_sigil(), Some(&lost));
+    let sent = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(alice.publish().await.unwrap().resubmitted);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), sent + 1);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&lost));
+    assert!(matches!(
+        alice.update_ledger_state().await,
+        Err(Error::Wallet(WalletError::PublicationPending))
+    ));
+
+    // Past `A` blocks no block will take it. The ratchet replaces it with
+    // the publisher that keeps what it is sent, and the payment lands.
+    mine(&mut nodes, 2).await;
+    let mut alice = open_saved_wallet(nodes.network.clone(), &alice.wallet().to_keyfile()).await;
+    assert!(alice.holds_receipt());
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Replaced { nullifier }) if nullifier == lost.nullifier()
+    ));
+    let replacement = *alice.wallet().pending_sigil().unwrap();
+    assert_eq!(replacement.nullifier(), lost.nullifier());
+    assert_ne!(replacement.anchor, lost.anchor);
+    assert!(alice.holds_receipt());
+    assert_eq!(nodes.publisher.lock().await.pending(), 1);
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the replacement landed");
+    };
+    assert_eq!(ratcheted.confirmed.len(), 1);
+    assert_eq!(alice.balance(), Value(9));
+    alice.update_ledger_state().await.unwrap();
+}
+
+/// A sigil is replaced only on the evidence that it is dead. With the
+/// proof services out of reach the countdown cannot even be read, and with
+/// the publisher out of reach nothing is dropped: the signed sigil stays.
+#[tokio::test]
+async fn a_lost_sigil_is_kept_while_its_replacement_cannot_be_submitted() {
+    let (nodes, keyfile, stale, _) =
+        stale_sigil_past_a_lagging_vrpc(glass_core::parameters::MAX_ANCHOR_AGE + 1, 0).await;
+    let mut alice = open_saved_wallet(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..nodes.network.clone()
+        },
+        &keyfile,
+    )
+    .await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded {
+            blocks_until_stale: 0
+        })
+    ));
+    assert_eq!(alice.wallet().pending_sigil(), Some(&stale));
 }
 
 /// A wallet restored from its backup differs from it (two more addresses

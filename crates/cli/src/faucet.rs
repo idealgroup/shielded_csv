@@ -1460,7 +1460,8 @@ impl Faucet {
         if wallet.ratchet_pending() {
             match wallet.ratchet().await {
                 Ok(RatchetOutcome::Landed(_)) => {}
-                Ok(RatchetOutcome::NotLanded { .. }) | Err(Error::Unattested) => return None,
+                Ok(RatchetOutcome::NotLanded { .. } | RatchetOutcome::Replaced { .. })
+                | Err(Error::Unattested) => return None,
                 Err(e) => {
                     eprintln!("faucet: a payout failed: {e}");
                     return Some(Redeemed::Failed);

@@ -536,6 +536,11 @@ impl std::fmt::Display for Publication {
 pub enum RatchetOutcome {
     /// The sigil landed and the account ratcheted on it.
     Landed(Ratcheted),
+    /// The sigil had not landed and could no longer: it was proven dead and
+    /// the same state signed again, at a newer anchor, and submitted
+    /// ([`WalletService::ratchet`]). The new sigil, under the same key, is
+    /// the one now pending.
+    Replaced { nullifier: Nullifier },
     /// The sigil is not on the ledger yet. It can still land in this many
     /// more blocks; at zero its anchor has gone stale and the next
     /// [`WalletService::publish`] proves it dead and signs again.
@@ -2161,7 +2166,11 @@ impl WalletService {
             // A landed sigil remains ratchetable after its signing anchor
             // expires. Resubmitting first would get StaleAnchor, then fail
             // to prove that this already-published sigil can be abandoned.
-            if let RatchetOutcome::NotLanded { .. } = self.ratchet().await.map_err(sweep_error)? {
+            // Asked without replacing a dead sigil: a sweep signs only for
+            // the recipient it was prepared for.
+            if let RatchetOutcome::NotLanded { .. } =
+                self.ratchet_once().await.map_err(sweep_error)?
+            {
                 // A sweep signed separately has yet to back up its sigil.
                 // Only submit the saved state once it is known not to be landed.
                 let _ = self.back_up().await;
@@ -2447,13 +2456,20 @@ impl WalletService {
             // wait has it sent again first, once it is seen not to have
             // landed (a landed sigil is ratcheted on, not resent: its anchor
             // may have gone stale since). A caller with no time to wait runs
-            // its own background publishing.
+            // its own background publishing. With a receipt held nothing is
+            // resent, but the ratchet is still asked first: it replaces a
+            // sigil that can no longer land, which the wait below does not.
             let mut resend_failed = None;
-            let landed = if !timeout.is_zero() && !self.holds_receipt() {
+            let landed = if !timeout.is_zero() {
+                let unconfirmed = !self.holds_receipt();
                 match self.ratchet().await {
                     Ok(RatchetOutcome::Landed(ratcheted)) => Some(ratcheted),
+                    // Signed again and submitted just now.
+                    Ok(RatchetOutcome::Replaced { .. }) => None,
                     Ok(RatchetOutcome::NotLanded { .. }) => {
-                        resend_failed = self.publish().await.err();
+                        if unconfirmed {
+                            resend_failed = self.publish().await.err();
+                        }
                         None
                     }
                     Err(Error::Unattested) => None,
@@ -2462,7 +2478,9 @@ impl WalletService {
                     // needs no proof and loses nothing if it did land: the
                     // publisher says so, and only then is a proof required.
                     Err(e) if proofs::is_out(&e) => {
-                        resend_failed = self.publish().await.err();
+                        if unconfirmed {
+                            resend_failed = self.publish().await.err();
+                        }
                         None
                     }
                     Err(e) => return Err(e),
@@ -3233,9 +3251,12 @@ impl WalletService {
         F: Future<Output = ()>,
     {
         loop {
-            let out = match self.ratchet().await {
+            // A sigil that can no longer land is not replaced while waiting:
+            // a gift sweep waits here too, and signs only as prepared.
+            let out = match self.ratchet_once().await {
                 Ok(RatchetOutcome::Landed(ratcheted)) => return Ok(Some(ratcheted)),
-                Ok(RatchetOutcome::NotLanded { .. }) | Err(Error::Unattested) => None,
+                Ok(RatchetOutcome::NotLanded { .. } | RatchetOutcome::Replaced { .. })
+                | Err(Error::Unattested) => None,
                 Err(e) if proofs::is_out(&e) => Some(e),
                 Err(e) => return Err(e),
             };
@@ -3328,11 +3349,21 @@ impl WalletService {
     /// pending one was just proven dead and dropped), this stops with
     /// [`Error::GiftSweepUnsigned`], the state saved unsigned.
     async fn publish_with(&mut self, sign: bool) -> Result<Finalised, Error> {
+        self.publish_from(sign, None).await
+    }
+
+    /// [`Self::publish_with`]; `replacement` is what a sigil just proven
+    /// dead and dropped is signed again over
+    /// ([`Self::abandon_dead_finalisation`]).
+    async fn publish_from(
+        &mut self,
+        sign: bool,
+        mut replacement: Option<Replacement>,
+    ) -> Result<Finalised, Error> {
         let (publisher, receipt_key) = self.checked_publisher().await?;
-        let mut resigned = false;
+        let mut resigned = replacement.is_some();
         let mut resubmitted = false;
         let mut checks = None;
-        let mut replacement = None;
         // The wallet as it was with the dead sigil a replacement stands in
         // for, until that replacement is saved.
         let mut replaced: Option<Wallet> = None;
@@ -3801,9 +3832,49 @@ impl WalletService {
     ///
     /// A sigil not on the ledger yet is no error: the result says how many
     /// more blocks it can still land in before its anchor falls out of the
-    /// ledger's last `A` roots and [`Self::publish`] has to prove it dead and
-    /// sign again.
+    /// ledger's last `A` roots.
+    ///
+    /// Once it has, no block will take the sigil, whether or not the
+    /// publisher gave a receipt for it, and the account would stay pending
+    /// for ever: every send, receipt and ledger update refused. So the
+    /// sigil is then replaced here, as [`Self::publish`] replaces one the
+    /// publisher refuses as stale: proven dead by a lifetime range from its
+    /// own anchor to a root the pinned validator attests, at least `A` blocks
+    /// on ([`Self::abandon_dead_finalisation`]), dropped, and the same state
+    /// signed again at that root, saved and submitted
+    /// ([`RatchetOutcome::Replaced`]). The countdown reaching zero is a
+    /// service's word and only prompts the attempt: without that evidence
+    /// the sigil stays as it is, and the result is `NotLanded` with no
+    /// blocks left, as it is if the publisher cannot be asked. A replacement
+    /// saved and then not taken by the publisher is the error it gave; it
+    /// stays pending, and `publish` submits it again.
     pub async fn ratchet(&mut self) -> Result<RatchetOutcome, Error> {
+        let outcome = self.ratchet_once().await?;
+        if !matches!(
+            outcome,
+            RatchetOutcome::NotLanded {
+                blocks_until_stale: 0
+            }
+        ) {
+            return Ok(outcome);
+        }
+        // The publisher is asked for its consensus before the sigil is
+        // dropped, so that nothing but the signing and its save stand
+        // between dropping it and holding its replacement.
+        if self.checked_publisher().await.is_err() {
+            return Ok(outcome);
+        }
+        let Ok(replacement) = self.abandon_dead_finalisation().await else {
+            return Ok(outcome);
+        };
+        let finalised = self.publish_from(true, Some(replacement)).await?;
+        Ok(RatchetOutcome::Replaced {
+            nullifier: finalised.nullifier,
+        })
+    }
+
+    /// [`Self::ratchet`] without replacing a sigil that can no longer land.
+    async fn ratchet_once(&mut self) -> Result<RatchetOutcome, Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc, validator and validator_url are required to ratchet",
         ))?;

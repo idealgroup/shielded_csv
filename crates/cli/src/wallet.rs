@@ -1060,6 +1060,10 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
         RatchetOutcome::NotLanded { blocks_until_stale } => println!(
             "not on the ledger yet; the sigil can still land in {blocks_until_stale} blocks"
         ),
+        RatchetOutcome::Replaced { nullifier } => println!(
+            "the sigil could no longer land: it was proven dead, and the same state signed \
+             again and submitted under nullifier {nullifier}; `ratchet` again once it lands"
+        ),
     }
     for (id, delivered) in wallet.deliver_completed().await {
         match delivered {

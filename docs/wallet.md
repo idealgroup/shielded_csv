@@ -565,7 +565,32 @@ ledger has never had is a different answer (`SubmitError::UnknownAnchor`,
 HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
 sigil stays pending and `publish` says to resend later. While it is
 pending, `WalletService::ratchet` reports how many blocks the sigil can still
-land in before its anchor goes stale. No other path
+land in before its anchor goes stale.
+
+A sigil can also die without the publisher ever saying so: it gave its
+receipt and then lost the sigil, or the wallet stopped sending one it holds a
+receipt for. Nothing resends a receipted sigil, so the stale answer would
+never come, and the account would stay pending for good, with every send,
+receipt and ledger update refused (`PublicationPending`). So `ratchet`
+replaces such a sigil itself. When the sigil has not landed and the countdown
+has reached zero, it asks the publisher for its consensus, then proves the
+sigil dead exactly as `publish` does (`abandon_dead_finalisation`: the range
+from the sigil's own anchor to a root the pinned validator attests, at least
+`A` blocks on, and the key absent over the account's lifetime to that root),
+signs the same state again at that root, saves it and submits it, and reports
+`RatchetOutcome::Replaced` (`replaced: true` from the browser binding). The
+countdown is a service's word and only prompts the attempt. Without the
+evidence, or with the publisher out of reach, the signed sigil stays as it is
+and the result is `NotLanded` with no blocks left; a replacement the
+publisher then refuses is saved and pending, and that refusal is the error.
+While the countdown is above zero the sigil is never replaced, and `publish`
+resends its identical signed bytes. Both frontends get this through the calls
+they already make: the browser wallet's cycle and the faucet call `ratchet`
+whenever a sigil is pending, `wallet ratchet` is the CLI's, and a `pay` given
+time to wait asks `ratchet` once before it waits, receipt or not. The waits
+inside `pay`, `withdraw` and a gift sweep do not replace a sigil, since a gift
+sweep signs only for the recipient it was prepared for; a sweep resumed with
+its sigil dead still replaces it through `publish`, as before. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
