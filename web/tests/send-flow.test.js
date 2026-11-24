@@ -1111,7 +1111,8 @@ test("Send: a scanned request link pays its request, and a bare address is no lo
 test("Send: Add contact and My card open from the first step", async () => {
   const app = await harness();
   try {
-    assert.ok(app.host.querySelector("footer").textContent.includes("My card"));
+    assert.ok(app.button("My card"), "in the contacts card's bottom row");
+    assert.ok(!app.host.querySelector("footer").textContent.includes("My card"), "no longer in the foot");
     await app.click("Add contact");
     assert.ok(app.host.querySelector('input[aria-label="Their contact card"]'));
     assert.ok(app.host.querySelector('input[aria-label="Name"]'));

@@ -147,12 +147,11 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
 }
 
 // `text` takes the figure's place (Request's "Any amount"); `label` names the
-// digits; `gutter` keeps the figure that many pixels in from each side (the
-// buttons in Request's corner).
-export function Balance({ balance, usd, text, label = "Balance in ₿", gutter = 0 }) {
+// digits.
+export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
   const figure = useFit(44);
   return (
-    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4" style={{ paddingInline: gutter }}>
+    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
