@@ -397,7 +397,7 @@ function trackReceivedTransfers(transfers, seen) {
 // Something that happened while Request or Send was open (a payment came in,
 // a contact asked, the faucet's page opened): the first row of the list card
 // on show, which opens to make room and closes as it goes, and goes by
-// itself. A view with no list card (Request's code) has it float over the
+// itself. A view with no list card has it float over the
 // bottom of the pane instead, taking the taps only on itself. With `onOpen`
 // a tap opens Activity.
 const NoticeContext = createContext({ message: null, claim: () => () => {} });
@@ -3273,7 +3273,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 onHandOut={handOutCode}
                 amount={askedAmount}
                 memo={askedMemo}
-                message={<CardMessage message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null} />}
+                message={
+                  <>
+                    <CardMessage message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null} />
+                    <CardNotice />
+                  </>
+                }
                 onEdit={() => openPad()}
               />
             </Slide>

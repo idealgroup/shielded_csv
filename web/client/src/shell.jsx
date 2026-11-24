@@ -224,7 +224,7 @@ export function NoTransactions({ onGetCoins }) {
       icon={HISTORY_ICON}
       action={onGetCoins && (
         <PressDepth onClick={onGetCoins} className="h-9! gap-2 px-3.5!">
-          <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]"><path d={COINS_ICON} /></svg>
+          <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]"><path d={COINS_ICON} /></svg>
           Get coins
         </PressDepth>
       )}
