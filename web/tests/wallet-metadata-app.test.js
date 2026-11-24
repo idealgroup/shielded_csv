@@ -2403,6 +2403,25 @@ async function contactsMode(app) {
   await app.click("Contacts");
 }
 
+test("real App: Activity's Contacts and Settings toggles show the contacts card and the settings, and go back", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.click("Activity");
+    assert.ok(app.button("Contacts"), "the foot's left toggle");
+    assert.ok(app.button("Request settings"), "the foot's right toggle");
+    await app.click("Contacts");
+    assert.ok(app.button("My card") && app.button("Add contact"), "the shared contacts card");
+    assert.ok(app.button("Show the history"), "the toggle now says how to go back");
+    await app.click("Show the history");
+    assert.equal(app.button("My card"), undefined);
+    await app.click("Request settings");
+    assert.ok(app.button("Close settings"), "Settings reads Close");
+    assert.match(app.host.textContent, /Courier/);
+    await app.click("Close settings");
+    assert.doesNotMatch(app.host.textContent, /Courier/);
+  } finally { await app.close(); }
+});
+
 test("real App: My card shows the wallet's public card, and a new card needs a second tap", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {

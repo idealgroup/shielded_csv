@@ -45,7 +45,7 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { ActivityFoot, ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -5314,6 +5314,23 @@ export function App() {
     setScreen("wallet");
   };
 
+  // Activity's second views, as Request has them: the contacts card, and the
+  // settings pages (with the courier deeper), shown in place of the history
+  // card by the toggles in the foot row. They end with the tab.
+  const [activityView, setActivityView] = useState("history");
+  useEffect(() => {
+    if (tab !== "activity") setActivityView("history");
+  }, [tab]);
+  const changeCourier = async () => {
+    const shown = request;
+    if (!shown) return;
+    const renamed = await wallet.nameCourier(shown);
+    setRequest((now) => (now === shown ? renamed : now));
+  };
+  const people = usePeople({ book, actions: contactActions, onCourier: changeCourier, onCourierChanged: () => showRequest(null) });
+  const activityTurn = activityView === "history" ? -1 : 1;
+  const activitySettings = activityView === "settings" || activityView === "courier";
+
   const selectTab = (next) => {
     if (next === "request") openRequest();
     else if (next === "send") openSend();
@@ -5467,7 +5484,16 @@ export function App() {
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />
+                  <PeopleToggles
+                    contacts={activityView === "contacts"}
+                    back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }}
+                    settingsOn={activitySettings}
+                    onContacts={() => {
+                      setActivityView(activityView === "contacts" ? "history" : "contacts");
+                      people.setPanel({ view: "list" });
+                    }}
+                    onSettings={() => setActivityView(activitySettings ? "history" : "settings")}
+                  />
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
@@ -5491,8 +5517,31 @@ export function App() {
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
+                      <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
+                      <AnimatePresence initial={false} mode="popLayout" custom={activityTurn}>
+                      {activityView === "contacts" ? (
+                        <Slide key="contacts" dir={activityTurn} className="flex min-h-0 flex-1 flex-col">
+                          <ContactRows
+                            contacts={book.contacts}
+                            introductions={book.introductions}
+                            empty={book.contacts.length === 0}
+                            verb="Open"
+                            allContacts={book.contacts}
+                            panel={people.panel}
+                            onPanel={people.setPanel}
+                            nameField={people.nameField}
+                            actions={contactActions}
+                            onPick={(c) => people.edit({ contact: c })}
+                            onEdit={(c) => people.edit({ contact: c })}
+                            onIntroduction={(intro) => people.edit({ introduction: intro })}
+                          />
+                        </Slide>
+                      ) : activitySettings ? (
+                        people.settingsSlide(activityView, activityTurn, setActivityView, () => setActivityView("settings"))
+                      ) : (
+                      <Slide key="history" dir={activityTurn} className="flex min-h-0 flex-1 flex-col">
                       <ActivityLayout
-                        foot={<ExplorerLink />}
+                        foot={<ActivityFoot backup={<BackupWords />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />}
                         top={
                           <AnimatePresence initial={false}>
                             {banners.map((banner) => (
@@ -5544,6 +5593,11 @@ export function App() {
                           </AnimatePresence>
                         }
                       />
+                      </Slide>
+                      )}
+                      </AnimatePresence>
+                      {people.modals}
+                      </div>
                     )}
                     {tab === "request" && (
                       <RequestPanel
@@ -5559,12 +5613,7 @@ export function App() {
                         onCreate={createRequest}
                         onReveal={revealHeld}
                         onShow={showRequest}
-                        onCourier={async () => {
-                          const shown = request;
-                          if (!shown) return;
-                          const renamed = await wallet.nameCourier(shown);
-                          setRequest((now) => (now === shown ? renamed : now));
-                        }}
+                        onCourier={changeCourier}
                         actions={contactActions}
                         onAsk={askContact}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: faucetTab.open, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}

@@ -104,6 +104,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
         <div className="pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>
+        <ExplorerLink />
       </div>
     </main>
   );
@@ -210,7 +211,7 @@ export function EmptyState({ icon, children, action }) {
   );
 }
 
-const HISTORY_ICON =
+export const HISTORY_ICON =
   "M480-120q-138 0-240.5-91.5T122-440h82q14 104 92.5 172T480-200q117 0 198.5-81.5T760-480q0-117-81.5-198.5T480-760q-69 0-129 32t-101 88h110v80H120v-240h80v94q51-64 124.5-99T480-840q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-480q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z";
 
 export function NoTransactions() {
@@ -260,26 +261,31 @@ export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettin
 }
 
 
-// Activity's foot row, under the history card: the backup on the left, and on
-// the right `right`, the withdrawal where the network has a bridge.
-export function WalletCorners({ backup, right }) {
+// The history card's foot, its bottom row: the backup on the left, and on the
+// right the withdrawal where the network has a bridge, then `more` (Get coins
+// where the network has a faucet).
+export function ActivityFoot({ backup, withdraw, more }) {
   return (
     <>
-      {backup}
-      {right}
+      <span className="mr-auto">{backup}</span>
+      {withdraw}
+      {more}
     </>
   );
 }
 
-// The block explorer, in the history card's foot.
+// The block explorer, a text link centred at the very bottom of every tab,
+// under the tab bar, as the explorer's own "To Wallet" is under its card.
 export function ExplorerLink() {
   return (
-    <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
-        <path d={EXPLORE_ICON} />
-      </svg>
-      Explorer
-    </PressDepth>
+    <div className="mt-3 flex shrink-0 justify-center">
+      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+          <path d={EXPLORE_ICON} />
+        </svg>
+        Explorer
+      </PressDepth>
+    </div>
   );
 }
 
@@ -327,15 +333,16 @@ const KEY_ICON =
 // A new wallet's Activity, as the prerendered shell shows it. `withdraw`:
 // the network has a bridge, so the foot offers Withdraw.
 export function NewWalletShell({ balance, withdraw = false }) {
+  const nothing = () => {};
   return (
     <WalletFrame
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
-      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} right={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />}
+      foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<ExplorerLink />} />
+        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot backup={<BackupWordsButton onClick={nothing} />} withdraw={withdraw ? <WithdrawButton onClick={nothing} /> : null} />} />
       </div>
     </WalletFrame>
   );
