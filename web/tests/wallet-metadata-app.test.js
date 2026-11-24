@@ -2398,13 +2398,21 @@ test("real App: My card shows the wallet's public card, and a new card needs a s
   try {
     await contactsMode(app);
     await app.click("My card");
-    assert.ok(app.button("Copy contact card"), "the card's QR copies it");
+    assert.ok(app.button("Contact list"), "My card turns into the way back to the list");
+    assert.equal(app.button("My card"), undefined);
+    assert.ok(app.button("Add contact"), "Add contact stays");
+    assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.match(app.host.textContent, /old card stops taking new contacts/);
     await app.click("Tap again to replace");
     assert.equal(app.contactCalls.filter(c => c.name === "rotatePublicCard").length, 1);
+    await app.click("Add contact");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'), "the form takes the card's place");
+    assert.ok(app.button("My card") && app.button("Contact list"), "the left is My card again, the right the way back");
+    await app.click("Contact list");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
   } finally { await app.close(); }
 });
 

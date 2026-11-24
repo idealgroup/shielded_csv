@@ -8,13 +8,16 @@ export const QR_QUIET = 3;
 // clears about 6% of the modules, and level M corrects for them.
 export const QR_LEVEL = "M";
 
-// What a QR holds and how it is drawn. A payment link's request is bech32,
-// which reads in capitals too, and capitals take 5.5 bits a character
-// (alphanumeric mode) where bytes take 8: the link's start stays as bytes
-// and its request is written in capitals. Any other text is bytes.
+// What a QR holds and how it is drawn. A payment link's request, and a
+// contact's card (a bare request), are bech32, which reads in capitals too,
+// and capitals take 5.5 bits a character (alphanumeric mode) where bytes
+// take 8: a link's start stays as bytes and its request is written in
+// capitals. Any other text is bytes.
 export function qrPlan(text, level = QR_LEVEL) {
   const link = /^(.*[#?&]pay=)([0-9a-z]+)$/.exec(text);
-  return link ? { text: [link[1], { text: link[2].toUpperCase() }], ecLevel: level } : { text, ecLevel: "H" };
+  if (link) return { text: [link[1], { text: link[2].toUpperCase() }], ecLevel: level };
+  if (/^[tr]?scsv1[0-9a-z]{30,}$/.test(text)) return { text: [{ text: text.toUpperCase() }], ecLevel: level };
+  return { text, ecLevel: "H" };
 }
 
 // The shield at the centre of a QR `size` pixels a side.
