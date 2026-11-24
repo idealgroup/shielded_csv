@@ -13,6 +13,7 @@ const ownerA = "a".repeat(64);
 const ownerB = "b".repeat(64);
 const ownerC = "c".repeat(64);
 const scope = ["local", "fixture-network-id"];
+const HANDOFF_FILE_LIMIT = 512;
 const fixtureWalletStates = new WeakMap();
 
 function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB } = {}) {
@@ -88,6 +89,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const observed = [];
   // The contents of each keyfile handed over as a file.
   const exported = [];
+  const receivedHandoffs = [];
   const storedOwner = () => keyfileOwners.get(values.get(KEYFILE)) ?? current;
   const instance = (identity) => ({
     identity: () => identity,
@@ -116,6 +118,11 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     contacts_courier: () => undefined,
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
+    receive: async (text) => {
+      assert.ok(holding, "handoffs are received under the wallet lock");
+      receivedHandoffs.push(text);
+      return { received: [] };
+    },
     reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
   });
   // Whether the wasm is in: nothing of it can be called before.
@@ -189,10 +196,11 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return "fixture-restored-keyfile";
     },
     parse_request: (network, value) => ({ address: value }),
+    max_handoff_file_bytes: () => HANDOFF_FILE_LIMIT,
   };
   const context = {
     fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
-    module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array,
+    module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     document: { visibilityState: "hidden", createElement: () => ({ click() {} }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
     localStorage: storage,
@@ -301,6 +309,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   vm.runInContext(code, context);
   return {
     adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked,
+    receivedHandoffs,
     isLocked: () => holding,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
     blockRegistryReads(blocked) { registryReadsBlocked = blocked; },
@@ -835,6 +844,24 @@ test("the revision recorded as saved is the one in the exported file", async () 
   assert.throws(() => adapter.askToDiscardPreviousNetworkWallet(), /wallet has changed/);
   await assert.rejects(adapter.discardPreviousNetworkWallet(), /wallet has changed/);
   assert.equal(values.get(KEYFILE), "fixture-keyfile-a-newer");
+});
+
+test("a browser handoff import passes unmodified text to the shared wire parser", async () => {
+  const { adapter, receivedHandoffs } = harness();
+  await adapter.unlockStored();
+  const handoff = `glass-handoff-v1:${"ab".repeat(128)}`;
+  const inputs = [handoff, `${handoff}\r\n`, `\ufeff${handoff}`, ` ${handoff}`, `${handoff}\n\n`];
+  for (const input of inputs) {
+    await adapter.importProof(new File([input], "glass-handoff.txt"));
+  }
+  const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "glass-coin-proof-1.txt");
+  assert.equal((await adapter.importProof(placeholder)).placeholder, true);
+  await assert.rejects(adapter.importProof(new File([new Uint8Array([0xff])], "invalid.txt")), /utf-8/i);
+  await assert.rejects(adapter.importProof({
+    size: HANDOFF_FILE_LIMIT + 1,
+    arrayBuffer() { assert.fail("an oversized file must be refused before reading"); },
+  }), /Handoff file is too large/);
+  assert.deepEqual(receivedHandoffs, inputs);
 });
 
 test("requests issued ahead are handed out only by the wallet that issued them", async () => {

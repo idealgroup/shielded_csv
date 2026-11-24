@@ -349,13 +349,21 @@ impl std::str::FromStr for DetachedHandoff {
         if text.len() > Self::MAX_TEXT_BYTES {
             return Err(DetachedHandoffParseError);
         }
+        // A redirected CLI export includes one line ending. Keep the rest
+        // of the framing exact for both file and text imports.
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
         let encoded = text
-            .trim()
             .strip_prefix(DIRECT_PREFIX)
             .ok_or(DetachedHandoffParseError)?;
         if !(2 * (DIRECT_HEADER + MIN_CIPHERTEXT_BYTES)
             ..=2 * (DIRECT_HEADER + MAX_CIPHERTEXT_BYTES))
             .contains(&encoded.len())
+            || !encoded
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         {
             return Err(DetachedHandoffParseError);
         }
@@ -462,6 +470,34 @@ mod tests {
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(CourierMessage::decode(&forged), None);
         assert_eq!(CourierMessage::decode(b"garbage"), None);
+    }
+
+    #[test]
+    fn detached_handoff_text_requires_exact_framing() {
+        let payload = "ab".repeat(DIRECT_HEADER + MIN_CIPHERTEXT_BYTES);
+        let text = format!("{DIRECT_PREFIX}{payload}");
+        let handoff = text.parse::<DetachedHandoff>().unwrap();
+        for ending in ["", "\n", "\r\n"] {
+            assert_eq!(
+                format!("{text}{ending}")
+                    .parse::<DetachedHandoff>()
+                    .unwrap(),
+                handoff
+            );
+        }
+        for malformed in [
+            format!("{DIRECT_PREFIX}{}", payload.to_ascii_uppercase()),
+            format!(" {text}"),
+            format!("\u{feff}{text}"),
+            format!("{text}\u{00a0}"),
+            format!("{text}\r"),
+            format!("{text}\n\n"),
+        ] {
+            assert_eq!(
+                malformed.parse::<DetachedHandoff>(),
+                Err(DetachedHandoffParseError)
+            );
+        }
     }
 
     #[test]

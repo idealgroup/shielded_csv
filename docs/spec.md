@@ -1251,10 +1251,12 @@ Leaking a sender’s key reveals none of the messages it sent, since the ephemer
 
 **Direct handoff files.** A detached handoff is the ASCII prefix
 `glass-handoff-v1:` followed by lowercase hexadecimal for
-`salt ‖ selector ‖ enc ‖ ct`. The salt is 16 fresh random bytes and the
-selector is the 32-byte BIP340 tagged SHA-256 hash with tag
-`scsv/direct-selector/v1` of the 32-byte deployment `NetworkId`, the
-32-byte recipient address and the salt, in that order. The receiver matches
+`salt ‖ selector ‖ enc ‖ ct`. Imports also accept a single trailing LF or
+CRLF, so a redirected CLI export can be passed directly to either wallet.
+The salt is 16 fresh random bytes and the selector is the 32-byte BIP340
+tagged SHA-256 hash with tag `scsv/direct-selector/v1` of the 32-byte
+deployment `NetworkId`, the 32-byte recipient address and the salt, in that
+order. The receiver matches
 the selector against addresses it issued on its current network. Someone who
 already knows an address can test whether the file targets it. The salt prevents
 using the selector as a stable address. The file size and the fact that it

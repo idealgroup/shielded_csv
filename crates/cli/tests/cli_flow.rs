@@ -467,14 +467,20 @@ async fn pay_takes_a_group_per_recipient() {
     let mut nodes = Nodes::spawn().await;
     nodes.filler_block(1).await;
     let dir = scratch("pay");
-    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let (alice_key, bob_key, carol_key) = (
+        dir.join("alice.bin"),
+        dir.join("bob.bin"),
+        dir.join("carol.bin"),
+    );
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
+    let carol = new_wallet(&mut rng);
     alice.mint(Value(10)).unwrap();
     std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
     std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
+    std::fs::write(&carol_key, carol.to_keyfile()).unwrap();
     let bob_address = request_to(&bob);
-    let carol_address = request_to(&new_wallet(&mut rng));
+    let carol_address = request_to(&carol);
     let flags = nodes.flags();
     let pay = |extra: &[&str]| {
         let mut args = vec!["pay", "--timeout", "0"];
@@ -573,13 +579,31 @@ async fn pay_takes_a_group_per_recipient() {
     assert!(out.contains("confirmed:   payment 1"), "{out}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", "0", "bob.proof"]).await;
     assert!(ok, "{err}");
-    let (ok, out, err) = glass(
-        &dir,
-        &bob_key,
-        &flags,
-        &["receive", dir.join("bob.proof").to_str().unwrap()],
-    )
-    .await;
+    let file = dir.join("bob.proof");
+    let receive = ["receive", file.to_str().unwrap()];
+    let (ok, _, err) = glass(&dir, &carol_key, &flags, &receive).await;
+    assert!(
+        !ok && err.contains("cannot open the sealed coin handoff"),
+        "{err}"
+    );
+    assert!(load(&carol_key).history().is_empty());
+
+    let sealed = std::fs::read_to_string(&file).unwrap();
+    let (prefix, envelope) = sealed.split_once(':').unwrap();
+    for malformed in [
+        format!("{prefix}:{}", envelope.to_ascii_uppercase()),
+        format!("\u{feff}{sealed}"),
+        format!(" {sealed}"),
+    ] {
+        std::fs::write(&file, malformed).unwrap();
+        let (ok, _, err) = glass(&dir, &bob_key, &flags, &receive).await;
+        assert!(!ok && err.contains("sealed coin handoff"), "{err}");
+        assert!(load(&bob_key).history().is_empty());
+    }
+
+    // A redirected terminal export can have a trailing line ending.
+    std::fs::write(&file, format!("{sealed}\r\n")).unwrap();
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &receive).await;
     assert!(ok, "{err}");
     assert!(out.contains("received 2; balance is now 2"), "{out}");
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["update-ledger-state"]).await;

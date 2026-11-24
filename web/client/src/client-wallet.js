@@ -1781,18 +1781,15 @@ function prepareHandoff(id) {
   });
 }
 
-function receive(handoff) {
-  return serialized(() => requireWallet().receive(String(handoff || "").trim()));
-}
-
 // Receive the coin a payer's sealed handoff carries. A shared placeholder carries
 // none: that coin arrives through the courier.
 async function importProof(file) {
   await ensureReady();
   if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Handoff file is too large");
-  const text = await file.text();
+  // Keep a leading BOM for the shared wire parser to reject.
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
-  return receive(text);
+  return serialized(() => requireWallet().receive(text));
 }
 
 
