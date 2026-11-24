@@ -14,8 +14,10 @@ use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::InclusionResponse;
-use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
+use glass_core::vrpc::{
+    CandidateExpiryResponse, RangeNonInclusionResponse, RootConsistencyResponse,
+};
+use glass_core::vrpc::{InclusionResponse, InclusionStart, TipResponse};
 
 /// A thin HTTP client for an archive endpoint, pinned to the wallet's
 /// consensus.
@@ -60,11 +62,65 @@ impl ArchiveClient {
     /// The publications of the block whose commit produced `root`
     /// (`GET /publications/{root}`); `Ok(None)` if the archive has not indexed
     /// it (HTTP 404).
+    pub async fn publication_at(
+        &self,
+        nullifier: &Nullifier,
+        root: Option<&StateRoot>,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        self.http.publication_at(nullifier, root).await
+    }
+
     pub async fn publications_at(
         &self,
         root: &StateRoot,
     ) -> Result<Option<BlockPublications>, ClientError> {
         self.http.publications_at(root).await
+    }
+
+    /// The archive's current root (`GET /tip`), with the attestation it
+    /// relays. `Ok(None)` from an archive that does not serve the route.
+    pub async fn tip(&self) -> Result<Option<AttestedResponse<TipResponse>>, ClientError> {
+        self.http
+            .get_attested_optional("tip", &self.consensus)
+            .await
+    }
+
+    /// Fetch the first publication from a root-qualified lower bound.
+    pub async fn inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: InclusionStart,
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
+        self.http
+            .get_attested_optional(
+                &format!(
+                    "inclusion/{}/{}?inclusive={}",
+                    hex::encode(nullifier.0),
+                    hex::encode(start.root().digest()),
+                    matches!(start, InclusionStart::At(_)),
+                ),
+                &self.consensus,
+            )
+            .await
+    }
+
+    /// Fetch absence from the blocks after `anchor` through this candidate's
+    /// last admissible block (`GET /non-inclusion-range/{hex}/{anchor}/deadline`).
+    pub async fn candidate_expiry(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+    ) -> Result<Option<AttestedResponse<CandidateExpiryResponse>>, ClientError> {
+        self.http
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}/deadline",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest()),
+                ),
+                &self.consensus,
+            )
+            .await
     }
 
     /// Fetch a full-history inclusion proof for `nullifier`
@@ -137,6 +193,19 @@ impl ArchiveClient {
                 hex::encode(from.digest()),
                 hex::encode(to.digest())
             ))
+            .await
+    }
+
+    /// [`Self::root_consistency_between`] over at most `max_leaves` blocks
+    /// ([`HttpClient::root_consistency_within`](crate::rpc::HttpClient::root_consistency_within)).
+    pub async fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<crate::rpc::BoundedConsistency, ClientError> {
+        self.http
+            .root_consistency_within(from, to, max_leaves)
             .await
     }
 }

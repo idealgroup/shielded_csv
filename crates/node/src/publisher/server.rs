@@ -58,6 +58,9 @@ struct StatusResponse {
     sequencing: &'static str,
     marker: &'static str,
     scan_start_height: Option<u32>,
+    /// The root of the ledger sigils are admitted against, in hex: a sigil
+    /// is accepted if its anchor is among this ledger's last `A` roots.
+    root: String,
 }
 
 /// Build the publisher API router over a shared [`Publisher`].
@@ -101,7 +104,10 @@ where
     S: SigilStore,
 {
     let publisher = state.publisher.lock().await;
-    let config = *publisher.validator().lock().unwrap().config();
+    let (config, root) = {
+        let ledger = publisher.validator().lock().unwrap();
+        (*ledger.config(), ledger.root())
+    };
     Json(StatusResponse {
         consensus_version: config.consensus.version,
         pending: publisher.pending(),
@@ -110,6 +116,7 @@ where
         sequencing: config.consensus.sequencing.name(),
         marker: config.marker,
         scan_start_height: config.scan_start_height,
+        root: hex::encode(root.digest()),
     })
 }
 

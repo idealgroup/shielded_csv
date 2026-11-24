@@ -174,9 +174,8 @@ pub fn prepare_sigil(
 ///   — landed under `published_at`, its block that root's newest leaf
 ///   ([`super::publication::check_publication`]).
 /// - `chain` proves `published_at` an append-only extension of
-///   `prepared.end` (`ℓ_t`): the identity proof when the two are one root.
-///   The exclusion evidence was checked under `ℓ_t`, so this is what puts it
-///   in the same history as the publication.
+///   `prepared.end` (`ℓ_t`) and authenticates the number of blocks appended.
+///   The verified gap and publication ordinal determine the exclusion ordinal.
 /// - The sigil landed at most `B` blocks after `ℓ_t`'s newest block, `B`
 ///   being `uniqueness_window`, the consensus rule the verifier holds.
 ///
@@ -200,9 +199,14 @@ pub fn verify_sigil(
         published_at,
         uniqueness_window,
     )?;
+    let gap =
+        MmrAccumulator::verified_extension(&published_at.digest(), &prepared.end.digest(), chain)
+            .ok_or(RelationError::Violated(
+            "publication root does not extend the exclusion proof's root",
+        ))?;
     ensure(
-        MmrAccumulator::verify_consistency(&published_at.digest(), &prepared.end.digest(), chain),
-        "publication root does not extend the exclusion proof's root",
+        publication.block.ordinal.checked_sub(gap) == Some(prepared.end_ordinal),
+        "exclusion ordinal does not match the authenticated history",
     )
 }
 
@@ -518,6 +522,25 @@ mod tests {
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn rejects_an_exclusion_ordinal_inconsistent_with_the_authenticated_gap() {
+        let (mut vrpc, _id, _, sigil, _, mut prepared) = prepared_from_birth();
+        let (publication, chain) = land(&mut vrpc, 2, sigil, &prepared.end);
+        prepared.end_ordinal -= 1;
+        assert_eq!(
+            verify_sigil(
+                &prepared,
+                &publication,
+                &publication.root,
+                &chain.proof,
+                crate::parameters::UNIQUENESS_WINDOW,
+            ),
+            Err(RelationError::Violated(
+                "exclusion ordinal does not match the authenticated history"
+            ))
+        );
     }
 
     /// The publication must be of the prepared sigil itself, not another

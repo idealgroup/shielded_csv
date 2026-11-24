@@ -268,6 +268,12 @@ pub(super) struct Missing {
 static BACKFILL: Mutex<()> = Mutex::new(());
 
 impl Missing {
+    /// Whether this holds the window's nullifiers to rebuild from, rather
+    /// than a store to look in.
+    pub(super) fn rebuilds(&self) -> bool {
+        self.rebuild.is_some()
+    }
+
     /// The snapshot, loaded or rebuilt: the work a ledger is not held for.
     /// `None` if the store has no usable file for it; the ledger then says
     /// whether it can still be rebuilt ([`tile_source`] with `rebuild`).

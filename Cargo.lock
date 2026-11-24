@@ -1096,6 +1096,7 @@ dependencies = [
  "glass-core",
  "glass-wallet",
  "hex",
+ "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",
 ]

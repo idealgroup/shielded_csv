@@ -45,7 +45,7 @@ $ALICE pay --to <request> 3             # one sigil for every --to; waits for th
                                         # ratchets and delivers to Bob's courier
 $BOB receive                            # pull proofs from the courier
 # Step by step: create-coin (repeatable), publish, ratchet, deliver <id>.
-# Manual handoff: $ALICE pay --to <request> 3 coin.proof; $BOB receive coin.proof
+# Sealed handoff: $ALICE pay --to <request> 3 coin.handoff; $BOB receive coin.handoff
 $ALICE balance && $BOB balance
 ```
 

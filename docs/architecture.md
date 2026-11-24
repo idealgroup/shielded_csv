@@ -13,7 +13,9 @@ A Cargo workspace, `crates/*`:
   `glass_core::testing` behind the `testing` feature.
 - `glass-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
   `WalletService`: the payment flows over a platform-supplied `Transport` and
-  `Storage`, returning values rather than printing. Builds for wasm32 too;
+  `Storage`, returning values rather than printing. The flows get every
+  proof through `service/proofs.rs`, which asks the vRPC and the archive
+  alike ([wallet lifecycle](wallet.md)). Builds for wasm32 too;
   this is what the CLI, web and iOS wallets drive.
 - `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
 - `glass-cli` — the `glass` binary (`glass wallet` and `glass faucet` live

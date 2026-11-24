@@ -18,6 +18,7 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
+use glass_core::resource::id::AddressOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -179,13 +180,14 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
 fn pay(
     w: &mut Wallet,
     vrpc: &FullVrpc,
-    to: glass_core::resource::id::Address,
+    to: AddressOpening,
     amount: Value,
 ) -> (
     glass_core::claim::coin::Coin,
     glass_core::transaction::Transaction,
 ) {
-    let coin = w.send(to, amount).unwrap();
+    let coin = w.send(to.address(), amount).unwrap();
+    w.route_last_transfer(None, None, to, None);
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
         .unwrap();
@@ -217,7 +219,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     alice.mint(Value(10)).unwrap();
 
     // Payment 1, confirmed at root 1.
-    let (coin, tx1) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
+    let (coin, tx1) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(3));
     let code = CoinCode::new(&coin).to_string();
     let root1 = {
         let mut v = vrpc.lock().await;
@@ -237,7 +239,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
         publication.root
     };
     // Payment 2, confirmed at root 2: Alice's anchor moves past the coin's.
-    let (_, tx2) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(1));
+    let (_, tx2) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(1));
     let root2 = {
         let mut v = vrpc.lock().await;
         let payload = bundle(vec![tx2.sigil]);
@@ -371,7 +373,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, mut bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
-    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(3));
     let code = CoinCode::new(&coin).to_string();
     {
         let mut v = vrpc.lock().await;
@@ -420,10 +422,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     )
     .await;
     assert!(!ok);
-    assert!(
-        err.contains("does not have both roots in its history"),
-        "{err}"
-    );
+    assert!(err.contains("has both roots in its history"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -440,7 +439,7 @@ async fn a_bare_coin_code_is_refused() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     alice.mint(Value(10)).unwrap();
-    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(3));
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
@@ -480,6 +479,18 @@ async fn a_bare_coin_code_is_refused() {
     assert!(err.contains("not enough to credit"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
+    let plaintext = alice
+        .coin_proof(&CoinCode::new(&coin), WINDOW)
+        .unwrap()
+        .to_string();
+    let plaintext_file = dir.join("plaintext.proof");
+    std::fs::write(&plaintext_file, &plaintext).unwrap();
+    for legacy in [&plaintext, plaintext_file.to_str().unwrap()] {
+        let (ok, _, err) = glass(&dir, &bob_key, &["receive", legacy]).await;
+        assert!(!ok && err.contains("sealed coin handoff"), "{err}");
+        assert_eq!(load(&bob_key).balance(), Value(0));
+    }
+
     // The proof it names, on the other hand, is credited.
     let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
@@ -514,9 +525,9 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let (mut alice, mut bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
     bob.mint(Value(1)).unwrap();
-    let (_, own_tx) = pay(&mut bob, &*vrpc.lock().await, alice.address(), Value(1));
+    let (_, own_tx) = pay(&mut bob, &*vrpc.lock().await, alice.opening(), Value(1));
     alice.mint(Value(3)).unwrap();
-    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.address(), Value(3));
+    let (coin, tx) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(3));
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);

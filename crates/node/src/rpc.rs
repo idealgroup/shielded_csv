@@ -13,7 +13,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use glass_core::ledger::serving::ConsistencyRefusal;
-use glass_core::vrpc::RootConsistencyResponse;
+use glass_core::vrpc::{MAX_CONSISTENCY_LEAVES, RootConsistencyResponse};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service as _, service_fn};
@@ -68,6 +68,29 @@ pub fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
 /// roots another service may have. Nothing is that far apart today:
 /// [`MAX_CONSISTENCY_LEAVES`](glass_core::vrpc::MAX_CONSISTENCY_LEAVES) sets
 /// no bound, for the reason given there.
+/// `?max_leaves=` on `GET /consistency-roots/{from}/{to}`: the most blocks
+/// the caller will take a proof across. A caller that would reject a longer
+/// extension anyway (a wallet checking a candidate against its anchor-age
+/// limit) is then refused with `422` rather than sent a proof it cannot use
+/// and may not be able to receive.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ConsistencyQuery {
+    pub max_leaves: Option<u64>,
+}
+
+impl ConsistencyQuery {
+    /// The span a proof for this request may have: the caller's bound,
+    /// within the service's own.
+    // The service's bound is none today, which makes the `min` a no-op to
+    // the lint; it is what keeps a caller from raising a bound set later.
+    #[allow(clippy::unnecessary_min_or_max)]
+    pub fn max_leaves(&self) -> u64 {
+        self.max_leaves
+            .unwrap_or(MAX_CONSISTENCY_LEAVES)
+            .min(MAX_CONSISTENCY_LEAVES)
+    }
+}
+
 pub fn consistency(
     proof: Result<RootConsistencyResponse, ConsistencyRefusal>,
     elsewhere: &str,

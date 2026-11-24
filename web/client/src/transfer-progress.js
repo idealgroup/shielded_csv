@@ -10,6 +10,6 @@ export function transferProgress(t, receipt) {
     status: confirmed ? "COMPLETED" : "PENDING",
     memo: [confirmation, delivery].filter(Boolean).join(" · ")
       || (confirmed && t.status === "confirmed" && !t.courier && t.direction === "sent"
-        ? "Share the proof" : null),
+        ? "Share the handoff" : null),
   };
 }

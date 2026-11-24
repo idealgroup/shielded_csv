@@ -320,13 +320,8 @@ async fn pay(
     let Some((_, Ok(Delivered::Download(handoff)))) = paid.deliveries.into_iter().next() else {
         panic!("the payment's coin is handed back");
     };
-    let handoff: glass_wallet::service::Handoff = handoff.to_string().parse().unwrap();
-    assert!(matches!(
-        handoff,
-        glass_wallet::service::Handoff::Pending(_)
-    ));
     let receipts = payee
-        .receive(glass_wallet::service::Origin::Handoff(handoff))
+        .receive(glass_wallet::service::Origin::Direct(handoff))
         .await
         .unwrap();
     assert_eq!(receipts.received.len(), 1);
@@ -569,22 +564,25 @@ async fn unresolved_links_cannot_starve_another_transfer() {
     }
     // Four unresolved older keys cannot starve a newer key; nor can four
     // unresolved newest keys starve the oldest. Only these two resolve.
-    let oldest = alice.history()[0].nullifier.unwrap();
-    let newest = alice.history()[5].nullifier.unwrap();
     let txid = "ab".repeat(32);
-    node.index
-        .record(PublishedBlock {
-            height: 0,
-            block_hash: "00".repeat(32),
-            root: hex::encode(node.root().digest()),
-            complete: false,
-            ordinal: None,
-            txs: vec![PublishedTx {
-                txid: txid.clone(),
-                nullifiers: vec![oldest.to_string(), newest.to_string()],
-            }],
-        })
-        .unwrap();
+    for i in [0, 5] {
+        let transfer = &alice.history()[i];
+        // One DA transaction can carry several L2 blocks. Index each
+        // resolvable occurrence with the block root the wallet verified.
+        node.index
+            .record(PublishedBlock {
+                height: 0,
+                block_hash: "00".repeat(32),
+                root: hex::encode(transfer.anchor.unwrap().digest()),
+                complete: true,
+                ordinal: Some((i + 1) as u64),
+                txs: vec![PublishedTx {
+                    txid: txid.clone(),
+                    nullifiers: vec![transfer.nullifier.unwrap().to_string()],
+                }],
+            })
+            .unwrap();
+    }
     for _ in 0..3 {
         alice.update_ledger_state().await.unwrap();
     }
@@ -788,11 +786,9 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     else {
         panic!("the payment's proof is handed back");
     };
-    bob.receive(glass_wallet::service::Origin::Handoff(
-        proof.to_string().parse().unwrap(),
-    ))
-    .await
-    .unwrap();
+    bob.receive(glass_wallet::service::Origin::Direct(proof))
+        .await
+        .unwrap();
     assert!(bob.history().last().unwrap().txid.is_some());
     drop((alice, bob));
     node.stop().await;
@@ -1006,7 +1002,7 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
 }
 
 #[tokio::test]
-async fn l2_confirmation_survives_failed_consistency_and_reopen() {
+async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen() {
     let dir = std::env::temp_dir().join(format!("glass-l2-retry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
@@ -1047,13 +1043,16 @@ async fn l2_confirmation_survives_failed_consistency_and_reopen() {
     node.servers.push(task);
     let mut network = node.network.clone();
     network.vrpc = Some(url);
+    // An archive would supply the proof the vRPC cannot: here no service
+    // does, and nothing short of the proof confirms the payment.
+    network.archive = None;
     let mut alice = open_wallet(&network, &keyfile).await;
     assert!(alice.ratchet().await.is_err());
-    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    assert_eq!(alice.history()[0].status, Status::Published);
     assert_eq!(alice.wallet().pending_sigil(), Some(&pending));
     drop(alice);
     let mut alice = open_wallet(&node.network, &keyfile).await;
-    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    assert_eq!(alice.history()[0].status, Status::Published);
     alice.ratchet().await.unwrap();
     assert_eq!(alice.history()[0].status, Status::Confirmed);
     drop(alice);

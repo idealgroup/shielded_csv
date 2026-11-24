@@ -2034,40 +2034,13 @@ impl RangeNonInclusion {
         if !self.anchor_block.verify_tip(&anchor.digest()) {
             return false;
         }
-        let start = self.anchor_block.ordinal;
-        let Some((last, rest)) = self.tiles.split_last() else {
-            return false;
-        };
-        let b = uniqueness_window as u64;
-        let mut prev: Option<u64> = None;
-        for tile in rest.iter().chain(std::iter::once(last)) {
-            if !tile.verify(history_root, nullifier) {
-                return false;
-            }
-            let o = tile.block.ordinal;
-            // Every `ordinal` is an attacker-controlled wire field;
-            // `saturating_add` keeps the bounds honest without overflowing on
-            // adversarial values (which would panic under overflow-checks and
-            // merely wrap otherwise).
-            match prev {
-                // First tile must cover the anchor block: start ∈ [o-B+1, o].
-                None => {
-                    if o < start || o >= start.saturating_add(b) {
-                        return false;
-                    }
-                }
-                // Strictly forward, and no gap (advance by at most B).
-                Some(p) => {
-                    if o <= p || o > p.saturating_add(b) {
-                        return false;
-                    }
-                }
-            }
-            prev = Some(o);
-        }
-        // Coverage runs contiguously from the anchor, so ending at the root's
-        // newest leaf covers the whole range up to it.
-        last.block.verify_tip(history_root)
+        tiles_cover(
+            &self.tiles,
+            history_root,
+            nullifier,
+            self.anchor_block.ordinal,
+            uniqueness_window,
+        )
     }
 
     /// The last ordinal the range covers — the newest leaf of the root it
@@ -2075,6 +2048,55 @@ impl RangeNonInclusion {
     pub fn tip_ordinal(&self) -> Option<u64> {
         self.tiles.last().map(|tile| tile.block.ordinal)
     }
+}
+
+/// Whether `tiles` prove `nullifier` absent across every ordinal from
+/// `start` to `history_root`'s newest leaf, for consensus window
+/// `uniqueness_window` (`B`, under the precondition of
+/// [`RangeNonInclusion::verify`]): every tile verifies against
+/// `history_root`, the first tile's window reaches back to `start`,
+/// consecutive tiles advance by at most `B`, and the last tile is
+/// `history_root`'s newest leaf. `start` is the caller's to authenticate.
+pub fn tiles_cover(
+    tiles: &[HistoricalNonInclusion],
+    history_root: &Digest,
+    nullifier: &Nullifier,
+    start: u64,
+    uniqueness_window: u32,
+) -> bool {
+    let Some(last) = tiles.last() else {
+        return false;
+    };
+    let b = uniqueness_window as u64;
+    let mut prev: Option<u64> = None;
+    for tile in tiles {
+        if !tile.verify(history_root, nullifier) {
+            return false;
+        }
+        let o = tile.block.ordinal;
+        // Every `ordinal` is an attacker-controlled wire field;
+        // `saturating_add` keeps the bounds honest without overflowing on
+        // adversarial values (which would panic under overflow-checks and
+        // merely wrap otherwise).
+        match prev {
+            // First tile must cover the first block: start ∈ [o-B+1, o].
+            None => {
+                if o < start || o >= start.saturating_add(b) {
+                    return false;
+                }
+            }
+            // Strictly forward, and no gap (advance by at most B).
+            Some(p) => {
+                if o <= p || o > p.saturating_add(b) {
+                    return false;
+                }
+            }
+        }
+        prev = Some(o);
+    }
+    // Coverage runs contiguously from `start`, so ending at the root's
+    // newest leaf covers the whole range up to it.
+    last.block.verify_tip(history_root)
 }
 
 /// Full-history sigil queries, available only on a ledger that keeps the
@@ -2096,8 +2118,31 @@ impl Ledger<Archival> {
         &self,
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
-        let log = self.sigils.log();
-        let (ordinal, index, record) = log.find(nullifier)?;
+        self.archived_nullifier_inclusion_from(nullifier, 0)
+    }
+}
+
+impl<I: SigilStore> Ledger<I> {
+    /// First occurrence at or after `start`; consult complete records on archival ledgers.
+    pub fn canonical_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        if self.sigils.archival_log().is_some() {
+            self.archived_nullifier_inclusion_from(nullifier, start)
+        } else {
+            self.recent_nullifier_inclusion_from(nullifier, start)
+        }
+    }
+
+    fn archived_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        let log = self.sigils.archival_log()?;
+        let (ordinal, index, record) = log.find_from(nullifier, start)?;
         let (height, smt_root) = log.block_meta(ordinal)?;
         let leaves: Vec<Digest> = log
             .block_records(ordinal)?
@@ -2112,11 +2157,9 @@ impl Ledger<Archival> {
             sigil_root: block_tree::root(&leaves),
             history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
         };
-        debug_assert_eq!(
-            self.window.history().retrieve(&ordinal),
-            Some(block.leaf()),
-            "the sigil log's block must open the history leaf at its ordinal"
-        );
+        if self.window.history().retrieve(&ordinal) != Some(block.leaf()) {
+            return None;
+        }
         Some((record, block_proof, block))
     }
 }
@@ -2160,12 +2203,9 @@ impl<I: SigilStore> Ledger<I> {
     /// Locate the sigil that spent `nullifier` within the retained blocks
     /// (`B'` reach) and prove its inclusion: the record, its path in the
     /// block's sigil tree, and the block's commitment at its history ordinal,
-    /// under [`Self::root_after`] the block. The earliest retained occurrence,
-    /// as the archive's full-history lookup answers: a nullifier can recur
-    /// once out of the uniqueness window, but its first landing is the
-    /// finalisation, and a later sigil under the same key is only ever its
-    /// owner forking the account. `None` if no retained block accepted it —
-    /// the caller falls back to an archive.
+    /// under [`Self::root_after`] the block. This inspection query looks
+    /// for the earliest retained occurrence. A payment lookup uses
+    /// [`Self::recent_nullifier_inclusion_from`] with its history bound.
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
@@ -2173,8 +2213,52 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
-        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
-        for (idx, entry) in self.blocks.iter().enumerate() {
+        self.recent_nullifier_inclusion_from(nullifier, self.first_retained_ordinal())
+    }
+
+    /// The first ordinal whose sigil records are retained in the live deque.
+    pub fn first_retained_ordinal(&self) -> u64 {
+        self.history_leaf_count() - self.blocks.len() as u64
+    }
+
+    /// Whether a nullifier is absent from every block in the inclusive
+    /// interval `first..=last`. All of those blocks must still be retained,
+    /// and each block's full sigil tree must open its canonical history leaf.
+    pub fn retained_nullifier_absent(&self, nullifier: &Nullifier, first: u64, last: u64) -> bool {
+        let retained = self.first_retained_ordinal();
+        if first < retained || first > last || last >= self.history_leaf_count() {
+            return false;
+        }
+        (first..=last).all(|ordinal| {
+            let Some(entry) = self.blocks.get((ordinal - retained) as usize) else {
+                return false;
+            };
+            if entry.records.iter().any(|r| &r.nullifier == nullifier) {
+                return false;
+            }
+            let leaves: Vec<_> = entry
+                .records
+                .iter()
+                .map(SigilRecord::inclusion_leaf)
+                .collect();
+            let sigil_root = block_tree::root(&leaves);
+            sigil_root == entry.sigil_root
+                && self.window.history().retrieve(&ordinal)
+                    == Some(history_leaf(entry.height, &entry.smt_root, &sigil_root))
+        })
+    }
+
+    /// First retained occurrence at or after `start`. A positive result is
+    /// useful even if the requested start predates retention. A miss only
+    /// shows absence from the retained blocks.
+    pub fn recent_nullifier_inclusion_from(
+        &self,
+        nullifier: &Nullifier,
+        start: u64,
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        let deque_start = self.first_retained_ordinal();
+        let skip = usize::try_from(start.saturating_sub(deque_start)).ok()?;
+        for (idx, entry) in self.blocks.iter().enumerate().skip(skip) {
             let Some(position) = entry
                 .records
                 .iter()
@@ -2581,6 +2665,40 @@ mod tests {
         assert_eq!(recent.ordinal, 1);
         assert_eq!(archived.ordinal, 1);
         assert_eq!(recent, archived);
+    }
+
+    #[test]
+    fn retained_nullifier_absence_requires_complete_committed_records() {
+        let mut node = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(2, 4),
+            ..LedgerConfig::new(4)
+        });
+        for height in 1..=5 {
+            let anchor = node.root().digest();
+            let sigils = [
+                fresh_sigil(u128::from(height), anchor),
+                fresh_sigil(100 + u128::from(height), anchor),
+            ];
+            assert_eq!(node.ingest_block(height, [bundle(&sigils)]).accepted, 2);
+        }
+
+        assert_eq!(node.first_retained_ordinal(), 2);
+        let absent = sigil(1000).nullifier();
+        assert!(node.retained_nullifier_absent(&absent, 2, 3));
+        assert!(!node.retained_nullifier_absent(&absent, 1, 3));
+        assert!(!node.retained_nullifier_absent(&absent, 3, 6));
+        assert!(!node.retained_nullifier_absent(&absent, 3, 2));
+
+        let spent = sigil(2).nullifier();
+        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
+        node.blocks[0]
+            .records
+            .retain(|record| record.nullifier != spent);
+        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
+        assert!(node.retained_nullifier_absent(&spent, 3, 3));
+
+        node.blocks[1].height += 1;
+        assert!(!node.retained_nullifier_absent(&spent, 3, 3));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_wallet::{CoinProof, Wallet};
+use glass_wallet::Wallet;
 use tokio::sync::Mutex;
 
 /// The consensus window the nodes run: the smallest window a
@@ -321,7 +321,14 @@ async fn courier_delivery_and_receive_through_the_binary() {
     );
     let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
-    let mut forged: CoinProof = proof.parse().unwrap();
+    assert!(
+        proof
+            .parse::<glass_wallet::message::DetachedHandoff>()
+            .is_ok()
+    );
+    let mut forged = load(&alice_key)
+        .coin_proof(&code.parse().unwrap(), WINDOW)
+        .unwrap();
     forged.anchor = StateRoot([0xab; 32]);
     let first = nodes.courier.list(&bob.address(), 0).unwrap()[0].posted_at;
     nodes
@@ -350,8 +357,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
     assert!(err.contains("handed over to the courier"), "{err}");
-    // A bare address names no courier: the proof is the sender's to hand
-    // over.
+    // A request without a courier uses a detached handoff.
     let carol_hex = request_to(&carol);
     let (ok, out, err) = glass(
         &dir,

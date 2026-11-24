@@ -4,7 +4,7 @@
 use super::*;
 use glass_core::relations::coin::CoinHandoff;
 use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
+use glass_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_wallet::service::{Error, Handoff, Origin};
 use glass_wallet::storage::{MemoryStorage, Storage};
@@ -91,7 +91,12 @@ impl Payments {
         payee
             .resign(&PaymentRequest {
                 courier: self.node.network.courier.clone(),
-                ..PaymentRequest::new(Chain::Local, payee.opening(), [0; 16])
+                ..PaymentRequest::new(
+                    Chain::Local,
+                    self.node.network.id(),
+                    payee.opening(),
+                    [0; 16],
+                )
             })
             .unwrap()
     }
@@ -114,6 +119,7 @@ impl Payments {
                             uniqueness_window: CONSENSUS.uniqueness_window,
                             max_anchor_age: CONSENSUS.max_anchor_age,
                             sequencing: CONSENSUS.sequencing,
+                            root: None,
                         })
                     }),
                 )
@@ -245,12 +251,18 @@ impl Transport for ProofFault {
                         date: None,
                     });
                 }
-                let mut proof: AttestedResponse<RangeNonInclusionResponse> =
+                let mut proof: AttestedResponse<CandidateExpiryResponse> =
                     glass_core::wire::decode_exact(&response.body).unwrap();
                 match self.fault {
-                    Fault::ExpiryOrdinal => {
-                        proof.response.range.tiles.last_mut().unwrap().block.ordinal = u64::MAX
-                    }
+                    // Before a block lands after the candidate's root the
+                    // response has no tile whose ordinal to forge, and
+                    // then it answers for another nullifier.
+                    Fault::ExpiryOrdinal => match proof.response.tiles.last_mut() {
+                        Some(tile) => tile.block.ordinal = u64::MAX,
+                        None => {
+                            proof.response.nullifier = glass_core::claim::sigil::Nullifier::RESERVED
+                        }
+                    },
                     Fault::ExpiryRoot => {
                         proof.response.root = StateRoot([42; 32]);
                         proof.attestation = None;
@@ -466,6 +478,81 @@ async fn l2_expiry_requires_authenticated_absence_and_the_anchor_age_boundary() 
         assert_eq!(receipts.pending, 0);
     }
     assert!(alice.ratchet_pending());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
+    use axum::response::IntoResponse;
+
+    let mut fixture = Payments::start("lagged-expiry").await;
+    let mut bob = fixture.wallet().await;
+    let mut alice = fixture.withheld(&bob, &[3]).await;
+    alice.deliver_pending().await;
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    let signed = *alice.wallet().pending_sigil().unwrap();
+    let vrpc_url = fixture.node.network.vrpc.as_deref().unwrap();
+    let expiry_url = format!(
+        "{vrpc_url}/non-inclusion-range/{}/{}/deadline",
+        signed.nullifier(),
+        hex::encode(signed.anchor),
+    );
+    let short = ReqwestTransport::new()
+        .get(&expiry_url, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(short.status, 200);
+    // No block has landed since the candidate's root: nothing is covered.
+    let proof: AttestedResponse<CandidateExpiryResponse> =
+        glass_core::wire::decode_exact(&short.body).unwrap();
+    let end = StateRoot(signed.anchor);
+    assert_eq!(proof.response.root, end);
+    assert_eq!(
+        proof
+            .response
+            .verify(&signed.nullifier(), &end, CONSENSUS.uniqueness_window),
+        Some(0)
+    );
+
+    fixture.advance(CONSENSUS.max_anchor_age).await;
+    let end = bob.wallet().to_keyfile();
+    let shadow = Arc::new(Mutex::new(FullVrpc::with_ledger(
+        VrpcConfig {
+            uniqueness_window: CONSENSUS.uniqueness_window,
+            max_anchor_age: CONSENSUS.max_anchor_age,
+            retention: B,
+        },
+        fixture.node.ledger.clone(),
+    )));
+    let (url, task) = serve(
+        glass_node::vrpc::router(
+            shadow,
+            fixture.node.index.clone(),
+            Attestations::local(
+                validator_key(),
+                ValidatorLedger::Full(fixture.node.ledger.clone()),
+            ),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let short = short.body.clone();
+                async move {
+                    if request.uri().path().ends_with("/deadline") {
+                        return short.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        )),
+    )
+    .await;
+    fixture.node.servers.push(task);
+    fixture.node.network.vrpc = Some(url);
+    bob = fixture.open(&end, ReqwestTransport::shared()).await;
+    let receipts = bob.complete_incoming().await.unwrap();
+    assert_eq!(receipts.rejected, 1);
+    assert_eq!(receipts.pending, 0);
+    assert_eq!(bob.balance(), Value(0));
     fixture.finish().await;
 }
 

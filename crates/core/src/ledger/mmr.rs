@@ -725,6 +725,16 @@ impl MmrAccumulator {
             && Self::verify_inclusion_at(root, item, leaf_index, proof)
     }
 
+    /// The authenticated number of appended leaves between these roots.
+    pub fn verified_extension(
+        new_root: &Digest,
+        prev_root: &Digest,
+        proof: &MmrConsistencyProof,
+    ) -> Option<u64> {
+        Self::verify_consistency(new_root, prev_root, proof)
+            .then_some(proof.incremental.len() as u64)
+    }
+
     /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
     /// trusted root) extends `prev_root` by an append-only sequence.
     ///

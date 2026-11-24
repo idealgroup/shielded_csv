@@ -152,8 +152,8 @@ startup.
 
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements. It changes the proof and handoff
-encodings. Wallet keyfiles and backups use format 31, and bridge stores use
-format 2. Earlier files are refused. The version changes the network identity
+encodings. Wallet keyfiles and backups took format 31 with it, and bridge
+stores use format 2. Earlier files are refused. The version changes the network identity
 and genesis root. L2 block and signature encodings and the ledger sidecar
 layout (format 23) remain the same, and nodes require a fresh version-17 history.
 
@@ -172,6 +172,12 @@ scan again from that origin, not from the tip. The
 L1-sequenced demo scans under a new marker and sees none of the earlier
 publications; the validator-sequenced demo and staging, on their retained
 markers, read the earlier batches and reject them.
+
+Consensus version 19 introduces deployment-bound requests and sealed detached
+handoffs. The new consensus version derives a new network identity and genesis
+while retaining version 17's DA, Merkle and proof encodings. Use a fresh
+history and wallets, drain pending activity on the earlier demo deployment, and
+reissue requests and contact cards. Keyfiles and backups use format 33.
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -226,9 +232,9 @@ uniqueness_window: B, proof }`, which both handoffs use (`crates/core/src/relati
   (`Wallet::coin_proof`, from the `Finalisation` the ratchet keeps). The two
   are the same proof; it never depends on the sender's ratchet.
 
-Both go over the wire as a `CoinHandoff`, a tagged bincode enum (`Proof` or
-`Pending`), so neither reads as the other, and as a hex string for a manual
-handoff. Here `R` is the count-bound digest of the bagged MMR peaks, and
+Both use a tagged bincode `CoinHandoff` payload (`Proof` or `Pending`).
+The wallet encrypts it for the recipient in courier messages and in
+[detached handoffs](spec.md#courier-messages). Here `R` is the count-bound digest of the bagged MMR peaks, and
 `N` is the account's sent-coin count at preparation. Every coin one sigil
 finalises shares `R`, `N` and the time, so payees can tell they were paid
 together. One prepared sigil serves every coin it finalises.
@@ -268,8 +274,10 @@ by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
 what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
 `H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
-(`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
-the spec's recipient-unique identifier with no prescribed derivation.
+(`claim::coin::coin_identifier`, protocol format). The
+[Send relation](spec.md#send-outgoing-coin) computes it from the post-debit
+state, whose hash binds the sender identity, balance and public key, and the
+authenticated append index.
 The account's two coin sets are **accumulators over coin leaves**,
 and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
 and the **finalised index**, so the sigil signs a state's coins' terms onto
@@ -472,20 +480,21 @@ payload takes `40 + 100k + 33g + 96n` bytes (`BATCH_OVERHEAD`,
 
 What a payee hands a payer (`glass_wallet::request`), modelled on Taproot
 Assets addresses: a bech32m string whose human-readable part names the
-network — `scsv` (mainnet), `tscsv` (Mutinynet and other test networks),
+chain family — `scsv` (mainnet), `tscsv` (Mutinynet and other test networks),
 `rscsv` (a local, in-memory ledger) — and whose data is a TLV stream, each
 record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 (1 byte below `0xfd`, else a marker and 2, 4 or 8 bytes big-endian):
 
 | Type | Field | Value |
 |---|---|---|
-| 0 | version | `u8`, required, `0` |
+| 0 | version | `u8`, required, `1` |
 | 2 | address | 64 bytes, required: the opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `H(0x04 ‖ Q ‖ b)` |
 | 3 | courier | UTF-8 URL, `https` or, for a loopback host only, `http`, with no userinfo, query or fragment: where the payer delivers the coin handoff |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
 | 8 | nonce | 16 random bytes, required: tells otherwise equal requests apart |
 | 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
+| 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -499,10 +508,11 @@ register a handler for, and a payer reads either prefix. The web app's copied
 and shared links and QR codes are `https://<site>/#pay=<request>` instead,
 which a first-time visitor or a camera app can open, and whose request, after
 the `#`, never reaches the site's server; the web app reads that form and the
-`?pay=<request>` one earlier versions handed out, the CLI neither. A payer refuses a
-request for another network, and a bare address is no request: it carries no
-key to check a signature by. Without a courier the payer hands the coin proof
-over itself. A payee can also send a request to a contact, as an authenticated
+`?pay=<request>` one earlier versions handed out, the CLI neither. The
+wallet checks the signature, chain family and signed deployment ID before
+debiting. Older version 0 requests and contact cards must be reissued. A bare
+address lacks the key that signs the request and seals the handoff. Without a courier the payer hands over a
+recipient-sealed file or text. A payee can also send a request to a contact, as an authenticated
 courier message to the card the contact gave it, where the contact's wallet finds
 it ([incoming requests](wallet.md#contacts-and-authenticated-messages)).
 
@@ -518,8 +528,9 @@ H_req(len ‖ hrp ‖ records)
 the BIP340 tagged SHA-256 hash with tag `scsv/request` (`glass_core::courier`),
 of the network's human-readable part, length-prefixed (BigSize), and the bytes
 of the records in order without the signature record (**protocol format**,
-pinned in tests). Unknown odd records are covered: a payer keeps them and
-re-encodes to the signed bytes. A request whose signature does not verify is
+pinned in tests). The signed records include the full deployment ID.
+Unknown odd records are signed and retained so the payer can re-encode the
+request to the signed bytes. A request whose signature does not verify is
 refused when read (`PaymentRequest::decode`), and the hash also names the
 request (`PaymentRequest::request_hash`). The signature shows that the owner of
 the paid address made the request with exactly these fields, and names no
@@ -527,6 +538,10 @@ sender. A wallet signs requests for its own issued addresses only
 (`Wallet::signed_request`); a contact card is such a request for any amount.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`).
+
+A typed request must use the dedicated fields for the courier, amount and
+memo. The wallet rejects those types in the extension records before
+debiting so the payment uses the signed terms.
 
 ## Account backups
 
@@ -597,11 +612,9 @@ A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
 `opening` is `Onchain { script, salt }` (bincode variant 0) or
 `Lightning { invoice, salt }` (variant 1). Its bincode form is hex on the
 command line, and the bridge's answers are
-JSON ([API](../API.md#bridge)). The implementation's coin identifier already
-binds the post-debit state, index, recipient and amount
-([status](status.md)), so keying the bridge's paid set by the leaf rather
-than by the identifier changes nothing here; it is the spec's choice, where
-`coinTag` is the sender's.
+JSON ([API](../API.md#bridge)). The coin identifier binds the sender state,
+append index, recipient and amount, so independent debits to the same
+commitment and amount have distinct withdrawal keys.
 
 Consensus version 12 adds the typed opening and Lightning hash domain. The
 onchain commitment, withdrawal key and acknowledgement preimages are unchanged;

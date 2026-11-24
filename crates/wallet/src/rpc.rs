@@ -13,8 +13,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::ledger::mmr::MmrConsistencyProof;
 use glass_core::parameters::{Consensus, ConsensusMismatch};
 use glass_core::validator::AttestedResponse;
+use glass_core::vrpc::RootConsistencyResponse;
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -66,6 +68,17 @@ pub struct BlockPublications {
     pub block_hash: String,
     /// The transactions carrying the block's bundles, display hex.
     pub txids: Vec<String>,
+}
+
+/// A service's answer to a request for a consistency proof of bounded span
+/// ([`HttpClient::root_consistency_within`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedConsistency {
+    Proof(MmrConsistencyProof),
+    /// A root is not in the service's history (another service may have it).
+    Unknown,
+    /// The roots are further apart than the bound asked for.
+    TooFar,
 }
 
 /// The most a proof service may answer with. Range proofs grow with the gap
@@ -192,6 +205,49 @@ impl HttpClient {
     ) -> Result<Option<PublicationLocation>, ClientError> {
         self.get_json_optional(&format!("publication/{}", hex::encode(nullifier.0)))
             .await
+    }
+
+    /// A root-consistency proof from `from` to `to` if they are at most
+    /// `max_leaves` blocks apart (`GET
+    /// /consistency-roots/{from}/{to}?max_leaves=`). The service refuses a
+    /// longer one (`422`) instead of sending it, so a caller that only
+    /// accepts a short extension never has to receive a long one: a proof
+    /// carries a hash for every block between its roots.
+    pub async fn root_consistency_within(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+        max_leaves: u64,
+    ) -> Result<BoundedConsistency, ClientError> {
+        let path = format!(
+            "consistency-roots/{}/{}?max_leaves={max_leaves}",
+            hex::encode(from.digest()),
+            hex::encode(to.digest()),
+        );
+        match self.get_optional::<RootConsistencyResponse>(&path).await {
+            Ok(Some(response)) => Ok(BoundedConsistency::Proof(response.proof)),
+            Ok(None) => Ok(BoundedConsistency::Unknown),
+            Err(ClientError::Status(422)) => Ok(BoundedConsistency::TooFar),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn publication_at(
+        &self,
+        nullifier: &Nullifier,
+        root: Option<&StateRoot>,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        match root {
+            Some(root) => {
+                self.get_json_optional(&format!(
+                    "publication/{}?root={}",
+                    hex::encode(nullifier.0),
+                    hex::encode(root.digest()),
+                ))
+                .await
+            }
+            None => self.publication(nullifier).await,
+        }
     }
 
     /// The publications of the block whose commit produced `root`

@@ -33,6 +33,21 @@ pub struct PublisherStatus {
     /// it, which runs L1 sequencing.
     #[serde(default)]
     pub sequencing: glass_core::parameters::Sequencing,
+    /// The root of the ledger the publisher admits sigils against, in hex;
+    /// absent from a node that predates it. It is the publisher's word, not
+    /// evidence: a wallet uses it only to choose among roots it holds
+    /// attested ([`Self::root`]).
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
+impl PublisherStatus {
+    /// The root the publisher reports, if it reports a well-formed one.
+    pub fn root(&self) -> Option<glass_core::ledger::StateRoot> {
+        let mut digest = [0u8; 32];
+        hex::decode_to_slice(self.root.as_deref()?, &mut digest).ok()?;
+        Some(glass_core::ledger::StateRoot(digest))
+    }
 }
 
 /// Errors talking to a publisher.

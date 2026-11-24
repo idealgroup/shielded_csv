@@ -86,6 +86,7 @@ use tokio::time::Instant as RecoveryInstant;
 
 use glass_core::account::BalanceError;
 use glass_core::hash::Digest as AddressDigest;
+use glass_core::parameters::NetworkId;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
@@ -619,6 +620,7 @@ pub struct Faucet {
     cutoff: Option<(u32, String)>,
     http: reqwest::Client,
     chain: Chain,
+    network_id: NetworkId,
     /// What a day's token pays, and what an enrolment's first token pays.
     amount: Value,
     first_amount: Value,
@@ -914,6 +916,7 @@ impl Faucet {
         let dir = data_dir.join("wallet");
         let keyfile = dir.join("wallet.bin");
         let chain = network.chain;
+        let network_id = network.id();
         // Held for the rest of this function, so two starts cannot both
         // find an older keyfile and one rename the other's fresh directory
         // away. It sits in `data_dir`, beside `wallet/`, which may be renamed
@@ -1096,6 +1099,7 @@ impl Faucet {
                 .timeout(Duration::from_secs(15))
                 .build()?,
             chain,
+            network_id,
             amount,
             first_amount,
             welcome_budget: section.welcome_budget,
@@ -1236,7 +1240,7 @@ impl Faucet {
     /// The payment request a claim or welcome pays, if the faucet can pay
     /// it `amount`.
     fn payable(&self, request: &str, amount: Value) -> Option<PaymentRequest> {
-        let request = PaymentRequest::parse(request, self.chain).ok()?;
+        let request = PaymentRequest::parse(request, self.chain, self.network_id).ok()?;
         (request.courier.as_deref() == Some(&self.courier)
             && request.amount_to_pay(Some(amount)).is_ok())
         .then_some(request)

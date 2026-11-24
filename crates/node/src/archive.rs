@@ -19,6 +19,8 @@
 //! Routes:
 //! - `GET /health`          — liveness probe.
 //! - `GET /status`          — consensus, DA marker and tip height (JSON).
+//! - `GET /tip`             — an `AttestedResponse<`[`TipResponse`](glass_core::vrpc::TipResponse)`>`:
+//!   the ledger's current root (bincode).
 //! - `GET /inclusion/{hex}` — an `AttestedResponse<`[`InclusionResponse`](glass_core::vrpc::InclusionResponse)`>`
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — an
@@ -28,7 +30,7 @@
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
-//!   two roots (hex), over any gap.
+//!   two roots (hex), over any gap, or at most `?max_leaves=` (else 422).
 //! - `GET /publication/{hex}`, `GET /publications/{root}` — where a sigil
 //!   and a root's block sit on the DA layer (JSON); see
 //!   [`PublicationIndex`].
@@ -37,22 +39,22 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{parse_nullifier, proving, reading};
+use crate::rpc::{ConsistencyQuery, parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::serving::WithLedger;
 use glass_core::ledger::{Archival, Ledger, StateRoot};
-use glass_core::vrpc::{self, FullVrpc, MAX_CONSISTENCY_LEAVES};
+use glass_core::vrpc::{self, FullVrpc};
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
@@ -150,7 +152,13 @@ pub fn router<A: ServedArchive>(
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<A>))
+        .route("/tip", get(tip::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
+        .route("/inclusion/{nullifier}/{anchor}", get(inclusion_from::<A>))
+        .route(
+            "/non-inclusion-range/{nullifier}/{anchor}/deadline",
+            get(candidate_expiry::<A>),
+        )
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}/{end}",
             get(range_non_inclusion_as_of::<A>),
@@ -199,6 +207,73 @@ async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl 
         scan_start_height: config.scan_start_height,
         tip_height: archive.tip_height(),
     })
+}
+
+/// The ledger's current root, with the validator's signature over it when
+/// the node has one. A wallet whose vRPC cannot name a root it can use asks
+/// here for one; the response is the same size whatever the history.
+async fn tip<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl IntoResponse {
+    let ledger = state.reader();
+    let response = reading(move || {
+        ledger.with_ledger(|ledger| vrpc::TipResponse {
+            root: ledger.root(),
+            tip_height: ledger.last_height(),
+        })
+    })
+    .await;
+    state.serve(&response, &response.root).await
+}
+
+#[derive(Deserialize)]
+struct InclusionQuery {
+    #[serde(default)]
+    inclusive: bool,
+}
+
+async fn inclusion_from<A: ServedArchive>(
+    State(state): State<ArchiveState<A>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+    Query(query): Query<InclusionQuery>,
+) -> impl IntoResponse {
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let start = if query.inclusive {
+        vrpc::InclusionStart::At(anchor)
+    } else {
+        vrpc::InclusionStart::After(anchor)
+    };
+    let ledger = state.reader();
+    let response = reading(move || vrpc::canonical_inclusion_from(&ledger, nullifier, start)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no publication available from that root",
+        )
+            .into_response(),
+    }
+}
+
+async fn candidate_expiry<A: ServedArchive>(
+    State(state): State<ArchiveState<A>>,
+    Path((nullifier, anchor)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let ledger = state.reader();
+    let response = proving(move || vrpc::candidate_expiry(&ledger, nullifier, &anchor)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "no exclusion proof available through the deadline",
+        )
+            .into_response(),
+    }
 }
 
 async fn inclusion<A: ServedArchive>(
@@ -272,13 +347,14 @@ async fn range_non_inclusion_as_of<A: ServedArchive>(
 async fn consistency_roots<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((from, to)): Path<(String, String)>,
+    Query(query): Query<ConsistencyQuery>,
 ) -> impl IntoResponse {
     let (from, to) = match (parse_nullifier(&from), parse_nullifier(&to)) {
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
     let ledger = state.reader();
-    let proof =
-        proving(move || vrpc::root_consistency(&ledger, &from, &to, MAX_CONSISTENCY_LEAVES)).await;
+    let max_leaves = query.max_leaves();
+    let proof = proving(move || vrpc::root_consistency(&ledger, &from, &to, max_leaves)).await;
     crate::rpc::consistency(proof, "")
 }

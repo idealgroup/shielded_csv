@@ -48,7 +48,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // and passes it through recursive verification.
 // Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
 // tag, the node merge included. It changes every hash, root and signature.
-pub const CONSENSUS_VERSION: u32 = 18;
+// Version 19 scopes signed payment requests and detached handoffs to the
+// deployment. The consensus version also scopes the network's genesis.
+pub const CONSENSUS_VERSION: u32 = 19;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

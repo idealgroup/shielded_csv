@@ -6,11 +6,13 @@
 //! ([`glass_core::wire`]): a variant tag, then its fields. A card or request
 //! is carried as its bech32m text, which holds its own signature.
 
-use glass_core::courier::{Purpose, envelope_info, open, seal};
+use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
 use glass_core::hash::{Digest, hash_bytes};
+use glass_core::parameters::NetworkId;
 use glass_core::relations::coin::CoinHandoff;
 use glass_core::resource::id::{Address, AddressOpening, PrivateKey, PublicKey};
 use glass_core::wire;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use crate::request::PaymentRequest;
@@ -139,17 +141,13 @@ pub fn seal_message(
     let address = to.address();
     let info = envelope_info(hrp, Purpose::Message, &address);
     if let (Some(sender), CourierMessage::Handoff { handoff }) = (sender, message) {
-        let attribution = seal(
-            &to.key,
-            Some(sender),
+        let message = attributed_handoff(
+            to,
+            sender,
             &envelope_info(hrp, Purpose::Attribution, &address),
-            &hash_bytes(&wire::encode(handoff)),
+            handoff.clone(),
             &mut rng,
         );
-        let message = CourierMessage::AttributedHandoff {
-            handoff: handoff.clone(),
-            attribution,
-        };
         return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
     }
     Some(seal(&to.key, sender, &info, &message.encode()?, &mut rng))
@@ -166,7 +164,37 @@ pub fn verifies_attribution(
     attribution: &[u8],
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &address);
-    open(key, Some(sender), &info, attribution)
+    verifies_handoff_attribution(&info, key, sender, handoff, attribution)
+}
+
+fn attributed_handoff(
+    to: &AddressOpening,
+    sender: &PrivateKey,
+    info: &Digest,
+    handoff: CoinHandoff,
+    rng: &mut impl rand::Rng,
+) -> CourierMessage {
+    let attribution = seal(
+        &to.key,
+        Some(sender),
+        info,
+        &hash_bytes(&wire::encode(&handoff)),
+        rng,
+    );
+    CourierMessage::AttributedHandoff {
+        handoff,
+        attribution,
+    }
+}
+
+fn verifies_handoff_attribution(
+    info: &Digest,
+    key: &PrivateKey,
+    sender: &PublicKey,
+    handoff: &CoinHandoff,
+    attribution: &[u8],
+) -> bool {
+    open(key, Some(sender), info, attribution)
         .is_some_and(|digest| digest == hash_bytes(&wire::encode(handoff)))
 }
 
@@ -182,6 +210,172 @@ pub fn open_message(
 ) -> Option<CourierMessage> {
     let info = envelope_info(hrp, Purpose::Message, &opening.address());
     CourierMessage::decode(&open(key, sender, &info, envelope)?)
+}
+
+const DIRECT_PREFIX: &str = "glass-handoff-v1:";
+const SALT_BYTES: usize = 16;
+const SELECTOR_BYTES: usize = 32;
+const DIRECT_HEADER: usize = SALT_BYTES + SELECTOR_BYTES;
+const MAX_CIPHERTEXT_BYTES: usize = 512 * 1024;
+const MIN_CIPHERTEXT_BYTES: usize = ENC_BYTES + 16;
+
+/// A recipient-sealed handoff for direct transfer as text. A fresh salt lets
+/// the receiving wallet find its key without exposing a stable address.
+/// Someone who already knows an address can test whether the selector is its.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedHandoff {
+    salt: [u8; SALT_BYTES],
+    selector: Digest,
+    ciphertext: Vec<u8>,
+}
+
+impl DetachedHandoff {
+    /// Largest text export, allowing a trailing CRLF after the encoded bytes.
+    pub const MAX_TEXT_BYTES: usize =
+        DIRECT_PREFIX.len() + 2 * (DIRECT_HEADER + MAX_CIPHERTEXT_BYTES) + 2;
+
+    pub(crate) fn seal(
+        network: NetworkId,
+        to: &AddressOpening,
+        sender: Option<&PrivateKey>,
+        handoff: CoinHandoff,
+    ) -> Option<Self> {
+        let recipient = to.address();
+        if handoff.coin().recipient != recipient {
+            return None;
+        }
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let salt = rng.random();
+        let selector = direct_hash("scsv/direct-selector/v1", network, recipient, &salt);
+        let info = direct_hash("scsv/direct-handoff/v1", network, recipient, &salt);
+        let message = match sender {
+            Some(sender) => attributed_handoff(
+                to,
+                sender,
+                &direct_hash("scsv/direct-attribution/v1", network, recipient, &salt),
+                handoff,
+                &mut rng,
+            ),
+            None => CourierMessage::Handoff { handoff },
+        };
+        let plaintext = message.encode()?;
+        if plaintext.len() > MAX_CIPHERTEXT_BYTES - MIN_CIPHERTEXT_BYTES {
+            return None;
+        }
+        let ciphertext = seal(&to.key, None, &info, &plaintext, &mut rng);
+        Some(Self {
+            salt,
+            selector,
+            ciphertext,
+        })
+    }
+
+    pub(crate) fn is_to(&self, network: NetworkId, address: Address) -> bool {
+        direct_hash("scsv/direct-selector/v1", network, address, &self.salt) == self.selector
+    }
+
+    pub(crate) fn open(
+        &self,
+        network: NetworkId,
+        address: Address,
+        key: &PrivateKey,
+    ) -> Option<(CoinHandoff, Option<Vec<u8>>)> {
+        if !self.is_to(network, address) {
+            return None;
+        }
+        let info = direct_hash("scsv/direct-handoff/v1", network, address, &self.salt);
+        let (handoff, attribution) =
+            match CourierMessage::decode(&open(key, None, &info, &self.ciphertext)?)? {
+                CourierMessage::Handoff { handoff } => (handoff, None),
+                CourierMessage::AttributedHandoff {
+                    handoff,
+                    attribution,
+                } => (handoff, Some(attribution)),
+                _ => return None,
+            };
+        (handoff.coin().recipient == address).then_some((handoff, attribution))
+    }
+
+    pub(crate) fn verifies_attribution(
+        &self,
+        network: NetworkId,
+        recipient: Address,
+        key: &PrivateKey,
+        sender: &PublicKey,
+        handoff: &CoinHandoff,
+        attribution: &[u8],
+    ) -> bool {
+        let info = direct_hash("scsv/direct-attribution/v1", network, recipient, &self.salt);
+        verifies_handoff_attribution(&info, key, sender, handoff, attribution)
+    }
+}
+
+fn direct_hash(tag: &str, network: NetworkId, address: Address, salt: &[u8; SALT_BYTES]) -> Digest {
+    let mut preimage = [0; 32 + 32 + SALT_BYTES];
+    preimage[..32].copy_from_slice(&network.0);
+    preimage[32..64].copy_from_slice(&address.0);
+    preimage[64..].copy_from_slice(salt);
+    tagged_hash(tag, &preimage)
+}
+
+impl std::fmt::Display for DetachedHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{DIRECT_PREFIX}{}{}{}",
+            hex::encode(self.salt),
+            hex::encode(self.selector),
+            hex::encode(&self.ciphertext)
+        )
+    }
+}
+
+/// The text was not a supported detached handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetachedHandoffParseError;
+
+impl std::fmt::Display for DetachedHandoffParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a sealed coin handoff is required: ask the sender to export it with deliver")
+    }
+}
+
+impl std::error::Error for DetachedHandoffParseError {}
+
+impl std::str::FromStr for DetachedHandoff {
+    type Err = DetachedHandoffParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() > Self::MAX_TEXT_BYTES {
+            return Err(DetachedHandoffParseError);
+        }
+        // A redirected CLI export includes one line ending. Keep the rest
+        // of the framing exact for both file and text imports.
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        let encoded = text
+            .strip_prefix(DIRECT_PREFIX)
+            .ok_or(DetachedHandoffParseError)?;
+        if !(2 * (DIRECT_HEADER + MIN_CIPHERTEXT_BYTES)
+            ..=2 * (DIRECT_HEADER + MAX_CIPHERTEXT_BYTES))
+            .contains(&encoded.len())
+            || !encoded
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(DetachedHandoffParseError);
+        }
+        let bytes = hex::decode(encoded).map_err(|_| DetachedHandoffParseError)?;
+        Ok(Self {
+            salt: bytes[..SALT_BYTES].try_into().expect("checked size"),
+            selector: bytes[SALT_BYTES..DIRECT_HEADER]
+                .try_into()
+                .expect("checked size"),
+            ciphertext: bytes[DIRECT_HEADER..].to_vec(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -200,9 +394,14 @@ mod tests {
             key: key.derive_pubkey(),
             binding: [n; 32],
         };
-        let request = PaymentRequest::new(Chain::Local, opening, [n; 16])
-            .signed(&key)
-            .unwrap();
+        let request = PaymentRequest::new(
+            Chain::Local,
+            glass_core::parameters::NetworkId::unbound(),
+            opening,
+            [n; 16],
+        )
+        .signed(&key)
+        .unwrap();
         (request, key)
     }
 
@@ -262,7 +461,7 @@ mod tests {
         }
         // An unsigned card is not sent, and a card whose text is changed is
         // not read.
-        let unsigned = PaymentRequest::new(Chain::Local, card.opening, [1; 16]);
+        let unsigned = PaymentRequest::new(Chain::Local, card.network, card.opening, [1; 16]);
         assert_eq!(CourierMessage::Request { request: unsigned }.encode(), None);
         let mut forged = wire::encode(&Wire::Request {
             request: card.encode().unwrap(),
@@ -271,6 +470,111 @@ mod tests {
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(CourierMessage::decode(&forged), None);
         assert_eq!(CourierMessage::decode(b"garbage"), None);
+    }
+
+    #[test]
+    fn detached_handoff_text_requires_exact_framing() {
+        let payload = "ab".repeat(DIRECT_HEADER + MIN_CIPHERTEXT_BYTES);
+        let text = format!("{DIRECT_PREFIX}{payload}");
+        let handoff = text.parse::<DetachedHandoff>().unwrap();
+        for ending in ["", "\n", "\r\n"] {
+            assert_eq!(
+                format!("{text}{ending}")
+                    .parse::<DetachedHandoff>()
+                    .unwrap(),
+                handoff
+            );
+        }
+        for malformed in [
+            format!("{DIRECT_PREFIX}{}", payload.to_ascii_uppercase()),
+            format!(" {text}"),
+            format!("\u{feff}{text}"),
+            format!("{text}\u{00a0}"),
+            format!("{text}\r"),
+            format!("{text}\n\n"),
+        ] {
+            assert_eq!(
+                malformed.parse::<DetachedHandoff>(),
+                Err(DetachedHandoffParseError)
+            );
+        }
+    }
+
+    #[test]
+    fn detached_handoffs_bind_the_recipient_and_network_and_hide_the_payload() {
+        assert_eq!(
+            hex::encode(direct_hash(
+                "scsv/direct-handoff/v1",
+                NetworkId([1; 32]),
+                Address([2; 32]),
+                &[3; 16],
+            )),
+            "8a77682e4c7501166d093d8fbdc234a8225991618c286cce5b2d313650dcaa87"
+        );
+        let (to, key) = card(1);
+        let (_, sender) = card(2);
+        let (other, other_key) = card(3);
+        let network = NetworkId([1; 32]);
+        let another_network = NetworkId([2; 32]);
+        let handoff = handoff();
+        assert!(DetachedHandoff::seal(network, &other.opening, None, handoff.clone()).is_none());
+
+        let sealed =
+            DetachedHandoff::seal(network, &to.opening, Some(&sender), handoff.clone()).unwrap();
+        let again =
+            DetachedHandoff::seal(network, &to.opening, Some(&sender), handoff.clone()).unwrap();
+        assert_ne!(sealed.selector, again.selector);
+        assert_ne!(sealed.ciphertext, again.ciphertext);
+
+        let text = sealed.to_string();
+        let parsed: DetachedHandoff = text.parse().unwrap();
+        assert_eq!(parsed, sealed);
+        assert!(text.parse::<CoinHandoff>().is_err());
+        assert!(handoff.to_string().parse::<DetachedHandoff>().is_err());
+        assert!(
+            text.replacen("v1", "v2", 1)
+                .parse::<DetachedHandoff>()
+                .is_err()
+        );
+        assert!(parsed.open(network, to.address(), &other_key).is_none());
+        assert!(parsed.open(another_network, to.address(), &key).is_none());
+        assert!(parsed.open(network, other.address(), &other_key).is_none());
+
+        let (opened, attribution) = parsed.open(network, to.address(), &key).unwrap();
+        assert_eq!(opened, handoff);
+        let attribution = attribution.unwrap();
+        assert!(parsed.verifies_attribution(
+            network,
+            to.address(),
+            &key,
+            &sender.derive_pubkey(),
+            &handoff,
+            &attribution,
+        ));
+        assert!(!again.verifies_attribution(
+            network,
+            to.address(),
+            &key,
+            &sender.derive_pubkey(),
+            &handoff,
+            &attribution,
+        ));
+
+        let mut corrupted = parsed.clone();
+        *corrupted.ciphertext.last_mut().unwrap() ^= 1;
+        assert!(corrupted.open(network, to.address(), &key).is_none());
+        corrupted = parsed;
+        corrupted.selector = direct_hash(
+            "scsv/direct-selector/v1",
+            another_network,
+            to.address(),
+            &corrupted.salt,
+        );
+        assert!(
+            corrupted
+                .open(another_network, to.address(), &key)
+                .is_none()
+        );
     }
 
     #[test]

@@ -15,6 +15,9 @@
 //! Routes (merged into the vRPC and archive routers, JSON):
 //! - `GET /publication/{nullifier}` — `{ txid, height, block_hash }` of the
 //!   latest transaction carrying the sigil with that nullifier.
+//!   With `?root=`, the carrier of that sigil in the ledger block at that
+//!   root: the complete block's when one is indexed, else the latest
+//!   individually verified carrier under the root.
 //! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
 //!   earliest location of the complete canonical ledger block whose
 //!   publication root is `root`.
@@ -27,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, State},
+    extract::{Path as UrlPath, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::get,
@@ -301,6 +304,11 @@ struct Inner {
     by_ordinal: BTreeMap<u64, usize>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
+    /// (Root hex, nullifier hex) → (block, tx) indices of the latest carrier
+    /// of that sigil under that root, whether or not its entry is complete:
+    /// where a root-qualified lookup shows a sigil whose block has no
+    /// complete entry.
+    by_root_nullifier: HashMap<(String, String), (usize, usize)>,
     /// The blocks that hold a bundle landing there now, in order: block
     /// `landed[i]` is number `i + 1`. Kept as blocks are inserted, so a
     /// listing reads only its page.
@@ -461,6 +469,34 @@ impl PublicationIndex {
         })
     }
 
+    /// Where to show the sigil with this nullifier that landed in the
+    /// ledger block at `root`: its carrier in the complete block when one is
+    /// indexed ([`publication_in_block`](Self::publication_in_block)), else
+    /// the latest carrier scanned for it under that root. Each carrier is
+    /// verified against the accepted record on its own, so one of a block's
+    /// several carriers that a reorganisation brought back without the
+    /// others is still where that sigil is. A display location only: an
+    /// incomplete block is not depth evidence.
+    pub fn publication_under_root(
+        &self,
+        root: &StateRoot,
+        nullifier: &[u8; 32],
+    ) -> Option<PublicationLocation> {
+        if let Some(location) = self.publication_in_block(root, nullifier) {
+            return Some(location);
+        }
+        let inner = self.0.lock().unwrap();
+        let key = (hex::encode(root.digest()), hex::encode(nullifier));
+        let &(b, t) = inner.by_root_nullifier.get(&key)?;
+        let block = &inner.blocks[b];
+        Some(PublicationLocation {
+            txid: block.txs[t].txid.clone(),
+            height: block.height,
+            block_hash: block.block_hash.clone(),
+            number: inner.landed.partition_point(|&landed| landed <= b),
+        })
+    }
+
     /// The recorded blocks, newest first: those numbered below `before`
     /// when given, at most `limit`. Paged by number, not height: a DA block
     /// can hold several, one per ledger root. A transaction is listed where
@@ -575,6 +611,7 @@ impl Inner {
         self.by_root.clear();
         self.by_ordinal.clear();
         self.by_nullifier.clear();
+        self.by_root_nullifier.clear();
         self.landed.clear();
         self.seen.clear();
         for block in retained {
@@ -627,6 +664,8 @@ impl Inner {
             // Individual locations follow the latest carrier and move
             // independently of the complete-block evidence in by_root.
             for nullifier in &tx.nullifiers {
+                self.by_root_nullifier
+                    .insert((block.root.clone(), nullifier.clone()), (b, t));
                 if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
                     && earlier < b
                 {
@@ -659,15 +698,28 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PublicationQuery {
+    root: Option<String>,
+}
+
 async fn publication(
     State(index): State<PublicationIndex>,
     UrlPath(nullifier): UrlPath<String>,
+    Query(query): Query<PublicationQuery>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
         Err(response) => return response,
     };
-    match index.publication(&nullifier) {
+    let location = match query.root {
+        Some(root) => match parse_nullifier(&root) {
+            Ok(root) => index.publication_under_root(&StateRoot(root), &nullifier),
+            Err(response) => return response,
+        },
+        None => index.publication(&nullifier),
+    };
+    match location {
         Some(location) => Json(location).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -864,6 +916,42 @@ mod tests {
                 block_hash: hex::encode([1u8; 32]),
                 txids: [1, 2].map(|tx| format!("{tx:064x}")).to_vec(),
             })
+        );
+    }
+
+    /// A reorganisation can bring back one carrier of a block that took
+    /// several. The block is then no depth evidence, but the carrier that
+    /// did come back is still where its sigil is shown.
+    #[test]
+    fn a_partly_restored_block_still_locates_its_verified_carrier() {
+        let index = PublicationIndex::default();
+        let mut carried = block(1, 0xa1);
+        carried.txs.extend(block(2, 0xa1).txs);
+        index.record(carried).unwrap();
+        let root = StateRoot([0xa1; 32]);
+        let (restored, missing) = (sigil(1).nullifier().0, sigil(2).nullifier().0);
+        let shown = |nullifier| {
+            index
+                .publication_under_root(&root, nullifier)
+                .map(|location| (location.height, location.txid))
+        };
+        assert_eq!(shown(&restored), Some((1, format!("{:064x}", 1))));
+
+        index.rewind_after(0).unwrap();
+        assert_eq!(shown(&restored), None);
+        let mut partial = block(1, 0xa1);
+        partial.height = 4;
+        partial.block_hash = hex::encode([4u8; 32]);
+        partial.complete = false;
+        index.record(partial).unwrap();
+
+        assert_eq!(index.publications_at(&root), None);
+        assert_eq!(index.publication_in_block(&root, &restored), None);
+        assert_eq!(shown(&restored), Some((4, format!("{:064x}", 1))));
+        assert_eq!(shown(&missing), None);
+        assert_eq!(
+            index.publication_under_root(&StateRoot([0xb2; 32]), &restored),
+            None
         );
     }
 

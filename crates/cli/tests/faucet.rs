@@ -740,7 +740,20 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     let mut elsewhere = bob.new_request(None, None).await.unwrap();
     elsewhere.courier = Some("http://127.0.0.1:1".into());
     let other_amount = bob.new_request(Some(Value(1)), None).await.unwrap();
-    for request in [elsewhere, other_amount] {
+    let foreign_network = Network {
+        vrpc: None,
+        archive: None,
+        validator_url: None,
+        marker: "5c06".into(),
+        unbound_for_testing: false,
+        ..nodes.network.clone()
+    };
+    let mut foreign = wallet(&foreign_network).await;
+    foreign.set_courier(nodes.network.courier.clone()).unwrap();
+    let other_deployment = foreign.new_request(None, None).await.unwrap();
+    assert_eq!(other_deployment.chain, nodes.network.chain);
+    assert_ne!(other_deployment.network, nodes.network.id());
+    for request in [elsewhere, other_amount, other_deployment] {
         assert_eq!(
             browser.redeem(&carols, &request.encode().unwrap()).await,
             (StatusCode::BAD_REQUEST, "request".into())
@@ -1041,7 +1054,9 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     let listener = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let parsed = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
+    let parsed =
+        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+            .unwrap();
     let private_only = reqwest::Client::new()
         .post(format!("{public}/welcome-status"))
         .json(&serde_json::json!({ "request": to }))
@@ -1449,7 +1464,8 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     drop(faucet);
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     let mut changed =
-        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
+        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+            .unwrap();
     changed.memo = Some("retry with a different memo".into());
     let changed = recipient.resign(&changed).unwrap();
     // The undelivered state is rebuilt from persisted sent history.
@@ -1594,9 +1610,10 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     };
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let opening = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain)
-        .unwrap()
-        .opening;
+    let opening =
+        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+            .unwrap()
+            .opening;
     let address = opening.address();
     // The coin proof a stored envelope holds for the recipient.
     let proof_in =

@@ -232,12 +232,44 @@ mod tests {
     }
 
     #[test]
-    fn distinct_sends_have_distinct_coin_ids() {
+    fn the_append_index_distinguishes_sends_with_identical_debit_state_and_terms() {
         let mut alice = account(1, 100);
         let bob = account(2, 200);
         alice.mint(Value(10)).unwrap();
-        let a = alice.send(bob.address(0), Value(1)).unwrap();
-        let b = alice.send(bob.address(0), Value(1)).unwrap();
-        assert_ne!(a.identifier, b.identifier);
+        let first = alice.send(bob.address(0), Value(1)).unwrap();
+        let first_debit = alice.state().hash();
+
+        // Restore the balance so the append index alone changes the identifier.
+        alice.mint(Value(1)).unwrap();
+        let second = alice.send(bob.address(0), Value(1)).unwrap();
+        assert_eq!(first_debit, alice.state().hash());
+        assert_ne!(first.identifier, second.identifier);
+    }
+
+    #[test]
+    fn equal_payments_from_independent_accounts_credit_once_each() {
+        let mut alice = account(1, 100);
+        let mut bob = account(2, 200);
+        let mut carol = account(3, 300);
+        alice.mint(Value(10)).unwrap();
+        bob.mint(Value(10)).unwrap();
+        let recipient = carol.address(0);
+        let first = alice
+            .send(recipient, Value(4))
+            .unwrap()
+            .anchored(StateRoot([1; 32]));
+        let second = bob
+            .send(recipient, Value(4))
+            .unwrap()
+            .anchored(StateRoot([1; 32]));
+
+        assert_ne!(first.identifier, second.identifier);
+        carol.receive(&first, 1).unwrap();
+        carol.receive(&second, 1).unwrap();
+        assert_eq!(
+            carol.receive(&first.anchored(StateRoot([2; 32])), 1),
+            Err(BalanceError::AlreadyReceived)
+        );
+        assert_eq!(carol.balance(), Value(8));
     }
 }

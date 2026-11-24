@@ -213,3 +213,17 @@ test("a payment tells its payee who paid only when the payer opted in", async ()
   await driver.payMany([{ to: "alice", amount: 1, tellSender: true }, { to: "bob", amount: 2 }]);
   assert.deepEqual(seen.flat().map(({ tell_sender }) => tell_sender), [false, true, true, false]);
 });
+
+test("the browser defers direct handoffs until sharing", async () => {
+  const seen = [];
+  const b = sharedWallet({ pay: async (items) => {
+    seen.push(...items);
+    return { ids: items.map((_, i) => i + 10) };
+  } });
+  b.options.parseRequest = async (to) => ({ courier: to === "via-courier" ? "https://courier.test" : null });
+  const driver = createWalletDriver(b.options);
+  await driver.pay("direct", 1);
+  await driver.payMany([{ to: "via-courier", amount: 2 }, { to: "direct", amount: 3 }]);
+  assert.deepEqual(seen.map(({ manual }) => manual), [true, false, true]);
+  assert.ok(seen.every((item) => !Object.hasOwn(item, "download")));
+});

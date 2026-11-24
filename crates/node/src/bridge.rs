@@ -91,15 +91,16 @@ use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex32};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
-use glass_core::claim::sigil::{Nullifier, Signature, verify_receipt};
+use glass_core::claim::sigil::{Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_lightning_invoice,
 };
 use glass_core::hash::Digest;
-use glass_core::ledger::{SigilStore, StateRoot, mmr::MmrConsistencyProof};
-use glass_core::relations::coin::{CoinHandoff, CoinProof};
+use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
+use glass_core::ledger::{SigilStore, StateRoot};
+use glass_core::relations::coin::{CoinHandoff, CoinProof, PendingCoin};
 use glass_core::resource::id::PublicKey;
-use glass_core::vrpc::VrpcService;
+use glass_core::vrpc::{self, InclusionStart, VrpcService};
 use std::collections::HashSet;
 
 /// Basename of the JSON-lines log the bridge persists to.
@@ -1148,7 +1149,6 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(settled);
         }
         let ledger = self.ledger.lock().await;
-        let max_anchor_age = u64::from(ledger.max_anchor_age());
         let uniqueness_window = ledger
             .ledger()
             .lock()
@@ -1157,67 +1157,15 @@ impl<S: SigilStore> Bridge<S> {
             .consensus
             .uniqueness_window;
         let scanned = ledger.tip_height();
-        let tip_ordinal = ledger
-            .non_inclusion(Nullifier::RESERVED)
-            .proof
-            .block
-            .ordinal;
         for record in pending {
             let outcome = match &record.claim.handoff {
                 CoinHandoff::Proof(proof) if proof.verify(uniqueness_window) => {
                     Outcome::Proven(proof.clone())
                 }
-                CoinHandoff::Proof(_) => Outcome::Rejected("completed proof does not verify".into()),
-                CoinHandoff::Pending(pending) => match ledger.inclusion(pending.nullifier()) {
-                    None => {
-                        // Admission checked the stated ordinal against this
-                        // ledger. Ask again all the same: a claim in a log
-                        // written before that check states what it likes.
-                        // The stated one stands only while the ledger lacks
-                        // the root, as it may while replaying a reorg.
-                        let end_ordinal = ordinal_of(&ledger, &pending.prepared.end)
-                            .unwrap_or(pending.prepared.end_ordinal);
-                        // At age A the anchor is outside the last A roots
-                        // that the next block can use.
-                        if tip_ordinal.saturating_sub(end_ordinal) >= max_anchor_age {
-                            Outcome::Expired
-                        } else {
-                            Outcome::Waiting
-                        }
-                    }
-                    Some(publication) if !publication.matches_sigil(&pending.prepared.sigil) => {
-                        Outcome::Rejected("superseded by another sigil at the same nullifier; submit a later handoff or completed proof".into())
-                    }
-                    Some(publication) => {
-                        let published_at = publication.root;
-                        let chain = if pending.prepared.end == published_at {
-                            Some(MmrConsistencyProof::identity())
-                        } else {
-                            ledger
-                                .root_consistency_between(&pending.prepared.end, &published_at)
-                                .map(|r| r.proof)
-                        };
-                        match chain {
-                            None => Outcome::Rejected(
-                                "no history from the exclusion root to the publication".into(),
-                            ),
-                            Some(chain) => match (**pending).clone().complete(
-                                publication,
-                                published_at,
-                                chain,
-                                uniqueness_window,
-                            ) {
-                                Ok(proof) if proof.verify(uniqueness_window) => {
-                                    Outcome::Proven(Box::new(proof))
-                                }
-                                Ok(_) => {
-                                    Outcome::Rejected("completed proof does not verify".into())
-                                }
-                                Err(e) => Outcome::Rejected(format!("{e:?}")),
-                            },
-                        }
-                    }
-                },
+                CoinHandoff::Proof(_) => {
+                    Outcome::Rejected("completed proof does not verify".into())
+                }
+                CoinHandoff::Pending(pending) => pending_outcome(ledger.ledger(), pending),
             };
             let state = match outcome {
                 Outcome::Waiting => {
@@ -1754,6 +1702,68 @@ impl<S: SigilStore> Bridge<S> {
             }
         }
         Ok(sent)
+    }
+}
+
+/// Settle pending evidence against the canonical local history.
+fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &PendingCoin) -> Outcome {
+    let end = pending.prepared.end;
+    let start = InclusionStart::After(end);
+    let (first, consensus, leaf_count) = ledger.with_ledger(|ledger| {
+        (
+            start.ordinal(ledger),
+            ledger.config().consensus,
+            ledger.history_leaf_count(),
+        )
+    });
+    let Some(first) = first else {
+        return Outcome::Waiting;
+    };
+    let age = u64::from(consensus.max_anchor_age);
+    let Some(deadline) = (first - 1).checked_add(age) else {
+        return Outcome::Waiting;
+    };
+    let nullifier = pending.nullifier();
+    let publication = vrpc::canonical_inclusion_from(ledger, nullifier, start).filter(|proof| {
+        (first..=deadline).contains(&proof.block.ordinal) && proof.verify(&nullifier)
+    });
+    let Some(publication) = publication else {
+        // A missing publication can also mean pruned or unreadable records.
+        // A pruned node may still hold the admissible blocks after losing
+        // the preceding history it needs to reconstruct the deadline window.
+        let expired = deadline < leaf_count
+            && (vrpc::candidate_expiry(ledger, nullifier, &end)
+                .and_then(|proof| proof.verify(&nullifier, &end, consensus.uniqueness_window))
+                .is_some_and(|covered| covered >= age)
+                || ledger.with_ledger(|ledger| {
+                    ledger.retained_nullifier_absent(&nullifier, first, deadline)
+                }));
+        return if expired {
+            Outcome::Expired
+        } else {
+            Outcome::Waiting
+        };
+    };
+    if !publication.matches_sigil(&pending.prepared.sigil) {
+        return Outcome::Rejected(
+            "superseded by another sigil at the same nullifier; submit a later handoff or completed proof"
+                .into(),
+        );
+    }
+    let published_at = publication.root;
+    let Ok(chain) = consistency_between_roots(ledger, &end.digest(), &published_at.digest(), age)
+    else {
+        return Outcome::Waiting;
+    };
+    match pending.clone().complete(
+        publication,
+        published_at,
+        chain,
+        consensus.uniqueness_window,
+    ) {
+        Ok(proof) if proof.verify(consensus.uniqueness_window) => Outcome::Proven(Box::new(proof)),
+        Ok(_) => Outcome::Rejected("completed proof does not verify".into()),
+        Err(e) => Outcome::Rejected(format!("{e:?}")),
     }
 }
 
@@ -2359,17 +2369,19 @@ mod tests {
     use super::*;
     use crate::publications::{PublishedBlock, PublishedTx};
     use glass_core::claim::coin::Coin;
+    use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
     use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
-    use glass_core::relations::coin::PendingCoin;
     use glass_core::relations::prepare_sigil::prepare_sigil;
+    use glass_core::relations::state_transition::genesis::genesis;
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::state::account::account_state::sent_coin_opening;
     use glass_core::testing::{
-        bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil, sigil_anchored,
+        bundle, genesis_account_at, genesis_account_state_at, range_vrpc, refresh_account_stub,
+        sigil, sigil_anchored,
     };
-    use glass_core::vrpc::FullVrpc;
+    use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
     use secp256k1::SecretKey;
 
     const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
@@ -2812,12 +2824,21 @@ mod tests {
     /// receipt: the signed sigil, and the pending coin for `coins[index]`.
     /// The vRPC has one unrelated block; the sigil is not in it yet.
     fn sender(coins: &[Coin], index: usize) -> (FullVrpc, PendingCoin, Vec<u8>) {
-        let (id, mut account) = genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
+        sender_on(range_vrpc(), coins, index)
+    }
+
+    fn sender_on<S: SigilStore>(
+        mut vrpc: VrpcService<S>,
+        coins: &[Coin],
+        index: usize,
+    ) -> (VrpcService<S>, PendingCoin, Vec<u8>) {
+        let seed = IDSeed([5; 32]);
+        let (id, state) = genesis_account_state_at(seed, StateRoot::genesis());
+        let mut account = genesis(seed.salt(), state, 0, vrpc.uniqueness_window()).unwrap();
         for coin in coins {
             account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
         }
         refresh_account_stub(&mut account);
-        let mut vrpc = range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
         let range = vrpc
             .range_non_inclusion(Nullifier::from(account.state.pubkey), &StateRoot::genesis())
@@ -2828,7 +2849,15 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B).unwrap();
+        let prepared = prepare_sigil(
+            &account,
+            7,
+            signed,
+            &range,
+            &ancestry.proof,
+            vrpc.uniqueness_window(),
+        )
+        .unwrap();
         let pending = PendingCoin {
             prepared,
             coin: coins[index],
@@ -2837,6 +2866,94 @@ mod tests {
             receipt: publisher().receipt(&signed),
         };
         (vrpc, pending, bundle(&[signed]))
+    }
+
+    #[test]
+    fn a_competing_occurrence_only_supersedes_within_the_candidates_live_interval() {
+        let (_, coin) = withdrawal(p2wpkh(47), 47, 5_000, 47);
+        for competitor_at_deadline in [true, false] {
+            let (mut vrpc, pending, _) = sender(&[coin], 0);
+            let (id, _) = genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
+            let deadline = 1 + vrpc.max_anchor_age();
+            let competitor = |vrpc: &mut FullVrpc, height| {
+                let root = vrpc.ledger().lock().unwrap().root();
+                let sigil = id.genesis_privkey().sign_account_state(
+                    &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+                    root.digest(),
+                );
+                assert_eq!(sigil.nullifier(), pending.nullifier());
+                assert_eq!(vrpc.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
+            };
+            for height in 2..deadline {
+                let root = vrpc.ledger().lock().unwrap().root();
+                vrpc.ingest_block(
+                    height,
+                    [bundle(&[sigil_anchored(
+                        u128::from(height) + 500_000,
+                        root,
+                    )])],
+                );
+            }
+            assert!(matches!(
+                pending_outcome(vrpc.ledger(), &pending),
+                Outcome::Waiting
+            ));
+            if competitor_at_deadline {
+                competitor(&mut vrpc, deadline);
+                assert!(matches!(
+                    pending_outcome(vrpc.ledger(), &pending),
+                    Outcome::Rejected(_)
+                ));
+            } else {
+                let root = vrpc.ledger().lock().unwrap().root();
+                vrpc.ingest_block(deadline, [bundle(&[sigil_anchored(600_000, root)])]);
+                assert!(matches!(
+                    pending_outcome(vrpc.ledger(), &pending),
+                    Outcome::Expired
+                ));
+                competitor(&mut vrpc, deadline + 1);
+                assert!(matches!(
+                    pending_outcome(vrpc.ledger(), &pending),
+                    Outcome::Expired
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_admissible_blocks_can_prove_expiry_without_a_window_proof() {
+        let (_, coin) = withdrawal(p2wpkh(50), 50, 5_000, 50);
+        let window = VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 4,
+        };
+        let (mut vrpc, pending, _) = sender_on(Vrpc::new(window), &[coin], 0);
+        for height in 2..5 {
+            let root = vrpc.ledger().lock().unwrap().root();
+            let filler = sigil_anchored(u128::from(height), root);
+            assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
+        }
+        let root = vrpc.ledger().lock().unwrap().root();
+        let (id, _) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
+        let late = id.genesis_privkey().sign_account_state(
+            &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+            root.digest(),
+        );
+        assert_eq!(late.nullifier(), pending.nullifier());
+        assert_eq!(vrpc.ingest_block(5, [bundle(&[late])]).accepted, 1);
+
+        // Blocks 2 and 3 are retained, but the deadline's window needs
+        // older history and the tip window includes the late publication.
+        assert_eq!(vrpc.ledger().lock().unwrap().first_retained_ordinal(), 2);
+        assert!(
+            vrpc::candidate_expiry(vrpc.ledger(), pending.nullifier(), &pending.prepared.end)
+                .is_none()
+        );
+        assert!(matches!(
+            pending_outcome(vrpc.ledger(), &pending),
+            Outcome::Expired
+        ));
     }
 
     fn withdrawal(script: Vec<u8>, salt: u8, amount: u64, i: u8) -> (WithdrawalOpening, Coin) {
@@ -3658,6 +3775,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equal_terms_from_independent_withdrawals_settle_once_each() {
+        use glass_core::relations::state_transition::outgoing_coin::update_outgoing_coin_accumulator;
+
+        let opening = WithdrawalOpening::Onchain {
+            script: p2wpkh(1),
+            salt: [1; 32],
+        };
+        let amount = Value(5_000);
+        let genesis = StateRoot::genesis();
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+
+        let mut claims = Vec::new();
+        let mut sigils = Vec::new();
+        for seed in [5, 6] {
+            let (id, mut account) = genesis_account_at(IDSeed([seed; 32]), genesis);
+            account.state.mint(amount).unwrap();
+            let mut debited = account.state.clone();
+            let coin = debited.send(opening.commitment(), amount).unwrap();
+            let account = update_outgoing_coin_accumulator(account, debited, coin, B).unwrap();
+            let range = vrpc
+                .range_non_inclusion(Nullifier::from(account.state.pubkey), &genesis)
+                .unwrap();
+            let signed = id
+                .genesis_privkey()
+                .sign_account_state(&account.state.commit(7), range.root.digest());
+            let chain = vrpc
+                .root_consistency_between(&genesis, &range.root)
+                .unwrap();
+            let pending = PendingCoin {
+                prepared: prepare_sigil(&account, 7, signed, &range, &chain.proof, B).unwrap(),
+                coin,
+                index: 0,
+                opening: sent_coin_opening(&[coin], 0).unwrap(),
+                receipt: publisher().receipt(&signed),
+            };
+            claims.push(WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening: opening.clone(),
+            });
+            sigils.push(signed);
+        }
+        assert_ne!(claims[0].key(), claims[1].key());
+
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let dir = temp_dir("independent-withdrawals");
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        for claim in &claims {
+            assert!(bridge.submit(claim.clone()).await.unwrap().new);
+        }
+        vrpc.lock().await.ingest_block(2, [bundle(&sigils)]);
+        let root = vrpc
+            .lock()
+            .await
+            .inclusion(sigils[0].nullifier())
+            .unwrap()
+            .root;
+        index
+            .record(PublishedBlock {
+                ordinal: None,
+                height: 2,
+                block_hash: format!("{:064x}", 2),
+                root: hex::encode(root.digest()),
+                complete: true,
+                txs: vec![PublishedTx {
+                    txid: format!("{:064x}", 2),
+                    nullifiers: sigils
+                        .iter()
+                        .map(|sigil| sigil.nullifier().to_string())
+                        .collect(),
+                }],
+            })
+            .unwrap();
+
+        let settled = bridge.settle().await.unwrap();
+        assert_eq!(settled.recorded.len(), claims.len());
+        for claim in claims {
+            assert!(settled.recorded.contains(&claim.key()));
+            let retry = bridge.submit(claim).await.unwrap();
+            assert!(!retry.new);
+            assert!(matches!(retry.state, ClaimState::Recorded { .. }));
+        }
+        assert!(bridge.settle().await.unwrap().recorded.is_empty());
+        assert_eq!(bridge.payouts().len(), 2);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_claim_is_acknowledged_then_paid_once_its_sigil_has_depth() {
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
         let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
@@ -3767,6 +3974,164 @@ mod tests {
         drop(bridge);
         let reopened = Bridge::open(config(2), vrpc, index, Some(&dir)).unwrap();
         assert_eq!(reopened.record(&claim.key()).unwrap(), record);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_later_occurrence_leaves_a_pruned_claim_recoverable() {
+        let window = VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 4,
+        };
+        let (opening, coin) = withdrawal(p2wpkh(48), 48, 5_000, 48);
+        let (full, pending, payload) = sender_on(FullVrpc::new(window), &[coin], 0);
+        let mut pruned = Vrpc::new(window);
+        pruned.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let full = Arc::new(Mutex::new(full));
+        let pruned = Arc::new(Mutex::new(pruned));
+        let index = PublicationIndex::default();
+        let dir = temp_dir("pruned-claim");
+        let archived_bridge = Bridge::open(config(1), full.clone(), index.clone(), None).unwrap();
+        let pruned_bridge =
+            Bridge::open(config(1), pruned.clone(), index.clone(), Some(&dir)).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending.clone())),
+            opening: opening.clone(),
+        };
+        assert!(archived_bridge.submit(claim.clone()).await.unwrap().new);
+        assert!(pruned_bridge.submit(claim.clone()).await.unwrap().new);
+
+        let nullifier = pending.nullifier();
+        let mut full = full.lock().await;
+        let mut pruned_ledger = pruned.lock().await;
+        for outcome in [
+            full.ingest_block(2, [&payload]),
+            pruned_ledger.ingest_block(2, [&payload]),
+        ] {
+            assert_eq!(outcome.accepted, 1);
+        }
+        let publication = full.inclusion(nullifier).unwrap();
+        let original_root = publication.root;
+        land(&index, 2, original_root, nullifier);
+        let chain = full
+            .root_consistency_between(&pending.prepared.end, &original_root)
+            .unwrap()
+            .proof;
+        let completed = pending
+            .clone()
+            .complete(publication, original_root, chain, window.uniqueness_window)
+            .unwrap();
+
+        let recurrence_height = 2 + window.uniqueness_window;
+        for height in 3..recurrence_height {
+            let root = full.ledger().lock().unwrap().root();
+            let payload = bundle(&[sigil_anchored(u128::from(height), root)]);
+            assert_eq!(full.ingest_block(height, [&payload]).accepted, 1);
+            assert_eq!(pruned_ledger.ingest_block(height, [&payload]).accepted, 1);
+        }
+        let root = full.ledger().lock().unwrap().root();
+        let (id, _) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
+        let recurrence = id.genesis_privkey().sign_account_state(
+            &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+            root.digest(),
+        );
+        assert_eq!(recurrence.nullifier(), nullifier);
+        let payload = bundle(&[recurrence]);
+        assert_eq!(full.ingest_block(recurrence_height, [&payload]).accepted, 1);
+        assert_eq!(
+            pruned_ledger
+                .ingest_block(recurrence_height, [&payload])
+                .accepted,
+            1
+        );
+        let retained = pruned_ledger.inclusion(nullifier).unwrap();
+        assert!(retained.matches_sigil(&recurrence));
+        land(&index, recurrence_height, retained.root, nullifier);
+        drop(pruned_ledger);
+        drop(full);
+
+        assert_eq!(
+            archived_bridge.settle().await.unwrap().recorded,
+            vec![claim.key()]
+        );
+        assert_eq!(archived_bridge.payouts()[0].height, 2);
+
+        let settled = pruned_bridge.settle().await.unwrap();
+        assert_eq!(settled.waiting, 1);
+        assert_eq!(
+            pruned_bridge.record(&claim.key()).unwrap().state,
+            ClaimState::Acknowledged
+        );
+        drop(pruned_bridge);
+
+        let reopened = Bridge::open(config(1), pruned, index, Some(&dir)).unwrap();
+        assert_eq!(reopened.settle().await.unwrap().waiting, 1);
+        let completed_claim = WithdrawalClaim {
+            handoff: CoinHandoff::Proof(Box::new(completed)),
+            opening,
+        };
+        assert!(reopened.submit(completed_claim).await.unwrap().new);
+        assert_eq!(reopened.settle().await.unwrap().recorded, vec![claim.key()]);
+        assert!(reopened.settle().await.unwrap().recorded.is_empty());
+        let payouts = reopened.payouts();
+        assert_eq!(payouts.len(), 1);
+        assert_eq!(payouts[0].height, 2);
+        assert_eq!(payouts[0].anchor, hex::encode(original_root.digest()));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_archived_publication_records_leave_a_claim_retryable() {
+        let dir = temp_dir("unreadable-claim-publication");
+        let window = VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 4,
+        };
+        let (opening, coin) = withdrawal(p2wpkh(49), 49, 5_000, 49);
+        let (mut vrpc, pending, payload) =
+            sender_on(FullVrpc::open(window, dir.clone()).unwrap(), &[coin], 0);
+        let index = PublicationIndex::default();
+        assert_eq!(vrpc.ingest_block(2, [payload]).accepted, 1);
+        let nullifier = pending.nullifier();
+        let start = InclusionStart::After(pending.prepared.end);
+        let root = vrpc.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        assert_eq!(
+            vrpc.ingest_block(3, [bundle(&[sigil_anchored(49, root)])])
+                .accepted,
+            1
+        );
+
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let bridge = Bridge::open(config(1), vrpc.clone(), index, None).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        assert!(bridge.submit(claim.clone()).await.unwrap().new);
+
+        // The index still locates the publication, but its record cannot be read.
+        let sigil_log = dir.join("sigils");
+        let records = std::fs::read(&sigil_log).unwrap();
+        std::fs::write(&sigil_log, b"").unwrap();
+        assert!(
+            vrpc::canonical_inclusion_from(vrpc.lock().await.ledger(), nullifier, start).is_none()
+        );
+        let settled = bridge.settle().await.unwrap();
+        assert_eq!(settled.waiting, 1);
+        assert_eq!(
+            bridge.record(&claim.key()).unwrap().state,
+            ClaimState::Acknowledged
+        );
+
+        std::fs::write(sigil_log, records).unwrap();
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
+        assert_eq!(bridge.payouts()[0].height, 2);
+        drop(bridge);
+        drop(vrpc);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3999,8 +4364,8 @@ mod tests {
         ));
         assert!(bridge.records().is_empty());
 
-        // A good claim whose sigil never lands expires when its anchor is
-        // too old for the next L2 block.
+        // A good claim whose sigil never lands expires unpaid once canonical
+        // history covers all `A` admissible blocks.
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -4445,7 +4810,12 @@ mod tests {
                 let dir = temp_dir(&format!("replace-{mode}-{completed}"));
                 let index = PublicationIndex::default();
                 let a = glass_core::parameters::MAX_ANCHOR_AGE;
-                for height in 2..=a + 2 {
+                // The rejected case models a competing account copy whose
+                // sigil lands at the last block the old anchor could use.
+                // The expired case waits past that interval before re-signing.
+                let replacement_anchor = if mode == "rejected" { a } else { a + 2 };
+                let replacement_height = replacement_anchor + 1;
+                for height in 2..=replacement_anchor {
                     let root = vrpc.ledger().lock().unwrap().root();
                     vrpc.ingest_block(
                         height,
@@ -4489,10 +4859,12 @@ mod tests {
                         ));
                     }
                     "rejected" => {
-                        // The replacement lands before the bridge examines the old claim.
-                        vrpc.lock().await.ingest_block(a + 3, [bundle(&[signed])]);
+                        // The competing sigil lands within the old claim's interval.
+                        vrpc.lock()
+                            .await
+                            .ingest_block(replacement_height, [bundle(&[signed])]);
                         let root = vrpc.lock().await.inclusion(new.nullifier()).unwrap().root;
-                        land(&index, a + 3, root, new.nullifier());
+                        land(&index, replacement_height, root, new.nullifier());
                         assert_eq!(
                             bridge.settle().await.unwrap().rejected,
                             vec![old_claim.key()]
@@ -4509,7 +4881,9 @@ mod tests {
                 // replace an expired attempt at the same immutable coin key.
                 if completed {
                     if mode != "rejected" {
-                        vrpc.lock().await.ingest_block(a + 3, [bundle(&[signed])]);
+                        vrpc.lock()
+                            .await
+                            .ingest_block(replacement_height, [bundle(&[signed])]);
                     }
                     let publication = vrpc.lock().await.inclusion(new.nullifier()).unwrap();
                     let root = publication.root;
@@ -4522,7 +4896,7 @@ mod tests {
                     replacement.handoff = CoinHandoff::Proof(Box::new(
                         new.clone().complete(publication, root, chain, B).unwrap(),
                     ));
-                    land(&index, a + 3, root, new.nullifier());
+                    land(&index, replacement_height, root, new.nullifier());
                 }
                 assert_eq!(replacement.key(), old_claim.key());
                 let bridge =
@@ -4539,9 +4913,11 @@ mod tests {
                 );
                 assert_eq!(bridge.records().len(), 1);
                 if !completed && mode != "rejected" {
-                    vrpc.lock().await.ingest_block(a + 3, [bundle(&[signed])]);
+                    vrpc.lock()
+                        .await
+                        .ingest_block(replacement_height, [bundle(&[signed])]);
                     let root = vrpc.lock().await.inclusion(new.nullifier()).unwrap().root;
-                    land(&index, a + 3, root, new.nullifier());
+                    land(&index, replacement_height, root, new.nullifier());
                 }
                 assert_eq!(
                     bridge.settle().await.unwrap().recorded,
@@ -4597,7 +4973,8 @@ mod tests {
         }
         assert_eq!(
             bridge.record(&old_claim.key()).unwrap().state,
-            ClaimState::Expired
+            ClaimState::Expired,
+            "bridge expires the claim once canonical history covers the last admissible block"
         );
         // The wallet proves the old sigil dead and signs the same state afresh.
         let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
@@ -4710,7 +5087,12 @@ mod tests {
                 let dir = temp_dir(&format!("held-policy-{mode}-{completed}"));
                 let index = PublicationIndex::default();
                 let a = glass_core::parameters::MAX_ANCHOR_AGE;
-                for height in 2..=a + 2 {
+                // The rejected case models a competing account copy whose
+                // sigil lands at the last block the old anchor could use.
+                // The expired case waits past that interval before re-signing.
+                let replacement_anchor = if mode == "rejected" { a } else { a + 2 };
+                let replacement_height = replacement_anchor + 1;
+                for height in 2..=replacement_anchor {
                     let root = vrpc.ledger().lock().unwrap().root();
                     vrpc.ingest_block(
                         height,
@@ -4748,11 +5130,13 @@ mod tests {
                         vec![old_claim.key()]
                     );
                 }
-                // The re-signed sigil lands: the coin is finalised.
-                vrpc.lock().await.ingest_block(a + 3, [bundle(&[signed])]);
+                // The alternative sigil lands and finalises the coin.
+                vrpc.lock()
+                    .await
+                    .ingest_block(replacement_height, [bundle(&[signed])]);
                 let publication = vrpc.lock().await.inclusion(new.nullifier()).unwrap();
                 let root = publication.root;
-                land(&index, a + 3, root, new.nullifier());
+                land(&index, replacement_height, root, new.nullifier());
                 if mode == "rejected" {
                     assert_eq!(
                         bridge.settle().await.unwrap().rejected,

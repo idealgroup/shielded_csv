@@ -167,10 +167,27 @@ pub struct SigilLog {
     backing: Backing,
     /// The flat record index of each nullifier's first accepted sigil.
     first: HashMap<Nullifier, u64>,
+    /// Sorted later landings, allocated only for nullifiers that recur.
+    later: HashMap<Nullifier, Vec<u64>>,
     /// Records read one at a time, counted so a test can hold a lookup to
     /// its cost.
     #[cfg(test)]
     reads: std::cell::Cell<u64>,
+}
+
+fn index_occurrence(
+    first: &mut HashMap<Nullifier, u64>,
+    later: &mut HashMap<Nullifier, Vec<u64>>,
+    nullifier: Nullifier,
+    flat: u64,
+) {
+    use std::collections::hash_map::Entry;
+    match first.entry(nullifier) {
+        Entry::Vacant(entry) => {
+            entry.insert(flat);
+        }
+        Entry::Occupied(_) => later.entry(nullifier).or_default().push(flat),
+    }
 }
 
 impl Default for SigilLog {
@@ -192,6 +209,7 @@ impl SigilLog {
         Self {
             backing,
             first: HashMap::new(),
+            later: HashMap::new(),
             #[cfg(test)]
             reads: std::cell::Cell::new(0),
         }
@@ -204,6 +222,7 @@ impl SigilLog {
         std::fs::create_dir_all(dir)?;
         let records = FileStore::open(&dir.join(SIGILS_FILE))?;
         let mut first = HashMap::new();
+        let mut later = HashMap::new();
         let mut next = 0u64;
         loop {
             let chunk = records.read_range(next, SCAN_CHUNK)?;
@@ -211,7 +230,7 @@ impl SigilLog {
                 // A record that does not parse is no sigil's: `get` gives
                 // nothing for it either.
                 if let Some(record) = SigilRecord::from_bytes(bytes) {
-                    first.entry(record.nullifier).or_insert(flat);
+                    index_occurrence(&mut first, &mut later, record.nullifier, flat);
                 }
             }
             next += chunk.len() as u64;
@@ -221,6 +240,7 @@ impl SigilLog {
         }
         Ok(Self {
             first,
+            later,
             ..Self::over(Backing::File {
                 records,
                 blocks: FileStore::open(&dir.join(BLOCKS_FILE))?,
@@ -319,7 +339,26 @@ impl SigilLog {
     /// its sigil asks for one that has not landed, over and over, so a miss
     /// must not cost a pass over the log.
     pub fn find(&self, nullifier: &Nullifier) -> Option<(u64, u32, SigilRecord)> {
-        let flat = *self.first.get(nullifier)?;
+        self.find_from(nullifier, 0)
+    }
+
+    /// First occurrence at or after the given history ordinal.
+    pub fn find_from(
+        &self,
+        nullifier: &Nullifier,
+        ordinal: u64,
+    ) -> Option<(u64, u32, SigilRecord)> {
+        let first = *self.first.get(nullifier)?;
+        let lower = match ordinal.checked_sub(1) {
+            Some(previous) => self.meta(previous)?.end,
+            None => 0,
+        };
+        let flat = if first >= lower {
+            first
+        } else {
+            let later = self.later.get(nullifier)?;
+            *later.get(later.partition_point(|flat| *flat < lower))?
+        };
         let record = self
             .get(flat)
             .filter(|record| &record.nullifier == nullifier)?;
@@ -339,7 +378,7 @@ impl SigilLog {
             end: start + records.len() as u64,
         };
         for (flat, record) in (start..).zip(records) {
-            self.first.entry(record.nullifier).or_insert(flat);
+            index_occurrence(&mut self.first, &mut self.later, record.nullifier, flat);
         }
         match &mut self.backing {
             Backing::Mem { records: r, blocks } => {
@@ -388,6 +427,10 @@ impl SigilLog {
         // A first landing among the records cut is no landing any more, and
         // it was the first: no earlier record carries its nullifier.
         self.first.retain(|_, flat| *flat < records);
+        self.later.retain(|_, occurrences| {
+            occurrences.truncate(occurrences.partition_point(|flat| *flat < records));
+            !occurrences.is_empty()
+        });
         Ok(())
     }
 
@@ -545,6 +588,15 @@ mod tests {
             assert_eq!(log.find(&sigil(2).nullifier()), Some((1, 1, record(2))));
             assert_eq!(log.find(&sigil(3).nullifier()), Some((3, 0, record(3))));
             assert_eq!(log.find(&sigil(4).nullifier()), Some((3, 2, record(4))));
+            assert_eq!(
+                log.find_from(&sigil(1).nullifier(), 2),
+                Some((3, 1, record(1)))
+            );
+            assert_eq!(
+                log.find_from(&sigil(1).nullifier(), 3),
+                Some((3, 1, record(1)))
+            );
+            assert_eq!(log.find_from(&sigil(1).nullifier(), 4), None);
             assert_eq!(log.find(&sigil(5).nullifier()), None);
         };
         let mut mem = SigilLog::default();
@@ -562,6 +614,7 @@ mod tests {
             // sigil 1 with them, and sigil 1's first landing stays.
             log.truncate(2, 3).unwrap();
             assert_eq!(log.find(&sigil(1).nullifier()), Some((1, 0, record(1))));
+            assert_eq!(log.find_from(&sigil(1).nullifier(), 2), None);
             assert_eq!(log.find(&sigil(3).nullifier()), None);
             assert_eq!(log.find(&sigil(4).nullifier()), None);
             // What lands after the cut is found where it lands now.

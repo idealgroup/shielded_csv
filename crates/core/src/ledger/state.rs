@@ -192,6 +192,11 @@ pub trait SigilStore: Default + Sized {
     /// left the retained deque; never, on a shape that keeps no records.
     fn keeps_block(&self, ordinal: u64) -> bool;
 
+    /// Full-history records, when this ledger keeps them.
+    fn archival_log(&self) -> Option<&SigilLog> {
+        None
+    }
+
     /// Open the disk-backed parts under `dir`.
     fn open(dir: &Path) -> io::Result<Self>;
 
@@ -278,6 +283,10 @@ impl SigilStore for Archival {
 
     fn keeps_block(&self, ordinal: u64) -> bool {
         self.log.block_meta(ordinal).is_some()
+    }
+
+    fn archival_log(&self) -> Option<&SigilLog> {
+        Some(&self.log)
     }
 
     fn open(dir: &Path) -> io::Result<Self> {
