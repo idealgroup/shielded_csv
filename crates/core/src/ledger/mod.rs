@@ -1558,6 +1558,36 @@ impl<I: SigilStore> Ledger<I> {
         self.root_after(deque_start + idx as u64)
     }
 
+    /// Whether a retained block with a history ordinal in `first..=last`
+    /// accepted exactly `record`: [`Self::accepted_root`] for a caller that
+    /// knows where the sigil can have landed, reading the records of those
+    /// blocks only and proving nothing. A sigil anchored at the root with
+    /// leaf count `c` can only be in blocks `c..c + A`. Blocks of the range
+    /// that are not retained are not looked at.
+    pub fn accepted_between(&self, record: &SigilRecord, first: u64, last: u64) -> bool {
+        if self
+            .config
+            .pinned_publisher()
+            .is_some_and(|key| key != record.publisher)
+        {
+            return false;
+        }
+        // Narrowed to the retained blocks before anything is converted:
+        // on a 32-bit target a wide range does not fit `usize`, while the
+        // blocks it names always do.
+        let retained = self.first_retained_ordinal();
+        let first = first.max(retained);
+        let last = last.min(self.history_leaf_count() - 1);
+        if first > last {
+            return false;
+        }
+        self.blocks
+            .iter()
+            .skip((first - retained) as usize)
+            .take((last - first + 1) as usize)
+            .any(|entry| entry.records.contains(record))
+    }
+
     /// Whether `records` are the complete ordered contents of the block
     /// whose publication root is `root`. Matching individual records does
     /// not establish that every committed sigil is available at a DA location.
@@ -3564,6 +3594,28 @@ mod tests {
         let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
         assert_eq!(other.nullifier, record.nullifier);
         assert_eq!(node.accepted_root(&other), None);
+    }
+
+    /// The bounded lookup finds a record only in the blocks it is given.
+    #[test]
+    fn accepted_between_reads_only_the_named_blocks() {
+        use crate::testing::{sigil_anchored, test_publisher};
+        let mut node = archival_test_node(4);
+        node.ingest_block(1, [block(&[1])]);
+        let after = node.root();
+        node.ingest_block(2, [block(&[2])]);
+        node.ingest_block(3, [block(&[3])]);
+
+        let record = SigilRecord::of(&sigil(2), test_publisher().public());
+        assert!(node.accepted_between(&record, 2, 2));
+        assert!(node.accepted_between(&record, 1, 3));
+        assert!(node.accepted_between(&record, 0, u64::MAX));
+        assert!(!node.accepted_between(&record, 1, 1));
+        assert!(!node.accepted_between(&record, 3, 3));
+        assert!(!node.accepted_between(&record, 3, 2));
+        assert!(!node.accepted_between(&record, 9, 12));
+        let other = SigilRecord::of(&sigil_anchored(2, after), test_publisher().public());
+        assert!(!node.accepted_between(&other, 0, u64::MAX));
     }
 
     /// The consensus and the DA marker are part of the checkpoint: reopening

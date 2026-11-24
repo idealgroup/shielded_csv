@@ -55,6 +55,7 @@ use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
+    sigil_log::SigilRecord,
 };
 use glass_core::parameters::Consensus;
 use glass_core::parameters::Sequencing;
@@ -124,7 +125,10 @@ pub enum SubmitError {
     /// The sigil's anchor is an older root than the last `A` of this
     /// publisher's ledger, so no block will accept it.
     StaleAnchor,
-    /// The nullifier is already spent for the next block.
+    /// This exact sigil is already in the ledger, in a block of the current
+    /// uniqueness window: reported whatever its anchor's age.
+    Landed,
+    /// The nullifier is already spent for the next block, by another sigil.
     Spent,
     /// A different sigil under the same nullifier is queued or in flight.
     Conflict,
@@ -806,6 +810,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// uniqueness is proven inside the client PCD, so nothing about it is
     /// transported alongside the sigil. The same sigil submitted again is
     /// accepted again, unchanged.
+    ///
+    /// A sigil the ledger holds in its current uniqueness window is reported
+    /// before anything else is judged, so a wallet resending one whose first
+    /// answer was lost learns that it landed ([`SubmitError::Landed`])
+    /// however old the anchor.
     /// # Panics
     /// Under validator sequencing until [`Self::sequencing_with`] completes
     /// the signing-mode configuration. No sigil is queued before that check.
@@ -816,6 +825,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
+        let validator = self.validator.lock().unwrap();
+        // First of all: a sigil that landed keeps its answer once its anchor
+        // is stale, and a wallet told only that would set about proving a
+        // published sigil dead.
+        if self.has_landed(&validator, &sigil) {
+            return Err(SubmitError::Landed);
+        }
         if let Some(held) = self
             .queue
             .iter()
@@ -829,20 +845,20 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 Err(SubmitError::Conflict)
             };
         }
-        let validator = self.validator.lock().unwrap();
         // A root this ledger has never had cannot be judged: the block that
         // produced it may simply not have been scanned here yet.
         let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
             return Err(SubmitError::UnknownAnchor);
         };
+        // Another sigil holds the key against the next block.
+        if validator.nullifier_is_spent(&nullifier) {
+            return Err(SubmitError::Spent);
+        }
         // Refused up front rather than at ingest: a stale-anchored sigil
         // would occupy a DA slot only to be dropped by every node, and its
         // wallet would wait on a publication that never comes.
         if !validator.anchor_is_fresh(&sigil.anchor) {
             return Err(SubmitError::StaleAnchor);
-        }
-        if validator.nullifier_is_spent(&nullifier) {
-            return Err(SubmitError::Spent);
         }
         // An ephemeral validator keeps every block it signs in memory:
         // leave room for the queue, this sigil included, to be sequenced
@@ -865,6 +881,32 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.queue.push(sigil);
         self.save_queue();
         Ok(self.receipt(&sigil))
+    }
+
+    /// Whether a block of the current uniqueness window accepted exactly
+    /// this sigil. The current window is the last `B` blocks, which hold a
+    /// nullifier at most once. It reaches one block further back than
+    /// [`Ledger::nullifier_is_spent`], which answers for the next block and
+    /// so leaves out the oldest of them: a sigil is reported as landed
+    /// through the last block that still holds it, even with `A = B = 1`.
+    ///
+    /// A sigil whose anchor has leaf count `c` can only be in one of the
+    /// `A` blocks `c..c + A`, so only the records of those in the window
+    /// are read, and only when the window holds the nullifier at all. No
+    /// proof is built: this runs under the publisher and ledger locks.
+    fn has_landed(&self, validator: &Ledger<S>, sigil: &Sigil) -> bool {
+        if !validator.window().is_spent(&sigil.nullifier()) {
+            return false;
+        }
+        let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
+            return false;
+        };
+        let consensus = validator.config().consensus;
+        let tip = validator.history_leaf_count();
+        let first = anchor.max(tip.saturating_sub(u64::from(consensus.uniqueness_window)));
+        let last = (anchor + u64::from(consensus.max_anchor_age)).min(tip) - 1;
+        let record = SigilRecord::published(&sigil.published(), self.publisher_pubkey());
+        validator.accepted_between(&record, first, last)
     }
 
     /// The admission bound: whether a sigil anchored at history leaf count
@@ -1463,7 +1505,93 @@ mod tests {
         assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
 
         scan(&mut publisher, 0);
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Spent));
+    }
+
+    /// `A` = 4 and `B` = 8, so the genesis root is stale four blocks on.
+    fn short(max_bundle_size: usize) -> PublisherConfig {
+        PublisherConfig {
+            max_bundle_size,
+            max_queue: 10_000,
+            uniqueness_window: 8,
+            max_anchor_age: 4,
+        }
+    }
+
+    /// Append `blocks` ledger blocks from `height` on, each one filler sigil
+    /// in a bundle of this publisher's that it never queued.
+    fn advance(publisher: &mut Publisher<MemoryDa>, height: u32, blocks: u32) {
+        for height in height..height + blocks {
+            let filler =
+                glass_core::testing::sigil_anchored(1_000 + u128::from(height), root(publisher));
+            let outcome = publisher
+                .commit_block(height, [height as u8; 32], [bundle(&[filler])])
+                .unwrap();
+            assert_eq!(outcome.accepted, 1);
+        }
+    }
+
+    /// A sigil that landed is reported as landed when it is sent again after
+    /// its anchor went stale, while its block is in the uniqueness window;
+    /// another sigil under its key is reported as spent, and one that never
+    /// landed as stale.
+    #[tokio::test]
+    async fn a_landed_sigil_sent_again_after_its_anchor_expired_is_reported_landed() {
+        let mut publisher = Publisher::new(
+            MemoryDa::default(),
+            short(8),
+            glass_core::testing::test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        assert_eq!(scan(&mut publisher, 0).accepted, 1);
+        advance(&mut publisher, 1, 4);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
+        // Its block is the oldest of the window: the next block may spend
+        // the key again, so another sigil is judged by its anchor, and the
+        // sigil itself is still reported as landed.
+        advance(&mut publisher, 5, 3);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
+        assert_eq!(
+            publisher.submit(other_sigil(1)),
+            Err(SubmitError::StaleAnchor)
+        );
+        // Once its block has left the window the ledger no longer holds the
+        // key, and only the anchor's age is left to report.
+        advance(&mut publisher, 8, 1);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
+    }
+
+    /// With `A = B = 1` a sigil's block is the whole window, and the next
+    /// block may spend its key again. Sent again right after it lands, the
+    /// sigil is still reported as landed.
+    #[tokio::test]
+    async fn a_landed_sigil_is_reported_landed_in_a_window_of_one_block() {
+        let mut publisher = Publisher::new(
+            MemoryDa::default(),
+            PublisherConfig {
+                uniqueness_window: 1,
+                max_anchor_age: 1,
+                ..config(8)
+            },
+            glass_core::testing::test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        assert_eq!(scan(&mut publisher, 0).accepted, 1);
+        assert!(
+            !publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .nullifier_is_spent(&sigil(1).nullifier())
+        );
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
+        advance(&mut publisher, 1, 1);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
     }
 
     /// What the explorer shows as unconfirmed: queued sigils, then the
@@ -1611,7 +1739,7 @@ mod tests {
         let outcome = publisher.ingest_block(0, publisher.da.payloads(handles[2].height).unwrap());
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
-        assert_eq!(publisher.submit(sigil(5)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(5)), Err(SubmitError::Landed));
         let together = handles[..2]
             .iter()
             .flat_map(|h| publisher.da.payloads(h.height).unwrap())
@@ -2140,7 +2268,7 @@ mod tests {
         drop(publisher);
         let mut reopened = Publisher::open(da, config(2), key(), dir.clone()).unwrap();
         assert!(reopened.in_flight_bundles().is_empty());
-        assert_eq!(reopened.submit(sigil(3)), Err(SubmitError::Spent));
+        assert_eq!(reopened.submit(sigil(3)), Err(SubmitError::Landed));
         assert!(reopened.flush().await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2638,7 +2766,7 @@ mod tests {
         assert_eq!(recovered.queue, vec![pending]);
         assert_eq!(
             recovered.submit(first.sigils[0]),
-            Err(SubmitError::Spent),
+            Err(SubmitError::Landed),
             "a sequenced sigil is answered from the ledger at once"
         );
         assert_eq!(
@@ -2905,7 +3033,7 @@ mod tests {
         assert_eq!(publisher.sequenced_count(), 2);
         assert_eq!(
             publisher.submit(sigil(1)),
-            Err(SubmitError::Spent),
+            Err(SubmitError::Landed),
             "the history cap must not hide an already-sequenced publication on retry"
         );
         assert_eq!(
@@ -3465,7 +3593,7 @@ mod tests {
         std::fs::write(base.join(QUEUE_FILE), stale).unwrap();
         let mut publisher = l1_publisher(&da, &base, &base).unwrap();
         assert_eq!(publisher.queue, vec![sigil(3)]);
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
         drop(publisher);
         let reopened = l1_publisher(&da, &base, &base).unwrap();
         assert_eq!(

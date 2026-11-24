@@ -164,7 +164,7 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
         SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
         SubmitError::UnknownAnchor => StatusCode::SERVICE_UNAVAILABLE,
         SubmitError::StaleAnchor => StatusCode::UNPROCESSABLE_ENTITY,
-        SubmitError::Spent | SubmitError::Conflict => StatusCode::CONFLICT,
+        SubmitError::Landed | SubmitError::Spent | SubmitError::Conflict => StatusCode::CONFLICT,
         SubmitError::Backlogged => StatusCode::TOO_MANY_REQUESTS,
         SubmitError::PersistenceRequired => StatusCode::INSUFFICIENT_STORAGE,
     }
@@ -179,7 +179,10 @@ fn submit_error_message(e: SubmitError) -> &'static str {
              caught up"
         }
         SubmitError::StaleAnchor => "stale: sigil anchor is older than the ledger's last A roots",
-        SubmitError::Spent => "in-ledger: nullifier already spent within the uniqueness window",
+        SubmitError::Landed => "in-ledger: this sigil is already in the ledger",
+        SubmitError::Spent => {
+            "in-ledger: another sigil spent this nullifier within the uniqueness window"
+        }
         SubmitError::Conflict => {
             "conflict: a different sigil under this nullifier is queued or in flight"
         }

@@ -149,7 +149,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // its non-inclusion, and the publisher's own ledger rejects a re-spend (the
     // authoritative uniqueness gate).
     assert!(!vrpc.non_inclusion(nullifier).verify(&nullifier));
-    assert_eq!(publisher.submit(tx.sigil), Err(SubmitError::Spent));
+    assert_eq!(publisher.submit(tx.sigil), Err(SubmitError::Landed));
 
     // Receive-side: before crediting the coin, the recipient asks the vRPC to
     // prove the sender's transition landed — a membership proof for the sender's
