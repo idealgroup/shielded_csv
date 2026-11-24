@@ -45,7 +45,7 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { ActivityFoot, ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -5604,7 +5604,9 @@ export function App() {
               dir={shift}
               onSelect={selectTab}
               foot={
-                tab === "request" && requestHasFoot ? (
+                tab === "activity" ? (
+                  <WalletCorners backup={<BackupWords />} right={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />
+                ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
                   <span />
@@ -5628,7 +5630,7 @@ export function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <ActivityLayout
-                        foot={<ActivityFoot backup={<BackupWords />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />}
+                        foot={<ExplorerLink />}
                         top={
                           <AnimatePresence initial={false}>
                             {banners.map((banner) => (
