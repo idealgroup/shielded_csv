@@ -1489,7 +1489,7 @@ identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
 account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. The
-wallet requires format 33, which holds version-19 network state and
+wallet requires format 35, which holds version-19 network state and
 deployment-bound requests. Older formats are refused and a wallet
 is created anew.
 
