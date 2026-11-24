@@ -2067,6 +2067,16 @@ impl RangeNonInclusion {
     /// consensus rule rather than taken from wire data: an SMT root does not
     /// reveal how many blocks it aggregated, so a `B` larger than consensus
     /// accepts a gapped range. A smaller one only over-rejects.
+    ///
+    /// `anchor` **must be a prefix of `history_root`**. `anchor_block` is
+    /// opened under `anchor` alone, and its ordinal is then used as an
+    /// ordinal of `history_root`'s history; nothing here links the two
+    /// roots. The relations get this from an invariant of every valid
+    /// account state, `anchor ≼ ledger_state` (Genesis sets them equal,
+    /// Ratchet sets both to the publication root, and the other transitions
+    /// only extend `ledger_state`), together with `prepare_sigil`'s proof
+    /// that `ledger_state` is a prefix of the exclusion endpoint. A caller
+    /// outside the relations has to hold the same fact about its two roots.
     pub fn verify(
         &self,
         history_root: &Digest,

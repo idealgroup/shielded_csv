@@ -141,6 +141,16 @@ and a sent-coin opening to complete the coin proof when the sigil lands. The
 account proof stays with the sender. When a relation needs the account anchor's
 position, a proof locates the anchor root's newest block.
 
+That position is used as an ordinal in the history of the exclusion endpoint
+`ℓ_t` (`check_exclusion`, through `RangeNonInclusion::verify`), which checks
+the anchor block against the anchor root alone and takes no consistency proof
+from the anchor to `ℓ_t`. It rests on an invariant of every valid account
+state: `anchor` is a prefix of `ledger_state`. Genesis sets them equal,
+Ratchet sets both to the publication root, and the other transitions leave
+`anchor` alone and only extend `ledger_state`. `prepare_sigil` proves
+`ledger_state ≼ ℓ_t`, so the anchor is a prefix of `ℓ_t` and its newest block
+has the same ordinal there.
+
 `genesis` checks an account's identity against its anchor and genesis
 `pubkey` (with the salt as witness), and `check_advance` carries `identity`
 forward unchanged, so every later state is bound by that one check. An

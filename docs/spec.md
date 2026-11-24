@@ -314,6 +314,10 @@ The client retains the data needed for $\mathsf{receivedCoins}$ non-inclusion an
 
 Every valid account state satisfies $0\le\mathsf{finalisedIndex}\le N$. $\mathsf{Ratchet}$ sets $\mathsf{finalisedIndex}$ to $N$; all other transitions preserve it.
 
+<a id="anchor-prefix-invariant"></a>
+
+Every valid account state also satisfies the **anchor-prefix invariant**: $\mathsf{anchor}$ is a prefix of $\mathsf{ledgerState}$. By induction over the [account transitions](#account-transitions), $\mathsf{Genesis}$ sets both to the same root, $\mathsf{Ratchet}$ sets both to the publication root, and every other transition preserves $\mathsf{anchor}$ and either preserves $\mathsf{ledgerState}$ or replaces it with a root it is a prefix of. The account anchor therefore lies in the history of every root that extends $\mathsf{ledgerState}$, and its height $h(\mathsf{anchor})$ is a height in that history.
+
 #### ID
 
 An account ID is:
@@ -922,7 +926,7 @@ $\mathsf{PrepareSigil}$ proves, before publication, everything about a sigil tha
    h_m &= t.
    \end{align*}
    $$
-   Each snapshot is authenticated under $\ell_t$ or under a prefix of $\ell_t$, shown by a history proof.
+   Each snapshot is authenticated under $\ell_t$ or under a prefix of $\ell_t$, shown by a history proof. The bound uses $h(\Sigma.\mathsf{anchor})$ as a height in the history of $\ell_t$. That is sound because $\Sigma.\mathsf{anchor}$ is a prefix of $\ell_t$: it is a prefix of $\Sigma.\mathsf{ledgerState}$ by the [anchor-prefix invariant](#anchor-prefix-invariant), which constraint 1 certifies for $\Sigma$, and constraint 2 shows $\Sigma.\mathsf{ledgerState}$ a prefix of $\ell_t$. Open the newest leaf under the account anchor to authenticate its height. The invariant establishes the prefix relationship without another consistency proof.
 7. Expose $\Sigma.\mathsf{sentCoins}$ and its length $N$, obtained from the private accumulator descriptor and checked against the authenticated accumulator commitment.
 
 $R$ and $N$ are public so that the sender proves its state once per sigil, however many coins the sigil finalises. Each coin is then proved by a membership opening under $R$ at an index below $N$, which any holder of the handoff completes without the sender (see [Coin proofs](#4-coin-proofs)). A payment to many recipients costs one $\pi_{\mathsf{prep}}$, not one proof over the sender’s state per coin.
