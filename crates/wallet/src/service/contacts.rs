@@ -85,7 +85,11 @@ impl WalletService {
     /// A signed card for the address at `index`, naming `courier`, else the
     /// courier set for every contact ([`Self::set_contacts_courier`]), else
     /// this wallet's own.
-    fn card_at(&self, index: u32, courier: Option<&String>) -> Result<PaymentRequest, Error> {
+    pub(super) fn card_at(
+        &self,
+        index: u32,
+        courier: Option<&String>,
+    ) -> Result<PaymentRequest, Error> {
         Ok(self.wallet.signed_request(
             self.network.chain,
             index,
@@ -195,10 +199,11 @@ impl WalletService {
             .clone();
         self.check_card(&introduction.card)?;
         let courier = introduction.card.courier.as_ref().ok_or(Error::NoCourier)?;
+        // Under the key of the card it was sent to: the public card, or one
+        // given with a payment.
         let public = self
             .wallet
-            .contacts()
-            .public_card()
+            .index_of(introduction.mailbox)
             .ok_or(Error::NoSuchIntroduction)?;
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;

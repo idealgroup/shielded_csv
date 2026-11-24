@@ -119,7 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::Contacts;
+use crate::contacts::{Card, Contacts};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +243,8 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 34 adds the share-card setting and the cards given with payments,
+// and a transfer's attached or received card.
 // Format 33 requires deployment-bound payment requests and version-19 ledger roots.
 // Format 32 holds state under consensus version 18's hashes: every
 // commitment, identifier and root a format 31 keyfile holds changed.
@@ -270,7 +272,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 33;
+const KEYFILE_FORMAT: u32 = 34;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
@@ -1125,6 +1127,8 @@ impl Wallet {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            card_shared: false,
+            payer_card: None,
         });
         Ok(())
     }
@@ -1246,12 +1250,30 @@ impl Wallet {
         requested: Option<String>,
         recipient: AddressOpening,
         sender_card: Option<u32>,
+        card_shared: bool,
     ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
             last.recipient_opening = Some(recipient);
             last.sender_card = sender_card;
+            last.card_shared = card_shared;
+        }
+    }
+
+    /// Keep `card`, which the payer of the received coin `coin` attached, with
+    /// its transfer, unless one is kept already. Whether a card was kept.
+    pub fn attach_payer_card(&mut self, coin: &Digest, card: Card) -> bool {
+        match self
+            .history
+            .iter_mut()
+            .find(|t| t.direction == Direction::Received && t.coin == *coin)
+        {
+            Some(transfer) if transfer.payer_card.is_none() => {
+                transfer.payer_card = Some(card);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1665,6 +1687,8 @@ impl Wallet {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            card_shared: false,
+            payer_card: None,
         });
         Ok(coin)
     }

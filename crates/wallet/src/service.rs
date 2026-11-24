@@ -39,10 +39,11 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
-use crate::contacts::{ContactId, Role};
+use crate::contacts::{Card, Contact, ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
 use crate::message::{
-    CourierMessage, DetachedHandoff, open_message, verifies_attribution, verifies_introduction,
+    CourierMessage, DetachedHandoff, open_message, verifies_attribution, verifies_carried_card,
+    verifies_introduction,
 };
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
@@ -112,6 +113,20 @@ struct PreparedDelivery {
     client: CourierClient,
     opening: AddressOpening,
     sender: Option<PrivateKey>,
+    /// The card to attach, for a payee that is no contact.
+    card: Option<PaymentRequest>,
+}
+
+/// The message handing over `handoff`, with `card` if one is attached.
+fn handoff_message(handoff: CoinHandoff, card: Option<PaymentRequest>) -> CourierMessage {
+    match card {
+        Some(card) => CourierMessage::CardedHandoff {
+            handoff,
+            card: Box::new(card),
+            attribution: Vec::new(),
+        },
+        None => CourierMessage::Handoff { handoff },
+    }
 }
 
 impl DeliveryBatch {
@@ -1408,6 +1423,7 @@ impl PreparedGiftSweep {
                     Some(courier.clone()),
                     Some(courier),
                     false,
+                    None,
                 )?;
             }
         }
@@ -1716,19 +1732,78 @@ impl WalletService {
     /// recipient is no contact, or one that has not accepted the
     /// introduction, whose public card takes anonymous messages only.
     fn sender_card(&self, recipient: &AddressOpening) -> Option<u32> {
+        let contact = self.payee_contact(recipient)?;
+        (!contact.pending).then(|| contact.acknowledged_card())
+    }
+
+    /// The contact whose card, or whose request address, `recipient` is.
+    fn payee_contact(&self, recipient: &AddressOpening) -> Option<&Contact> {
         let address = recipient.address();
         let contacts = self.wallet.contacts();
-        let contact = match contacts.holding(address) {
-            Some(contact) => contact,
+        match contacts.holding(address) {
+            Some(contact) => Some(contact),
             None => {
                 let listed = self
                     .requests
                     .iter()
-                    .find(|r| r.request.address() == address);
-                contacts.get(listed?.from)?
+                    .find(|r| r.request.address() == address)?;
+                contacts.get(listed.from)
             }
+        }
+    }
+
+    /// Whether payments to payees that are no contact carry a card of this
+    /// wallet's for the payee, so that they can add this wallet as a contact.
+    pub fn share_card(&self) -> bool {
+        self.wallet.contacts().share_card()
+    }
+
+    pub async fn set_share_card(&mut self, on: bool) -> Result<(), Error> {
+        self.wallet.contacts_mut().set_share_card(on);
+        self.persist().await
+    }
+
+    /// The card the payer attached to the received transfer `transfer`: the
+    /// payer's card for this wallet, authenticated under its own key, which
+    /// [`Self::add_contact`] takes.
+    pub fn payer_card(&self, transfer: u64) -> Option<PaymentRequest> {
+        self.transfer(transfer)?.payer_card.map(|card| card.0)
+    }
+
+    /// The card to attach to the payment to `recipient` that `tell_sender`
+    /// does not already tell, if sharing is on: this wallet's card for a
+    /// contact that has not accepted yet, else a fresh one, which takes
+    /// introductions like the public card. None for a contact told or not,
+    /// as the user chose.
+    async fn card_to_share(&mut self, recipient: &AddressOpening) -> Result<Option<u32>, Error> {
+        if !self.share_card() {
+            return Ok(None);
+        }
+        match self.payee_contact(recipient) {
+            Some(contact) if contact.pending => Ok(Some(contact.my_card())),
+            Some(_) => Ok(None),
+            None => {
+                let address = self.wallet.new_address();
+                let index = self.wallet.index_of(address).expect("just issued");
+                self.wallet.contacts_mut().add_shared_card(index);
+                self.persist().await?;
+                Ok(Some(index))
+            }
+        }
+    }
+
+    /// The card attached to the handoff of `transfer`, if any: this wallet's
+    /// card at its sender card, naming the courier it names for a contact.
+    fn attached_card(&self, transfer: &Transfer) -> Result<Option<PaymentRequest>, Error> {
+        let Some(index) = transfer.sender_card.filter(|_| transfer.card_shared) else {
+            return Ok(None);
         };
-        (!contact.pending).then(|| contact.acknowledged_card())
+        let courier = self
+            .contacts()
+            .iter()
+            .find(|c| c.mine.contains(&index))
+            .and_then(|c| c.courier.as_ref());
+        self.card_at(index, courier).map(Some)
     }
 
     fn now(&self) -> Option<u64> {
@@ -2323,6 +2398,7 @@ impl WalletService {
             to.courier.clone(),
             to.courier.clone(),
             false,
+            None,
         )?;
         self.tombstone_paid(to);
         self.persist_or_restore(before).await?;
@@ -2344,13 +2420,16 @@ impl WalletService {
         courier: Option<String>,
         requested: Option<String>,
         tell_sender: bool,
+        shared_card: Option<u32>,
     ) -> Result<CoinCode, Error> {
         let coin = self.wallet.send(to.address(), amount)?;
         let now = self.now();
-        let sender_card = tell_sender.then(|| self.sender_card(&to)).flatten();
+        let told = tell_sender.then(|| self.sender_card(&to)).flatten();
+        let card_shared = told.is_none() && shared_card.is_some();
+        let sender_card = told.or(shared_card);
         self.wallet.stamp_last_transfer(now);
         self.wallet
-            .route_last_transfer(courier, requested, to, sender_card);
+            .route_last_transfer(courier, requested, to, sender_card, card_shared);
         Ok(CoinCode::new(&coin))
     }
 
@@ -2516,9 +2595,21 @@ impl WalletService {
             return Err(Error::Balance(BalanceError::InsufficientBalance));
         }
 
+        // Cards to attach are issued before the snapshot, so a payment unmade
+        // does not unissue a card a payee may already hold.
+        let mut cards = Vec::with_capacity(recipients.len());
+        for recipient in &recipients {
+            let told = recipient.tell_sender && self.sender_card(&recipient.to.opening).is_some();
+            cards.push(if told {
+                None
+            } else {
+                self.card_to_share(&recipient.to.opening).await?
+            });
+        }
         let snapshot = self.wallet.clone();
         let mut ids = Vec::with_capacity(planned.len());
-        for (recipient, (amount, destination)) in recipients.iter().zip(&planned) {
+        for ((recipient, (amount, destination)), card) in recipients.iter().zip(&planned).zip(cards)
+        {
             let courier = match destination {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
@@ -2529,6 +2620,7 @@ impl WalletService {
                 courier,
                 recipient.to.courier.clone(),
                 recipient.tell_sender,
+                card,
             ) {
                 self.wallet = snapshot;
                 return Err(e);
@@ -4046,15 +4138,10 @@ impl WalletService {
                 let sender = transfer
                     .sender_card
                     .map(|index| self.wallet.address_key(index));
+                let message = handoff_message(handoff.clone(), self.attached_card(&transfer)?);
                 let posted = self
                     .courier_client(&url)?
-                    .send(
-                        &opening,
-                        sender.as_ref(),
-                        &CourierMessage::Handoff {
-                            handoff: handoff.clone(),
-                        },
-                    )
+                    .send(&opening, sender.as_ref(), &message)
                     .await;
                 match posted {
                     Ok(_) => Delivered::Courier,
@@ -4087,8 +4174,10 @@ impl WalletService {
         let opening = transfer
             .recipient_opening
             .ok_or(Error::NoOpening(transfer.id))?;
+        // A file carries no card: the payee reads it without the courier.
         let sender = transfer
             .sender_card
+            .filter(|_| !transfer.card_shared)
             .map(|index| self.wallet.address_key(index));
         DetachedHandoff::seal(self.network.id(), &opening, sender.as_ref(), handoff)
             .ok_or(Error::BadHandoff)
@@ -4247,6 +4336,10 @@ impl WalletService {
                         .and_then(|t| t.courier.clone())
                         .ok_or(Error::NoCourier)?;
                     let sender_card = transfer.as_ref().and_then(|t| t.sender_card);
+                    let card = match &transfer {
+                        Some(transfer) => wallet.attached_card(transfer)?,
+                        None => None,
+                    };
                     let opening = transfer
                         .and_then(|t| t.recipient_opening)
                         .ok_or(Error::NoOpening(id))?;
@@ -4254,6 +4347,7 @@ impl WalletService {
                         proof: wallet.delivery_proof(id)?,
                         client: wallet.courier_client(&courier)?,
                         sender: sender_card.map(|index| wallet.wallet.address_key(index)),
+                        card,
                         opening,
                     })
                 })();
@@ -4272,15 +4366,13 @@ impl WalletService {
             }
             let prepared = batch.pending[&id].as_ref().expect("prepared");
             on_upload();
+            let message = handoff_message(
+                CoinHandoff::Proof(Box::new(prepared.proof.clone())),
+                prepared.card.clone(),
+            );
             let result = prepared
                 .client
-                .send(
-                    &prepared.opening,
-                    prepared.sender.as_ref(),
-                    &CourierMessage::Handoff {
-                        handoff: CoinHandoff::Proof(Box::new(prepared.proof.clone())),
-                    },
-                )
+                .send(&prepared.opening, prepared.sender.as_ref(), &message)
                 .await;
             let recorded = lock().await.record_delivery(id, result.is_ok()).await;
             match (result, recorded) {
@@ -4492,6 +4584,31 @@ impl WalletService {
                         CourierMessage::Handoff { handoff },
                     )
                 }
+                // A card is kept only if its holder sent the handoff with it.
+                CourierMessage::CardedHandoff {
+                    handoff,
+                    card,
+                    attribution,
+                } => {
+                    let verified = verifies_carried_card(
+                        hrp,
+                        mailbox.address(),
+                        &mailbox.key,
+                        &handoff,
+                        &card,
+                        &attribution,
+                    );
+                    let message = if verified {
+                        CourierMessage::CardedHandoff {
+                            handoff,
+                            card,
+                            attribution,
+                        }
+                    } else {
+                        CourierMessage::Handoff { handoff }
+                    };
+                    (None, message)
+                }
                 message => (None, message),
             });
         }
@@ -4530,6 +4647,30 @@ impl WalletService {
                     .await?;
                 if let Some(received) = &mut received {
                     received.from = sender;
+                }
+                Ok(Taken::Done(received.map(Box::new)))
+            }
+            (None, CourierMessage::CardedHandoff { handoff, card, .. }) => {
+                let identifier = handoff.coin().identifier;
+                let mut received = self
+                    .take_handoff(handoff, mailbox.address(), entry.posted_at)
+                    .await?;
+                // The coin is kept even if the card is not: it must be a
+                // card for this network that is not one of this wallet's own.
+                if card
+                    .check_scope(self.network.chain, self.network.id())
+                    .is_ok()
+                    && card.amount.is_none()
+                    && card.memo.is_none()
+                    && self.wallet.index_of(card.address()).is_none()
+                    && self
+                        .wallet
+                        .attach_payer_card(&identifier, Card(*card.clone()))
+                {
+                    if let Some(received) = &mut received {
+                        received.transfer.payer_card = Some(Card(*card));
+                    }
+                    self.persist().await?;
                 }
                 Ok(Taken::Done(received.map(Box::new)))
             }

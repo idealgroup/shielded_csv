@@ -3020,6 +3020,198 @@ async fn an_introduction_not_authenticated_under_its_card_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Settle `alice`'s payment `id`: its sigil lands, she ratchets, and her
+/// proof goes to the courier.
+async fn settle(nodes: &mut Nodes, alice: &mut WalletService, network: &Network, id: u64) {
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    alice
+        .deliver(id, Destination::Courier(network.courier.clone().unwrap()))
+        .await
+        .unwrap();
+}
+
+/// A payer's card goes with a payment only once the setting is on, for a
+/// payee that is no contact; the payee verifies it under the card's key,
+/// drops one authenticated under another, and can add the payer from it.
+#[tokio::test]
+async fn a_payment_carries_the_payers_card_only_when_sharing_is_on() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    assert!(!alice.share_card());
+    let hrp = Chain::Local.hrp();
+    let received_id = |bob: &WalletService| bob.history().last().unwrap().id;
+
+    // Off by default: the handoff is anonymous and carries no card.
+    let first = bob.new_request(Some(Value(1)), None).await.unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&first, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let key = bob
+        .wallet()
+        .address_key(bob.wallet().index_of(first.address()).unwrap());
+    let [envelope] = &envelopes(&courier, &first.address())[..] else {
+        panic!("one handoff");
+    };
+    let Some(CourierMessage::Handoff { handoff }) =
+        glass_wallet::message::open_message(hrp, &first.opening, &key, None, envelope)
+    else {
+        panic!("a plain handoff");
+    };
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    bob.receive(Origin::Courier).await.unwrap();
+    let id = received_id(&bob);
+    assert_eq!(bob.payer_card(id), None);
+
+    // The same coin posted again with a card authenticated under another key
+    // is dropped; under the card's own key it is kept.
+    let card = carol.request_at(0, None, None).unwrap();
+    let carded = |sender: &glass_core::resource::id::PrivateKey| {
+        glass_wallet::message::seal_message(
+            hrp,
+            &first.opening,
+            Some(sender),
+            &CourierMessage::CardedHandoff {
+                handoff: handoff.clone(),
+                card: Box::new(card.clone()),
+                attribution: Vec::new(),
+            },
+        )
+        .unwrap()
+    };
+    let wrong = alice.wallet().address_key(0);
+    courier
+        .post(&first.address(), &carded(&wrong), unix_now())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.payer_card(id), None);
+    let right = carol.wallet().address_key(0);
+    courier
+        .post(&first.address(), &carded(&right), unix_now())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.payer_card(id).unwrap().address(), card.address());
+    // The card is kept across a reopen.
+    let reopened = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert_eq!(reopened.payer_card(id).unwrap().address(), card.address());
+
+    // On: the card is a fresh address of Alice's that takes introductions.
+    alice.set_share_card(true).await.unwrap();
+    assert!(alice.share_card());
+    let second = bob.new_request(Some(Value(1)), None).await.unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&second, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let key = bob
+        .wallet()
+        .address_key(bob.wallet().index_of(second.address()).unwrap());
+    let [envelope] = &envelopes(&courier, &second.address())[..] else {
+        panic!("one handoff");
+    };
+    let Some(CourierMessage::CardedHandoff {
+        handoff,
+        card: shared,
+        attribution,
+    }) = glass_wallet::message::open_message(hrp, &second.opening, &key, None, envelope)
+    else {
+        panic!("a handoff with a card");
+    };
+    assert!(glass_wallet::message::verifies_carried_card(
+        hrp,
+        second.address(),
+        &key,
+        &handoff,
+        &shared,
+        &attribution,
+    ));
+    assert!(alice.wallet().index_of(shared.address()).is_some());
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    bob.receive(Origin::Courier).await.unwrap();
+    let id = received_id(&bob);
+    let attached = bob.payer_card(id).unwrap();
+    assert_eq!(attached.address(), shared.address());
+
+    // Bob adds Alice from it, and asking her reaches her as an introduction
+    // on that card, which she accepts.
+    let alices = bob.add_contact("alice".into(), &attached).await.unwrap();
+    let asked = bob
+        .send_contact_request(alices, Some(Value(2)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let [introduction] = alice.introductions() else {
+        panic!("one introduction");
+    };
+    assert_eq!(introduction.requests[0].request, asked);
+    let address = introduction.card.address();
+    alice
+        .accept_introduction(address, "bob".into())
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(!bob.contact(alices).unwrap().pending);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Sharing a card does not attach it to a payment to a contact that is not
+/// told, and gives a contact that has not accepted yet its own card.
+#[tokio::test]
+async fn sharing_a_card_follows_the_payees_contact() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    alice.set_share_card(true).await.unwrap();
+    let id = alice
+        .add_contact("bob".into(), &bob.public_card().await.unwrap())
+        .await
+        .unwrap();
+    let mine = alice.contact(id).unwrap().mine[0];
+    let issued = alice.wallet().addresses_issued();
+    // Bob's public card is the pending contact's: paying it attaches the
+    // card Alice already made for him, and issues no other.
+    let request = bob.public_card().await.unwrap();
+    alice
+        .pay(
+            vec![recipient(&request, Some(1), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    let key = bob
+        .wallet()
+        .address_key(bob.wallet().index_of(request.address()).unwrap());
+    let [envelope] = &envelopes(&courier, &request.address())[..] else {
+        panic!("one handoff");
+    };
+    let Some(CourierMessage::CardedHandoff { card, .. }) = glass_wallet::message::open_message(
+        Chain::Local.hrp(),
+        &request.opening,
+        &key,
+        None,
+        envelope,
+    ) else {
+        panic!("a handoff with a card");
+    };
+    assert_eq!(card.address(), alice.address_at(mine).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A request sealed under a card a contact has since replaced is refused: an
 /// earlier card's key may have leaked, so it opens coin handoffs only.
 #[tokio::test]

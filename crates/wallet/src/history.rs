@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
+use crate::contacts::Card;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::resource::{
@@ -111,6 +112,14 @@ pub struct Transfer {
     /// whose key authenticates its handoff, telling a contact who paid.
     /// `None`: anonymous, as it always is to a payee that is no contact.
     pub sender_card: Option<u32>,
+    /// For a sent payment, whether the card at `sender_card` is attached to
+    /// the handoff, for a payee that is no contact (see
+    /// [`Contacts::share_card`](crate::contacts::Contacts::share_card)).
+    pub card_shared: bool,
+    /// For a received coin, the card the payer attached, once its
+    /// authentication under that card's key checked: where to add the payer
+    /// as a contact.
+    pub payer_card: Option<Card>,
 }
 
 impl Transfer {

@@ -45,6 +45,15 @@ pub enum CourierMessage {
     },
     /// An acknowledgement of a durably applied contact-card rotation.
     CardRotationAck { address: Address, time: u64 },
+    /// A handoff from a payer that is no contact, with the payer's card for
+    /// the payee, and the payer's proof under that card's key that it sent
+    /// exactly these ([`seal_message`] makes it, [`verifies_carried_card`]
+    /// checks it).
+    CardedHandoff {
+        handoff: CoinHandoff,
+        card: Box<PaymentRequest>,
+        attribution: Vec<u8>,
+    },
 }
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
@@ -75,6 +84,11 @@ enum Wire {
     CardRotationAck {
         address: Address,
         time: u64,
+    },
+    CardedHandoff {
+        handoff: CoinHandoff,
+        card: String,
+        attribution: Vec<u8>,
     },
 }
 
@@ -120,6 +134,15 @@ impl CourierMessage {
                 address: *address,
                 time: *time,
             },
+            Self::CardedHandoff {
+                handoff,
+                card,
+                attribution,
+            } => Wire::CardedHandoff {
+                handoff: handoff.clone(),
+                card: text(card)?,
+                attribution: attribution.clone(),
+            },
         }))
     }
 
@@ -157,6 +180,15 @@ impl CourierMessage {
                 attribution,
             },
             Wire::CardRotationAck { address, time } => Self::CardRotationAck { address, time },
+            Wire::CardedHandoff {
+                handoff,
+                card: text,
+                attribution,
+            } => Self::CardedHandoff {
+                handoff,
+                card: Box::new(card(&text)?),
+                attribution,
+            },
         })
     }
 }
@@ -182,6 +214,29 @@ pub fn seal_message(
             handoff.clone(),
             &mut rng,
         );
+        return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
+    }
+    if let (
+        Some(sender),
+        CourierMessage::CardedHandoff {
+            handoff,
+            card,
+            attribution: _,
+        },
+    ) = (sender, message)
+    {
+        let attribution = seal(
+            &to.key,
+            Some(sender),
+            &envelope_info(hrp, Purpose::Attribution, &address),
+            &carded_handoff_digest(handoff, card)?,
+            &mut rng,
+        );
+        let message = CourierMessage::CardedHandoff {
+            handoff: handoff.clone(),
+            card: card.clone(),
+            attribution,
+        };
         return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
     }
     if let (
@@ -218,6 +273,30 @@ fn introduction_digest(card: &PaymentRequest, request: Option<&PaymentRequest>) 
         None => None,
     };
     Some(hash_bytes(&wire::encode(&(text(card)?, request))))
+}
+
+/// What a carded handoff's attribution commits to: its handoff and card.
+fn carded_handoff_digest(handoff: &CoinHandoff, card: &PaymentRequest) -> Option<Digest> {
+    Some(hash_bytes(&wire::encode(&(
+        hash_bytes(&wire::encode(handoff)),
+        card.encode().ok()?,
+    ))))
+}
+
+/// Whether `attribution` shows that the holder of the key of `card` sent
+/// this handoff to the mailbox `address`, with `card`.
+pub fn verifies_carried_card(
+    hrp: &str,
+    address: Address,
+    key: &PrivateKey,
+    handoff: &CoinHandoff,
+    card: &PaymentRequest,
+    attribution: &[u8],
+) -> bool {
+    let info = envelope_info(hrp, Purpose::Attribution, &address);
+    carded_handoff_digest(handoff, card).is_some_and(|digest| {
+        open(key, Some(&card.opening.key), &info, attribution).is_some_and(|d| d == digest)
+    })
 }
 
 /// Whether `attribution` shows that the holder of the key of `card` sent
@@ -536,6 +615,11 @@ mod tests {
             CourierMessage::AttributedHandoff {
                 handoff: handoff(),
                 attribution: vec![1, 2, 3],
+            },
+            CourierMessage::CardedHandoff {
+                handoff: handoff(),
+                card: Box::new(card.clone()),
+                attribution: vec![4, 5],
             },
         ];
         for message in messages {
