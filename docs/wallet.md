@@ -328,19 +328,35 @@ verifies under the network's publisher key (`Network::pinned_publisher`: the
 pinned `publisher_key` under L1 sequencing, the validator under validator
 sequencing), the coin is addressed to an issued address (the mailbox's own, from
 a courier) and is new, it opens under the sent coins its prepared sigil exposes,
-and the prepared sigil's proof verifies, last. The service remembers, for the
-session, the `R` and `N` of each proof that verified by its sigil, so a later
-handoff on that sigil is checked by membership under them alone and one naming
-others is refused; and the hash of each proof that failed (the newest 256 of
-each are kept), so an identical copy is refused without proof work. A failed
-proof is never held against its sigil, which anyone holding the receipt can
-attach to junk: the genuine handoff on it still credits. A coin proof handed
-over whole has no receipt, so its recipient, newness and authenticated
-publication root are checked before it is verified. A pending coin that passes
-is kept, once the validator has authenticated its prepared endpoint,
-in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
-preconfirmed and not in the balance. An unknown endpoint is deferred without
-being persisted or marked seen, so a lagging validator can catch up.
+and the prepared sigil's proof verifies. The exclusion root must be attested
+by the validator. For a fresh preparation the wallet checks the claimed ordinal
+against the newest history leaf under that root, fetched through the proof
+services, and the validator's signature a service relays with that opening
+attests the root; the validator itself is asked only if none is relayed. The
+network's genesis root is ordinal zero, and a preparation already checked this
+session needs no second opening, so for those the validator is asked first;
+if it is out or does not have the root, a service's signed opening attests
+them as well. This check
+authenticates the ordinal while the recursive proof verifier is a stub. A
+pruned vRPC no longer opens a root once it has left the current window, and
+the validator may be out, so when the root is not both attested and opened
+the wallet asks whether the sigil has landed. If it has, the coin's
+proof is completed from the publication, which binds the ordinal through the
+verified extension from the exclusion root, and the coin is credited at once
+with nothing kept pending or cached. A sigil that has not landed still needs
+the attested opening, and the handoff is refused until a service gives it. The session cache
+holds the exact verified preparation by sigil, including the exclusion ordinal.
+Other coins from that finalisation reuse the proof and ordinal checks and
+each must open under the verified sent-coin root and count. A handoff on a
+cached sigil with a different preparation is refused. The cache also remembers
+failure by proof hash, so a failed proof leaves the genuine preparation
+eligible. It holds the newest 256 verified preparations and 256 failed hashes.
+A coin proof handed over whole has no receipt, so its recipient, newness and
+authenticated publication root are checked before verification. An accepted
+pending coin is kept in the keyfile (`Wallet::receive_pending`,
+`WalletService::incoming`) and shown as preconfirmed until it can be credited.
+An unknown endpoint or unavailable opening is deferred without being persisted
+or marked seen, so the proof services can catch up.
 Pending candidates are identified by coin identifier and prepared statement,
 not coin identifier alone: a replacement handoff may coexist with the dead
 candidate for that coin. Expiry removes only the exact sigil's candidates;

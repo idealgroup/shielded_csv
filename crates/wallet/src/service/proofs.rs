@@ -720,6 +720,43 @@ impl Proofs {
         ))
     }
 
+    /// Open the newest history leaf under the exclusion root `end`, attested
+    /// here: by the signature the service relays with the opening, as any
+    /// root a proof stands under is, and by the validator itself only if it
+    /// relays none that verifies. The same-root range is one tile, and the
+    /// reserved nullifier keeps this lookup independent of the pending
+    /// payment's nullifier. A service's bad answer costs that service's
+    /// opening alone.
+    pub(super) async fn exclusion_ordinal(&self, end: &StateRoot) -> Result<u64, Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let ordinal = async {
+                let Some(range) = service
+                    .range_non_inclusion_as_of(&Nullifier::RESERVED, end, end)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let opening = &range.response.range.anchor_block;
+                if range.response.root != *end || !opening.verify_tip(&end.digest()) {
+                    return Err(Error::InvalidProof(
+                        "a range non-inclusion proof does not open the root asked for",
+                    ));
+                }
+                self.attested(end, range.attestation.as_ref()).await?;
+                Ok(Some(opening.ordinal))
+            }
+            .await;
+            if let Some(ordinal) = asked.answer(ordinal) {
+                return Ok(ordinal);
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service tiles the range between those roots",
+        ))
+    }
+
     /// The first publication of `nullifier` from `start` that is evidence:
     /// its inclusion proof verified, its root attested, and that root shown
     /// to extend `start`'s by a consistency proof, over at most `max_gap`

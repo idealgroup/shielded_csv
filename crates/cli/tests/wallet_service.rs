@@ -1647,6 +1647,178 @@ async fn the_ledger_state_advances_past_a_vrpc_consistency_proof_that_does_not_v
     assert_ne!(alice.wallet().ledger_state(), held);
 }
 
+/// A pending coin's exclusion root is attested by the signature a proof
+/// service relays with the root's opening, as any other root is. With the
+/// validator's own route out, the coin is kept before its sigil lands, and
+/// taken once it has.
+#[tokio::test]
+async fn a_pending_coin_is_taken_with_the_validator_route_out() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    // Publish once so the payment is anchored at a non-genesis root.
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+    let request = signed_request(&bob, None, None);
+    alice
+        .create_outgoing_coin(&request, Value(3))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("the payment is pending");
+    };
+    assert_ne!(pending.prepared.end, nodes.network.genesis());
+    for landed in [false, true] {
+        if landed {
+            nodes.flush_and_scan().await;
+        }
+        let storage = MemoryStorage::new();
+        storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+        let fault = Arc::new(PendingProofFault {
+            inner: ReqwestTransport::new(),
+            mode: "no-paths:/root/".into(),
+            active: std::sync::atomic::AtomicBool::new(true),
+            seen: Default::default(),
+        });
+        let mut bob = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
+            .await
+            .unwrap();
+        let receipts = bob
+            .receive(Origin::Handoff(Handoff::Pending(pending.clone())))
+            .await
+            .unwrap();
+        assert_eq!(receipts.pending + receipts.received.len(), 1, "{landed}");
+        if landed {
+            bob.complete_incoming().await.unwrap();
+            assert_eq!(bob.balance(), Value(3));
+        }
+    }
+}
+
+/// The genesis root is attested as any other exclusion root is. With the
+/// validator's own route out, a coin whose sigil ends there is kept, before
+/// its sigil lands, on the signature relayed with the root's opening; one
+/// claiming another ordinal is refused.
+#[tokio::test]
+async fn a_pending_coin_at_genesis_is_kept_with_the_validator_route_out() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = signed_request(&bob, None, None);
+    alice
+        .create_outgoing_coin(&request, Value(3))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("the payment is pending");
+    };
+    assert_eq!(pending.prepared.end, nodes.network.genesis());
+    let storage = MemoryStorage::new();
+    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let fault = Arc::new(PendingProofFault {
+        inner: ReqwestTransport::new(),
+        mode: "no-paths:/root/".into(),
+        active: std::sync::atomic::AtomicBool::new(true),
+        seen: Default::default(),
+    });
+    let mut bob = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
+        .await
+        .unwrap();
+    let mut changed = pending.clone();
+    changed.prepared.end_ordinal += 1;
+    assert!(matches!(
+        bob.receive(Origin::Handoff(Handoff::Pending(changed)))
+            .await,
+        Err(Error::Wallet(WalletError::CoinProofRejected))
+    ));
+    assert_eq!(bob.incoming().count(), 0);
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(pending)))
+        .await
+        .unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.pending, 1);
+    assert_eq!(bob.incoming().count(), 1);
+}
+
+/// A preparation already checked is attested the way it first was. With a
+/// validator that does not have the exclusion root, the first of two coins
+/// from one finalisation is kept on the signature relayed with the root's
+/// opening, and so is the second, which shares that preparation; an
+/// altered preparation is still refused.
+#[tokio::test]
+async fn pending_coins_from_one_finalisation_are_kept_past_a_validator_without_the_root() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    // Publish once so the two payments are anchored at a non-genesis root.
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+    let request = signed_request(&bob, None, None);
+    alice
+        .create_outgoing_coin(&request, Value(3))
+        .await
+        .unwrap();
+    alice
+        .create_outgoing_coin(&request, Value(2))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    let CoinHandoff::Pending(first) = alice.handoff_for(0).await.unwrap() else {
+        panic!("first payment is pending");
+    };
+    let CoinHandoff::Pending(second) = alice.handoff_for(1).await.unwrap() else {
+        panic!("second payment is pending");
+    };
+    assert_eq!(first.prepared, second.prepared);
+    assert_ne!(first.coin.identifier, second.coin.identifier);
+    assert_ne!(first.prepared.end, nodes.network.genesis());
+    let storage = MemoryStorage::new();
+    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let fault = Arc::new(PendingProofFault {
+        inner: ReqwestTransport::new(),
+        mode: "unknown-paths:/root/".into(),
+        active: std::sync::atomic::AtomicBool::new(true),
+        seen: Default::default(),
+    });
+    let mut bob = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
+        .await
+        .unwrap();
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(first)))
+        .await
+        .unwrap();
+    assert_eq!(receipts.pending, 1);
+    let mut changed = second.clone();
+    changed.prepared.end_ordinal += 1;
+    assert!(matches!(
+        bob.receive(Origin::Handoff(Handoff::Pending(changed)))
+            .await,
+        Err(Error::Wallet(WalletError::CoinProofRejected))
+    ));
+    assert_eq!(bob.incoming().count(), 1);
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(second)))
+        .await
+        .unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.pending, 2);
+    assert_eq!(bob.incoming().count(), 2);
+}
+
 /// A range in hand is not lost to a later service's bad answer: with the
 /// vRPC's range proving the sigil dead, an archive whose range responses do
 /// not decode leaves the sigil replaced by the vRPC's.
@@ -1833,6 +2005,154 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
         Err(Error::Wallet(WalletError::Balance(_)))
     ));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordinal() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    // Publish once so the two payments are anchored at a non-genesis root.
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+
+    let request = signed_request(&bob, None, None);
+    alice
+        .create_outgoing_coin(&request, Value(3))
+        .await
+        .unwrap();
+    alice
+        .create_outgoing_coin(&request, Value(2))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    let CoinHandoff::Pending(first) = alice.handoff_for(0).await.unwrap() else {
+        panic!("first payment is pending");
+    };
+    let CoinHandoff::Pending(second) = alice.handoff_for(1).await.unwrap() else {
+        panic!("second payment is pending");
+    };
+    assert_eq!(first.prepared, second.prepared);
+    assert_ne!(first.coin.identifier, second.coin.identifier);
+    assert!(first.prepared.end_ordinal > 0);
+
+    let mut changed = second.clone();
+    changed.prepared.end_ordinal -= 1;
+    assert!(matches!(
+        bob.receive(Origin::Handoff(Handoff::Pending(changed.clone())))
+            .await,
+        Err(Error::Wallet(WalletError::CoinProofRejected))
+    ));
+    assert_eq!(bob.incoming().count(), 0);
+
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(first)))
+        .await
+        .unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.pending, 1);
+
+    // Try a different ordinal after warming the cache, so remembering the
+    // first rejected statement cannot account for the second rejection.
+    changed.prepared.end_ordinal += 2;
+    assert!(matches!(
+        bob.receive(Origin::Handoff(Handoff::Pending(changed)))
+            .await,
+        Err(Error::Wallet(WalletError::CoinProofRejected))
+    ));
+    assert_eq!(bob.incoming().count(), 1);
+
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(second)))
+        .await
+        .unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.pending, 2);
+    assert_eq!(bob.balance(), Value(0));
+
+    nodes.flush_and_scan().await;
+    let receipts = bob.complete_incoming().await.unwrap();
+    assert_eq!(receipts.received.len(), 2);
+    assert_eq!(receipts.rejected, 0);
+    assert_eq!(receipts.pending, 0);
+    assert_eq!(bob.balance(), Value(5));
+}
+
+/// A pruned vRPC that no longer opens a pending coin's exclusion root still
+/// proves its sigil landed, and that is enough to credit it: the completed
+/// proof binds the ordinal the opening would have shown. With no archive,
+/// a handoff delivered a block after it was signed is credited at once, and
+/// one with another ordinal is refused.
+#[tokio::test]
+async fn a_landed_pending_coin_is_credited_from_a_pruned_vrpc_alone() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    // Publish once so the payment is anchored at a non-genesis root.
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+    // The vRPC retains `B` blocks, which rebuild the current window alone
+    // once the ledger has more than that many.
+    for i in 0..B {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                23_000 + u128::from(i),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+    alice.update_ledger_state().await.unwrap();
+    let request = signed_request(&bob, None, None);
+    alice
+        .create_outgoing_coin(&request, Value(3))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("the payment is pending");
+    };
+    nodes.flush_and_scan().await;
+
+    let pruned = Network {
+        archive: None,
+        ..nodes.network.clone()
+    };
+    let mut bob = open_saved_wallet(pruned, &bob.wallet().to_keyfile()).await;
+    let mut changed = pending.clone();
+    changed.prepared.end_ordinal += 1;
+    assert!(matches!(
+        bob.receive(Origin::Handoff(Handoff::Pending(changed)))
+            .await,
+        Err(Error::Wallet(WalletError::CoinProofRejected))
+    ));
+    assert_eq!(bob.balance(), Value(0));
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Pending(pending)))
+        .await
+        .unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.pending, 0);
+    assert_eq!(bob.balance(), Value(3));
 }
 
 /// A wallet on `network` with nothing in it.
@@ -6515,6 +6835,14 @@ impl glass_wallet::transport::Transport for PendingProofFault {
                     wire::decode_exact(&response.body).unwrap();
                 proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::identity();
                 response.body = wire::encode(&proof);
+                return Ok(response);
+            }
+            // Every request whose URL has one of these parts finds nothing.
+            if let Some(parts) = part_of_mode("unknown-paths:")
+                && parts.split('|').any(|part| url.contains(part))
+            {
+                response.status = 404;
+                response.body.clear();
                 return Ok(response);
             }
             // Every request whose URL has one of these parts is out.

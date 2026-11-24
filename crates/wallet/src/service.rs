@@ -60,8 +60,7 @@ use crate::{
 pub use contacts::Introduction;
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
-use glass_core::claim::coin::CoinAccumulatorRoot;
-use glass_core::claim::sigil::{Nullifier, verify_receipt};
+use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{
     L1Network, PolicyError, WithdrawalOpening, parse_lightning_invoice, verify_acknowledgement,
 };
@@ -74,6 +73,7 @@ use glass_core::parameters::{
     Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing, check_da_marker,
 };
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
+use glass_core::relations::prepare_sigil::PreparedSigil;
 use glass_core::resource::{
     id::{Address, AddressOpening, PrivateKey, PublicKey},
     value::Value,
@@ -1206,41 +1206,30 @@ pub const REQUESTS_KEPT: usize = 50;
 /// cannot grow them without end.
 const PROOFS_REMEMBERED: usize = 256;
 
-/// What receiving remembers of the proofs it checked, for the session: the
-/// sent-coin root `R` and length `N` of each prepared-sigil proof that
-/// verified, by sigil, so a later handoff on that sigil needs no proof work,
-/// and the hash of each proof that failed, so an identical copy is refused at
-/// once. A failed proof says nothing of its sigil: anyone holding a sigil's
-/// receipt can attach it to junk, so nothing is ever recorded against a sigil.
+/// The exact verified preparation for each sigil and the hashes of failed
+/// proofs, held for the session. A later handoff can reuse verification of
+/// the same preparation. A failure is scoped to its proof because anyone
+/// holding a sigil's receipt can attach it to another preparation.
 #[derive(Default)]
 struct ProofsSeen {
-    verified: HashMap<Digest, (CoinAccumulatorRoot, u64)>,
+    verified: HashMap<Digest, PreparedSigil>,
     verified_order: VecDeque<Digest>,
     failed: HashSet<Digest>,
     failed_order: VecDeque<Digest>,
 }
 
 impl ProofsSeen {
-    fn sigil(sigil: &glass_core::claim::sigil::Sigil) -> Digest {
+    fn sigil(sigil: &Sigil) -> Digest {
         hash_bytes(&glass_core::wire::encode(sigil))
     }
 
-    /// `R` and `N` of the verified proof for `sigil`.
-    fn verified(
-        &self,
-        sigil: &glass_core::claim::sigil::Sigil,
-    ) -> Option<(CoinAccumulatorRoot, u64)> {
-        self.verified.get(&Self::sigil(sigil)).copied()
+    fn verified(&self, sigil: &Sigil) -> Option<&PreparedSigil> {
+        self.verified.get(&Self::sigil(sigil))
     }
 
-    fn verify_succeeded(
-        &mut self,
-        sigil: &glass_core::claim::sigil::Sigil,
-        root: CoinAccumulatorRoot,
-        count: u64,
-    ) {
-        let key = Self::sigil(sigil);
-        if self.verified.insert(key, (root, count)).is_none() {
+    fn verify_succeeded(&mut self, prepared: &PreparedSigil) {
+        let key = Self::sigil(&prepared.sigil);
+        if self.verified.insert(key, prepared.clone()).is_none() {
             self.verified_order.push_back(key);
             if self.verified_order.len() > PROOFS_REMEMBERED
                 && let Some(oldest) = self.verified_order.pop_front()
@@ -4669,12 +4658,14 @@ impl WalletService {
     /// prepared sigil, the coin pays an address this wallet issued (the one
     /// of `mailbox`, if it came through a mailbox) and is new, and it opens
     /// under the sent coins its prepared sigil exposes. The prepared sigil's
-    /// proof is verified last, and only if none was verified for its sigil
-    /// already ([`ProofsSeen`]); the wallet then takes the coin
-    /// ([`Wallet::receive_pending`]). The validator must attest the
-    /// exclusion endpoint before it is persisted. If the queue is full, an
-    /// already-landed handoff is completed directly and returned without a
-    /// queue slot. Unlanded overflow and unknown endpoints remain retryable.
+    /// proof and exclusion ordinal are checked once for the exact prepared
+    /// statement ([`ProofsSeen`]). The exclusion endpoint is attested before
+    /// the wallet takes the coin ([`Wallet::receive_pending`]): by the
+    /// validator's signature relayed with its opening, or by the validator
+    /// itself. A landed handoff whose endpoint is neither attested nor opened
+    /// is completed from its publication. If the
+    /// queue is full, an already-landed handoff is completed directly without
+    /// a slot. Unlanded overflow and unknown endpoints remain retryable.
     async fn keep_pending(
         &mut self,
         pending: PendingCoin,
@@ -4692,13 +4683,61 @@ impl WalletService {
         if self.wallet.has_received(&pending.coin.identifier) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
-        self.check_prepared(&pending)?;
+        let cached = self.check_prepared(&pending)?;
         // A receipt promises inclusion, but authenticates no exclusion endpoint.
         // Do not persist roots that the proof services can never locate.
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "proof services are required to authenticate a pending coin's endpoint",
         ))?;
-        proofs.attest(&pending.prepared.end).await?;
+        // The endpoint is attested, and for a statement not yet checked
+        // opened: by the opening a proof service gives with the validator's
+        // signature relayed beside it, or by the validator. Genesis is
+        // ordinal zero, and a statement checked before needs no second
+        // opening, so the validator's attestation alone serves those; if it
+        // is out or does not have the root, they are attested as a fresh
+        // statement is, by a service's signed opening.
+        let end = pending.prepared.end;
+        let known = if end == self.network.genesis() {
+            Some(0)
+        } else {
+            cached.then_some(pending.prepared.end_ordinal)
+        };
+        let opened = match known {
+            Some(ordinal) => match proofs.attest(&end).await {
+                Ok(_) => Ok(ordinal),
+                Err(e) if proofs::inconclusive(&e) => proofs.exclusion_ordinal(&end).await,
+                Err(e) => Err(e),
+            },
+            // Authenticate the ordinal on first use while the recursive proof
+            // verifier is a stub. A mismatched handoff cannot seed the cache.
+            None => proofs.exclusion_ordinal(&end).await,
+        };
+        let ordinal = match opened {
+            Ok(ordinal) => ordinal,
+            // The opening of an older root is history a pruned vRPC no
+            // longer rebuilds, and the validator may be out. A sigil that
+            // has landed needs neither: completing its proof binds the
+            // ordinal to the publication and the verified extension from
+            // the exclusion root, under the publication root's own
+            // attestation, and the coin is credited as a proof, with
+            // nothing kept pending or cached. One not landed still needs
+            // the endpoint attested and opened.
+            Err(unopened) if proofs::inconclusive(&unopened) => {
+                return match self.credit_landed(&proofs, pending).await {
+                    Ok(Some(received)) => Ok(Some(received)),
+                    Ok(None) => Err(unopened),
+                    Err(e) if proofs::inconclusive(&e) => Err(unopened),
+                    Err(e) => Err(e),
+                };
+            }
+            Err(e) => return Err(e),
+        };
+        if pending.prepared.end_ordinal != ordinal {
+            return Err(WalletError::CoinProofRejected.into());
+        }
+        if !cached {
+            self.proofs_seen.verify_succeeded(&pending.prepared);
+        }
         let before = self.wallet.clone();
         match self.wallet.receive_pending(pending.clone(), posted_at) {
             Ok(_) => {
@@ -4710,32 +4749,49 @@ impl WalletService {
             Err(WalletError::IncomingFull) => {
                 // The queue bounds retained preconfirmations, not settled
                 // payments. A landed handoff needs no incoming slot.
-                let publication = proofs
-                    .candidate_publication(
-                        &pending.nullifier(),
-                        pending.prepared.end,
-                        self.network.consensus.max_anchor_age,
-                    )
+                self.credit_landed(&proofs, pending)
                     .await?
-                    .settled()?
-                    .ok_or(WalletError::IncomingFull)?;
-                let proof = Self::complete_pending_proof(
-                    pending,
-                    &publication,
-                    self.network.consensus.uniqueness_window,
-                )?;
-                // The publication's root was attested when it was found:
-                // crediting asks no service to attest it again.
-                self.receive_handoff(
-                    Handoff::Proof(Box::new(proof)),
-                    None,
-                    Some(publication.attested),
-                )
-                .await
-                .map(Some)
+                    .ok_or(WalletError::IncomingFull.into())
+                    .map(Some)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Credit a pending coin whose sigil has landed, without keeping it:
+    /// its proof is completed from the publication
+    /// ([`Self::complete_pending_proof`]) and credited as a proof handed
+    /// over whole. `None` if no service has the publication.
+    async fn credit_landed(
+        &mut self,
+        proofs: &Proofs,
+        pending: PendingCoin,
+    ) -> Result<Option<Received>, Error> {
+        let Some(publication) = proofs
+            .candidate_publication(
+                &pending.nullifier(),
+                pending.prepared.end,
+                self.network.consensus.max_anchor_age,
+            )
+            .await?
+            .settled()?
+        else {
+            return Ok(None);
+        };
+        let proof = Self::complete_pending_proof(
+            pending,
+            &publication,
+            self.network.consensus.uniqueness_window,
+        )?;
+        // The publication's root was attested when it was found: crediting
+        // asks no service to attest it again.
+        self.receive_handoff(
+            Handoff::Proof(Box::new(proof)),
+            None,
+            Some(publication.attested),
+        )
+        .await
+        .map(Some)
     }
 
     /// Whether a coin paying `recipient` is for this wallet: an address it
@@ -4749,30 +4805,22 @@ impl WalletService {
         Ok(())
     }
 
-    /// Check `pending`'s membership and the proof of its prepared sigil with
-    /// the least work. A sigil whose proof verified before is not verified
-    /// again: the coin must open under that proof's `R` and `N`, and a
-    /// handoff naming others is refused. Otherwise the coin must open under
-    /// its own, then the proof is verified, unless this exact proof failed
-    /// before. A failure is recorded against the proof's hash alone: the
-    /// receipt that got a handoff this far is no one's alone.
-    fn check_prepared(&mut self, pending: &PendingCoin) -> Result<(), Error> {
+    /// Check the coin's opening and its prepared proof. Return whether the
+    /// exact prepared statement was already verified with an authenticated
+    /// ordinal. A fresh statement is cached only after that ordinal check.
+    fn check_prepared(&mut self, pending: &PendingCoin) -> Result<bool, Error> {
         let prepared = &pending.prepared;
         let uniqueness_window = self.network.consensus.uniqueness_window;
         if prepared.uniqueness_window != uniqueness_window {
             return Err(WalletError::CoinProofRejected.into());
         }
-        if let Some((root, count)) = self.proofs_seen.verified(&prepared.sigil) {
-            // A full verify checks that the sigil's anchor is the exclusion
-            // endpoint, which the cache, keyed by the sigil alone, does not.
-            if prepared.sigil.anchor != prepared.end.digest()
-                || prepared.sent_root != root
-                || prepared.sent_count != count
-                || !pending.opens_under(&root, count)
+        if let Some(verified) = self.proofs_seen.verified(&prepared.sigil) {
+            if prepared != verified
+                || !pending.opens_under(&verified.sent_root, verified.sent_count)
             {
                 return Err(WalletError::CoinProofRejected.into());
             }
-            return Ok(());
+            return Ok(true);
         }
         let proof = hash_bytes(&glass_core::wire::encode(prepared));
         if self.proofs_seen.failed(&proof)
@@ -4784,9 +4832,7 @@ impl WalletService {
             self.proofs_seen.verify_failed(proof);
             return Err(WalletError::CoinProofRejected.into());
         }
-        self.proofs_seen
-            .verify_succeeded(&prepared.sigil, prepared.sent_root, prepared.sent_count);
-        Ok(())
+        Ok(false)
     }
 
     /// Both queued completion and overflow use the same publication/history
@@ -5529,10 +5575,9 @@ mod tests {
     use crate::request::Chain;
     use crate::storage::MemoryStorage;
     use crate::transport::ReqwestTransport;
-    use glass_core::claim::coin::Coin;
-    use glass_core::claim::sigil::Sigil;
+    use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::accumulator::Accumulator;
-    use glass_core::relations::prepare_sigil::{PrepareSigilProof, PreparedSigil};
+    use glass_core::relations::prepare_sigil::PrepareSigilProof;
     use rand::rngs::StdRng;
 
     fn service() -> WalletService {
@@ -5616,40 +5661,51 @@ mod tests {
         ));
     }
 
-    /// A pending coin to `service`'s first address under `sigil`, whose
-    /// prepared sigil proves iff `end` is the root the sigil is anchored at.
-    fn pending(service: &WalletService, sigil: Sigil, end: StateRoot, id: u8) -> PendingCoin {
-        let coin = Coin {
+    /// Two coins with separate openings under the same prepared statement.
+    fn pending(
+        service: &WalletService,
+        sigil: Sigil,
+        end: StateRoot,
+        ids: [u8; 2],
+    ) -> [PendingCoin; 2] {
+        let coins = ids.map(|id| Coin {
             identifier: [id; 32],
             recipient: service.wallet.address_at(0),
             amount: Value(1),
             anchor: StateRoot::empty(),
-        };
+        });
         let mut mmr = MmrAccumulator::new();
-        mmr.append(coin.outgoing_leaf());
-        PendingCoin {
-            prepared: PreparedSigil {
-                sigil,
-                end,
-                end_ordinal: 0,
-                uniqueness_window: service.network.consensus.uniqueness_window,
-                sent_root: CoinAccumulatorRoot(mmr.get_root()),
-                sent_count: 1,
-                proof: PrepareSigilProof,
-            },
-            index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            receipt: glass_core::testing::test_publisher().receipt(&sigil),
-            coin,
+        for coin in &coins {
+            mmr.append(coin.outgoing_leaf());
         }
+        let prepared = PreparedSigil {
+            sigil,
+            end,
+            end_ordinal: 0,
+            uniqueness_window: service.network.consensus.uniqueness_window,
+            sent_root: CoinAccumulatorRoot(mmr.get_root()),
+            sent_count: 2,
+            proof: PrepareSigilProof,
+        };
+        let receipt = glass_core::testing::test_publisher().receipt(&sigil);
+        std::array::from_fn(|index| PendingCoin {
+            prepared: prepared.clone(),
+            index: index as u64,
+            opening: mmr.inclusion_proof_as_of(index as u64, 2).unwrap(),
+            receipt,
+            coin: coins[index],
+        })
     }
 
     #[test]
     fn what_receiving_remembers_is_bounded_to_the_newest() {
         let mut seen = ProofsSeen::default();
+        let sigil = glass_core::testing::sigil(0);
+        let [coin, _] = pending(&service(), sigil, StateRoot::genesis(), [1, 2]);
+        let mut prepared = coin.prepared;
         for i in 0..=PROOFS_REMEMBERED as u128 {
-            let sigil = glass_core::testing::sigil(i);
-            seen.verify_succeeded(&sigil, CoinAccumulatorRoot([1; 32]), 1);
+            prepared.sigil = glass_core::testing::sigil(i);
+            seen.verify_succeeded(&prepared);
             seen.verify_failed(hash_bytes(&i.to_le_bytes()));
         }
         assert_eq!(seen.verified(&glass_core::testing::sigil(0)), None);
@@ -5661,41 +5717,37 @@ mod tests {
         assert_eq!(seen.failed.len(), PROOFS_REMEMBERED);
     }
 
-    /// A sigil's proof is verified once: later handoffs on it are checked
-    /// against its `R` and `N`, and one that names others is refused. A proof
-    /// that fails condemns that proof alone, never the sigil.
     #[test]
-    fn a_verified_sigil_is_checked_by_membership_alone_and_a_failure_blocks_no_sigil() {
+    fn prepared_verification_is_shared_by_coins_with_the_same_statement() {
         let mut service = service();
         let sigil = glass_core::testing::sigil(1);
         let end = StateRoot::genesis();
-        let genuine = pending(&service, sigil, end, 1);
-        assert!(service.check_prepared(&genuine).is_ok());
+        let [first, second] = pending(&service, sigil, end, [1, 2]);
+        assert!(!service.check_prepared(&first).unwrap());
+        service.proofs_seen.verify_succeeded(&first.prepared);
+        assert!(service.check_prepared(&second).unwrap());
 
-        // Another handoff on the sigil is accepted on the cached `R` and `N`:
-        // no proof is verified for it. One whose exclusion endpoint is not
-        // the sigil's anchor would fail a full verify, so it is refused
-        // although the sigil is cached.
-        let mut cheap = pending(&service, sigil, end, 1);
-        assert!(service.check_prepared(&cheap).is_ok());
-        cheap = pending(&service, sigil, StateRoot([9; 32]), 1);
-        assert!(
-            !cheap
-                .prepared
-                .verify(service.network.consensus.uniqueness_window)
-        );
-        assert!(service.check_prepared(&cheap).is_err());
-        let mut wrong_window = genuine.clone();
+        let mut wrong_opening = second.clone();
+        wrong_opening.opening = first.opening;
+        assert!(service.check_prepared(&wrong_opening).is_err());
+        let mut wrong_end = second.clone();
+        wrong_end.prepared.end = StateRoot([9; 32]);
+        assert!(service.check_prepared(&wrong_end).is_err());
+        let mut wrong_ordinal = second.clone();
+        wrong_ordinal.prepared.end_ordinal += 1;
+        assert!(service.check_prepared(&wrong_ordinal).is_err());
+        let mut wrong_window = second;
         wrong_window.prepared.uniqueness_window += 1;
         assert!(service.check_prepared(&wrong_window).is_err());
-        // One naming another `R`, here of another coin, is refused.
-        cheap = pending(&service, sigil, end, 2);
-        assert!(service.check_prepared(&cheap).is_err());
+        let [wrong_root, _] = pending(&service, sigil, end, [1, 3]);
+        assert!(service.check_prepared(&wrong_root).is_err());
+    }
 
-        // A sigil's first handoff with a bad proof is refused and remembered
-        // by hash, and the genuine handoff on that sigil is still taken.
+    #[test]
+    fn a_failed_prepared_proof_does_not_block_its_sigil() {
+        let mut service = service();
         let sigil = glass_core::testing::sigil(2);
-        let junk = pending(&service, sigil, StateRoot([9; 32]), 3);
+        let [junk, _] = pending(&service, sigil, StateRoot([9; 32]), [3, 4]);
         assert!(service.check_prepared(&junk).is_err());
         assert!(
             service
@@ -5704,8 +5756,7 @@ mod tests {
         );
         assert!(service.proofs_seen.verified(&sigil).is_none());
         assert!(service.check_prepared(&junk).is_err());
-        let genuine = pending(&service, sigil, end, 3);
-        assert!(service.check_prepared(&genuine).is_ok());
-        assert!(service.proofs_seen.verified(&sigil).is_some());
+        let [genuine, _] = pending(&service, sigil, StateRoot::genesis(), [3, 4]);
+        assert!(!service.check_prepared(&genuine).unwrap());
     }
 }
