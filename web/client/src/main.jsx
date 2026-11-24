@@ -2762,8 +2762,9 @@ const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 const CARD_PAD = 8;
 // The room the top section keeps free at each side of the figure, for the
 // two buttons (PressDepth's own size, 48 px wide, beside Send's field) and
-// the gap between them, so the figure stays centred clear of them.
-const BUTTONS_WIDTH = 2 * 48 + 6 + 14;
+// the gap between them, and 24 px of air, so the figure stays centred clear
+// of them (a wide figure shrinks to fit).
+const BUTTONS_WIDTH = 2 * 48 + 6 + 24;
 
 export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
@@ -3180,19 +3181,20 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   );
 }
 
-// The mode switch (the QR icon in contacts mode, the person in QR mode) and
+// The contacts toggle, lit in contacts mode (a tap again shows the QR), and
 // the settings gear, lit while its pages show: at the right of the top
-// section, in the card's notch in QR mode.
+// section.
 function ModeButtons({ mode, gearOn, onMode, onGear }) {
+  const contacts = mode !== "qr";
   return (
     <>
       <PressDepth
-        aria-label={mode === "qr" ? "Contacts" : "Show the QR code"}
+        aria-label={contacts ? "Show the QR code" : "Contacts"}
+        aria-pressed={contacts}
         onClick={onMode}
+        className={contacts ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}
       >
-        <Swap id={mode}>
-          <Icon path={mode === "qr" ? PERSON_ICON : QR_ICON} className="size-[20px]" />
-        </Swap>
+        <Icon path={PERSON_ICON} className="size-[20px]" />
       </PressDepth>
       <PressDepth
         aria-label={gearOn ? "Close settings" : "Request settings"}
