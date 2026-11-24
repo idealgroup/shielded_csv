@@ -1095,8 +1095,9 @@ function Scanner({ onBack, onResult, onCancel }) {
 
 // The wallet's contacts (docs/wallet.md, Contacts and authenticated
 // messages) are kept in its keyfile and backup, not in this browser. A
-// contact is added from its public card, and is pending until it accepts;
-// requests are sent to, and cancelled from, the contact itself.
+// contact is added from its public card and sends nothing; it is pending
+// until it accepts, which asking it for a payment lets it do; requests are
+// sent to, and cancelled from, the contact itself.
 
 // Whether another contact than `except` has `name`.
 function nameTaken(contacts, name, except) {
@@ -1105,8 +1106,8 @@ function nameTaken(contacts, name, except) {
 }
 
 // Add a contact from its public card, scanned or pasted, under a name; or,
-// with `introduction`, accept the one who introduced themselves under a name,
-// or dismiss them.
+// with `introduction`, accept the one who introduced themselves under a name
+// (with its first request paid at once, if it came with one), or dismiss them.
 function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onMessage }) {
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
@@ -1121,12 +1122,12 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
   // In the contacts card the refusals are the card's first row, not hints.
   const refusal = nameError || cardError;
   useEffect(() => onMessage?.(refusal ? { key: refusal, text: refusal, error: true, onDismiss: () => { setNameError(""); setCardError(""); } } : null), [refusal]);
-  const save = async () => {
+  const save = async (pay = false) => {
     if (!name.trim()) return setNameError("Give the contact a name");
     if (nameTaken(contacts, name)) return setNameError(`Another contact is called ${name.trim()}`);
     setBusy(true);
     try {
-      if (introduction) await onAccept(name.trim());
+      if (introduction) await onAccept(name.trim(), pay);
       else {
         try {
           await wallet.parseRequest(card);
@@ -1161,11 +1162,18 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        save();
+        save(!!introduction?.requests.length);
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
+      {introduction && !introduction.requests.length && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
+      {introduction?.requests.map((r) => (
+        <p key={r.hash} className="pb-1 text-[12px] leading-snug">
+          Someone with the card <span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> sent you a request for {r.amount ? formatBtc(r.amount) : "a payment"}
+          {r.memo ? `: ${r.memo}` : ""}.
+        </p>
+      ))}
+      {introduction?.requests.length > 0 && <p className="pb-1 text-[12px] leading-snug">Accepting trusts that card. Name them to accept and pay, or only add them as a contact.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1201,14 +1209,17 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
           }
         />
       )}
-      <div className="flex justify-end gap-2 pt-1">
+      <div className="flex flex-wrap justify-end gap-2 pt-1">
         {introduction ? (
-          <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+          <>
+            <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+            {introduction.requests.length > 0 && <PressDepth onClick={() => save(false)} disabled={busy}>Add contact</PressDepth>}
+          </>
         ) : (
           <PressDepth onClick={() => setScanning(true)} aria-label="Scan a contact card">Scan</PressDepth>
         )}
         <PressDepth type="submit" disabled={busy || (!introduction && !card.trim())}>
-          {introduction ? "Accept" : "Add"}
+          {introduction ? (introduction.requests.length ? "Accept and pay" : "Accept") : "Add"}
         </PressDepth>
       </div>
     </form>
@@ -1261,7 +1272,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       >
         <FloatingLabelInput label="Name" value={name} inputRef={nameField} onChange={(value) => { setName(value); setError(""); }} maxLength={40} autoComplete="off" />
         <p className="text-[12px] leading-snug">
-          {contact.pending ? "Waiting for them to accept. Requests can be sent once they have." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
+          {contact.pending ? "Added. They hear of you when you ask them for a payment, and can accept then." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
         </p>
         {!contact.pending && !contact.card_courier && (
           <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
@@ -1277,6 +1288,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       {sent.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
+          {contact.pending && <p className="text-[12px] leading-snug">They can be cancelled once they have accepted.</p>}
           {[...sent].reverse().map((r) => {
             const amount = r.amount ? formatBtc(r.amount) : "Any amount";
             const ended = r.state === "declined" || r.state === "cancelled";
@@ -1287,7 +1299,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
                   {r.memo ? ` · ${r.memo}` : ""}
                   {r.state !== "open" && ` · ${r.state === "paid" ? "Paid" : r.state === "declined" ? "Declined" : "Cancelled"}`}
                 </span>
-                {r.state === "open" && (
+                {r.state === "open" && !contact.pending && (
                   <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${amount}`} className="h-8! shrink-0 px-2! text-[12px]!">
                     Cancel
                   </PressDepth>
@@ -1376,11 +1388,12 @@ function MyCardView({ actions, onMessage }) {
 // The contact modals: `modal` is `{ contact }` or `{ introduction }`, or null;
 // the last one shown stays through the modal's exit animation, so it fades
 // out whole.
-function ContactModal({ modal, book, nameField, actions, onClose }) {
+function ContactModal({ modal, book, nameField, actions, onClose, onPay }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
-  const title = shown?.introduction ? "Someone wants to be your contact" : "Contact";
+  const asked = shown?.introduction?.requests.length;
+  const title = asked > 1 ? "Someone sent you requests" : asked ? "Someone sent you a request" : shown?.introduction ? "Someone wants to be your contact" : "Contact";
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
       {shown?.contact ? (
@@ -1390,9 +1403,10 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
           introduction={shown.introduction}
           contacts={book.contacts}
           nameField={nameField}
-          onAccept={async (name) => {
+          onAccept={async (name, pay) => {
             await actions.acceptIntroduction(shown.introduction.mailbox, name);
             onClose();
+            if (pay) onPay(shown.introduction.requests[0].request);
           }}
           onDismiss={async () => {
             await actions.dismissIntroduction(shown.introduction.mailbox);
@@ -2563,7 +2577,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         )}
       </AnimatePresence>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={(request) => resolve(request)} />
       <Modal open={typing} onClose={() => { if (!start.withdraw) cancelRead(); setTyping(false); }} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
         <form
           onSubmit={(event) => {
@@ -2895,7 +2909,7 @@ const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet, viewRef }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, onPay, faucet, viewRef }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: "show" });
@@ -3056,7 +3070,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   };
 
   // The contact book's modals and the courier, shared with Activity.
-  const people = usePeople({ book, actions, onCourier, onCourierChanged: () => showOnly(null) });
+  const people = usePeople({ book, actions, onCourier, onCourierChanged: () => showOnly(null), onPay });
   const { edit } = people;
   // The field filters the contacts; a contact card pasted into it opens
   // Add contact with the card in place.
@@ -3310,7 +3324,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
 // courier, and the modals that open over either (a contact's page, My card,
 // adding a contact, adding a courier). `onCourier` names the courier in the
 // request on show; `onCourierChanged` runs once a new courier is taken.
-function usePeople({ book, actions, onCourier, onCourierChanged }) {
+function usePeople({ book, actions, onCourier, onCourierChanged, onPay }) {
   const [courier, setCourierState] = useState(() => wallet.courier());
   // Contact book views, in a modal (`ContactModal`): this wallet's card,
   // adding a contact, a contact's page or an introduction's.
@@ -3357,7 +3371,7 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
           }}
         />
       </Modal>
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={onPay} />
     </>
   );
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
@@ -3510,9 +3524,9 @@ function CardMessage({ message }) {
 // view in the card in place of the rows (`panel`: `{ view: "list" | "card" |
 // "add", card? }`, kept by the host, which `onPanel` changes), and each
 // turns into Contact list while its view shows, to go back. A tap on a
-// contact picks it to ask or pay (`verb`; one still pending cannot be, and
-// opens its page instead), its pen opens its page. `introductions` come
-// first, each opening its own page to accept or dismiss. `faucet`: the
+// contact picks it to ask or pay (`verb`; one still pending can be), its pen
+// opens its page. `introductions` come first, each opening its own page to
+// accept or dismiss; one that came with a request shows it. `faucet`: the
 // faucet's row, `{ first, line }`, first while it has something to pay and
 // last otherwise, with no pen. `message` is the card's first row; a view's
 // own takes its place while it shows. `allContacts`: every contact, which the
@@ -3570,8 +3584,14 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
-            <span className="w-full truncate text-[14px] font-medium">Someone wants to be your contact</span>
-            <span className="w-full truncate text-[12px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[14px] font-medium">
+              {intro.requests.length === 0
+                ? "Someone wants to be your contact"
+                : intro.requests.length > 1
+                  ? `Someone sent you ${intro.requests.length} requests`
+                  : `Someone sent you a request${intro.requests[0].amount ? ` · ${formatBtc(intro.requests[0].amount)}` : ""}`}
+            </span>
+            <span className="w-full truncate text-[12px] tabular-nums">{intro.requests[0]?.memo ? `${intro.requests[0].memo} · ` : ""}{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
           </PressDepth>
         </div>
       ))}
@@ -3580,15 +3600,15 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
         <div key={c.id} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
             depth={0}
-            onClick={() => (c.pending ? onEdit(c) : onPick(c))}
-            aria-label={c.pending ? `Edit ${c.name}` : `${verb} ${c.name}`}
-            disabled={!c.pending && !c.card_courier && verb === "Ask"}
+            onClick={() => onPick(c)}
+            aria-label={`${verb} ${c.name}`}
+            disabled={!c.card_courier && verb === "Ask"}
             wrapperClassName="min-w-0 flex-1"
-            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.pending || (!c.card_courier && verb === "Ask") ? "opacity-50" : ""}`}
+            className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${!c.card_courier && verb === "Ask" ? "opacity-50" : ""}`}
           >
             <span className="w-full truncate text-[14px] font-medium">{c.name}</span>
             <span className="w-full truncate text-[12px]">
-              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : hostOf(c.card_courier)}
+              {!c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier)}
             </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
@@ -4391,7 +4411,7 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
             }
             const incoming = tx.direction === "INCOMING";
             const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
-            const again = !incoming && contact && !contact.pending;
+            const again = !incoming && contact;
             const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
             let actions = null;
             if (tx.queued) {
@@ -5689,7 +5709,7 @@ export function App() {
     const renamed = await wallet.nameCourier(shown);
     setRequest((now) => (now === shown ? renamed : now));
   };
-  const people = usePeople({ book, actions: contactActions, onCourier: changeCourier, onCourierChanged: () => showRequest(null) });
+  const people = usePeople({ book, actions: contactActions, onCourier: changeCourier, onCourierChanged: () => showRequest(null), onPay: (request) => openSend(request) });
   const activityTurn = activityView === "history" ? -1 : 1;
   const activitySettings = activityView === "settings" || activityView === "courier";
 
@@ -6000,6 +6020,7 @@ export function App() {
                         onCourier={changeCourier}
                         actions={contactActions}
                         onAsk={askContact}
+                        onPay={(request) => openSend(request)}
                         viewRef={requestView}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />

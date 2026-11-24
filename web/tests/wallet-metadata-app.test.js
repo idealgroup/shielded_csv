@@ -2635,7 +2635,7 @@ test("real App: My card shows the wallet's public card, and a new card needs a s
   } finally { await app.close(); }
 });
 
-test("real App: a contact is added from a card and a name, and waits as pending", async () => {
+test("real App: a contact is added from a card and a name, and sends nothing", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
@@ -2648,8 +2648,8 @@ test("real App: a contact is added from a card and a name, and waits as pending"
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]', "a request link reads as its card");
     assert.match(app.host.textContent, /Bob/);
-    assert.match(app.host.textContent, /Waiting for them to accept/);
-    assert.equal(app.button("Ask Bob"), undefined, "a pending contact cannot be asked yet");
+    assert.match(app.host.textContent, /Added/);
+    assert.ok(app.button("Ask Bob"), "a pending contact can be asked: the request travels in an introduction");
     assert.ok(app.button("Edit Bob"));
   } finally { await app.close(); }
 });
@@ -2677,7 +2677,7 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
 test("real App: an introduction is accepted under a name or dismissed", async () => {
   for (const accept of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
-    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000 }];
+    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000, requests: [] }];
     try {
       await contactsMode(app);
       const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));
@@ -2694,6 +2694,24 @@ test("real App: an introduction is accepted under a name or dismissed", async ()
         assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissIntroduction").args), '["intro-address"]');
         assert.equal([...app.host.querySelectorAll("button")].some(b => b.getAttribute("aria-label")?.startsWith("Review the introduction")), false);
       }
+    } finally { await app.close(); }
+  }
+});
+
+test("real App: an introduction with a request is accepted and paid, or only added", async () => {
+  for (const pay of [true, false]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000, requests: [{ request: "tscsv1asking", hash: "ask-hash", amount: 5, memo: "lunch", timestamp: 1_800_000_000 }] }];
+    try {
+      await contactsMode(app);
+      assert.match(app.host.textContent, /Someone sent you a request · ₿ 5/);
+      assert.match(app.host.textContent, /lunch/);
+      const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));
+      await app.click(row);
+      await app.fill("Name", "Dana");
+      // The modal's Add contact, not the card's toggle behind it.
+      await app.click(pay ? "Accept and pay" : [...app.host.querySelectorAll("button")].filter(b => b.textContent === "Add contact").pop());
+      assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "acceptIntroduction").args), '["intro-address","Dana"]');
     } finally { await app.close(); }
   }
 });
