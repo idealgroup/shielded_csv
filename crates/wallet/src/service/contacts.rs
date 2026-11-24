@@ -9,14 +9,31 @@ use crate::message::seal_message_for;
 
 /// An introduction posted to this wallet's public card: a card for the
 /// wallet from someone who found its public card, waiting for the user to
-/// accept or dismiss it.
+/// accept or dismiss it. Every message in it is authenticated under the
+/// key of its card: it comes from whoever holds that card, not from anyone
+/// known. Introductions from one card are listed as one, with every request
+/// they carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Introduction {
     /// The sender's card for this wallet, where a reply goes.
     pub card: PaymentRequest,
+    /// When the courier took the first of them, in Unix seconds.
+    pub posted_at: u64,
+    /// The requests the card's holder asked this wallet to pay, oldest first.
+    pub requests: Vec<IntroducedRequest>,
+    pub(super) mailbox: MailboxId,
+    /// The entries that carried no request (or one already listed), as
+    /// courier and entry.
+    pub(super) bare: Vec<(String, Digest)>,
+}
+
+/// A request that came with an introduction: it becomes a request from the
+/// contact when the introduction is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntroducedRequest {
+    pub request: PaymentRequest,
     /// When the courier took it, in Unix seconds.
     pub posted_at: u64,
-    pub(super) mailbox: MailboxId,
     pub(super) courier: String,
     pub(super) entry: Digest,
 }
@@ -132,9 +149,10 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// Add the owner of `card`, their public card, as contact `name`: issue a
-    /// fresh address as this wallet's card for them and send an anonymous
-    /// introduction carrying it to their public card's mailbox. The contact is
-    /// pending until they accept, which their first contact update tells.
+    /// fresh address as this wallet's card for them. Nothing is sent: they
+    /// can be paid at once, and learn of this wallet when it asks them for a
+    /// payment ([`Self::send_contact_request`]). The contact is pending until
+    /// they accept, which their first contact update tells.
     pub async fn add_contact(
         &mut self,
         name: String,
@@ -142,8 +160,8 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<ContactId, Error> {
         self.settle().await?;
         self.check_card(card)?;
-        let courier = card.courier.as_ref().ok_or(Error::NoCourier)?;
-        // The card sent names a courier, or nothing could be sent to it.
+        card.courier.as_ref().ok_or(Error::NoCourier)?;
+        // The card it will be sent names a courier, or nothing could be sent to it.
         if self
             .wallet
             .contacts()
@@ -155,15 +173,7 @@ impl<P: AccountProver> WalletService<P> {
         }
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
-        let mine = self.card_at(index, None)?;
-        let told = mine.courier.clone();
-        self.courier_client(courier)?
-            .send(
-                &card.opening,
-                None,
-                &CourierMessage::<P>::Introduction { card: mine },
-            )
-            .await?;
+        let told = self.card_at(index, None)?.courier;
         let id = self
             .wallet
             .contacts_mut()
@@ -219,17 +229,43 @@ impl<P: AccountProver> WalletService<P> {
         );
         self.persist().await?;
         self.introductions.retain(|i| i.card != introduction.card);
-        self.delete_entry(
-            &introduction.courier,
-            introduction.mailbox,
-            &introduction.entry,
-        )
-        .await;
+        // The requests it carried are the contact's now, kept in the
+        // mailbox like any request until dealt with.
+        let mut gone = introduction.bare.clone();
+        for introduced in introduction.requests {
+            let hash = introduced.request.request_hash().map_err(Error::Request)?;
+            if self.wallet.contacts().is_tombstoned(&hash, id) {
+                gone.push((introduced.courier, introduced.entry));
+            } else {
+                self.wallet.contacts_mut().record_received(
+                    hash,
+                    introduced.request.mailbox(),
+                    id,
+                    introduced.request.amount,
+                    introduced.request.memo.clone(),
+                    introduced.posted_at,
+                );
+                self.requests.push(Requested {
+                    request: introduced.request,
+                    posted_at: introduced.posted_at,
+                    from: id,
+                    mailbox: introduction.mailbox,
+                    courier: introduced.courier,
+                    entry: introduced.entry,
+                });
+            }
+        }
+        self.persist().await?;
+        for (courier, entry) in gone {
+            self.delete_entry(&courier, introduction.mailbox, &entry)
+                .await;
+        }
         Ok(id)
     }
 
-    /// Dismiss the introduction from the card with mailbox `card`: it is
-    /// deleted from the courier and not offered again.
+    /// Dismiss the introduction from the card with mailbox `card`, with the
+    /// requests it carried: they are deleted from the courier and not offered
+    /// again.
     pub async fn dismiss_introduction(&mut self, card: MailboxId) -> Result<(), Error> {
         self.settle().await?;
         let at = self
@@ -238,12 +274,14 @@ impl<P: AccountProver> WalletService<P> {
             .position(|i| i.card.mailbox() == card)
             .ok_or(Error::NoSuchIntroduction)?;
         let introduction = self.introductions.remove(at);
-        self.delete_entry(
-            &introduction.courier,
-            introduction.mailbox,
-            &introduction.entry,
-        )
-        .await;
+        let requests = introduction
+            .requests
+            .into_iter()
+            .map(|r| (r.courier, r.entry));
+        for (courier, entry) in introduction.bare.into_iter().chain(requests) {
+            self.delete_entry(&courier, introduction.mailbox, &entry)
+                .await;
+        }
         Ok(())
     }
 
@@ -304,7 +342,11 @@ impl<P: AccountProver> WalletService<P> {
     /// Ask contact `id` for `amount` (any amount if `None`): a signed request
     /// on a fresh address naming the courier this wallet's cards for it name,
     /// which counts as one of this wallet's cards for the contact, sent
-    /// authenticated. The contact lists it with the contact's name.
+    /// authenticated. The contact lists it with the contact's name. Before
+    /// the contact has accepted, it goes in an introduction posted to their
+    /// public card, with this wallet's card for them: they decide whether to
+    /// accept and pay, or only add this wallet, and must accept first to
+    /// follow it up. Each request made while still pending is sent so.
     pub async fn send_contact_request(
         &mut self,
         id: ContactId,
@@ -312,7 +354,7 @@ impl<P: AccountProver> WalletService<P> {
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
         self.settle().await?;
-        let contact = self.confirmed(id)?;
+        let contact = self.contact(id)?;
         if contact.card.0.courier.is_none() {
             return Err(Error::NoCourier);
         }
@@ -328,18 +370,36 @@ impl<P: AccountProver> WalletService<P> {
             amount,
             memo,
         )?;
-        self.send_to_contact(
-            id,
-            &CourierMessage::<P>::Request {
-                request: request.clone(),
-            },
-        )
-        .await?;
+        if self.contact(id)?.pending {
+            let contact = self.contact(id)?;
+            let card = self.card_at(contact.my_card(), contact.courier.as_ref())?;
+            let introduction = CourierMessage::<P>::Introduction {
+                card,
+                request: Some(Box::new(request.clone())),
+                attribution: Vec::new(),
+            };
+            let public = &contact.card.0;
+            self.courier_client(public.courier.as_ref().ok_or(Error::NoCourier)?)?
+                .send(
+                    &public.opening,
+                    Some(&self.wallet.mailbox_key(contact.my_card())),
+                    &introduction,
+                )
+                .await?;
+        } else {
+            self.send_to_contact(
+                id,
+                &CourierMessage::<P>::Request {
+                    request: request.clone(),
+                },
+            )
+            .await?;
+        }
         let created_at = self.now().unwrap_or(0);
         self.wallet
             .contacts_mut()
             .get_mut(id)
-            .expect("confirmed")
+            .expect("known contact")
             .requests
             .push(SentRequest {
                 index,
@@ -353,7 +413,9 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// Take back a request sent to contact `id`, named by its request hash:
-    /// the contact is told, and no longer offers to pay it.
+    /// the contact is told, and no longer offers to pay it. Not while the
+    /// contact is pending ([`Error::ContactPending`]): the public card takes
+    /// introductions only, so one carrying a request cannot be withdrawn.
     pub async fn cancel_contact_request(
         &mut self,
         id: ContactId,

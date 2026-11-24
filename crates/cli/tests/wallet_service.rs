@@ -438,6 +438,42 @@ fn sealed_message(to: &MailboxOpening, message: &CourierMessage) -> Vec<u8> {
     glass_wallet::message::seal_message(Chain::Local.hrp(), to, None, message).unwrap()
 }
 
+/// A plain introduction of `from`'s address `index`, carrying its card and no
+/// request, sealed to the public card `to` and authenticated under the card's
+/// key.
+fn sealed_introduction(from: &WalletService, index: u32, to: &MailboxOpening) -> Vec<u8> {
+    glass_wallet::message::seal_message(
+        Chain::Local.hrp(),
+        to,
+        Some(&from.wallet().mailbox_key(index)),
+        &CourierMessage::Introduction {
+            card: from.request_at(index, None, None).unwrap(),
+            request: None,
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap()
+}
+
+/// Introduce `alice` to contact `id`, still pending: a plain introduction
+/// with her card for it, as one carrying a request would be.
+async fn introduce(alice: &WalletService, id: u32) {
+    let contact = alice.contact(id).unwrap();
+    let public = &contact.card.0;
+    glass_wallet::courier::CourierClient::with_transport(
+        public.courier.as_ref().unwrap(),
+        ReqwestTransport::shared(),
+        Chain::Local.hrp(),
+    )
+    .unwrap()
+    .post(
+        &public.opening,
+        &sealed_introduction(alice, contact.my_card(), &public.opening),
+    )
+    .await
+    .unwrap();
+}
+
 /// The handoff a courier post (opening, then envelope) carries to `owner`'s
 /// mailbox, which only its address's mailbox key opens.
 fn posted_handoff(owner: &WalletService, body: &[u8]) -> Option<CoinHandoff> {
@@ -2808,6 +2844,7 @@ async fn befriend(alice: &mut WalletService, bob: &mut WalletService) -> (u32, u
     let card = bob.public_card().await.unwrap();
     let alices_id = alice.add_contact("bob".into(), &card).await.unwrap();
     assert!(alice.contact(alices_id).unwrap().pending);
+    introduce(alice, alices_id).await;
     bob.receive(Origin::Courier).await.unwrap();
     let from = alice.contact(alices_id).unwrap().mine[0];
     let [introduction] = bob.introductions() else {
@@ -2979,8 +3016,8 @@ async fn contacts_introduce_each_other_request_and_pay() {
     // The first coin landed meanwhile, and is credited with this pull.
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.received.len()), (1, 1));
-    // Nothing but an introduction can be sent a contact that has not
-    // accepted yet.
+    // A contact that has not accepted yet cannot be sent an authenticated
+    // message, so a cancellation is refused.
     let carol = fresh_wallet(&network).await;
     let mut dave = fresh_wallet(&network).await;
     let pending = dave
@@ -2988,9 +3025,159 @@ async fn contacts_introduce_each_other_request_and_pay() {
         .await
         .unwrap();
     assert!(matches!(
-        dave.send_contact_request(pending, None, None).await,
+        dave.cancel_contact_request(pending, [0; 32]).await,
         Err(Error::ContactPending(_))
     ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Adding a contact sends nothing; a request to one that has not accepted
+/// goes in an introduction, and several from one card are listed as one.
+#[tokio::test]
+async fn a_request_to_a_pending_contact_travels_in_an_introduction() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let card = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &card).await.unwrap();
+    assert!(alice.contact(id).unwrap().pending);
+    assert!(courier.list(&card.mailbox(), 0).unwrap().is_empty());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.introductions().is_empty());
+
+    let first = alice
+        .send_contact_request(id, Some(Value(5)), Some("lunch".into()))
+        .await
+        .unwrap();
+    let second = alice.send_contact_request(id, None, None).await.unwrap();
+    assert!(alice.contact(id).unwrap().pending);
+    assert_eq!(alice.contact(id).unwrap().requests.len(), 2);
+    assert_eq!(courier.list(&card.mailbox(), 0).unwrap().len(), 2);
+    // A request cannot be taken back until the contact has accepted.
+    assert!(matches!(
+        alice
+            .cancel_contact_request(id, first.request_hash().unwrap())
+            .await,
+        Err(Error::ContactPending(_))
+    ));
+
+    bob.receive(Origin::Courier).await.unwrap();
+    let [introduction] = bob.introductions() else {
+        panic!("one introduction for both requests");
+    };
+    let from = alice.contact(id).unwrap().mine[0];
+    assert_eq!(
+        introduction.card.mailbox(),
+        alice.opening_at(from).unwrap().mailbox()
+    );
+    let carried: Vec<_> = introduction.requests.iter().map(|r| &r.request).collect();
+    assert_eq!(carried, [&first, &second]);
+    // Before acceptance they are not requests from a contact.
+    assert!(bob.requests().is_empty());
+
+    // Accepting makes them requests from the new contact, still in the
+    // mailbox, and listed once however often it is pulled.
+    let address = introduction.card.mailbox();
+    let bobs_id = bob
+        .accept_introduction(address, "alice".into())
+        .await
+        .unwrap();
+    assert!(bob.introductions().is_empty());
+    assert_eq!(bob.requests().len(), 2);
+    assert!(bob.requests().iter().all(|r| r.from == bobs_id));
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.requests().len(), 2);
+    assert_eq!(courier.list(&card.mailbox(), 0).unwrap().len(), 2);
+    // A later session finds them again, as requests from the contact.
+    let mut again = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    again.receive(Origin::Courier).await.unwrap();
+    assert_eq!(again.requests().len(), 2);
+    // Dealing with one deletes its entry.
+    bob.dismiss_request(bob.requests()[0].hash()).await.unwrap();
+    assert_eq!(courier.list(&card.mailbox(), 0).unwrap().len(), 1);
+
+    // Alice learns of the acceptance, and asks as she would any contact.
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(!alice.contact(id).unwrap().pending);
+    assert_eq!(alice.contact(id).unwrap().requests.len(), 2);
+    let third = alice.send_contact_request(id, None, None).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let asked: Vec<_> = bob.requests().iter().map(|r| &r.request).collect();
+    assert!(asked.contains(&&third));
+    assert_eq!(bob.requests().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Dismissing an introduction deletes it and the requests it carried.
+#[tokio::test]
+async fn dismissing_an_introduction_deletes_its_requests() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let card = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &card).await.unwrap();
+    alice.send_contact_request(id, None, None).await.unwrap();
+    alice.send_contact_request(id, None, None).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let address = bob.introductions()[0].card.mailbox();
+    bob.dismiss_introduction(address).await.unwrap();
+    assert!(courier.list(&card.mailbox(), 0).unwrap().is_empty());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.introductions().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introduction is refused unless it is authenticated under the key of
+/// the card it carries: nobody can post a request under someone else's card.
+#[tokio::test]
+async fn an_introduction_not_authenticated_under_its_card_is_refused() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let hers = alice
+        .request_at(alice.contact(id).unwrap().mine[0], None, None)
+        .unwrap();
+    let asking = carol.new_request(Some(Value(9)), None).await.unwrap();
+    let hrp = Chain::Local.hrp();
+    let carols_key = carol.wallet().mailbox_key(0);
+    let alices_key = alice
+        .wallet()
+        .mailbox_key(alice.contact(id).unwrap().mine[0]);
+    let introduce = |sender: Option<&glass_core::resource::id::PrivateKey>, request| {
+        let message = CourierMessage::Introduction {
+            card: hers.clone(),
+            request,
+            attribution: Vec::new(),
+        };
+        glass_wallet::message::seal_message(hrp, &public.opening, sender, &message).unwrap()
+    };
+    for envelope in [
+        // Carol's request under Alice's card, authenticated as Carol.
+        introduce(Some(&carols_key), Some(Box::new(asking.clone()))),
+        // Unauthenticated.
+        introduce(None, Some(Box::new(asking.clone()))),
+    ] {
+        courier
+            .post(&public.mailbox(), &envelope, unix_now())
+            .unwrap();
+    }
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.rejected, 2);
+    assert!(bob.introductions().is_empty());
+    assert!(courier.list(&public.mailbox(), 0).unwrap().is_empty());
+    // Authenticated as Alice, the same card is listed.
+    courier
+        .post(
+            &public.mailbox(),
+            &introduce(Some(&alices_key), Some(Box::new(asking))),
+            unix_now(),
+        )
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.introductions().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3653,12 +3840,14 @@ async fn a_rotated_public_card_goes_stale_and_a_courier_change_is_told() {
     let fresh = alice.rotate_public_card().await.unwrap();
     assert_ne!(old.mailbox(), fresh.mailbox());
     // Carol still holds the old card: its introduction is refused.
-    carol.add_contact("alice".into(), &old).await.unwrap();
+    let id = carol.add_contact("alice".into(), &old).await.unwrap();
+    introduce(&carol, id).await;
     let receipts = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.rejected, 1);
     assert!(alice.introductions().is_empty());
     // The fresh card takes introductions, and one can be dismissed.
-    bob.add_contact("alice".into(), &fresh).await.unwrap();
+    let id = bob.add_contact("alice".into(), &fresh).await.unwrap();
+    introduce(&bob, id).await;
     alice.receive(Origin::Courier).await.unwrap();
     let address = alice.introductions()[0].card.mailbox();
     alice.dismiss_introduction(address).await.unwrap();
@@ -4020,6 +4209,7 @@ async fn accepting_an_introduction_makes_the_contact_due_an_update() {
     let mut bob = fresh_wallet(&network).await;
     let card = bob.public_card().await.unwrap();
     let id = alice.add_contact("bob".into(), &card).await.unwrap();
+    introduce(&alice, id).await;
     bob.receive(Origin::Courier).await.unwrap();
     let address = bob.introductions()[0].card.mailbox();
     let bobs_id = bob
@@ -4157,7 +4347,8 @@ async fn an_unreachable_courier_does_not_stop_the_pull_at_another() {
         .set_contacts_courier(Some(alices_id), Some("http://127.0.0.1:1".into()))
         .await
         .unwrap();
-    carol.add_contact("alice".into(), &public).await.unwrap();
+    let id = carol.add_contact("alice".into(), &public).await.unwrap();
+    introduce(&carol, id).await;
     let receipts = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.unreachable, vec!["http://127.0.0.1:1".to_string()]);
     assert_eq!(alice.introductions().len(), 1);
@@ -4251,7 +4442,17 @@ async fn an_introduction_must_name_a_courier() {
     courier
         .post(
             &public.mailbox(),
-            &sealed_message(&public.opening, &CourierMessage::Introduction { card }),
+            &glass_wallet::message::seal_message(
+                Chain::Local.hrp(),
+                &public.opening,
+                Some(&carol.wallet().mailbox_key(0)),
+                &CourierMessage::Introduction {
+                    card,
+                    request: None,
+                    attribution: Vec::new(),
+                },
+            )
+            .unwrap(),
             unix_now(),
         )
         .unwrap();
@@ -9177,14 +9378,10 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
     let mut busy = open_saved_wallet(network.clone(), &full).await;
     let other = busy.public_card().await.unwrap();
     alice.set_courier(network.courier.clone()).unwrap();
-    let introduction = alice.request_at(0, None, None).unwrap();
     courier
         .post(
             &other.mailbox(),
-            &sealed_message(
-                &other.opening,
-                &CourierMessage::Introduction { card: introduction },
-            ),
+            &sealed_introduction(&alice, 0, &other.opening),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

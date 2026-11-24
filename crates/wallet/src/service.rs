@@ -41,7 +41,9 @@ use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::contacts::{ContactId, RequestState, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
-use crate::message::{CourierMessage, DetachedHandoff, open_message_for, verifies_attribution};
+use crate::message::{
+    CourierMessage, DetachedHandoff, open_message_for, verifies_attribution, verifies_introduction,
+};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
@@ -58,7 +60,7 @@ use crate::{
     CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
     WithdrawalOutcome,
 };
-pub use contacts::Introduction;
+pub use contacts::{IntroducedRequest, Introduction};
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
@@ -5168,31 +5170,8 @@ impl<P: AccountProver> WalletService<P> {
                 }
                 self.finish_rotation(from, index, None, courier).await?;
                 self.seen.insert(entry.id);
-                if !self
-                    .requests
-                    .iter()
-                    .any(|r| r.request == request && r.from == from)
-                {
-                    self.wallet.contacts_mut().record_received(
-                        hash,
-                        request.mailbox(),
-                        from,
-                        request.amount,
-                        request.memo.clone(),
-                        entry.posted_at,
-                    );
+                if self.list_request(hash, request, from, mailbox, courier, entry) {
                     self.persist().await?;
-                    self.requests.push(Requested {
-                        request,
-                        posted_at: entry.posted_at,
-                        from,
-                        mailbox: mailbox.mailbox(),
-                        courier: courier.to_string(),
-                        entry: entry.id,
-                    });
-                    if self.requests.len() > REQUESTS_KEPT {
-                        self.requests.remove(0);
-                    }
                 }
                 Ok(Taken::Kept)
             }
@@ -5240,35 +5219,143 @@ impl<P: AccountProver> WalletService<P> {
                     .await?;
                 Ok(Taken::Done(None))
             }
-            (None, CourierMessage::Introduction { card }) if role == Role::Public => {
+            (
+                None,
+                CourierMessage::Introduction {
+                    card,
+                    request,
+                    attribution,
+                },
+            ) if role == Role::Public => {
+                // Only the holder of the card's key can have sent it, with
+                // exactly this request: anyone else's card is refused.
                 if card
                     .check_scope(self.network.chain, self.network.id())
                     .is_err()
                     || card.courier.is_none()
                     || self.wallet.index_of_mailbox(card.mailbox()).is_some()
+                    || !verifies_introduction(
+                        self.network.chain.hrp(),
+                        mailbox.mailbox(),
+                        &mailbox.key,
+                        &card,
+                        request.as_deref(),
+                        &attribution,
+                    )
+                    || request.as_ref().is_some_and(|r| {
+                        r.check_scope(self.network.chain, self.network.id())
+                            .is_err()
+                            || r.request_hash().is_err()
+                    })
                 {
                     return Err(Error::Courier(courier::ClientError::Malformed));
                 }
-                if self.wallet.contacts().holding(card.mailbox()).is_some() {
+                let request = request.map(|r| *r);
+                let hash = request.as_ref().map(|r| r.request_hash().expect("checked"));
+                if let Some(contact) = self.wallet.contacts().holding(card.mailbox()) {
+                    // The card was accepted: its request, if it is the card
+                    // accepted and not since cancelled, paid or dismissed, is
+                    // the contact's, kept in the mailbox until dealt with.
+                    let from = contact.id;
+                    let accepted = contact
+                        .cards()
+                        .last()
+                        .is_some_and(|c| c.mailbox() == card.mailbox());
+                    let Some(request) = request.filter(|_| {
+                        accepted
+                            && hash.is_some_and(|h| !self.wallet.contacts().is_tombstoned(&h, from))
+                    }) else {
+                        return Ok(Taken::Done(None));
+                    };
+                    self.seen.insert(entry.id);
+                    let hash = hash.expect("a request has its hash");
+                    if self.list_request(hash, request, from, mailbox, courier, entry) {
+                        self.persist().await?;
+                    }
+                    return Ok(Taken::Kept);
+                }
+                if hash.is_some_and(|h| self.wallet.contacts().is_dismissed(&h)) {
                     return Ok(Taken::Done(None));
                 }
                 self.seen.insert(entry.id);
-                if !self.introductions.iter().any(|i| i.card == card) {
-                    self.introductions.push(Introduction {
-                        card,
-                        posted_at: entry.posted_at,
-                        mailbox: mailbox.mailbox(),
-                        courier: courier.to_string(),
-                        entry: entry.id,
-                    });
-                    if self.introductions.len() > REQUESTS_KEPT {
-                        self.introductions.remove(0);
+                let at = match self
+                    .introductions
+                    .iter()
+                    .position(|i| i.card.mailbox() == card.mailbox())
+                {
+                    Some(at) => at,
+                    None => {
+                        self.introductions.push(Introduction {
+                            card,
+                            posted_at: entry.posted_at,
+                            requests: Vec::new(),
+                            mailbox: mailbox.mailbox(),
+                            bare: Vec::new(),
+                        });
+                        if self.introductions.len() > REQUESTS_KEPT {
+                            self.introductions.remove(0);
+                        }
+                        self.introductions.len() - 1
                     }
+                };
+                let introduction = &mut self.introductions[at];
+                match request {
+                    Some(request)
+                        if !introduction.requests.iter().any(|r| r.request == request) =>
+                    {
+                        introduction.requests.push(IntroducedRequest {
+                            request,
+                            posted_at: entry.posted_at,
+                            courier: courier.to_string(),
+                            entry: entry.id,
+                        })
+                    }
+                    _ => introduction.bare.push((courier.to_string(), entry.id)),
                 }
                 Ok(Taken::Kept)
             }
             _ => Err(Error::Courier(courier::ClientError::Malformed)),
         }
+    }
+
+    /// List `request` as sent by contact `from`, found as `entry` in
+    /// `mailbox` at `courier`, unless it already is; whether it was listed.
+    fn list_request(
+        &mut self,
+        hash: Digest,
+        request: PaymentRequest,
+        from: ContactId,
+        mailbox: &Mailbox,
+        courier: &str,
+        entry: &courier::Entry,
+    ) -> bool {
+        if self
+            .requests
+            .iter()
+            .any(|r| r.request == request && r.from == from)
+        {
+            return false;
+        }
+        self.wallet.contacts_mut().record_received(
+            hash,
+            request.mailbox(),
+            from,
+            request.amount,
+            request.memo.clone(),
+            entry.posted_at,
+        );
+        self.requests.push(Requested {
+            request,
+            posted_at: entry.posted_at,
+            from,
+            mailbox: mailbox.mailbox(),
+            courier: courier.to_string(),
+            entry: entry.id,
+        });
+        if self.requests.len() > REQUESTS_KEPT {
+            self.requests.remove(0);
+        }
+        true
     }
 
     /// Done with entry `id` of `mailbox`: skip it for the rest of the
