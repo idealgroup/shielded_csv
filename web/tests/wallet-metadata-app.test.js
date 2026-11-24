@@ -277,7 +277,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
         WalletFrame: ({ top, foot, children, onSelect }) => React.createElement("main", null, top, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
-        ActivityLayout: ({ top, history }) => React.createElement("section", null, top, history),
+        ActivityLayout: ({ top, history, foot }) => React.createElement("section", null, top, history, foot),
+        GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
@@ -2207,6 +2208,17 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
   } finally { await app.close(); }
 });
 
+
+test("real App faucet: Get coins in the history card's foot opens the faucet page and says so", async () => {
+  const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) { metadata.activate("wallet-a"); } });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Get coins");
+    assert.equal(app.faucetPages.length, 1);
+    assert.match(app.host.textContent, /Faucet opened in a new tab/);
+    assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
+  } finally { await app.close(); }
+});
 
 test("real App faucet: a persisted queued welcome can retry from Activity without removal", async () => {
   const original = { ...request("faucet-wallet-a", "", 5), faucet: true, provider: null,

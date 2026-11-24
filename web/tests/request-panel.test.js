@@ -227,13 +227,7 @@ for (const destination of ["Contacts", "Request settings"]) {
   });
 }
 
-test("real RequestPanel: Get coins on the code opens the faucet, and only where the network has one", async () => {
-  const opened = [];
-  const none = await harness();
-  try { assert.equal(none.button("Get coins"), undefined); } finally { await none.close(); }
-  const app = await harness({ faucet: { onOpen: () => opened.push("faucet") } });
-  try {
-    await app.click("Get coins");
-    assert.deepEqual(opened, ["faucet"]);
-  } finally { await app.close(); }
+test("real RequestPanel: Get coins is not on the code or in the foot (it is in Activity's card)", async () => {
+  const app = await harness({ faucet: { onOpen: () => {} } });
+  try { assert.equal(app.button("Get coins"), undefined); } finally { await app.close(); }
 });

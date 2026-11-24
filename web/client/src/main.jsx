@@ -47,7 +47,7 @@ import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityFoot, ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, COINS_ICON, EXPLORE_ICON, EmptyState, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { ActivityFoot, ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -5755,7 +5755,7 @@ export function App() {
                       <Slide key="history" dir={activityTurn} className="flex min-h-0 flex-1 flex-col">
                       <ActivityLayout
                         message={<CardNotice />}
-                        foot={<ActivityFoot backup={<BackupWords />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />}
+                        foot={<ActivityFoot backup={<BackupWords />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />}
                         top={
                           <AnimatePresence initial={false}>
                             {banners.map((banner) => (
@@ -5807,7 +5807,7 @@ export function App() {
                                   onRetryFaucet={openFaucet}
                                 />
                               ) : (
-                                <NoTransactions onGetCoins={wallet.FAUCET ? openFaucet : undefined} />
+                                <NoTransactions />
                               )}
                             </motion.div>
                           </AnimatePresence>
