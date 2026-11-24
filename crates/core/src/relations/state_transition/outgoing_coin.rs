@@ -14,12 +14,15 @@
 //!   this state's outgoing coin count so far.
 //!
 //! then `claimed` must equal `state` with `σ.balance -= c.value` (checked
-//! subtraction) and `σ.sentCoins.push(c)` applied — the coin in the clear,
-//! so the committed list binds the payee and amount a receiver later
-//! credits — and nothing else changed.
+//! subtraction) and the coin's outgoing leaf appended to `σ.sentCoins`
+//! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf):
+//! identifier, recipient and amount), so the committed accumulator binds the
+//! payee and amount a receiver later credits — and nothing else changed.
 //!
-//! `c.anchor` is set only once `state` itself finalises — see
-//! [`super::ratchet`].
+//! The leaf has no anchor, so `c.anchor` is not read: whatever it holds
+//! reaches neither the output state nor the sigil that commits to it. A
+//! coin's time is supplied by its coin proof
+//! ([`CoinProof::time`](crate::relations::coin::CoinProof::time)).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutgoingCoinProof;
@@ -103,25 +106,27 @@ mod tests {
         MOCK.send(state, claimed, coin).unwrap();
     }
 
-    /// `coin_identifier` covers the payee and amount but not the anchor, so
-    /// only this check keeps a coin claiming a finalisation time it has not
-    /// had out of `sentCoins`.
+    /// The outgoing leaf is `(identifier, recipient, amount)`. The witness
+    /// coin's `anchor` field is in neither the identifier nor the leaf, so
+    /// the relation does not read it: it cannot change the output state.
     #[test]
-    #[should_panic(expected = "already carries an anchor")]
-    fn rejects_an_outgoing_coin_that_claims_a_finalisation_time() {
+    fn the_output_state_does_not_depend_on_the_witness_coins_anchor() {
         let mut state = account();
         state.state.mint(Value(10)).unwrap();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
         let sent = claimed.send(recipient, Value(4)).unwrap();
-        // Never finalised, but claims to have been.
-        let coin = Coin {
+        let timed = Coin {
             anchor: crate::ledger::StateRoot([3u8; 32]),
             ..sent
         };
+        assert_eq!(timed.outgoing_leaf(), sent.outgoing_leaf());
 
-        MOCK.send(state, claimed, coin).unwrap();
+        let from_untimed = MOCK.send(state.clone(), claimed.clone(), sent).unwrap();
+        let from_timed = MOCK.send(state, claimed, timed).unwrap();
+        assert_eq!(from_timed.state, from_untimed.state);
+        assert_eq!(from_timed.proof.commitment, from_untimed.proof.commitment);
     }
 
     #[test]

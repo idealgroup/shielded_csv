@@ -778,7 +778,7 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
 | --- | --- |
 | $\sigma$ | Input state and its commitment opening. |
 | Predecessor proof | Account-validity proof certifying the input state. |
-| $c$ | Outgoing coin, with no anchor. |
+| $c$ | Outgoing coin: its identifier, recipient and value. |
 | Append witness | Accumulator append evidence, if required. |
 | $\sigma\prime$ | Complete output state and its commitment opening. |
 
@@ -786,9 +786,8 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
 
 1. Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
 2. Check $\sigma.\mathsf{balance}\ge c.\mathsf{value}$.
-3. Check that $\mathsf{c.anchor}$ is unset.
-4. Set $\sigma'.\mathsf{balance}=\sigma.\mathsf{balance}-c.\mathsf{value}$.
-5. Compute the coin identifier from the sender state after the debit and before the append, using the input’s authenticated sent count $N$.
+3. Set $\sigma'.\mathsf{balance}=\sigma.\mathsf{balance}-c.\mathsf{value}$.
+4. Compute the coin identifier from the sender state after the debit and before the append, using the input’s authenticated sent count $N$.
    $$
    \begin{aligned}
    d &= \mathsf{H}(0x21\,\|\,\sigma.\mathsf{id}\,\|\,\sigma'.\mathsf{balance}_{\mathrm{le64}}\,\|\,\sigma.\mathsf{pubkey}),\\
@@ -796,9 +795,11 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
    \end{aligned}
    $$
    $\mathsf{H}$ is the protocol’s [byte-string hash](protocol.md#hashing). The constants are one-byte tags. The account ID, x-only public key, recipient and digest $d$ are each 32 bytes. The balance, index and value are unsigned 64-bit integers with the indicated byte order.
-6. Prove that the outgoing coin, with this identifier, is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
-7. Set the new authenticated length to $N+1$, without overflow.
-8. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
+5. Prove that the outgoing leaf $(c.\mathsf{coinID},c.\mathsf{recipient},c.\mathsf{value})$ is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
+6. Set the new authenticated length to $N+1$, without overflow.
+7. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
+
+The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s anchor is supplied by its [coin proof](#coin-proofs).
 
 <a id="ratchet"></a>
 

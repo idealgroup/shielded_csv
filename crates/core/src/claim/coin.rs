@@ -96,12 +96,14 @@ pub struct Coin {
     pub recipient: Address,
     pub amount: Value,
     /// The coin's *time*: a ledger root containing the finalisation of the
-    /// account that sent it — the spec's `c.anchor`. In the sender's
-    /// sent-coin accumulator every coin is untimed (the empty root,
-    /// [`StateRoot::empty`]): a leaf never changes once appended, and
-    /// finalisation is recorded by the account's finalised index instead. A
-    /// coin proof times the coin with the sender's current anchor, and that
-    /// is the form a receiver credits and holds.
+    /// account that sent it — the spec's `c.anchor`. It belongs to the coin
+    /// as a receiver holds it ([`Self::received_leaf`]). The sender's leaf
+    /// ([`Self::outgoing_leaf`]) has no such field, and finalisation is
+    /// recorded there by the account's finalised index. A sender, a pending
+    /// handoff and a coin proof carry the coin with this field empty
+    /// ([`StateRoot::empty`]) by convention; the coin proof supplies the
+    /// time, the publication root of a sigil that finalises the coin
+    /// ([`CoinProof::credited`](crate::relations::coin::CoinProof::credited)).
     pub anchor: StateRoot,
 }
 
@@ -130,8 +132,8 @@ impl Coin {
     }
 
     /// Whether the coin carries a time — a real root, not the empty one. A
-    /// coin as a receiver holds it does; a coin in its sender's accumulator
-    /// never does.
+    /// coin as a receiver holds it does; one a sender or a coin proof
+    /// carries does not.
     pub fn is_finalised(&self) -> bool {
         self.anchor != StateRoot::empty()
     }
@@ -180,8 +182,9 @@ impl Coin {
     /// // 1 ‖  32        ‖ 32        ‖ 8
     /// ```
     ///
-    /// with no time, which a coin proof supplies instead. **Protocol
-    /// format.** The sent root binds every sent coin's terms, so
+    /// with no anchor: [`Self::anchor`] is not part of the preimage, and a
+    /// coin proof supplies the time instead. **Protocol format.** The sent
+    /// root binds every sent coin's terms, so
     /// [`AccountState::commit`](crate::account::AccountState::commit) does
     /// too, and a coin proof that opens a leaf pins all three.
     pub fn outgoing_leaf(&self) -> Digest {
@@ -193,8 +196,8 @@ impl Coin {
         hash_bytes(&bytes)
     }
 
-    /// This coin with its time set to `anchor` — what a ratchet finalises it
-    /// as (`check_advance` in `crate::relations::state_transition`).
+    /// This coin with its time set to `anchor`: what a receiver credits,
+    /// timed at the publication root its coin proof names.
     pub fn anchored(&self, anchor: StateRoot) -> Coin {
         Coin { anchor, ..*self }
     }

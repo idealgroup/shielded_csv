@@ -126,14 +126,6 @@ impl AccountProver for Mock {
         ensure(state.verify(self), "account validity proof does not verify")?;
         ensure(coin.amount.in_range(), "coin value out of range")?;
         ensure(state.state.balance >= coin.amount, "insufficient balance")?;
-        // A coin's anchor is set by the ratchet that finalises it, so an outgoing
-        // one has none yet. `coin_identifier` does not cover the anchor but the
-        // committed list does, so without this a fabricated anchor would ride
-        // into `sentCoins` — and into the sigil that publishes this state.
-        ensure(
-            !coin.is_finalised(),
-            "an outgoing coin already carries an anchor",
-        )?;
 
         let index = state.state.sent_count();
 
