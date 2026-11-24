@@ -674,48 +674,6 @@ function renderQr(text, size) {
   return done;
 }
 
-let fittedQr = QR_SIZE;
-const QR_MIN = QR_SIZE * 0.75;
-// The card's frame around the QR: its padding, border and depth, each way.
-const QR_FRAME = 22;
-
-// The side of a QR that fills the room the page leaves it, and the props of
-// the box to put it in. `room` is the page it sits in (its width bounds the
-// QR); the box takes the height left once everything above and below it is
-// laid out, so what the page puts around the QR needs no allowance here. It
-// is no shorter than the smallest QR and its frame: the page scrolls from
-// there. From the last size fitted, so coming back finds that QR already
-// drawn.
-// With `tight` the box is no taller than the largest QR the page's width
-// allows, so a page that centres its content leaves no gap around the QR.
-function useQrSize(room, { tight = false } = {}) {
-  const [size, setSize] = useState(() => fittedQr);
-  const [cap, setCap] = useState(null);
-  const [slot, setSlot] = useState(null);
-  useLayoutEffect(() => {
-    if (!slot) return;
-    const fit = () => {
-      const height = slot.getBoundingClientRect().height;
-      const { width } = room.current.getBoundingClientRect();
-      // In steps of 8: an animated resize redraws it a few times, not each frame.
-      fittedQr = Math.max(QR_MIN, Math.floor(Math.min(width - QR_FRAME, height - QR_FRAME, 340) / 8) * 8);
-      setSize(fittedQr);
-      if (tight) setCap(Math.min(width, 340 + QR_FRAME));
-    };
-    fit();
-    const observer = new ResizeObserver(fit);
-    observer.observe(slot);
-    observer.observe(room.current);
-    return () => observer.disconnect();
-  }, [slot, room]);
-  const slotProps = {
-    ref: setSlot,
-    className: "flex min-h-0 flex-1 items-center",
-    style: { minHeight: QR_MIN + QR_FRAME, maxHeight: cap ?? undefined },
-  };
-  return [size, slotProps];
-}
-
 // `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
 // shows the placeholder, white with the shield, in the same frame (never the
 // QR it replaces), while it is drawn off the page's thread, and then comes in
@@ -783,13 +741,49 @@ function QrImage({ text, size: side = QR_SIZE, className = "" }) {
   return <canvas ref={ref} className={`block ${className}`} style={{ width: side, height: side, borderRadius: Math.round(side * 0.04) }} />;
 }
 
-// The code on a card of its own, a PressDepth: this wallet's contact card
-// and a gift's link.
-function QrCanvas({ text, onClick, label, size = QR_SIZE }) {
+// Every QR in the app is a QrTile: the code
+// on a white tile with rounded corners and the same 12 px white margin on
+// every side (`p-3`), the tile as large as the code, the code as large as the box it
+// is put in allows (in steps of 4 px) and centred in it. The tile is a
+// button that leans under the finger. It fills its box, so whoever places it
+// sets its room, and shows nothing while the room is too small for a code.
+const QR_MARGIN = 12;
+function QrTile({ text, label, disabled, onClick }) {
+  const [size, setSize] = useState(0);
+  const box = useRef(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    const measure = () => {
+      const room = Math.min(el.clientWidth, el.clientHeight) - 2 * QR_MARGIN;
+      setSize(Math.max(0, Math.floor(room / 4) * 4));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
   return (
-    <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
-      <QrImage text={text} size={size} />
-    </PressDepth>
+    <div ref={box} className="flex min-h-0 w-full min-w-0 flex-1 items-center justify-center">
+      {size >= 64 && (
+        <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
+          <QrImage text={text} size={size} />
+        </PressDepth>
+      )}
+    </div>
+  );
+}
+
+// A QrTile in a card: `CARD_PAD` from the card's border on all four sides
+// at least, with the row of actions under it (`children`: Share or Copy,
+// and the like) in the bottom padding.
+function QrPanel({ text, label, disabled, onClick, children }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD}px ${CARD_PAD}px 0` }}>
+      <QrTile text={text} label={label} disabled={disabled} onClick={onClick} />
+      <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -1199,7 +1193,6 @@ function MyCardView({ actions, onMessage }) {
   const [attempt, setAttempt] = useState(0);
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [area, size] = useQrRoom();
   // Copy and Share hand the card out only while the stored wallet holds its
   // address (`handOut`).
   const offered = useOffered(card);
@@ -1246,17 +1239,14 @@ function MyCardView({ actions, onMessage }) {
     setBusy(false);
   };
   return (
-    <div ref={area} className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD}px ${CARD_PAD}px 0` }}>
-      {size >= 64 && <QrButton text={card} size={size} label={canShare ? "Share contact card" : "Copy contact card"} onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))} />}
-      <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
-        <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
-          {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
-        </TextAction>
-        <TextAction icon={RESEND_ICON} onClick={replace} disabled={!card || busy}>
-          {replacing ? "Tap again to replace" : "New card"}
-        </TextAction>
-      </div>
-    </div>
+    <QrPanel text={card} label={canShare ? "Share contact card" : "Copy contact card"} onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))}>
+      <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
+        {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
+      </TextAction>
+      <TextAction icon={RESEND_ICON} onClick={replace} disabled={!card || busy}>
+        {replacing ? "Tap again to replace" : "New card"}
+      </TextAction>
+    </QrPanel>
   );
 }
 
@@ -3178,45 +3168,9 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
 }
 
-// The side of a code whose tile fits the box `area` is put on, less the
-// card's padding on every side and the tile's margin, as `[area, size]`.
-function useQrRoom() {
-  const [size, setSize] = useState(0);
-  const area = useRef(null);
-  useLayoutEffect(() => {
-    const measure = () => {
-      const el = area.current;
-      if (!el) return;
-      const room = Math.min(el.clientWidth, el.clientHeight) - 2 * CARD_PAD - 24;
-      setSize(Math.max(0, Math.floor(room / 4) * 4));
-    };
-    measure();
-    const watch = new ResizeObserver(measure);
-    watch.observe(area.current);
-    return () => watch.disconnect();
-  }, []);
-  return [area, size];
-}
-
-// A code on its white tile, which is as large as the code with the same
-// white margin on every side, centred in its card with at least the card's
-// padding (`CARD_PAD`) around it; the tile is a button and leans under the
-// finger.
-function QrButton({ text, size, label, disabled, onClick }) {
-  return (
-    <div className="flex min-h-0 flex-1 items-center justify-center">
-      <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-[12px]! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
-        <QrImage text={text} size={size} />
-      </PressDepth>
-    </div>
-  );
-}
-
 // The card of QR mode, in the pane: Activity's history card, holding the
-// code, as large as the card's room allows, centred on a white tile that
-// fills the card less its padding (`QrButton`); the
-// code is a button (`onHandOut`: Share where there is a share sheet, Copy
-// elsewhere), and the same action as text is centred under it; `message` (an
+// code as a QrPanel, a button (`onHandOut`: Share where there is a share
+// sheet, Copy elsewhere), with the same action as text under it; `message` (an
 // error, or a notice) as the card's first row, which the code gives room to;
 // and under a line, as Activity's Explorer row has it, the request's message
 // (dim when there is none) with a pen. A press on the row or the pen opens
@@ -3224,18 +3178,14 @@ function QrButton({ text, size, label, disabled, onClick }) {
 function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandOut, onEdit }) {
   // A card fading out keeps the request it last rendered: no code to scan.
   const uri = useIsPresent() ? current : "";
-  const [area, size] = useQrRoom();
   return (
     <div data-request-card className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {message}
-      <div ref={area} className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD}px ${CARD_PAD}px 0` }}>
-        {size >= 64 && <QrButton text={uri} size={size} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut} />}
-        <div className="flex shrink-0 items-center justify-center" style={{ height: CARD_PAD }}>
-          <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
-            {canShare ? "Share" : copied ? "Copied" : "Copy"}
-          </TextAction>
-        </div>
-      </div>
+      <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut}>
+        <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
+          {canShare ? "Share" : copied ? "Copied" : "Copy"}
+        </TextAction>
+      </QrPanel>
       <div className="flex shrink-0 items-center border-t border-black px-1.5 py-1 dark:border-white">
         <PressDepth
           depth={0}
@@ -3598,8 +3548,6 @@ function hostOf(url) {
 // gift was paid to, as a QR and to copy or share. Whoever holds it can take
 // the coins, and the giver can still spend them until it is taken.
 function GiftQr({ gift, amount, onBack }) {
-  const room = useRef(null);
-  const [size, slot] = useQrSize(room, { tight: true });
   const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
@@ -3618,12 +3566,10 @@ function GiftQr({ gift, amount, onBack }) {
   }, [gift]);
 
   return (
-    <div ref={room} className="flex flex-1 flex-col items-center justify-center gap-3">
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3">
       <h2 className="text-[16px] font-semibold tabular-nums">Gift of {formatBtc(amount)}</h2>
       <Steps items={["Send the link or show the QR", "Their wallet opens and takes the coins"]} />
-      <div {...slot}>
-        <QrCanvas text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" size={size} />
-      </div>
+      <QrTile text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" />
       <p className="text-center text-[12px] text-black dark:text-white">
         {status || "Treat this link like cash: anyone who sees it can take the coins."}
       </p>
