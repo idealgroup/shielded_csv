@@ -723,8 +723,9 @@ lifetime-uniqueness range, and the genesis root gives the full-history range.
 Consequently `next_nullifier()` is **stable from birth**: later anchoring
 never moves it, so an address handed out at creation stays valid.
 
-Keys follow the demo's BIP32 rotation (child `index`) — the spec's
-freshly-random per-finalisation key is a separate, unaddressed divergence. As with
+Keys follow the BIP32 rotation (child `index`), which the spec permits: it
+requires each key to be unpredictable to others and never reused, not that it
+be sampled. As with
 everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
