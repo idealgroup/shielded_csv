@@ -5815,7 +5815,10 @@ export function App() {
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false}>
-                  {notice && (tab !== "activity" || notice.anywhere) && (
+                  {/* A pad's foot is its slide or Ask button, which a notice
+                      must not cover: there the notice waits, as Send and
+                      Request have a foot row only off their pads. */}
+                  {notice && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) && (
                     <ReceivedNotice key={notice.key} bottom={tab === "activity" ? "bottom-[3rem]" : "bottom-4"} text={notice.text} onOpen={notice.plain ? undefined : () => { setNotice(null); showTab("activity"); }} onDismiss={() => setNotice(null)} />
                   )}
                 </AnimatePresence>
