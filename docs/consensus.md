@@ -1113,6 +1113,30 @@ has to carry once more. Its earlier landings are dropped from the index, so
 that a restart before the new broadcast does not take one of them for the new
 publication having been scanned.
 
+On a Bitcoin DA the publisher pays for each publication from its own address,
+at 1 sat/vB, and returns the rest to that address. The address is public, so
+what a publication spends is chosen and bounded, not everything the address
+holds: the 16 largest outputs among the confirmed ones and the unconfirmed
+ones of the publisher's own transactions, leaving out any output worth no
+more than the 58 sats its input costs. Any number of small outputs sent to
+the address therefore cannot push the transaction past the standard 400 000
+weight units or displace the publisher's funds; a publication sweeps up to
+15 of them into its change, and with few outputs at the address it spends
+them all. The change must be at least the dust limit. When the chosen
+outputs do not cover the fee and that change, the publication fails with
+`insufficient funds`, naming what it needed, what the outputs hold and how
+many were left out, and no transaction is built. The choice is ordered by
+value and then outpoint, so an unchanged set of outputs gives the same
+transaction when a publication is built again. Each chosen output is then
+asked about by itself before signing, and one a transaction on the chain or
+in the mempool already spends is dropped and the choice made again:
+esplora's listing filters through a mempool page of 50 transactions, which
+payments to the address can fill, and a watch-only wallet's listing can be
+behind its node. One attempt asks about four choices; outputs it found
+spent are remembered until a publication is built, so a listing that keeps
+offering them is worked through over successive attempts. The marker
+search runs off the async runtime's threads.
+
 A validator setup cannot admit transactions or
 persist before its pinned signing key is configured. The audit-log and queue
 encodings and their sync ordering remain unchanged.

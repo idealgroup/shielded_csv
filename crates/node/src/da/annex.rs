@@ -49,7 +49,7 @@ use ::bitcoin::{
     transaction::Version,
 };
 use glass_core::parameters::DA_MARKER_MAX_BYTES;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 /// Annex prefix byte (BIP-341).
@@ -79,6 +79,33 @@ const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
 
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
 pub(crate) const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
+
+/// Weight one more key-path input adds to a transaction: its 41 non-witness
+/// bytes (outpoint, empty scriptSig, sequence) and its witness.
+const INPUT_WEIGHT: u64 = 41 * 4 + KEY_SPEND_WITNESS_WEIGHT.to_wu();
+
+/// What spending an output costs at the 1 sat/vB every publication pays. An
+/// output worth no more than this would take from the transaction's funds,
+/// so it is never spent.
+const INPUT_SPEND_COST: u64 = INPUT_WEIGHT.div_ceil(4);
+
+/// Most outputs one publication spends. The publisher address is public and
+/// anyone can pay it any number of small outputs, so the inputs are bounded
+/// here and not by what the address holds: see [`select_inputs`].
+const MAX_INPUTS: usize = 16;
+
+/// Bitcoin Core's standard transaction weight (`MAX_STANDARD_TX_WEIGHT`): a
+/// heavier transaction does not relay.
+const MAX_STANDARD_TX_WEIGHT: u64 = 400_000;
+
+// The largest payload in an annex, with every input the selection allows and
+// 300 WU for the rest of the transaction, is still a standard weight.
+const _: () =
+    assert!(MAX_DATA_LEN as u64 + 300 + INPUT_WEIGHT * MAX_INPUTS as u64 <= MAX_STANDARD_TX_WEIGHT);
+
+/// How many times a publication picks its inputs again after the backend
+/// reported one of them spent, before it gives up for this attempt.
+const MAX_RESELECTIONS: usize = 4;
 
 /// Where a publication carries its payload: the `da_publish` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -188,6 +215,13 @@ pub struct AnnexDa {
     /// Recent successful broadcasts and possibly delivered attempts: only
     /// their unconfirmed outputs at the publisher address may be spent.
     own_txids: std::sync::Mutex<OwnTxids>,
+    /// Outputs the backend listed and reported spent while a publication
+    /// picked its inputs, kept until one is built so that a later attempt
+    /// does not ask about them again.
+    stale: std::sync::Mutex<HashSet<OutPoint>>,
+    /// Ingestion checks [`publish`](NullifierDa::publish) makes before it
+    /// stops waiting for a broadcast transaction to show.
+    ingest_attempts: u32,
 }
 
 impl AnnexDa {
@@ -214,6 +248,8 @@ impl AnnexDa {
             carrier,
             publish_lock: tokio::sync::Mutex::new(()),
             own_txids: std::sync::Mutex::new(OwnTxids::default()),
+            stale: std::sync::Mutex::new(HashSet::new()),
+            ingest_attempts: INGEST_MAX_ATTEMPTS,
         })
     }
 
@@ -263,45 +299,112 @@ impl AnnexDa {
         Ok(confirmed_or_own(utxos, &self.own_txids.lock().unwrap()))
     }
 
+    /// The key, address and marker a publication is built with, owned so the
+    /// build can leave the async runtime's threads.
+    fn builder(&self) -> TxBuilder {
+        TxBuilder {
+            secret_key: self.secret_key,
+            address: self.address(),
+            marker_prefix: self.marker_prefix.clone(),
+            carrier: self.carrier,
+        }
+    }
+}
+
+/// Builds and signs a publication's transactions for one [`AnnexDa`].
+#[derive(Clone)]
+struct TxBuilder {
+    secret_key: SecretKey,
+    address: Address,
+    marker_prefix: Vec<u8>,
+    carrier: Carrier,
+}
+
+/// The envelope a commit pays to and its reveal opens, for one payload.
+struct Envelope {
+    script: ScriptBuf,
+    control_block: ControlBlock,
+    /// The reveal, unsigned, its previous output still to be filled in.
+    reveal: Transaction,
+    /// The commit's output 0: the reveal's output and fee.
+    out: TxOut,
+}
+
+impl TxBuilder {
+    fn address(&self) -> Address {
+        self.address.clone()
+    }
+
+    /// The outputs among `candidates` that a publication of `data` spends:
+    /// [`select_inputs`] for the transaction that spends them, the annex
+    /// transaction or the commit.
+    fn select(
+        &self,
+        data: &[u8],
+        candidates: Vec<(OutPoint, u64)>,
+    ) -> Result<Vec<(OutPoint, u64)>, DaError> {
+        let publisher_spk = self.address.script_pubkey();
+        let dust = publisher_spk.minimal_non_dust().to_sat();
+        let change = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: publisher_spk,
+        };
+        match self.carrier {
+            Carrier::Annex => select_inputs(candidates, dust, |inputs| {
+                let tx = key_spend(Version(1), inputs, vec![change.clone()]);
+                annex_weight(&tx, 2 + data.len())
+            }),
+            Carrier::Witness => {
+                let envelope = self.envelope(data);
+                let outputs = envelope.out.value.to_sat() + dust;
+                select_inputs(candidates, outputs, |inputs| {
+                    let outputs = vec![envelope.out.clone(), change.clone()];
+                    commit_weight(&key_spend(Version::TWO, inputs, outputs))
+                })
+            }
+        }
+    }
+
+    /// Build and sign the transactions publishing `data` from exactly
+    /// `inputs`, in broadcast order: the annex transaction, or the commit
+    /// and its reveal. The last one is the publication.
+    fn build(
+        &self,
+        data: &[u8],
+        inputs: Vec<(OutPoint, u64)>,
+    ) -> Result<Vec<Transaction>, DaError> {
+        match self.carrier {
+            Carrier::Annex => Ok(vec![self.build_annex_tx(data, inputs)?]),
+            Carrier::Witness => {
+                let (commit, reveal) = self.build_commit_reveal(data, inputs)?;
+                Ok(vec![commit, reveal])
+            }
+        }
+    }
+
     /// Build and sign the publication transaction: a single key-path spend of
-    /// `utxos` back to the publisher address, carrying `data` in the annex of
-    /// input 0. If `marker_prefix` is set, `nSequence` is mined until the txid
-    /// starts with that prefix.
+    /// all of `utxos` back to the publisher address, carrying `data` in the
+    /// annex of input 0. If `marker_prefix` is set, `nSequence` is mined until
+    /// the txid starts with that prefix.
     fn build_annex_tx(
         &self,
         data: &[u8],
         utxos: Vec<(OutPoint, u64)>,
     ) -> Result<Transaction, DaError> {
-        if utxos.is_empty() {
-            return Err(DaError::InsufficientFunds);
-        }
-
         let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
         let publisher_address = self.address();
-        let total_sats = utxos
-            .iter()
-            .try_fold(0u64, |acc, (_, s)| acc.checked_add(*s))
-            .ok_or(DaError::InsufficientFunds)?;
+        let total_sats = total_sats(&utxos);
 
-        let mut tx = Transaction {
-            // Use version 1 in order to disable BIP 68 relative-timelock semantics which make use
-            // of the nSequence number we use for grinding the marker prefix.
-            version: Version(1),
-            lock_time: LockTime::Blocks(Height::ZERO),
-            input: utxos
-                .iter()
-                .map(|(op, _)| TxIn {
-                    previous_output: *op,
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            output: vec![TxOut {
+        // Version 1, to disable the BIP 68 relative-timelock semantics of the
+        // nSequence number ground for the marker prefix.
+        let mut tx = key_spend(
+            Version(1),
+            &utxos,
+            vec![TxOut {
                 value: Amount::ZERO,
                 script_pubkey: publisher_address.script_pubkey(),
             }],
-        };
+        );
 
         // Annex framing on input 0 (see module docs): prefix, tag, data.
         let mut annex_bytes = Vec::with_capacity(2 + data.len());
@@ -309,10 +412,13 @@ impl AnnexDa {
         annex_bytes.push(ANNEX_DATA_TAG);
         annex_bytes.extend_from_slice(data);
 
+        // The change must itself relay, so it is at least the dust limit.
         let fee = annex_min_fee(&tx, annex_bytes.len());
+        let dust = tx.output[0].script_pubkey.minimal_non_dust().to_sat();
         let output_value = total_sats
             .checked_sub(fee)
-            .ok_or(DaError::InsufficientFunds)?;
+            .filter(|change| !utxos.is_empty() && *change >= dust)
+            .ok_or_else(|| insufficient(fee + dust, &utxos))?;
         tx.output[0].value = Amount::from_sat(output_value);
 
         let prev_outs: Vec<TxOut> = utxos
@@ -332,31 +438,12 @@ impl AnnexDa {
         Ok(tx)
     }
 
-    /// Build and sign the commit-reveal pair carrying `data` in the reveal's
-    /// input-0 witness (see [`envelope`]). The commit spends `utxos` to the
-    /// envelope's Taproot output, holding just the reveal's fee and a dust
-    /// output, and returns the rest to the publisher address as change. The
-    /// reveal spends the envelope output by script path back to the publisher
-    /// address; if `marker_prefix` is set, its `nSequence` is mined until its
-    /// txid starts with that prefix. Both pay 1 sat/vB. A reveal that never
-    /// relays therefore strands only the envelope output, and the next
-    /// publish spends the commit's change.
-    fn build_commit_reveal(
-        &self,
-        data: &[u8],
-        utxos: Vec<(OutPoint, u64)>,
-    ) -> Result<(Transaction, Transaction), DaError> {
-        if utxos.is_empty() {
-            return Err(DaError::InsufficientFunds);
-        }
-
+    /// The envelope for `data`: its leaf script and control block, the reveal
+    /// that opens it, and the output the commit pays to it.
+    fn envelope(&self, data: &[u8]) -> Envelope {
         let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
         let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
         let publisher_spk = self.address().script_pubkey();
-        let total_sats = utxos
-            .iter()
-            .try_fold(0u64, |acc, (_, s)| acc.checked_add(*s))
-            .ok_or(DaError::InsufficientFunds)?;
 
         // The envelope is the only leaf; the internal key is the funding key,
         // which can also take the output back by key path.
@@ -373,7 +460,7 @@ impl AnnexDa {
 
         // The reveal's previous output is filled in once the commit's txid is
         // known; its size does not depend on it.
-        let mut reveal = Transaction {
+        let reveal = Transaction {
             // Version 1, as for the annex transaction: the reveal's nSequence
             // is ground for the marker.
             version: Version(1),
@@ -386,39 +473,64 @@ impl AnnexDa {
             }],
             output: vec![TxOut {
                 value: publisher_spk.minimal_non_dust(),
-                script_pubkey: publisher_spk.clone(),
+                script_pubkey: publisher_spk,
             }],
         };
-        let envelope_out = TxOut {
+        let out = TxOut {
             value: reveal.output[0].value
                 + Amount::from_sat(reveal_min_fee(&reveal, &script, &control_block)),
             script_pubkey: envelope_spk,
         };
+        Envelope {
+            script,
+            control_block,
+            reveal,
+            out,
+        }
+    }
 
-        let mut commit = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::Blocks(Height::ZERO),
-            input: utxos
-                .iter()
-                .map(|(op, _)| TxIn {
-                    previous_output: *op,
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            output: vec![
+    /// Build and sign the commit-reveal pair carrying `data` in the reveal's
+    /// input-0 witness (see [`envelope`]). The commit spends all of `utxos` to the
+    /// envelope's Taproot output, holding just the reveal's fee and a dust
+    /// output, and returns the rest to the publisher address as change. The
+    /// reveal spends the envelope output by script path back to the publisher
+    /// address; if `marker_prefix` is set, its `nSequence` is mined until its
+    /// txid starts with that prefix. Both pay 1 sat/vB. A reveal that never
+    /// relays therefore strands only the envelope output, and the next
+    /// publish spends the commit's change.
+    fn build_commit_reveal(
+        &self,
+        data: &[u8],
+        utxos: Vec<(OutPoint, u64)>,
+    ) -> Result<(Transaction, Transaction), DaError> {
+        let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
+        let publisher_spk = self.address().script_pubkey();
+        let total_sats = total_sats(&utxos);
+        let Envelope {
+            script,
+            control_block,
+            mut reveal,
+            out: envelope_out,
+        } = self.envelope(data);
+
+        let mut commit = key_spend(
+            Version::TWO,
+            &utxos,
+            vec![
                 envelope_out.clone(),
                 TxOut {
                     value: Amount::ZERO,
                     script_pubkey: publisher_spk.clone(),
                 },
             ],
-        };
+        );
+        // The change must itself relay, so it is at least the dust limit.
+        let spent = commit_min_fee(&commit) + envelope_out.value.to_sat();
+        let dust = publisher_spk.minimal_non_dust().to_sat();
         let change = total_sats
-            .checked_sub(commit_min_fee(&commit))
-            .and_then(|rest| rest.checked_sub(envelope_out.value.to_sat()))
-            .ok_or(DaError::InsufficientFunds)?;
+            .checked_sub(spent)
+            .filter(|change| !utxos.is_empty() && *change >= dust)
+            .ok_or_else(|| insufficient(spent + dust, &utxos))?;
         commit.output[1].value = Amount::from_sat(change);
 
         let prev_outs: Vec<TxOut> = utxos
@@ -446,7 +558,9 @@ impl AnnexDa {
 
         Ok((commit, reveal))
     }
+}
 
+impl AnnexDa {
     /// Poll until the backend has ingested `txid` — it is in the mempool or
     /// has already confirmed. [`publish`] holds its lock across this so the
     /// next publish's UTXO query already reflects the spend (and our
@@ -457,7 +571,10 @@ impl AnnexDa {
     async fn wait_until_ingested(&self, txid: Txid) -> Result<(), DaError> {
         let address = self.address();
         // Bounded so a never-relayed tx can't hold the publish lock forever.
-        for _ in 0..INGEST_MAX_ATTEMPTS {
+        for attempt in 0..self.ingest_attempts {
+            if attempt > 0 {
+                tokio::time::sleep(INGEST_POLL_INTERVAL).await;
+            }
             if self
                 .backend
                 .is_ingested(txid, &address, &self.descriptor)
@@ -465,7 +582,6 @@ impl AnnexDa {
             {
                 return Ok(());
             }
-            tokio::time::sleep(INGEST_POLL_INTERVAL).await;
         }
         Err(DaError::IngestTimeout(txid))
     }
@@ -485,24 +601,46 @@ impl AnnexDa {
             });
         }
 
-        // Spends every confirmed UTXO and every unconfirmed one of our own:
-        // there is no coin selection, so each publish consolidates the
-        // publisher wallet down to its single change output, which the next
-        // publish then reuses. A funding wallet holding UTXOs meant for
-        // anything else should not be used here.
+        // The inputs are a bounded choice among the confirmed outputs and
+        // the unconfirmed ones of our own (see `select_inputs`), all of them
+        // when there are few: each publish then consolidates the publisher
+        // wallet down to its change output, which the next one reuses. A
+        // funding wallet holding UTXOs meant for anything else should not be
+        // used here.
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
-        let utxos = self.fetch_utxo_outpoints().await?;
-        // Both builders return InsufficientFunds if utxos are empty or don't
-        // cover the fee.
-        match self.carrier {
-            Carrier::Annex => Ok(vec![self.build_annex_tx(data, utxos)?]),
-            Carrier::Witness => {
-                let (commit, reveal) = self.build_commit_reveal(data, utxos)?;
-                Ok(vec![commit, reveal])
+        let mut candidates = self.fetch_utxo_outpoints().await?;
+        let builder = self.builder();
+        // The listing can offer an output a pending transaction spends (see
+        // `BitcoinNetwork::spent_among`); pick again without any such. What
+        // an attempt learned is kept for the next, so a listing that does not
+        // change is worked through and not asked about from the start.
+        for _ in 0..MAX_RESELECTIONS {
+            candidates.retain(|(outpoint, _)| !self.stale.lock().unwrap().contains(outpoint));
+            let selected = builder.select(data, candidates.clone());
+            let inputs = match selected {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    self.stale.lock().unwrap().clear();
+                    return Err(error);
+                }
+            };
+            let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
+            let spent = self.backend.spent_among(&outpoints).await?;
+            if spent.is_empty() {
+                self.stale.lock().unwrap().clear();
+                // The marker search hashes the transaction up to
+                // `MAX_MINING_ATTEMPTS` times: seconds of CPU when it runs
+                // long, which must not hold one of the runtime's threads.
+                let data = data.to_vec();
+                return tokio::task::spawn_blocking(move || builder.build(&data, inputs))
+                    .await
+                    .expect("building a publication panicked");
             }
+            self.stale.lock().unwrap().extend(spent);
         }
+        Err(DaError::StaleUtxos)
     }
 }
 
@@ -682,7 +820,19 @@ impl NullifierDa for AnnexDa {
 
 #[derive(Debug)]
 pub enum DaError {
-    InsufficientFunds,
+    /// The outputs a publication may spend do not cover it. `inputs` of them,
+    /// the largest, hold `available` sats and the publication needs `needed`
+    /// for its fee and change; `left_out` more are at the address and are not
+    /// spent, each either worth no more than its own input costs or beyond
+    /// the [`MAX_INPUTS`] a publication takes.
+    InsufficientFunds {
+        needed: u64,
+        available: u64,
+        inputs: usize,
+        left_out: usize,
+    },
+    /// The backend kept listing outputs it also reported as spent.
+    StaleUtxos,
     InvalidMarkerPrefix(hex::FromHexError),
     /// The marker prefix has this many bytes, more than a txid: none could
     /// start with it.
@@ -716,7 +866,22 @@ pub enum DaError {
 impl core::fmt::Display for DaError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::InsufficientFunds => write!(f, "no UTXOs with sufficient funds"),
+            Self::InsufficientFunds {
+                needed,
+                available,
+                inputs,
+                left_out,
+            } => write!(
+                f,
+                "insufficient funds: the publication needs {needed} sats and the {inputs} largest \
+                 spendable outputs at the publisher address hold {available}; {left_out} more are \
+                 not spent (worth no more than the {INPUT_SPEND_COST} sats an input costs, or \
+                 beyond the {MAX_INPUTS} inputs a publication takes)"
+            ),
+            Self::StaleUtxos => write!(
+                f,
+                "the backend kept listing outputs that it reports as spent"
+            ),
             Self::InvalidMarkerPrefix(e) => write!(f, "invalid marker prefix hex: {e}"),
             Self::MarkerPrefixTooLong(len) => write!(
                 f,
@@ -796,6 +961,93 @@ impl OwnTxids {
 
     fn contains(&self, txid: &Txid) -> bool {
         self.broadcast.contains(txid) || self.attempted.contains(txid)
+    }
+}
+
+/// Choose the outputs a publication spends from `candidates`, each
+/// `(outpoint, sats)`: the [`MAX_INPUTS`] largest of those worth more than
+/// [`INPUT_SPEND_COST`], fewer if the transaction would pass
+/// [`MAX_STANDARD_TX_WEIGHT`]. `weight` is the signed transaction's weight
+/// with the given inputs, and `outputs` what its outputs other than the fee
+/// must hold.
+///
+/// The publisher address is public, so the choice must hold up against
+/// outputs a stranger sends it. Their number cannot push the transaction
+/// past a standard weight, or make the marker search hash a larger one: the
+/// bound is on inputs, not on what the address holds. Nor can they displace
+/// the publisher's funds, which only larger outputs would, and those add to
+/// what a publication can spend. Each output taken pays for more than its own
+/// input, so the largest are also the most a publication can raise, and one
+/// they do not fund cannot be funded: the error says so and no oversized
+/// transaction is built. With few outputs at the address all are spent, as
+/// before; with many, each publication sweeps a few of them into its change.
+///
+/// The order is a total one, by value and then outpoint, so the same outputs
+/// give the same inputs: a publication built again from an unchanged listing
+/// is the same transaction, not a second one in conflict with the first.
+fn select_inputs(
+    mut candidates: Vec<(OutPoint, u64)>,
+    outputs: u64,
+    weight: impl Fn(&[(OutPoint, u64)]) -> u64,
+) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    let listed = candidates.len();
+    candidates.retain(|(_, sats)| *sats > INPUT_SPEND_COST);
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    candidates.truncate(MAX_INPUTS);
+    while candidates.len() > 1 && weight(&candidates) > MAX_STANDARD_TX_WEIGHT {
+        candidates.pop();
+    }
+    // With nothing to spend, report what one input would have to hold.
+    let weight = match candidates.is_empty() {
+        true => weight(&candidates) + INPUT_WEIGHT,
+        false => weight(&candidates),
+    };
+    let needed = weight.div_ceil(4) + outputs;
+    let available = total_sats(&candidates);
+    if candidates.is_empty() || available < needed {
+        return Err(DaError::InsufficientFunds {
+            needed,
+            available,
+            inputs: candidates.len(),
+            left_out: listed - candidates.len(),
+        });
+    }
+    Ok(candidates)
+}
+
+/// The value of `utxos` together.
+fn total_sats(utxos: &[(OutPoint, u64)]) -> u64 {
+    utxos
+        .iter()
+        .fold(0u64, |total, (_, sats)| total.saturating_add(*sats))
+}
+
+/// [`DaError::InsufficientFunds`] for a transaction spending all of `utxos`
+/// that needs `needed` sats.
+fn insufficient(needed: u64, utxos: &[(OutPoint, u64)]) -> DaError {
+    DaError::InsufficientFunds {
+        needed,
+        available: total_sats(utxos),
+        inputs: utxos.len(),
+        left_out: 0,
+    }
+}
+
+/// An unsigned transaction spending `utxos` by key path into `output`.
+fn key_spend(version: Version, utxos: &[(OutPoint, u64)], output: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version,
+        lock_time: LockTime::Blocks(Height::ZERO),
+        input: utxos
+            .iter()
+            .map(|(outpoint, _)| TxIn {
+                previous_output: *outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            })
+            .collect(),
+        output,
     }
 }
 
@@ -1026,12 +1278,12 @@ fn mine_nsequence(tx: &mut Transaction, target_prefix: &[u8], max_attempts: u32)
     false
 }
 
-/// Estimate the minimum fee (at 1 sat/vB) for the publication transaction.
-/// The transaction is passed with empty witnesses, so `tx.weight()` is the
-/// non-witness weight (no segwit marker/flag). We add: the 2-WU segwit
-/// marker+flag, input 0's key-spend-with-annex witness, and a plain key-spend
-/// witness for every other input.
-fn annex_min_fee(tx: &Transaction, annex_len: usize) -> u64 {
+/// Weight of the publication transaction once signed. The transaction is
+/// passed with empty witnesses, so `tx.weight()` is the non-witness weight (no
+/// segwit marker/flag). We add: the 2-WU segwit marker+flag, input 0's
+/// key-spend-with-annex witness, and a plain key-spend witness for every
+/// other input.
+fn annex_weight(tx: &Transaction, annex_len: usize) -> u64 {
     let annex_len = annex_len as u64;
     let mut weight = tx.weight().to_wu();
     weight += 2; // segwit marker + flag, 1 WU each
@@ -1039,17 +1291,28 @@ fn annex_min_fee(tx: &Transaction, annex_len: usize) -> u64 {
     //          + compact_size(annex_len) + annex_len
     weight += 1 + 1 + 64 + compact_size_len(annex_len) + annex_len;
     // remaining inputs: plain key-spend witness
-    weight += KEY_SPEND_WITNESS_WEIGHT.to_wu() * (tx.input.len() as u64 - 1);
-    weight.div_ceil(4)
+    weight += KEY_SPEND_WITNESS_WEIGHT.to_wu() * (tx.input.len() as u64).saturating_sub(1);
+    weight
 }
 
-/// Minimum fee (at 1 sat/vB) for the commit transaction, passed with empty
-/// witnesses like [`annex_min_fee`]: every input a plain key-path spend.
-fn commit_min_fee(tx: &Transaction) -> u64 {
-    let weight = tx.weight().to_wu()
+/// Minimum fee (at 1 sat/vB) for the publication transaction, passed with
+/// empty witnesses: see [`annex_weight`].
+fn annex_min_fee(tx: &Transaction, annex_len: usize) -> u64 {
+    annex_weight(tx, annex_len).div_ceil(4)
+}
+
+/// Weight of the commit transaction once signed, passed with empty witnesses
+/// like [`annex_weight`]: every input a plain key-path spend.
+fn commit_weight(tx: &Transaction) -> u64 {
+    tx.weight().to_wu()
         + 2 // segwit marker + flag
-        + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64;
-    weight.div_ceil(4)
+        + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64
+}
+
+/// Minimum fee (at 1 sat/vB) for the commit transaction: see
+/// [`commit_weight`].
+fn commit_min_fee(tx: &Transaction) -> u64 {
+    commit_weight(tx).div_ceil(4)
 }
 
 /// Minimum fee (at 1 sat/vB) for the reveal transaction, passed with an empty
@@ -1217,6 +1480,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let tx = offline_da("")
+            .builder()
             .build_annex_tx(b"payload", fake_utxos(1))
             .unwrap();
         let txid = tx.compute_txid();
@@ -1260,6 +1524,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let tx = offline_da("")
+            .builder()
             .build_annex_tx(b"payload", fake_utxos(1))
             .unwrap();
         let coinbase = Txid::from_byte_array([0xc0; 32]);
@@ -1366,6 +1631,356 @@ mod tests {
         );
     }
 
+    /// `count` outputs of `sats` each, of a transaction named by `tag`.
+    fn outputs_of(tag: u8, count: usize, sats: u64) -> Vec<(OutPoint, u64)> {
+        (0..count)
+            .map(|i| {
+                (
+                    OutPoint::new(Txid::from_byte_array([tag; 32]), i as u32),
+                    sats,
+                )
+            })
+            .collect()
+    }
+
+    fn witness_da() -> AnnexDa {
+        let mut da = offline_da("");
+        da.carrier = Carrier::Witness;
+        da
+    }
+
+    /// Anyone can send the publisher address thousands of small confirmed
+    /// outputs. Spending them all, as a publication once did, is a
+    /// transaction of well over the standard 400 000 WU that no node relays.
+    /// The selection takes a bounded number, the publisher's own funds first,
+    /// and the transaction is standard and pays its fee, on either carrier.
+    #[test]
+    fn dusting_the_address_leaves_the_publication_standard_and_funded() {
+        const DUST: usize = 5_000;
+        // Every one of them as an input would not relay.
+        const { assert!(DUST as u64 * INPUT_WEIGHT > MAX_STANDARD_TX_WEIGHT) };
+        let funds = (OutPoint::new(Txid::from_byte_array([9; 32]), 0), 2_000_000);
+        // The publisher's funds listed last, behind all the dust.
+        let mut candidates = outputs_of(1, DUST, 330);
+        candidates.push(funds);
+
+        for da in [offline_da(""), witness_da()] {
+            let builder = da.builder();
+            for size in [0, 5_000, MAX_DATA_LEN] {
+                let data = vec![0x42; size];
+                let inputs = builder.select(&data, candidates.clone()).unwrap();
+                assert_eq!(inputs[0], funds, "the largest output is spent first");
+                assert_eq!(inputs.len(), MAX_INPUTS);
+                let spent: u64 = inputs.iter().map(|(_, sats)| sats).sum();
+
+                let txs = builder.build(&data, inputs.clone()).unwrap();
+                let spender = &txs[0];
+                assert_eq!(spender.input.len(), inputs.len());
+                let mut paid = spent;
+                for tx in &txs {
+                    assert!(
+                        tx.weight().to_wu() <= MAX_STANDARD_TX_WEIGHT,
+                        "{} WU for {size} bytes in the {:?} carrier",
+                        tx.weight(),
+                        da.carrier
+                    );
+                    assert!(
+                        tx.output
+                            .iter()
+                            .all(|out| out.value >= out.script_pubkey.minimal_non_dust())
+                    );
+                    paid -= tx.weight().to_vbytes_ceil();
+                }
+                // Every transaction paid 1 sat/vB out of the inputs, and the
+                // rest came back to the publisher.
+                let returned: u64 = txs
+                    .iter()
+                    .flat_map(|tx| &tx.output)
+                    .filter(|out| out.script_pubkey == da.address().script_pubkey())
+                    .map(|out| out.value.to_sat())
+                    .sum();
+                assert_eq!(returned, paid);
+                assert_eq!(extract_payload(txs.last().unwrap()), Some(data));
+            }
+        }
+    }
+
+    /// When the outputs worth spending do not fund the publication, it fails
+    /// with what it needed and what it had. It does not reach for more inputs
+    /// than the limit, and an output that costs more than it holds is not an
+    /// input at all.
+    #[test]
+    fn dust_alone_does_not_fund_a_publication_and_says_so() {
+        let data = vec![0x42; 100_000];
+        for da in [offline_da(""), witness_da()] {
+            let builder = da.builder();
+            let dust = outputs_of(1, 5_000, 330);
+            let error = builder.select(&data, dust).unwrap_err();
+            let DaError::InsufficientFunds {
+                needed,
+                available,
+                inputs,
+                left_out,
+            } = error
+            else {
+                panic!("expected insufficient funds, got {error:?}");
+            };
+            assert_eq!((inputs, left_out), (MAX_INPUTS, 5_000 - MAX_INPUTS));
+            assert_eq!(available, 330 * MAX_INPUTS as u64);
+            assert!(needed > 25_000, "100 kB at 1 sat/vB, got {needed}");
+            let text = error.to_string();
+            assert!(text.contains(&needed.to_string()) && text.contains("5280"));
+
+            // Outputs worth what an input costs, or less, fund nothing.
+            let worthless = outputs_of(2, 100, INPUT_SPEND_COST);
+            assert!(matches!(
+                builder.select(b"x", worthless),
+                Err(DaError::InsufficientFunds {
+                    available: 0,
+                    inputs: 0,
+                    left_out: 100,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                builder.select(b"x", Vec::new()),
+                Err(DaError::InsufficientFunds {
+                    inputs: 0,
+                    left_out: 0,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// The same outputs give the same inputs in whatever order the backend
+    /// lists them, so a publication built again is the same transaction; and
+    /// a transaction is not built on change it could not relay.
+    #[test]
+    fn selection_is_independent_of_listing_order_and_keeps_relayable_change() {
+        let builder = offline_da("").builder();
+        let mut candidates = outputs_of(1, 40, 1_000);
+        candidates.extend(outputs_of(2, 3, 50_000));
+        candidates.extend(outputs_of(3, 1, 20));
+        let chosen = builder.select(b"payload", candidates.clone()).unwrap();
+        candidates.reverse();
+        assert_eq!(builder.select(b"payload", candidates).unwrap(), chosen);
+        assert_eq!(chosen[..3], outputs_of(2, 3, 50_000)[..]);
+        assert_eq!(chosen[3..], outputs_of(1, 13, 1_000)[..]);
+        let first = builder.build(b"payload", chosen.clone()).unwrap();
+        let again = builder.build(b"payload", chosen).unwrap();
+        assert_eq!(first[0].compute_txid(), again[0].compute_txid());
+
+        // One input holding the fee and 329 sats of change, one short of the
+        // dust limit: with 330 it is spent.
+        let fee = |sats| {
+            let one = outputs_of(4, 1, sats);
+            builder.select(b"payload", one.clone())?;
+            builder.build(b"payload", one)
+        };
+        let vsize = fee(100_000).unwrap()[0].weight().to_vbytes_ceil();
+        assert!(matches!(
+            fee(vsize + 329),
+            Err(DaError::InsufficientFunds { needed, .. }) if needed == vsize + 330
+        ));
+        assert_eq!(fee(vsize + 330).unwrap()[0].output[0].value.to_sat(), 330);
+    }
+
+    /// What the mock esplora of the publish tests holds; the tests change it
+    /// between calls.
+    #[derive(Default)]
+    struct MockChain {
+        /// The UTXO listing, as esplora's JSON.
+        utxos: Vec<serde_json::Value>,
+        /// Every transaction posted, in order, with the status answered.
+        posted: Vec<(Transaction, u16)>,
+        /// Statuses for the next posts; 200 once it is empty.
+        post_statuses: VecDeque<u16>,
+        /// Transactions the backend shows as pending or confirmed.
+        visible: std::collections::HashSet<Txid>,
+        confirmed: std::collections::HashSet<Txid>,
+        /// A posted transaction shows at once.
+        show_posted: bool,
+        /// Outputs reported spent though the listing offers them.
+        spent: std::collections::HashSet<OutPoint>,
+        /// The address-mempool page answers 500.
+        page_down: bool,
+        /// A post takes the page down: the poll after a broadcast fails.
+        page_down_after_post: bool,
+    }
+
+    type Mock = std::sync::Arc<std::sync::Mutex<MockChain>>;
+
+    fn listed(outpoint: OutPoint, sats: u64) -> serde_json::Value {
+        serde_json::json!({
+            "txid": outpoint.txid,
+            "vout": outpoint.vout,
+            "value": sats,
+            "status": { "confirmed": true, "block_height": 1 },
+        })
+    }
+
+    /// An `AnnexDa` over a mock esplora serving `chain`, giving up on a
+    /// broadcast transaction after one ingestion check.
+    async fn mock_da(carrier: Carrier) -> (AnnexDa, Mock, tokio::task::JoinHandle<()>) {
+        use axum::{
+            Json, Router,
+            extract::{Path, State},
+            http::StatusCode,
+            routing::{get, post},
+        };
+
+        let chain = Mock::default();
+        let app = Router::new()
+            .route(
+                "/address/{address}/txs/mempool",
+                get(|State(chain): State<Mock>| async move {
+                    match chain.lock().unwrap().page_down {
+                        true => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                        false => Ok(Json(serde_json::json!([]))),
+                    }
+                }),
+            )
+            .route(
+                "/address/{address}/utxo",
+                get(|State(chain): State<Mock>| async move {
+                    Json(chain.lock().unwrap().utxos.clone())
+                }),
+            )
+            .route(
+                "/tx",
+                post(|State(chain): State<Mock>, body: String| async move {
+                    let tx: Transaction =
+                        ::bitcoin::consensus::encode::deserialize_hex(&body).unwrap();
+                    let mut chain = chain.lock().unwrap();
+                    let status = chain.post_statuses.pop_front().unwrap_or(200);
+                    chain.page_down |= chain.page_down_after_post;
+                    let txid = tx.compute_txid();
+                    if chain.show_posted {
+                        chain.visible.insert(txid);
+                    }
+                    chain.posted.push((tx, status));
+                    (StatusCode::from_u16(status).unwrap(), txid.to_string())
+                }),
+            )
+            .route(
+                "/tx/{txid}/status",
+                get(
+                    |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
+                        let confirmed = chain.lock().unwrap().confirmed.contains(&txid);
+                        Json(serde_json::json!({ "confirmed": confirmed }))
+                    },
+                ),
+            )
+            .route(
+                "/tx/{txid}/raw",
+                get(
+                    |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
+                        let chain = chain.lock().unwrap();
+                        chain
+                            .posted
+                            .iter()
+                            .find(|(tx, _)| {
+                                tx.compute_txid() == txid && chain.visible.contains(&txid)
+                            })
+                            .map(|(tx, _)| ::bitcoin::consensus::encode::serialize(tx))
+                            .ok_or(StatusCode::NOT_FOUND)
+                    },
+                ),
+            )
+            .route(
+                "/tx/{txid}/outspend/{vout}",
+                get(
+                    |State(chain): State<Mock>, Path(outpoint): Path<(Txid, u32)>| async move {
+                        let outpoint = OutPoint::new(outpoint.0, outpoint.1);
+                        let chain = chain.lock().unwrap();
+                        let spender = chain.posted.iter().map(|(tx, _)| tx).find(|tx| {
+                            chain.visible.contains(&tx.compute_txid())
+                                && tx.input.iter().any(|i| i.previous_output == outpoint)
+                        });
+                        Json(match spender {
+                            Some(tx) => {
+                                serde_json::json!({ "spent": true, "txid": tx.compute_txid() })
+                            }
+                            None => {
+                                serde_json::json!({ "spent": chain.spent.contains(&outpoint) })
+                            }
+                        })
+                    },
+                ),
+            )
+            .with_state(chain.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            crate::da::network::test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut da = AnnexDa::new(test_key(), backend, "", carrier).unwrap();
+        da.ingest_attempts = 1;
+        (da, chain, server)
+    }
+
+    /// A listing that keeps offering spent outputs is worked through across
+    /// attempts: each asks about a bounded number, and the next starts from
+    /// what the last one learned.
+    #[tokio::test]
+    async fn spent_outputs_found_in_one_attempt_are_not_asked_about_in_the_next() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let spent = outputs_of(7, MAX_INPUTS * (MAX_RESELECTIONS + 1), 500_000);
+        let unspent = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = spent.iter().map(|(o, sats)| listed(*o, *sats)).collect();
+            chain.utxos.push(listed(unspent, 100_000));
+            chain.spent = spent.iter().map(|(outpoint, _)| *outpoint).collect();
+            chain.show_posted = true;
+        }
+        assert!(matches!(
+            da.publish(b"payload").await,
+            Err(DaError::StaleUtxos)
+        ));
+        da.publish(b"payload").await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0.input[0].previous_output, unspent);
+        server.abort();
+    }
+
+    /// Esplora's listing can offer an output that a pending transaction
+    /// spends: its mempool filter reads one page of 50 transactions, which a
+    /// stranger can fill. Each chosen input is asked about by itself, and one
+    /// reported spent is not used.
+    #[tokio::test]
+    async fn an_input_the_backend_reports_spent_is_not_spent_again() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let spent = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let unspent = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(spent, 500_000), listed(unspent, 100_000)];
+            chain.spent.insert(spent);
+            chain.show_posted = true;
+        }
+        da.publish(b"payload").await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        let inputs: Vec<OutPoint> = posted[0]
+            .0
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        assert_eq!(inputs, [unspent]);
+
+        // With nothing else to spend the publication fails; it does not
+        // double-spend.
+        chain.lock().unwrap().utxos = vec![listed(spent, 500_000)];
+        assert!(matches!(
+            da.publish(b"more").await,
+            Err(DaError::InsufficientFunds { inputs: 0, .. })
+        ));
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+        server.abort();
+    }
+
     /// The payload must round-trip through the annex of input 0: the witness's
     /// taproot annex is `0x50 || 0x00 || payload`.
     #[test]
@@ -1375,7 +1990,10 @@ mod tests {
         let cases: &[&[u8]] = &[b"", b"hello", &[0x42; 520], &[0x42; 1500], &[0x42; 5000]];
 
         for &payload in cases {
-            let tx = da.build_annex_tx(payload, fake_utxos(1)).expect("build");
+            let tx = da
+                .builder()
+                .build_annex_tx(payload, fake_utxos(1))
+                .expect("build");
             let annex = tx.input[0]
                 .witness
                 .taproot_annex()
@@ -1407,7 +2025,7 @@ mod tests {
                 let utxos = fake_utxos(n_inputs);
                 let total: u64 = utxos.iter().map(|(_, s)| *s).sum();
 
-                let tx = da.build_annex_tx(&data, utxos).expect("build");
+                let tx = da.builder().build_annex_tx(&data, utxos).expect("build");
                 let fee = total - tx.output[0].value.to_sat();
 
                 assert_eq!(
@@ -1433,12 +2051,18 @@ mod tests {
         let da = offline_da("");
 
         for &payload in &[&b""[..], b"hello", &[0x42; 1000]] {
-            let tx = da.build_annex_tx(payload, fake_utxos(1)).expect("build");
+            let tx = da
+                .builder()
+                .build_annex_tx(payload, fake_utxos(1))
+                .expect("build");
             assert_eq!(extract_payload(&tx).as_deref(), Some(payload));
         }
 
         // A transaction with no annex (empty witness) is not ours.
-        let mut bare = da.build_annex_tx(b"x", fake_utxos(1)).expect("build");
+        let mut bare = da
+            .builder()
+            .build_annex_tx(b"x", fake_utxos(1))
+            .expect("build");
         bare.input[0].witness = Witness::new();
         assert_eq!(extract_payload(&bare), None);
     }
@@ -1469,7 +2093,10 @@ mod tests {
     fn mined_txid_matches_displayed_marker() {
         let da = offline_da("ab"); // 1 byte → ~256 attempts on average
 
-        let tx = da.build_annex_tx(b"hello", fake_utxos(1)).expect("build");
+        let tx = da
+            .builder()
+            .build_annex_tx(b"hello", fake_utxos(1))
+            .expect("build");
         let txid = tx.compute_txid();
         assert!(txid.to_string().starts_with("ab"), "displayed txid: {txid}");
         assert!(txid_matches_marker(&txid, &[0xab]));
@@ -1493,7 +2120,10 @@ mod tests {
                 let data: Vec<u8> = (0..size).map(|i| i as u8).collect();
                 let utxos = fake_utxos(n_inputs);
                 let total: u64 = utxos.iter().map(|(_, s)| *s).sum();
-                let (commit, reveal) = da.build_commit_reveal(&data, utxos).expect("build");
+                let (commit, reveal) = da
+                    .builder()
+                    .build_commit_reveal(&data, utxos)
+                    .expect("build");
 
                 let envelope_out = &commit.output[0];
                 let commit_fee =
@@ -1573,6 +2203,7 @@ mod tests {
             .collect::<Vec<_>>();
         let payload = Batch::encode_blocks(&blocks);
         let (commit, reveal) = offline_da("")
+            .builder()
             .build_commit_reveal(&payload, fake_utxos(1))
             .unwrap();
         assert_eq!(extract_payload(&commit), None);
@@ -1591,6 +2222,7 @@ mod tests {
         let da = offline_da("ab");
 
         let (_, reveal) = da
+            .builder()
             .build_commit_reveal(b"hello", fake_utxos(1))
             .expect("build");
         let txid = reveal.compute_txid();
@@ -1605,8 +2237,12 @@ mod tests {
         let da = offline_da("");
         let payload = [0x42u8; 1500];
 
-        let annex = da.build_annex_tx(&payload, fake_utxos(1)).expect("build");
+        let annex = da
+            .builder()
+            .build_annex_tx(&payload, fake_utxos(1))
+            .expect("build");
         let (_, reveal) = da
+            .builder()
             .build_commit_reveal(&payload, fake_utxos(1))
             .expect("build");
         assert_eq!(extract_payload(&annex).as_deref(), Some(&payload[..]));
@@ -1631,7 +2267,12 @@ mod tests {
         let da = offline_da("");
         let payload = [0x42u8; 1100];
 
-        let annex = carried(&da.build_annex_tx(&payload, fake_utxos(1)).unwrap()).unwrap();
+        let annex = carried(
+            &da.builder()
+                .build_annex_tx(&payload, fake_utxos(1))
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(annex.carrier, Carrier::Annex);
         assert_eq!(
             annex.framing,
@@ -1643,6 +2284,7 @@ mod tests {
         assert_eq!((annex.payload.len(), annex.bytes), (1100, 1102));
 
         let (_, reveal) = da
+            .builder()
             .build_commit_reveal(&payload, fake_utxos(1))
             .expect("build");
         let witness = carried(&reveal).unwrap();
@@ -1924,5 +2566,106 @@ mod tests {
             [(annex_id.0, in_annex), (reveal_id.0, in_witness)],
             "one block carries both publications, in transaction order"
         );
+    }
+    /// A dusted publisher address on a local `bitcoind -regtest`: the
+    /// publisher's key pays its own address 2 000 outputs of 330 sats, as a
+    /// stranger could, and once they confirm a publication in each carrier is
+    /// still accepted by the node's mempool, spends a bounded number of
+    /// inputs and is scanned back from the next block.
+    ///
+    /// `#[ignore]`: needs the node [`regtest_rpc_round_trip`] describes.
+    #[tokio::test]
+    #[ignore]
+    async fn regtest_publishes_from_a_dusted_address() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use bitcoincore_rpc::RpcApi;
+
+        const RPC_URL: &str = "http://127.0.0.1:18443";
+        const DUST: usize = 2_000;
+        let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
+        let key =
+            SecretKey::from_str("2222222222222222222222222222222222222222222222222222222222222222")
+                .unwrap();
+        let config = RpcConfig::new(RPC_URL)
+            .with_auth(auth())
+            .with_wallet("glass-coins-dust-test")
+            .with_rescan(ImportRescan::Full);
+        let mut da = AnnexDa::new(key, BitcoinNetwork::regtest(config), "4242", Carrier::Annex)
+            .expect("config validates");
+        let address = da.address();
+        let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
+        miner
+            .generate_to_address(101, &address)
+            .expect("mine funding blocks (is bitcoind -regtest running?)");
+
+        // Dust the address from its own largest output.
+        let funds = da.fetch_utxo_outpoints().await.expect("utxos");
+        let funding = *funds.iter().max_by_key(|(_, sats)| *sats).expect("funds");
+        let spk = address.script_pubkey();
+        let mut outputs = vec![
+            TxOut {
+                value: Amount::from_sat(330),
+                script_pubkey: spk.clone(),
+            };
+            DUST
+        ];
+        outputs.push(TxOut {
+            value: Amount::from_sat(funding.1 - 330 * DUST as u64 - 100_000),
+            script_pubkey: spk.clone(),
+        });
+        let mut dusting = key_spend(Version::TWO, &[funding], outputs);
+        let prev_out = TxOut {
+            value: Amount::from_sat(funding.1),
+            script_pubkey: spk,
+        };
+        let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &key);
+        taproot_key_spend_sign(&mut dusting, 0, &[prev_out], None, &keypair);
+        da.backend().broadcast(&dusting).await.expect("dust");
+        miner
+            .generate_to_address(1, &address)
+            .expect("confirm dust");
+        let listed = da.fetch_utxo_outpoints().await.expect("utxos");
+        assert!(listed.len() > DUST, "{} outputs listed", listed.len());
+
+        let start_tip = da.backend().tip_height().await.expect("tip height");
+        let in_annex = vec![0xa5; 3_000];
+        let in_witness = vec![0x5c; 3_000];
+        let annex_id = da.publish(&in_annex).await.expect("publish annex");
+        da.carrier = Carrier::Witness;
+        let reveal_id = da.publish(&in_witness).await.expect("publish reveal");
+
+        let backend = da.backend();
+        let fetch = |txid| async move {
+            let tx = backend.transaction(txid, None).await.expect("fetch");
+            tx.expect("in the mempool")
+        };
+        let annex_tx = fetch(annex_id.0).await;
+        let commit = fetch(fetch(reveal_id.0).await.input[0].previous_output.txid).await;
+        for tx in [&annex_tx, &commit] {
+            assert!(tx.input.len() <= MAX_INPUTS, "{} inputs", tx.input.len());
+            assert!(tx.weight().to_wu() <= MAX_STANDARD_TX_WEIGHT);
+        }
+        // The first spends the largest outputs and the dust beside them; the
+        // second chains on its change.
+        assert_eq!(annex_tx.input.len(), MAX_INPUTS);
+        assert!(
+            commit
+                .input
+                .iter()
+                .any(|input| input.previous_output == OutPoint::new(annex_id.0, 0))
+        );
+
+        miner.generate_to_address(1, &address).expect("confirm");
+        let mut scanner = da.scanner(start_tip + 1);
+        let block = tokio::time::timeout(Duration::from_secs(60), scanner.next_block())
+            .await
+            .expect("the block is scanned")
+            .expect("scan");
+        let scanned: Vec<_> = block
+            .publications
+            .iter()
+            .map(|p| (p.handle.0, p.data.clone()))
+            .collect();
+        assert_eq!(scanned, [(annex_id.0, in_annex), (reveal_id.0, in_witness)]);
     }
 }
