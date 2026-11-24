@@ -2097,6 +2097,48 @@ fn die(e: std::io::Error) -> ! {
     std::process::exit(1);
 }
 
+/// Exit status of a node that stopped because some thread panicked
+/// ([`exit_on_panic`]): the status a Rust program whose main thread panics
+/// exits with. A supervisor restarts on it.
+pub const EXIT_PANIC: i32 = 101;
+
+/// Make a panic on any thread end the process with [`EXIT_PANIC`], after the
+/// usual panic message. The `glass node` binary calls this before it starts
+/// the runtime.
+///
+/// A node's scan, flush and sequencing loops and its request handlers run
+/// as tasks, and the runtime contains a task's panic: the task ends and
+/// everything else carries on. For a node that is the wrong outcome. A
+/// ledger or publisher-index write that fails (a full disk, an I/O error)
+/// panics inside the loop that made it, with the shared ledger's lock held:
+/// the loop is gone, the lock is poisoned so every later use of the ledger
+/// panics too, and the HTTP servers keep listening and answering `/health`
+/// while nothing is scanned, published or sequenced. Ending the process
+/// hands the failure to the supervisor like every other persistence
+/// failure ([`die`], the publisher's `fatal`), and the restarted node's
+/// `Ledger::open` cuts the files back to the last checkpoint.
+///
+/// A hook covers what the alternatives leave open. Returning errors from
+/// the ledger's appends would reach only the failures that are I/O errors
+/// today, through the consensus code of `glass-core`. Watching the three
+/// loops' tasks would miss a panic under the ledger lock in a request
+/// handler, which poisons the lock just the same, and acts only after the
+/// unwinding. The hook runs before any unwinding, on whichever thread
+/// panicked. It is installed by the binary and not by [`run`], so
+/// `glass-core` and the wallets (wasm included) behave as before and tests
+/// that drive a node in-process keep their panics.
+pub fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        eprintln!(
+            "fatal: a node thread panicked; exiting with status {EXIT_PANIC} so the node is \
+             restarted from its last checkpoint"
+        );
+        std::process::exit(EXIT_PANIC);
+    }));
+}
+
 /// Spawn every enabled service's HTTP server into `set`; the node exits when
 /// any of them stops.
 async fn spawn_servers<D>(
@@ -2354,7 +2396,8 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
 
 /// Under validator sequencing, spawn the loop that sequences the
 /// publisher's queue into a ledger block every minimum block time; a no-op
-/// under L1 sequencing.
+/// under L1 sequencing. Like the flush and scan loops it never returns, and
+/// a panic in it ends the node ([`exit_on_panic`]).
 fn spawn_sequencing_loop<D, S>(publisher: SharedPublisher<D, S>, settings: &PublisherSettings)
 where
     D: NullifierDa + Send + 'static,
@@ -3388,6 +3431,131 @@ payout_secret = "{}"
         let at_root = services.index.publications_at(&root(&services)).unwrap();
         assert_eq!(at_root.height, 3);
         assert_eq!(at_root.txids.len(), 1);
+    }
+
+    /// A panic in a background loop, with the shared ledger's lock held,
+    /// brings the node down: no listening process is left behind with a
+    /// dead loop and a poisoned ledger. This test runs itself as a child
+    /// process that installs [`exit_on_panic`] as the `glass node` binary
+    /// does, serves `/health`, and runs a loop that panics under the ledger
+    /// lock; the child must exit with [`EXIT_PANIC`] and say why. The loop
+    /// panics when this test tells it to, on the child's standard input,
+    /// once `/health` has answered: no timer decides whether the probe
+    /// comes first. Either side gives the other thirty seconds.
+    #[test]
+    fn a_panicking_loop_brings_the_node_down() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        const ROLE: &str = "GLASS_TEST_PANICKING_NODE";
+        const PATIENCE: Duration = Duration::from_secs(30);
+        if std::env::var_os(ROLE).is_some() {
+            exit_on_panic();
+            let node = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            node.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let app =
+                    axum::Router::new().route("/health", axum::routing::get(|| async { "OK" }));
+                let mut set = JoinSet::new();
+                set.spawn(crate::rpc::serve(listener, app));
+                let ledger = glass_core::ledger::share(glass_core::ledger::Ledger::<
+                    glass_core::ledger::Pruned,
+                >::new(
+                    glass_core::ledger::LedgerConfig::new(200),
+                ));
+                // The parent says when to fail: a line on standard input.
+                let (told, tell) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                        let _ = told.send(());
+                    }
+                });
+                // The loop: one round that works, then one that fails as a
+                // ledger append does, mid-write and holding the ledger.
+                tokio::spawn(async move {
+                    println!("listening {base}");
+                    if !matches!(tokio::time::timeout(PATIENCE, tell).await, Ok(Ok(()))) {
+                        // The parent went away or never asked.
+                        std::process::exit(2);
+                    }
+                    let _ledger = ledger.lock().unwrap();
+                    let failed = std::io::Error::other("no space left on device");
+                    panic!("persist history opening: {failed:?}");
+                });
+                // What `run` does from here on: wait for the servers.
+                let _ = join_servers(set).await;
+            });
+            unreachable!("the servers do not stop");
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::a_panicking_loop_brings_the_node_down",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // While the loop is alive the node answers. The child's output is
+        // read on a thread, so a child that never starts cannot hold the
+        // test past its patience.
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (found, listening) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                if !matches!(stdout.read_line(&mut line), Ok(n) if n > 0) {
+                    return;
+                }
+                if let Some((_, base)) = line.split_once("listening ") {
+                    let _ = found.send(base.trim().to_string());
+                    return;
+                }
+            }
+        });
+        let Ok(base) = listening.recv_timeout(PATIENCE) else {
+            child.kill().unwrap();
+            panic!("the child did not start listening");
+        };
+        let answer = crate::testing::health(&base).expect("answered before the panic");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        child.stdin.take().unwrap().write_all(b"panic\n").unwrap();
+
+        let deadline = std::time::Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("the node kept running after its loop panicked");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT_PANIC), "{stderr}");
+        assert!(stderr.contains("persist history opening"), "{stderr}");
+        assert!(stderr.contains("fatal: a node thread panicked"), "{stderr}");
+        assert!(
+            crate::testing::health(&base).is_none(),
+            "nothing listens any more"
+        );
     }
 }
 

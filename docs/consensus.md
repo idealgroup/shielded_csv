@@ -120,6 +120,13 @@ append is synced before the sidecar that covers it is atomically replaced,
 and `Ledger::open` truncates each file back to its checkpoint, so a crash
 reopens at the last checkpoint and the scan re-ingests what was cut. A
 checkpoint therefore writes the trail and counts, not the retained history.
+An append that cannot be written (a full disk, an I/O error) panics inside
+the ledger, which has no error to return from the middle of a block. In
+`glass node` any panic ends the process with status 101
+(`cli::exit_on_panic`), so the failed append is a crash like any other: the
+supervisor restarts the node and open cuts the files back. Without that the
+loop that appended would end alone, leaving the ledger's lock poisoned and
+the HTTP servers answering `/health` over a node that no longer scans.
 Every backing file must already contain the checkpointed prefix. A missing or
 short history or sigil file, inconsistent MMR counts, or invalid sigil-block
 boundaries makes open refuse the directory for re-sync; restore never pads a
