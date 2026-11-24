@@ -310,11 +310,17 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
 but it is not yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. Under validator sequencing, `ratchet` advances each payment's independent
+`WalletService::holds_receipt` is true. Under either sequencing, `ratchet` advances each payment's independent
 `Transfer::confirmation` to `L2Confirmed`, and persists it, as soon as the publication proof matches the
 exact pending sigil, verifies under a validator-attested root, and chains from
-the sigil's exclusion endpoint within its admissible interval. Their confirmation
-becomes `Confirmed` when the ratchet completes. It also asks which DA transaction carried
+the sigil's exclusion endpoint within its admissible interval: the spec's
+[L2 confirmation](spec.md#confirmations-1). Their confirmation
+becomes `Confirmed` when the ratchet completes. The wallet fetches that proof
+only in `ratchet`, which goes straight on to the account transition, so
+`L2Confirmed` is seen on its own only when that transition or its save fails
+(the next `ratchet` finishes it); otherwise a payment goes from `Published` to
+`Confirmed` in the one call. A publication the proof services cannot yet chain
+to the sigil's endpoint leaves the payment `Published`. It also asks which DA transaction carried
 the sigil in the authenticated block (`/publication/{nullifier}?root={root}`) and keeps it on each payment (`Transfer::txid`),
 for the block-explorer link. Under validator sequencing the sigil's block
 reaches the DA layer only after the ratchet, in a batch, so the lookup finds

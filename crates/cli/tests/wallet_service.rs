@@ -1033,6 +1033,110 @@ async fn l1_payment_stays_published_after_failed_consistency_fetch_and_reopen() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Under L1 sequencing too, a payment is L2-confirmed once the publication
+/// proof for its sigil verifies under an attested root, whether or not the
+/// ratchet then completes: here the ratcheted state cannot be saved, and the
+/// reloaded wallet still shows the payment L2-confirmed, with its signed
+/// pending sigil, until the next ratchet finishes. Before the sigil is in
+/// the ledger there is no proof and the payment stays published.
+#[tokio::test]
+async fn l1_payment_is_l2_confirmed_once_its_publication_verifies() {
+    use glass_wallet::Wallet;
+    use glass_wallet::history::Confirmation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Refuses, while armed, to save a wallet with nothing pending: the
+    // state after the ratchet. Everything before it is saved.
+    #[derive(Clone, Default)]
+    struct RefuseRatcheted {
+        inner: Arc<MemoryStorage>,
+        armed: Arc<AtomicBool>,
+    }
+    impl Storage for RefuseRatcheted {
+        fn load(
+            &self,
+        ) -> glass_wallet::transport::BoxFuture<
+            '_,
+            Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        > {
+            self.inner.load()
+        }
+        fn save<'a>(
+            &'a self,
+            bytes: &'a [u8],
+        ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+        {
+            Box::pin(async move {
+                if self.armed.load(Ordering::SeqCst)
+                    && Wallet::from_keyfile(bytes).is_ok_and(|w| w.pending_sigil().is_none())
+                {
+                    return Err(std::io::Error::other("controlled save failure").into());
+                }
+                self.inner.save(bytes).await
+            })
+        }
+        fn describe(&self) -> String {
+            "controlled storage".into()
+        }
+    }
+
+    let mut nodes = Nodes::start().await;
+    assert_eq!(
+        nodes.network.consensus.sequencing,
+        glass_core::parameters::Sequencing::L1
+    );
+    let storage = RefuseRatcheted::default();
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = signed_request(&alice, None, None);
+    alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    alice.publish().await.unwrap();
+    let pending = *alice.wallet().pending_sigil().unwrap();
+
+    // Published and receipted, but not in the ledger: no publication
+    // proof, so not L2-confirmed.
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded { .. })
+    ));
+    assert_eq!(alice.history()[0].confirmation, Confirmation::Published);
+    assert_eq!(alice.history()[0].status, Status::Published);
+
+    nodes.flush_and_scan().await;
+    storage.armed.store(true, Ordering::SeqCst);
+    assert!(matches!(alice.ratchet().await, Err(Error::Storage(_))));
+    drop(alice);
+
+    let mut reopened = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.history()[0].confirmation,
+        Confirmation::L2Confirmed
+    );
+    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
+    assert!(reopened.ratchet_pending());
+
+    storage.armed.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        reopened.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert_eq!(reopened.history()[0].confirmation, Confirmation::Confirmed);
+    assert_eq!(reopened.history()[0].status, Status::Confirmed);
+}
+
 /// A sigil that never reached the publisher goes stale once its anchor
 /// falls out of the ledger's last `A` roots. `publish` is then told so,
 /// proves the sigil dead from a fresh exclusion range, and signs the same
