@@ -79,6 +79,7 @@ pub enum ClaimState {
     Acknowledged,
     LightningPending {
         payout: Payout,
+        #[serde(default, deserialize_with = "optional_reason")]
         reason: Option<String>,
     },
     /// The bridge has recorded an on-chain payout.
@@ -91,8 +92,24 @@ pub enum ClaimState {
     },
     Expired,
     Rejected {
+        #[serde(deserialize_with = "reason")]
         reason: String,
     },
+}
+
+/// A claim state's reason as the bridge gave it is no part of anything the
+/// bridge signs, and the wallet keeps it with the withdrawal, in its keyfile
+/// and its backup, and shows it. So it is read as any other service's words
+/// are ([`crate::rpc::service_text`]): bounded, without control characters.
+fn reason<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|reason| crate::rpc::service_text(&reason))
+}
+
+fn optional_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+        .map(|reason| reason.map(|reason| crate::rpc::service_text(&reason)))
 }
 
 /// A claim acknowledged.
@@ -157,19 +174,13 @@ impl From<TransportError> for ClientError {
     }
 }
 
-const REJECTION_CHARS: usize = 200;
-
 fn body(response: Response) -> Result<Vec<u8>, ClientError> {
     if response.is_success() {
         Ok(response.body)
     } else {
         Err(ClientError::Rejected {
             status: response.status,
-            message: String::from_utf8_lossy(&response.body)
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(REJECTION_CHARS)
-                .collect(),
+            message: crate::rpc::service_body(&response.body),
         })
     }
 }
@@ -408,5 +419,52 @@ impl BridgeClient {
             received_at: record.received_at,
             state: record.state,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reasons a bridge gives are kept with the withdrawal, so they are
+    /// read short and without control characters.
+    #[test]
+    fn a_claim_states_reason_is_read_short_and_printable() {
+        let long = "x".repeat(60_000);
+        let rejected: ClaimState = serde_json::from_value(serde_json::json!({
+            "state": "rejected",
+            "reason": format!("no\u{1b}[2J\n{long}"),
+        }))
+        .unwrap();
+        let ClaimState::Rejected { reason } = rejected else {
+            panic!("a rejected claim");
+        };
+        assert!(reason.starts_with("no[2Jxxx"));
+        assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+
+        let payout = serde_json::json!({
+            "key": "", "script": "", "value": 1, "recorded_at": 0,
+        });
+        let pending: ClaimState = serde_json::from_value(serde_json::json!({
+            "state": "lightning_pending",
+            "payout": payout,
+            "reason": format!("in\u{7}flight{long}"),
+        }))
+        .unwrap();
+        let ClaimState::LightningPending { reason, .. } = pending else {
+            panic!("a pending claim");
+        };
+        let reason = reason.unwrap();
+        assert!(reason.starts_with("inflightxxx"));
+        assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+        // A state with no reason still reads.
+        let bare: ClaimState = serde_json::from_value(serde_json::json!({
+            "state": "lightning_pending", "payout": payout,
+        }))
+        .unwrap();
+        assert!(matches!(
+            bare,
+            ClaimState::LightningPending { reason: None, .. }
+        ));
     }
 }
