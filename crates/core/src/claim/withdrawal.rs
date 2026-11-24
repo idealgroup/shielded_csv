@@ -898,6 +898,40 @@ mod tests {
         assert!(!oversized.opens(&opening.commitment()));
     }
 
+    /// A claim is decoded before anything about it is checked, so a declared
+    /// invoice length far beyond the body must fail the decode rather than
+    /// size an allocation (which aborts the process).
+    #[test]
+    fn claim_with_a_hostile_invoice_length_is_refused_without_allocating() {
+        let opening = WithdrawalOpening::Lightning {
+            invoice: invoice(Currency::Signet, None, 3_600),
+            salt: [2u8; 32],
+        };
+        let coins = [coin_to(opening.commitment(), 1, 1)];
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
+            opening: opening.clone(),
+        };
+        let bytes = crate::wire::encode(&claim);
+        assert_eq!(
+            crate::wire::decode_exact::<WithdrawalClaim>(&bytes),
+            Some(claim)
+        );
+
+        // The opening is the claim's last field: keep the handoff and the
+        // Lightning variant index, and declare a 2^50-byte invoice.
+        let mut hostile = bytes[..bytes.len() - crate::wire::encode(&opening).len()].to_vec();
+        hostile.push(1);
+        hostile.push(0xFD);
+        hostile.extend((1u64 << 50).to_le_bytes());
+        assert_eq!(crate::wire::decode_exact::<WithdrawalClaim>(&hostile), None);
+        assert_eq!(
+            crate::wire::decode_exact::<WithdrawalOpening>(&hostile[hostile.len() - 10..]),
+            None
+        );
+        assert!(hex::encode(&hostile).parse::<WithdrawalClaim>().is_err());
+    }
+
     #[test]
     fn lightning_claim_checks_value_and_syntax_without_runtime_clock_or_dust() {
         let opening = WithdrawalOpening::Lightning {

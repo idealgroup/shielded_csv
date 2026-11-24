@@ -2226,8 +2226,8 @@ impl Wallet {
     /// and start afresh; the current format, and anything that is no keyfile
     /// at all, are not older.
     pub fn keyfile_is_older(bytes: &[u8]) -> bool {
-        bincode::serde::decode_from_slice::<u32, _>(bytes, bincode::config::standard())
-            .is_ok_and(|(format, _)| format < KEYFILE_FORMAT)
+        glass_core::wire::decode_prefix::<u32>(bytes)
+            .is_some_and(|(format, _)| format < KEYFILE_FORMAT)
     }
 
     /// Count a save: each keyfile saved is a later revision of the wallet,
@@ -2417,12 +2417,8 @@ impl Wallet {
             // It is an older one only if its leading format number says so;
             // anything else this wallet does not read is not a backup it can
             // tell apart from another.
-            let format = bincode::serde::decode_from_slice::<u32, _>(
-                &plaintext,
-                bincode::config::standard(),
-            );
-            return Err(match format {
-                Ok((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
+            return Err(match glass_core::wire::decode_prefix::<u32>(&plaintext) {
+                Some((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
                 _ => WalletError::BadBackup,
             });
         };
@@ -2505,13 +2501,7 @@ impl std::str::FromStr for CoinCode {
 
     fn from_str(s: &str) -> Result<Self, WalletError> {
         let bytes = hex::decode(s.trim()).map_err(|_| WalletError::BadCoinCode)?;
-        let (code, read): (Self, usize) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-                .map_err(|_| WalletError::BadCoinCode)?;
-        if read != bytes.len() {
-            return Err(WalletError::BadCoinCode);
-        }
-        Ok(code)
+        glass_core::wire::decode_exact(&bytes).ok_or(WalletError::BadCoinCode)
     }
 }
 

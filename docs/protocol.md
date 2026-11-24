@@ -641,6 +641,30 @@ are unchanged: the recipient remains an opaque commitment. Lightning payouts
 still require the bridge's own ledger verification and L1 confirmation depth;
 an invoice does not make a preconfirmation sufficient for an irreversible payout.
 
+## Bincode values
+
+Everything not hand-rolled above (proof responses, transactions, handoffs,
+claims, courier messages, keyfiles, backups and the node's block log and
+sidecar) is serde bincode in its standard configuration: little-endian,
+variable-length integers, a `u64` length before each string, byte buffer,
+sequence and map. `glass_core::wire` is the one decoder for it at run time
+(encoders call bincode directly or through `wire::encode`; the bytes are the
+same). `decode_exact` takes one value and refuses trailing bytes;
+`decode_prefix` takes one value off the front (the block log, a format
+number).
+
+The decoder checks the declared length of a string or byte buffer against
+the bytes that remain before allocating anything for it, so a length the
+input does not back fails the decode. Bincode's own serde decoder allocates
+the declared length up front, so nine bytes declaring a 2^50-byte string
+abort the process; that is why no code calls it directly. Sequences and maps
+were never sized that way: serde builds them an element at a time, and the
+capacity it reserves up front from a declared length is capped at 1 MiB per
+collection. None of this limits how large a received value may be; that is
+for each transport to cap before decoding. The check does not change the
+encoding: the decoder accepts exactly the bytes bincode accepts and yields
+the same values.
+
 ## Hashing
 
 - **One hash function everywhere** — `hash_bytes` in
