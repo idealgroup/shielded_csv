@@ -203,21 +203,37 @@ proved, and no other coin can take its place. A settlement pass every few
 seconds completes each pending claim's proof from the node's own publication
 proof once the sigil is in its ledger, and once the DA block carrying the
 sigil's block has `[bridge] depth` confirmations (read from the publication
-index, so under validator sequencing once the batch landed) records the key as
-paid and the payout. Every record is appended to `withdrawals.jsonl` under
-`[bridge] data_dir` and synced before it takes effect. Startup truncates only
-an unterminated final record; corrupt complete records still fail startup.
+index, so under validator sequencing once the batch landed) records the on-chain
+payout or marks the claim `lightning_pending`. Every record is appended to
+`withdrawals.jsonl` under `[bridge] data_dir` and synced before it takes effect.
+Startup truncates only an unterminated final record. Corrupt complete records
+still fail startup.
 
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `lightning_pending`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, payouts_recorded, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`), recorded on-chain payouts (`payouts_recorded`) and settled Lightning payments (`paid`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts and settled Lightning claims, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `payout_recorded`, `lightning_pending`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
-| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, recorded_at }`: what the L1 transaction carries and when the bridge recorded it. No route says where on the ledger the coin was finalised: the record is read by its key alone, and an on-chain paid claim's key is public (it is in `GET /payouts` and the payout transaction's `OP_RETURN`), so the anchor and DA height would tie an L1 payout to one ledger block for anyone. The bridge keeps them in its claim log. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }` with the same states as `POST /claims`. `404` unknown. See payout evidence below. |
 | `GET /payouts` | Every on-chain payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
+
+Both claim routes use `payout_recorded` for a recorded on-chain payout,
+including on a record-only bridge. Its `payout` contains `{ key, script, value,
+recorded_at }`. Once the bridge has durably logged a signed transaction, the
+claim lookup and payout list include its `txid`, the withdrawal fee (`fee`),
+the total mining fee (`transaction_fee`) and the amount the script receives
+(`paid`), in satoshis. These fields describe the signed transaction and may
+appear before broadcast. The claim's state remains `payout_recorded` through signing,
+broadcast and confirmation. The `paid` claim state means verified Lightning
+settlement. See [Lightning payouts](#lightning-payouts).
+
+The bridge keeps the coin's ledger anchor and DA height in the claim log.
+The withdrawal key appears in the public payout list and the transaction's
+`OP_RETURN`, so revealing the ledger location would link the payout to one
+ledger block.
 
 ### Post gate
 
@@ -279,8 +295,9 @@ is over leaves nothing that can be tested against a handle. A different
 
 ### Payout transactions
 
-Broadcast mode requires `[bridge] data_dir` so paid keys and signed transactions
-survive restarts. This is checked before backend startup and catch-up.
+Broadcast mode requires `[bridge] data_dir` so recorded payouts and signed
+transactions survive restarts. This is checked before backend startup and
+catch-up.
 The bridge holds an exclusive lock on `withdrawals.lock` in that directory
 before reading or repairing `withdrawals.jsonl`. A second opener fails after
 waiting about a second, which covers a lock whose release lags the previous
@@ -294,7 +311,8 @@ key. Opposite secret scalars are rejected too: they derive the same address.
 A bridge with `[bridge] payout_secret` pays from that key's P2TR key-path
 address, which stands in for the spec's bridge script: it is a single hot key,
 and its balance is whatever was sent to it, unrelated to the ledger's unbacked
-value. After each settlement pass it makes one transaction per paid claim:
+value. Each recorded on-chain payout gets at most one signed transaction,
+with the following outputs.
 
 | Output | Script | Value |
 |---|---|---|
@@ -326,8 +344,7 @@ Payouts are rechecked until six confirmations. Once that depth is observed,
 the process stops checking that transaction; restarting clears this cache and
 checks every logged payout again. A deeper reorg may require operator recovery.
 A claim the address cannot fund is skipped so smaller claims can proceed; its
-shortfall is reported once per process until the claim is paid, and it is
-retried every pass.
+shortfall is reported once per process. The bridge retries funding each pass.
 A log write failure stops new payouts. First broadcast/ingestion failures are isolated just like retries; their
 inputs remain reserved and independent claims can proceed in the same pass.
 No claim below the one-input/no-change minimum (the fee plus the script's dust
@@ -341,9 +358,9 @@ logging, using Bitcoin standard relay policy's 400,000 WU limit. They and other
 fee-limited claims are rebuilt only when
 the available input layout changes. A block alone does not trigger a rebuild. Dust-cache entries are removed when
 a transaction is signed or the claim is no longer unresolved. Payouts are not
-rolled back: a reorganisation that removes a paid sigil's block leaves the
-transaction standing, and one that conflicts a logged payout's inputs needs an
-operator. On an RPC backend the bridge keeps its own watch-only wallet,
+rolled back: a reorganisation that removes a recorded payout's sigil block
+leaves the transaction standing, and one that conflicts a logged payout's inputs
+needs an operator. On an RPC backend the bridge keeps its own watch-only wallet,
 `glass-coins-bridge`, for the address.
 
 A pending claim with no retained inclusion stays `acknowledged` while the
@@ -359,7 +376,8 @@ or a completed proof. A completed proof can be replaced only when its anchor
 lacks complete publication evidence and the replacement proof's anchor has it;
 different proof bytes alone do not append another claim record. This also
 covers superseded sigils and completed claims waiting for absent or rewound
-publication evidence. Paid claims are final.
+publication evidence. A recorded on-chain payout or settled Lightning payment
+makes the claim final.
 The default depth of 1 gives no reorg margin. `/status` is unsigned, including
 its policy; the pinned bridge key authenticates acknowledgements only.
 The bridge's acknowledgement is a record of what was claimed, which

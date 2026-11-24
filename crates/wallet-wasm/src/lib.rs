@@ -544,7 +544,8 @@ struct WithdrawalView {
     kind: &'static str,
     invoice: Option<String>,
     reason: Option<String>,
-    /// `unclaimed`, `acknowledged`, `lightning_pending`, `paid`, `expired` or `rejected`.
+    /// `unclaimed`, `acknowledged`, `payout_recorded`, `lightning_pending`,
+    /// `paid`, `expired` or `rejected`.
     state: &'static str,
 }
 
@@ -569,16 +570,7 @@ impl From<&glass_wallet::Withdrawal> for WithdrawalView {
                 Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
                 _ => None,
             },
-            state: match &w.outcome {
-                Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => "paid",
-                Some(glass_wallet::WithdrawalOutcome::LightningPending { .. }) => {
-                    "lightning_pending"
-                }
-                Some(glass_wallet::WithdrawalOutcome::Expired) => "expired",
-                Some(glass_wallet::WithdrawalOutcome::Rejected(_)) => "rejected",
-                None if w.claimed() => "acknowledged",
-                None => "unclaimed",
-            },
+            state: w.state_name(),
         }
     }
 }
@@ -2261,7 +2253,7 @@ impl GlassWallet {
             .iter()
             .map(|w| View {
                 id: w.payment,
-                state: WithdrawalView::from(w).state,
+                state: w.state_name(),
             })
             .collect();
         to_js(&views)
@@ -2271,8 +2263,8 @@ impl GlassWallet {
     /// claim stands and making any claim not yet with it (with `token`, hex,
     /// for one whose own token the bridge would not take): `[{ id, script, kind, invoice?,
     /// amount, claimed, state, reason?, needs_token, token_tried }]`,
-    /// `state` one of `unclaimed`, `acknowledged`, `lightning_pending`, `paid`, `expired`,
-    /// `rejected`. `token_tried` marks the withdrawal `token` was given to:
+    /// `state` one of `unclaimed`, `acknowledged`, `payout_recorded`, `lightning_pending`,
+    /// `paid`, `expired`, `rejected`. `token_tried` marks the withdrawal `token` was given to:
     /// the wallet keeps it with that withdrawal from then on, whatever the
     /// bridge answered, so the caller must not offer it to another.
     pub async fn withdrawals(&self, token: Option<String>) -> Result<JsValue, JsValue> {
@@ -2305,7 +2297,7 @@ impl GlassWallet {
             .filter(|w| {
                 !matches!(
                     w.outcome,
-                    Some(glass_wallet::WithdrawalOutcome::Paid { .. })
+                    Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
                 ) && (!w.claimed()
                     || matches!(
                         w.outcome,
@@ -2349,17 +2341,12 @@ impl GlassWallet {
             .withdrawals()
             .iter()
             .map(|w| {
-                let (state, reason) = match &w.outcome {
-                    Some(glass_wallet::WithdrawalOutcome::Paid { .. }) => ("paid", None),
+                let reason = match &w.outcome {
                     Some(glass_wallet::WithdrawalOutcome::LightningPending { reason }) => {
-                        ("lightning_pending", reason.clone())
+                        reason.clone()
                     }
-                    Some(glass_wallet::WithdrawalOutcome::Expired) => ("expired", None),
-                    Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => {
-                        ("rejected", Some(reason.clone()))
-                    }
-                    None if w.claimed() => ("acknowledged", None),
-                    None => ("unclaimed", None),
+                    Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                    _ => None,
                 };
                 View {
                     id: w.payment,
@@ -2381,7 +2368,7 @@ impl GlassWallet {
                         .map(|t| t.amount.0)
                         .unwrap_or_default(),
                     claimed: w.claimed(),
-                    state,
+                    state: w.state_name(),
                     reason,
                     needs_token: refused.contains(&w.payment),
                     token_tried: tried == Some(w.payment),

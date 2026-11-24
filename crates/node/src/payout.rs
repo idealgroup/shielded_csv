@@ -1,5 +1,4 @@
-//! The bridge's L1 payouts: the Bitcoin transaction that pays a withdrawal
-//! the [bridge](crate::bridge) has recorded as paid.
+//! Bitcoin payout transactions for withdrawals recorded by the [bridge](crate::bridge).
 //!
 //! A [`Payer`] holds one key. Its P2TR key-path address is the demo's
 //! `BRIDGE_SCRIPT`: whatever is sent there is what the bridge can pay from.

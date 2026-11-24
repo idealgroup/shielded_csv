@@ -1130,18 +1130,20 @@ withdrawal stands (`GET /claims/{key}`). Before recording an outcome it checks
 that the returned key is the requested withdrawal's and verifies the returned
 acknowledgement under the pinned `bridge_key`. A wrong key or invalid
 acknowledgement is a hard error and leaves that withdrawal retryable, including
-after reload. A paid reply, from polling or claim submission, must also name the
-withdrawal's own payout key, script and value; a mismatch returns `WrongPayout`
-before recording the acknowledgement or outcome. Hex fields are compared as
-decoded bytes. Polling continues past failed requests and invalid replies, saves
+after reload. A payout reply from polling or claim submission must also match
+the withdrawal's payment rail, key, destination and amount. A mismatch returns
+`WrongPayout` before recording the acknowledgement or outcome. Hex fields are
+compared as decoded bytes. Polling continues past failed requests and invalid replies, saves
 valid outcomes for the other withdrawals, then returns the first error. A save
 failure takes precedence over reply errors. The acknowledgement authenticates
 the claim key; the reported outcome still relies on the configured endpoint's
 transport integrity.
-A **paid** outcome includes
-the time the bridge recorded the payout (the bridge does not tell where on the
-ledger the coin was finalised: a paid claim's key is public, in the payout's
-`OP_RETURN`, so that would tie the L1 payout to a ledger block for anyone).
+For an on-chain withdrawal, the CLI and browser show **Payout recorded** once
+the bridge reports `payout_recorded`. This can happen before the Bitcoin
+transaction is signed. The wallet saves the record time and stops retrying the
+claim. The bridge's claim lookup exposes the signed transaction ID once available.
+For Lightning, the wallet shows a settled outcome only after the bridge reports
+`paid` and the wallet verifies the invoice's settlement preimage.
 An **expired** outcome means the bridge found no retained inclusion and the
 sigil's exclusion endpoint is too old for publication in the next L2 block.
 A **rejected** outcome means the bridge could not complete the proof from the
@@ -1157,18 +1159,18 @@ proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
 The withdrawal key stays the same; replay replaces that key's unpaid record,
-so reopening preserves one claim and a paid key can never be replaced. A
-verified retry of a paid coin returns the stored acknowledgement and paid
-outcome with `new: false`, without writing another record or paying again.
-This lets `wallet withdrawals` recover an acknowledgement lost before payment,
+so reopening preserves one claim. A recorded on-chain payout or settled
+Lightning payment makes that claim final. A verified retry returns the stored
+acknowledgement and outcome with `new: false`, without writing another record
+or paying again. This lets `wallet withdrawals` recover a lost acknowledgement,
 including after wallet reload, using either the pending handoff or its completed
 proof; the wallet verifies and persists that acknowledgement and outcome.
 The script policy is an admission check on a coin the bridge holds no claim
 for. Once the bridge holds a claim for a coin, that key was admitted under the
 policy in force when the coin was spent: after a restart with a raised minimum
 or a removed script type, an identical retry still returns the stored
-acknowledgement, an expired or rejected attempt can still be replaced and paid,
-and a paid outcome can still be recovered. Such retries keep the handoff,
+acknowledgement, an expired or rejected attempt can still be replaced, and a
+recorded payout can still be recovered. Such retries keep the handoff,
 opening, receipt and ledger-anchor checks; a coin with no held claim meets the
 current policy.
 Unpaid-claim replacement reuses the existing claimed-log encoding. The

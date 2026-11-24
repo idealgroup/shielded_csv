@@ -56,10 +56,9 @@ pub struct LightningPayout {
     pub fee_msat: u64,
 }
 
-/// A recorded payout as the bridge tells it: what its L1 transaction
-/// carries, made or not, and when the bridge recorded it. The bridge does
-/// not say where on the ledger the coin was finalised: a paid claim's key
-/// is public, so that would tie the L1 payout to a ledger block for anyone.
+/// A payout record with the destination, value and record time. Lightning
+/// settlement includes payment evidence. The bridge keeps the Glass ledger
+/// location private because an on-chain payout's withdrawal key is public.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Payout {
     /// The withdrawal key, hex.
@@ -82,6 +81,11 @@ pub enum ClaimState {
         payout: Payout,
         reason: Option<String>,
     },
+    /// The bridge has recorded an on-chain payout.
+    PayoutRecorded {
+        payout: Payout,
+    },
+    /// The bridge reports a settled Lightning payment.
     Paid {
         payout: Payout,
     },

@@ -21,8 +21,18 @@ test("Lightning payments remain unpaid and followed until settlement succeeds", 
   const failed = { ...pending, reason: "Invoice expired; contact the bridge operator" };
   assert.equal(withdrawalLabel(failed), "Lightning unpaid");
   assert.equal(withdrawalMemo(failed), failed.reason);
-  assert.equal(withdrawalLabel({ ...pending, state: "paid" }), "Withdrawn to Lightning");
-  assert.equal(withdrawalLabel({ kind: "onchain", state: "paid" }), "Payout recorded");
+  const paid = { ...pending, state: "paid" };
+  assert.equal(withdrawalLabel(paid), "Withdrawn to Lightning");
+  assert.equal(withdrawalCheckDue([paid], WITHDRAWAL_CHECK_MS), false);
+});
+
+test("a recorded Bitcoin payout ends withdrawal polling", () => {
+  const recorded = { kind: "onchain", state: "payout_recorded" };
+  assert.equal(withdrawalLabel(recorded), "Payout recorded");
+  assert.equal(withdrawalMemo(recorded), "");
+  assert.equal(unsettledWithdrawal(recorded.state), false);
+  assert.equal(retryableWithdrawal(recorded.state), false);
+  assert.equal(withdrawalCheckDue([recorded], WITHDRAWAL_RETRY_MS), false);
 });
 
 test("Lightning prefixes choose the signed-invoice parser without accepting Glass requests", () => {
@@ -357,7 +367,7 @@ test("expired and rejected withdrawals are still claimed again, less often", () 
   assert.equal(retryableWithdrawal("rejected"), true);
   assert.equal(retryableWithdrawal("paid"), false);
   const at = 10 * WITHDRAWAL_RETRY_MS;
-  const expired = [{ id: 1, state: "paid" }, { id: 2, state: "expired" }];
+  const expired = [{ id: 1, state: "payout_recorded" }, { id: 2, state: "expired" }];
   assert.equal(withdrawalCheckDue(expired, at, { checked: at - WITHDRAWAL_CHECK_MS, retried: at - WITHDRAWAL_CHECK_MS }), false);
   assert.equal(withdrawalCheckDue(expired, at, { checked: at - WITHDRAWAL_RETRY_MS, retried: at - WITHDRAWAL_RETRY_MS }), true);
   // After a reload nothing has been asked yet: it is tried at once.
