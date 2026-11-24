@@ -706,6 +706,13 @@ pub enum Error {
         ids: Vec<u64>,
         cause: Box<Error>,
     },
+    /// A `pay` was refused, and made nothing, because an earlier one never
+    /// returned (the process was killed, a browser tab closed) after its
+    /// sigil was signed: the payments `ids` were made then and stand. Told
+    /// once; the next `pay` goes ahead.
+    PaymentInterrupted {
+        ids: Vec<u64>,
+    },
     /// An error after a withdrawal was persisted; retains its recovery handle.
     WithdrawalAfterSpend {
         id: u64,
@@ -881,6 +888,12 @@ impl std::fmt::Display for Error {
                 "payments {ids:?} are recorded in this wallet, and its next sigil pays them; \
                  publication is incomplete: {cause}; do not pay again; `publish` sends the \
                  sigil, the same one if it was signed, then `ratchet`"
+            ),
+            Error::PaymentInterrupted { ids } => write!(
+                f,
+                "nothing was paid now: an earlier pay was cut short after it signed, and its \
+                 payments {ids:?} are recorded in this wallet and stand; `publish` sends their \
+                 sigil, then `ratchet`; pay again only to pay a second time"
             ),
             Error::WithdrawalAfterSpend { id, key, cause } => write!(
                 f,
@@ -1515,6 +1528,9 @@ impl WalletService {
         let wallet = Wallet::from_keyfile(&bytes)?;
         network.check(&wallet)?;
         let mut service = Self::new(wallet, network, transport, storage);
+        // A `pay` that never returned and signed nothing is unmade before
+        // anything can publish its coins.
+        service.unmake_interrupted();
         // A failed save can leave a readable keyfile before its rename is
         // durable. Confirm loaded rotation state before a rotation step uses
         // it on the wire or consumes an acknowledgement: a rotation staged or
@@ -1618,6 +1634,22 @@ impl WalletService {
             backup_due: true,
             backup_too_large: false,
         }
+    }
+
+    /// Unmake the payment of a [`Self::pay`] that never returned, if it
+    /// signed nothing ([`Wallet::unmake_payment`]); whether it was unmade.
+    /// In memory, as a later revision than the keyfile that holds the coins:
+    /// the next save stores the wallet without them, and until then every
+    /// open unmakes them again. A wallet is opened under its storage's lock
+    /// (the keyfile's, or the browser's across tabs), so a record found
+    /// there is of a `pay` that is no longer running.
+    fn unmake_interrupted(&mut self) -> bool {
+        if self.wallet.unmake_payment().is_none() {
+            return false;
+        }
+        self.wallet.count_revision();
+        self.emit(Event::BalanceUpdate(self.wallet.balance()));
+        true
     }
 
     /// Supply the clock transfers are timestamped with (unix seconds).
@@ -2325,6 +2357,7 @@ impl WalletService {
         amount: Value,
     ) -> Result<Sent, Error> {
         self.check_request(to)?;
+        self.unmake_interrupted();
         // A request that names its amount is paid that amount, here as in
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
@@ -2433,7 +2466,49 @@ impl WalletService {
             .await
     }
 
+    /// A payment is recorded as under way with the save that holds its coins,
+    /// and the record dropped once the attempt has returned, whatever it
+    /// returned ([`crate::wallet::PaymentAttempt`]). A record still there when
+    /// the next `pay` starts is of one that never returned, and nobody was
+    /// told how its payment stood: if it signed nothing its coins are unmade,
+    /// as [`Self::open`] does, and this payment goes ahead; if it signed, the
+    /// payment stands and this one is refused, once, naming it
+    /// ([`Error::PaymentInterrupted`]).
+    ///
+    /// A deferred payment records nothing: its caller keeps its own record
+    /// of each payment against the wallet's history, and publishes whatever
+    /// coins it finds there after a restart.
     async fn pay_inner<S, F>(
+        &mut self,
+        recipients: Vec<Recipient>,
+        timeout: Duration,
+        sleep: S,
+        allow_uploads: bool,
+    ) -> Result<Paid, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        if !self.unmake_interrupted()
+            && let Some(ids) = self.wallet.interrupted_payment().map(<[u64]>::to_vec)
+        {
+            let before = self.wallet.clone();
+            self.wallet.end_payment();
+            self.persist_or_restore(before).await?;
+            return Err(Error::PaymentInterrupted { ids });
+        }
+        let paid = self
+            .pay_attempt(recipients, timeout, sleep, allow_uploads)
+            .await;
+        // Best effort: a record left in storage has the next `pay` refused
+        // once over a payment that stands, or unmakes coins nothing signed.
+        if self.wallet.end_payment() {
+            let _ = self.persist().await;
+        }
+        paid
+    }
+
+    async fn pay_attempt<S, F>(
         &mut self,
         recipients: Vec<Recipient>,
         timeout: Duration,
@@ -2557,6 +2632,11 @@ impl WalletService {
             self.tombstone_paid(&recipient.to);
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
+        // Saved with the coins: a process stopped from here on leaves the
+        // record of them for the next open.
+        if allow_uploads {
+            self.wallet.begin_payment(&snapshot);
+        }
         // From the save on the payments are in this wallet, unless they are
         // unmade below: every failure that leaves them there names them
         // (`PaymentAfterSpend`), so a caller can tell an attempt to repeat
@@ -2568,7 +2648,8 @@ impl WalletService {
         // The requests paid stay listed, and on the courier, until the
         // payment can no longer be unmade.
         let published = loop {
-            match self.publish().await {
+            // Not `publish`, which would unmake these coins as interrupted.
+            match self.publish_with(true).await {
                 Ok(published) => break published,
                 // Backlogged, the key landed and the vRPC does not serve its
                 // publication yet, or the validator is behind the root a
@@ -3341,6 +3422,8 @@ impl WalletService {
     /// range is kept with the sigil for the ratchet relation. The spec's
     /// payment-flow steps 2 and 3.
     pub async fn publish(&mut self) -> Result<Finalised, Error> {
+        // Coins of a `pay` that never returned are not signed for here.
+        self.unmake_interrupted();
         self.publish_with(true).await
     }
 

@@ -11595,6 +11595,225 @@ async fn a_wallet_backup_does_not_lose_contact_rotations_to_a_stale_copy() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A publisher on this consensus that never answers `hang`, one of
+/// `/status` and `/tx`: a `pay` asking it waits until it is dropped, as a
+/// process killed there stops.
+async fn hanging_publisher(hang: &'static str) -> String {
+    let status = async move || {
+        if hang == "/status" {
+            std::future::pending::<()>().await;
+        }
+        axum::Json(PublisherStatus {
+            consensus_version: CONSENSUS.version,
+            pending: 0,
+            uniqueness_window: CONSENSUS.uniqueness_window,
+            max_anchor_age: CONSENSUS.max_anchor_age,
+            sequencing: CONSENSUS.sequencing,
+            root: None,
+        })
+    };
+    let router = axum::Router::new()
+        .route("/status", axum::routing::get(status))
+        .route(
+            "/tx",
+            axum::routing::post(async || std::future::pending::<()>().await),
+        );
+    spawn_router(router).await
+}
+
+/// Alice, holding 10 and kept in the returned storage, after a `pay` of 1
+/// that was stopped while the publisher's `hang` (see [`hanging_publisher`])
+/// went unanswered; and the recipients of that `pay`, to pay again.
+async fn killed_pay(nodes: &Nodes, hang: &'static str) -> (Arc<MemoryStorage>, Vec<Recipient>) {
+    let (mut funded, _) = nodes.wallet().await;
+    funded.mint(Value(10)).await.unwrap();
+    let (bob, _) = nodes.wallet().await;
+    let to = signed_request(&bob, None, None);
+    let recipients = vec![recipient(&to, Some(1), Some(Destination::FileDownload))];
+    let stored = Arc::new(MemoryStorage::new());
+    stored.save(&funded.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: hanging_publisher(hang).await,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    let killed = tokio::time::timeout(
+        Duration::from_millis(500),
+        alice.pay(recipients.clone(), Duration::from_secs(60), |_| async {}),
+    )
+    .await;
+    assert!(killed.is_err(), "the pay was still waiting when stopped");
+    (stored, recipients)
+}
+
+/// The wallet as `stored` holds it.
+async fn stored_wallet(stored: &MemoryStorage) -> glass_wallet::Wallet {
+    glass_wallet::Wallet::from_keyfile(&stored.load().await.unwrap().unwrap()).unwrap()
+}
+
+/// A `pay` killed after its coins were saved and before anything was signed
+/// leaves coins no sigil covers. The next open unmakes them, so the same
+/// `pay` made again pays once, not both coins on one sigil.
+#[tokio::test]
+async fn a_pay_killed_before_signing_is_unmade_and_paid_once_when_repeated() {
+    let mut nodes = Nodes::start().await;
+    let (stored, recipients) = killed_pay(&nodes, "/status").await;
+    let left = stored_wallet(&stored).await;
+    assert_eq!(left.interrupted_payment(), Some(&[0][..]));
+    assert_eq!(left.sent_coins().len(), 1);
+    assert!(!left.ratchet_pending());
+    assert_eq!(left.balance(), Value(9));
+
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.balance(), Value(10));
+    assert!(alice.history().is_empty());
+    assert!(alice.wallet().sent_coins().is_empty());
+    assert!(alice.wallet().revision() > left.revision());
+
+    let paid = alice
+        .pay(recipients, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(paid.ids, [0]);
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    // One coin was finalised, and the wallet as stored says the same.
+    let after = stored_wallet(&stored).await;
+    assert_eq!(after.sent_coins().len(), 1);
+    assert_eq!(after.finalised_coins().count(), 1);
+    assert_eq!(after.balance(), Value(9));
+    assert_eq!(after.interrupted_payment(), None);
+}
+
+/// A wallet reopened with unsigned coins of a killed `pay` does not sign
+/// for them when it is asked to publish, either.
+#[tokio::test]
+async fn publish_does_not_sign_for_a_pay_killed_before_signing() {
+    let nodes = Nodes::start().await;
+    let (stored, _) = killed_pay(&nodes, "/status").await;
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    alice.publish().await.unwrap();
+    let after = stored_wallet(&stored).await;
+    assert!(after.ratchet_pending());
+    assert!(after.sent_coins().is_empty());
+    assert_eq!(after.balance(), Value(10));
+}
+
+/// A `pay` killed after its sigil was signed and saved stands: its coins
+/// are never unmade, and the next `pay` is refused once, naming them, so
+/// repeating the command does not pay a second time unasked.
+#[tokio::test]
+async fn a_pay_killed_after_signing_stands_and_is_not_repeated_silently() {
+    let mut nodes = Nodes::start().await;
+    let (stored, recipients) = killed_pay(&nodes, "/tx").await;
+    let left = stored_wallet(&stored).await;
+    assert_eq!(left.interrupted_payment(), Some(&[0][..]));
+    let signed = *left
+        .pending_sigil()
+        .expect("signed and saved before submission");
+
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
+    assert_eq!(alice.history().len(), 1);
+    assert!(matches!(
+        alice.pay(recipients.clone(), Duration::ZERO, |_| async {}).await,
+        Err(Error::PaymentInterrupted { ids }) if ids == [0]
+    ));
+    // Nothing was made, the sigil is as it was signed, and it was told once.
+    assert_eq!(alice.history().len(), 1);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
+    assert_eq!(stored_wallet(&stored).await.interrupted_payment(), None);
+
+    // The payment made then is published and lands as any other.
+    let sent = alice.publish().await.unwrap();
+    assert!(sent.resubmitted);
+    assert_eq!(sent.nullifier, signed.nullifier());
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert_eq!(alice.balance(), Value(9));
+    assert_eq!(alice.wallet().finalised_coins().count(), 1);
+
+    // A `pay` asked for after that is a second payment, and goes ahead.
+    alice
+        .pay(recipients, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(alice.history().len(), 2);
+}
+
+/// A `pay` that returns, with a failure too, leaves no record of a payment
+/// under way: its caller was told how the payment stands, so the coins a
+/// zero-timeout `pay` keeps are still there, to be published, after a
+/// reopen.
+#[tokio::test]
+async fn a_pay_that_returned_is_not_taken_for_an_interrupted_one() {
+    let nodes = Nodes::start().await;
+    let (mut funded, _) = nodes.wallet().await;
+    funded.mint(Value(10)).await.unwrap();
+    let to = signed_request(&funded, None, None);
+    let stored = Arc::new(MemoryStorage::new());
+    stored.save(&funded.wallet().to_keyfile()).await.unwrap();
+    let unreachable = Network {
+        publisher: "http://127.0.0.1:1".into(),
+        ..nodes.network.clone()
+    };
+    let mut alice = WalletService::open(
+        unreachable,
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    let recipients = vec![recipient(&to, Some(1), Some(Destination::FileDownload))];
+    assert!(matches!(
+        alice.pay(recipients, Duration::ZERO, |_| async {}).await,
+        Err(Error::PaymentAfterSpend { ids, .. }) if ids == [0]
+    ));
+    let left = stored_wallet(&stored).await;
+    assert_eq!(left.interrupted_payment(), None);
+    assert!(!left.ratchet_pending());
+
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.history().len(), 1);
+    alice.publish().await.unwrap();
+    assert_eq!(alice.history()[0].status, Status::Published);
+}
+
 /// A publisher on this consensus that signs a receipt for every sigil and
 /// keeps none of them, counting the submissions.
 async fn forgetful_publisher() -> (String, Arc<std::sync::atomic::AtomicUsize>) {

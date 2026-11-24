@@ -338,6 +338,7 @@ struct TimeoutTransport(ReqwestTransport);
 
 impl TimeoutTransport {
     fn shared() -> SharedTransport {
+        watch_page();
         Arc::new(Self(ReqwestTransport::new()))
     }
 }
@@ -346,7 +347,7 @@ async fn within_deadline(
     mut request: BoxFuture<'_, Result<Response, TransportError>>,
 ) -> Result<Response, TransportError> {
     let mut deadline = Box::pin(sleep(REQUEST_TIMEOUT_MS));
-    std::future::poll_fn(|cx| {
+    let result = std::future::poll_fn(|cx| {
         if let Poll::Ready(result) = request.as_mut().poll(cx) {
             return Poll::Ready(result);
         }
@@ -355,7 +356,51 @@ async fn within_deadline(
         }
         Poll::Pending
     })
-    .await
+    .await;
+    // A page being left (closed, reloaded, navigated away) has its requests
+    // aborted, and the code waiting on them goes on running for a moment.
+    // That failure is not a service's answer, and nobody is there to be told
+    // of it: handled as one, a `pay` would save that it had returned, and
+    // the wallet opened next would publish coins nobody was shown. So the
+    // call stops here, as the process of a native wallet stops when it is
+    // killed, and what it had saved is what the next open finds.
+    if result.is_err() && page_is_leaving() {
+        std::future::pending::<()>().await;
+    }
+    result
+}
+
+thread_local! {
+    /// Whether the page is being left: set on `pagehide`, cleared on
+    /// `pageshow` (a page brought back from the back/forward cache).
+    static PAGE_LEAVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGE_WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn page_is_leaving() -> bool {
+    PAGE_LEAVING.with(std::cell::Cell::get)
+}
+
+/// Listen, once, for the page being left. A host with no page events (a
+/// worker, Node) is never left in this sense.
+fn watch_page() {
+    if PAGE_WATCHED.with(|watched| watched.replace(true)) {
+        return;
+    }
+    let global = js_sys::global();
+    let Ok(listen) = js_sys::Reflect::get(&global, &"addEventListener".into())
+        .and_then(|f| f.dyn_into::<Function>())
+    else {
+        return;
+    };
+    for (event, leaving) in [("pagehide", true), ("pageshow", false)] {
+        let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            PAGE_LEAVING.with(|flag| flag.set(leaving));
+        });
+        let _ = listen.call2(&global, &event.into(), listener.as_ref());
+        // Kept for the life of the page.
+        listener.forget();
+    }
 }
 
 impl Transport for TimeoutTransport {

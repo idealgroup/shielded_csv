@@ -361,6 +361,22 @@ impl Contacts {
                 .is_some_and(|c| c.cancelled.contains(request_hash))
     }
 
+    /// The request hashes tombstoned as paid or dismissed here and not in
+    /// `before`.
+    pub(crate) fn tombstoned_since(&self, before: &Contacts) -> Vec<Digest> {
+        self.tombstones
+            .iter()
+            .filter(|hash| !before.tombstones.contains(hash))
+            .copied()
+            .collect()
+    }
+
+    /// Stop ignoring requests with hash `request_hash` as paid or dismissed:
+    /// the payment that tombstoned it was unmade.
+    pub(crate) fn untombstone(&mut self, request_hash: &Digest) {
+        self.tombstones.retain(|hash| hash != request_hash);
+    }
+
     /// Ignore requests with hash `request_hash`: from contact `by` only if
     /// given (it cancelled them), else from anyone (paid or dismissed).
     pub(crate) fn tombstone(&mut self, by: Option<ContactId>, request_hash: Digest) {

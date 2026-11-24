@@ -42,6 +42,67 @@ ever; if the sigil still does not land it fails with why the resend failed,
 else `PublicationPending`. With a zero timeout it sends nothing and fails
 with `PublicationPending`.
 
+A `pay` that never returns is safe to repeat as well. The process can be
+killed, or a browser tab closed, anywhere between the save that holds the
+coins and the return: while the publisher is asked for its consensus, while
+the exclusion range is fetched, or in the pauses before a resend. Nobody was
+then told how the payment stood, and the keyfile may hold coins no sigil
+covers, which the wallet's next sigil would pay together with a repeat's. So
+the save that holds a `pay`'s coins also records the payment as under way
+(`PaymentAttempt`: its payment ids, the account state and proof from before
+the coins, and the request hashes it tombstoned), and the record is dropped,
+with one more save, once that `pay` has returned, whatever it returned. A
+record found later is of a `pay` that stopped part-way, since a wallet is
+opened only under its storage's lock (the keyfile's lock file, the browser's
+Web Lock across tabs):
+
+- **Nothing was signed.** `WalletService::open` unmakes the coins
+  (`Wallet::unmake_payment`): the account goes back to the recorded state and
+  proof, the transfers and their coins go, and the requests they paid are
+  listed again. The balance and history are then as before the `pay`, and
+  making it again pays once. `pay`, `publish` and `create_outgoing_coin` do
+  the same first, for a `pay` whose future was dropped in a process that
+  lives on. The unmade wallet is a later revision held in memory; the next
+  save stores it, and until then every open unmakes the coins again. Coins
+  are unmade only if the wallet is exactly the recorded state plus those
+  coins: no sigil pending, the payments its newest transfers and newest sent
+  coins, none finalised or a withdrawal, the anchor and received coins
+  unchanged, and the recorded state verifying under its proof and committing
+  to the sent coins that are left. Anything else is treated as signed.
+- **A sigil was signed.** `publish` saves the signed sigil, with the coins
+  and the record, before it submits it, so a sigil that could have reached
+  the publisher is always in the keyfile and its coins are never unmade: no
+  state exists in which a signed sigil is out and the wallet still takes the
+  coins for unsigned. A sigil signed in memory whose save did not happen
+  never left the process. The payment stands, in history as any other, and
+  `publish` and `ratchet` (the browser wallet's cycle) carry it on. The next
+  `pay` is refused once, making nothing, with
+  `Error::PaymentInterrupted { ids }` naming the payments that stand; the
+  refusal drops the record, so a `pay` after it is a deliberate second
+  payment and goes ahead. The browser binding's error for it carries no
+  `paymentIds`: this attempt made nothing.
+
+A browser does not kill a page outright. When a tab is closed, reloaded or
+navigated away, its requests are aborted and the code waiting on them runs on
+for a moment: long enough for a `pay` to take the abort for the publisher's
+failure, return, and save that it had, dropping the record with the coins
+still there for the next open to publish. So the browser binding's transport
+(`TimeoutTransport` in `crates/wallet-wasm`) listens for `pagehide`, and a
+request that fails once the page is being left never completes: the call
+stops where it was, as a killed process does, and saves nothing more. A
+`pageshow` (a page brought back from the back/forward cache) ends that.
+
+Dropping the record is best effort. If that last save fails after a `pay`
+returned, a later open acts on the record left in storage: a payment that
+stands is named once more to the next `pay`, and coins a zero-timeout `pay`
+kept unsigned for background publishing are unmade although its caller was
+told they were in the wallet. `pay_deferred` records nothing: the faucet keeps
+its own record of each payout against the wallet's history, and after a
+restart publishes the coins it finds there. `withdraw` records nothing either:
+a withdrawal killed before its sigil was signed is not unmade, and its coin,
+kept with its opening ([Withdrawals](#withdrawals)), is finalised by the
+wallet's next sigil.
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its

@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import test from "node:test";
+import init, { GlassWallet } from "../pkg/glass_wallet.js";
+
+// The compiled wallet, as a tab that is closed or reloaded while `pay`
+// waits on the publisher: the next open finds what the call had saved.
+test("a pay cut short before signing is unmade when the wallet is next opened", async () => {
+  class BrowserWindow {
+    static [Symbol.hasInstance](value) { return value === globalThis; }
+  }
+  globalThis.Window = BrowserWindow;
+  globalThis.window = globalThis;
+  const saved = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  // The page events the wallet listens for, fired by hand below.
+  const listeners = {};
+  globalThis.addEventListener = (event, listener) => { listeners[event] = listener; };
+  const nativeTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (...args) => {
+    const timer = nativeTimeout(...args);
+    timer.unref();
+    return timer;
+  };
+  const pause = () => new Promise((resolve) => nativeTimeout(resolve, 50));
+  // The publisher is asked for its status after the coins are saved and
+  // before anything is signed. It never answers; `abort` fails the request,
+  // as the browser does to the requests of a page being left.
+  let abort = null;
+  globalThis.fetch = (request) => {
+    assert.equal(request.url, "http://publisher.invalid/status");
+    return new Promise((_, reject) => { abort = () => reject(new TypeError("Failed to fetch")); });
+  };
+  const keyfile = () => saved.get("glass_wallet_keyfile");
+  const sent = (wallet) => wallet.history().filter((t) => t.direction === "sent").map((t) => t.status);
+  try {
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+    const { wallet } = await GlassWallet.create(network);
+    await wallet.mint(5n);
+    const to = await wallet.new_request();
+    const before = keyfile();
+
+    // A request that fails while the page stays is the service's failure:
+    // the zero-timeout pay returns it, naming the coin it keeps for the
+    // wallet's own publishing, and the coin is there on the next open.
+    let failure = null;
+    wallet.pay([{ to, amount: 1, manual: true }], 0).catch((e) => { failure = e; });
+    await pause();
+    assert.notEqual(keyfile(), before, "the coin is saved before the publisher is asked");
+    abort();
+    await pause();
+    assert.deepEqual(failure?.paymentIds, [0]);
+    const kept = await GlassWallet.open(network);
+    assert.equal(kept.balance(), 4n);
+    assert.deepEqual(sent(kept), ["pending"]);
+
+    // A new wallet, whose pay is cut short by the page being left.
+    saved.clear();
+    const { wallet: leaving } = await GlassWallet.create(network);
+    await leaving.mint(5n);
+    const request = await leaving.new_request();
+    let returned = false;
+    leaving.pay([{ to: request, amount: 1, manual: true }], 0).then(() => { returned = true; }, () => { returned = true; });
+    await pause();
+    const left = keyfile();
+    // The page is left: its requests are aborted, and the pay stops there
+    // instead of saving that it failed.
+    listeners.pagehide();
+    abort();
+    await pause();
+    assert.equal(returned, false, "the pay does not return in a page being left");
+    assert.equal(keyfile(), left, "and saves nothing more");
+
+    // The wallet opened next has no such payment, and saves itself without it.
+    listeners.pageshow();
+    const reopened = await GlassWallet.open(network);
+    assert.equal(reopened.balance(), 5n);
+    assert.deepEqual(sent(reopened), []);
+    await reopened.new_request();
+    assert.ok(keyfile().length < left.length);
+    const again = await GlassWallet.open(network);
+    assert.equal(again.balance(), 5n);
+    assert.deepEqual(sent(again), []);
+  } finally {
+    globalThis.setTimeout = nativeTimeout;
+    delete globalThis.addEventListener;
+  }
+});

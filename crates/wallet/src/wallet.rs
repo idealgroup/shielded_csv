@@ -193,6 +193,10 @@ pub struct Wallet {
     /// second one under the same key, so the ratchet can match the
     /// publication against it, and so its coins can be handed over pending.
     pending: Option<Pending>,
+    /// The payment a `pay` is making, from the save that holds its coins
+    /// until that `pay` has returned: what a wallet opened with it still
+    /// here goes by ([`PaymentAttempt`]).
+    attempt: Option<PaymentAttempt>,
     /// The last finalisation ratcheted on: the prepared sigil and its
     /// publication, from which [`Self::coin_proof`] proves any finalised
     /// coin. `None` until the first ratchet.
@@ -243,6 +247,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 34 adds the payment a `pay` is making, kept until it has returned.
 // Format 33 requires deployment-bound payment requests and version-19 ledger roots.
 // Format 32 holds state under consensus version 18's hashes: every
 // commitment, identifier and root a format 31 keyfile holds changed.
@@ -270,7 +275,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 33;
+const KEYFILE_FORMAT: u32 = 34;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
@@ -312,6 +317,27 @@ pub struct Pending {
     /// promise that the sigil will be ingested. Handed to each payee with
     /// its pending coin.
     pub receipt: Option<Signature>,
+}
+
+/// The payment a `pay` is making, saved with its coins and dropped once that
+/// `pay` has returned, whatever it returned. A wallet opened with one still
+/// here was stopped part-way (the process killed, a browser tab closed), and
+/// nobody was told how the payment stood.
+///
+/// If no sigil was signed since, nothing binds the account to the coins and
+/// they are unmade ([`Wallet::unmake_payment`]): the account goes back to the
+/// state and proof kept here, so paying again pays once. Once a sigil is
+/// signed the payment stands, and the next `pay` is refused once, naming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentAttempt {
+    /// The payments it made: the wallet's newest transfers when it was
+    /// recorded.
+    payments: Vec<u64>,
+    /// The account before the coins, and its validity proof.
+    state: AccountState,
+    proof: AccountValidityProof,
+    /// The request hashes it tombstoned as paid.
+    tombstones: Vec<Digest>,
 }
 
 /// A finalisation ratcheted on: the prepared sigil, its publication proof,
@@ -464,6 +490,8 @@ struct AccountRecord {
     contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending>,
+    /// The payment a `pay` is making (see [`Wallet`]).
+    attempt: Option<PaymentAttempt>,
     /// The last finalisation ratcheted on.
     finalisation: Option<Finalisation>,
     /// Coins pending their sigil's publication.
@@ -626,6 +654,7 @@ impl Wallet {
                 lookahead_couriers: BTreeMap::new(),
                 contacts: Contacts::default(),
                 pending: None,
+                attempt: None,
                 finalisation: None,
                 incoming: Vec::new(),
                 proof,
@@ -705,6 +734,7 @@ impl Wallet {
             lookahead_couriers: p.lookahead_couriers,
             contacts: p.contacts,
             pending: p.pending,
+            attempt: p.attempt,
             finalisation: p.finalisation,
             incoming: p.incoming,
             proof: p.proof,
@@ -1624,6 +1654,89 @@ impl Wallet {
         self.pending.is_some()
     }
 
+    /// Record that a `pay` is making the payments added since `before`,
+    /// which is this wallet without them ([`PaymentAttempt`]).
+    pub(crate) fn begin_payment(&mut self, before: &Wallet) {
+        self.attempt = Some(PaymentAttempt {
+            payments: (before.history.len() as u64..self.history.len() as u64).collect(),
+            state: before.state.clone(),
+            proof: before.proof.clone(),
+            tombstones: self.contacts.tombstoned_since(&before.contacts),
+        });
+    }
+
+    /// The `pay` has returned: its payment is no longer under way. Whether
+    /// one was recorded.
+    pub(crate) fn end_payment(&mut self) -> bool {
+        self.attempt.take().is_some()
+    }
+
+    /// The payments of a `pay` that never returned, if this wallet holds
+    /// one's record ([`PaymentAttempt`]).
+    pub fn interrupted_payment(&self) -> Option<&[u64]> {
+        self.attempt.as_ref().map(|attempt| &attempt.payments[..])
+    }
+
+    /// Unmake the payment of a `pay` that never returned, if no sigil has
+    /// been signed since its coins were made: the account goes back to the
+    /// state it had before them, with that state's proof, and the transfers
+    /// and their coins go. Returns the payments unmade.
+    ///
+    /// `None`, and nothing changes, with no such payment, with a sigil
+    /// pending, or if the wallet is anything but the recorded state plus
+    /// exactly those coins: the payments must be its newest transfers and
+    /// its newest sent coins, none of them finalised or a withdrawal, on the
+    /// same anchor and received coins, and the recorded state must verify
+    /// under its proof and commit to the sent coins that are left. Only the
+    /// trusted ledger state may have moved, and it moves back.
+    pub(crate) fn unmake_payment(&mut self) -> Option<Vec<u64>> {
+        let attempt = self.attempt.as_ref()?;
+        if self.pending.is_some() {
+            return None;
+        }
+        let made = attempt.payments.len();
+        let transfers = self.history.len().checked_sub(made)?;
+        let coins = self.sent_coins.len().checked_sub(made)?;
+        let unsigned = attempt
+            .payments
+            .iter()
+            .copied()
+            .eq(transfers as u64..self.history.len() as u64)
+            && self.history[transfers..]
+                .iter()
+                .zip(&self.sent_coins[coins..])
+                .all(|(t, coin)| t.direction == Direction::Sent && t.coin == coin.identifier)
+            && self
+                .withdrawals
+                .iter()
+                .all(|w| (w.payment as usize) < transfers)
+            && coins >= self.state.finalised_index as usize
+            && attempt.state.finalised_index == self.state.finalised_index
+            && attempt.state.anchor == self.state.anchor
+            && attempt.state.received == self.state.received
+            && attempt.state.sent == sent_coins_mmr(&self.sent_coins[..coins]).peaks()
+            && Account::new(
+                attempt.state.clone(),
+                self.state_blind,
+                attempt.proof.clone(),
+            )
+            .verify(self.uniqueness_window());
+        if !unsigned {
+            return None;
+        }
+        let attempt = self.attempt.take().expect("checked above");
+        self.state = attempt.state;
+        self.proof = attempt.proof;
+        // The keys are the rotation index's, which has not moved.
+        self.rotate_keys();
+        self.sent_coins.truncate(coins);
+        self.history.truncate(transfers);
+        for hash in &attempt.tombstones {
+            self.contacts.untombstone(hash);
+        }
+        Some(attempt.payments)
+    }
+
     /// Spend `amount` to `recipient`: the spec's *update outgoing coin
     /// accumulator*. Debits the balance, adds the coin to `sentCoins`, and
     /// returns it for the recipient. Nothing is signed and no key moves —
@@ -2188,6 +2301,7 @@ impl Wallet {
             lookahead_couriers: self.lookahead_couriers.clone(),
             contacts: self.contacts.clone(),
             pending: self.pending.clone(),
+            attempt: self.attempt.clone(),
             finalisation: self.finalisation.clone(),
             incoming: self.incoming.clone(),
             proof: self.proof.clone(),
@@ -2931,6 +3045,7 @@ mod tests {
                 lookahead_couriers: BTreeMap::new(),
                 contacts: Contacts::default(),
                 pending: None,
+                attempt: None,
                 finalisation: None,
                 incoming: Vec::new(),
                 proof,
