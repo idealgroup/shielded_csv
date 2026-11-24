@@ -150,6 +150,17 @@ pub fn sigil_committing_to_key(key: &PrivateKey, commitment: AccountStateCommitm
     key.sign_account_state(&commitment, StateRoot::genesis().digest())
 }
 
+/// `sigil` with its signature's response scalar changed: the same public
+/// nonce and published fields, a signature that no longer verifies.
+pub fn with_bad_response(mut sigil: Sigil) -> Sigil {
+    let mut bytes = sigil.sig.0.serialize();
+    bytes[63] ^= 1;
+    sigil.sig = crate::claim::sigil::Signature(
+        secp256k1::schnorr::Signature::from_slice(&bytes).expect("64 bytes"),
+    );
+    sigil
+}
+
 /// A deterministic [`ValidatorKey`] from a single seed byte.
 pub fn validator_key(byte: u8) -> ValidatorKey {
     ValidatorKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())

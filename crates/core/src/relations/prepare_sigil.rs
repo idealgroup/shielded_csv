@@ -170,9 +170,10 @@ pub fn prepare_sigil(
 /// the exclusion evidence for the two to compose — so the sigil is the first
 /// publication of its key at or after the account anchor.
 ///
-/// - `publication` proves the exact sigil — same commitment, same signature
-///   — landed under `published_at`, its block that root's newest leaf
-///   ([`super::publication::check_publication`]).
+/// - `publication` proves the sigil — same key, commitment, anchor and
+///   public nonce — landed under `published_at`, its block that root's
+///   newest leaf ([`super::publication::check_publication`]). The signature
+///   is the caller's to match ([`InclusionResponse::matches_sigil`]).
 /// - `chain` proves `published_at` an append-only extension of
 ///   `prepared.end` (`ℓ_t`) and authenticates the number of blocks appended.
 ///   The verified gap and publication ordinal determine the exclusion ordinal.
@@ -193,7 +194,7 @@ pub fn verify_sigil(
         "prepared sigil proof does not verify",
     )?;
     super::publication::check_publication(
-        &prepared.sigil,
+        &prepared.sigil.published(),
         prepared.end_ordinal,
         publication,
         published_at,

@@ -7,11 +7,11 @@
 //! extension of the root the exclusion evidence ended at. That check proves
 //! the sigil's block the *newest* leaf of the root, so `ℓ_pub` is the root
 //! the ledger had right after the sigil landed. The response's own root is
-//! never read, and no validator signature is verified. This module adds the
-//! checks neither makes: that the accepted transition it proves is exactly
-//! `sigil` itself — same commitment, same signature — and not merely another
-//! transition sharing its nullifier (nullifiers can legitimately recur once
-//! they age out of the uniqueness window `B`; see
+//! never read, and no signature is verified. This module adds the checks
+//! neither makes: that the accepted transition it proves is `sigil` itself —
+//! same key, commitment, anchor and public nonce, its published fields — and
+//! not merely another transition sharing its nullifier (nullifiers can
+//! legitimately recur once they age out of the uniqueness window `B`; see
 //! [`crate::ledger::sigil_log::SigilLog::find`]); that it landed strictly
 //! after the exclusion evidence's own range; and that the exclusion evidence
 //! ends at most `B` blocks before publication, `B` being the consensus
@@ -23,9 +23,13 @@
 //! exists to check here. A wallet anchors its sigil at the root its
 //! exclusion evidence ends at, and `A <= B`, so a sigil that landed always
 //! passes the bound here: no fresher evidence is ever needed.
+//!
+//! The sigil's BIP340 signature is not the relation's: every caller that
+//! runs one over a publication first matches the signed sigil to it,
+//! signature included ([`InclusionResponse::matches_sigil`]).
 
 use super::{RelationError, ensure};
-use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
+use crate::{claim::sigil::PublishedSigil, ledger::StateRoot, vrpc::InclusionResponse};
 
 /// The number of blocks between the last one the exclusion evidence covered
 /// and the one the sigil landed in — `None` if the sigil did not land
@@ -44,14 +48,15 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 ///
 /// - The response's nullifier (checked by
 ///   [`InclusionResponse::verify_against_root`]), commitment, anchor and public nonce
-///   must all match `sigil`'s own.
+///   must all match `sigil`'s own ([`InclusionResponse::matches_published`]).
+///   No signature is read.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
 ///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
 ///   see `publication_gap`. The window
 ///   `B` is a public input: the consensus rule of the ledger this
 ///   publication is on, held by the verifier.
 pub fn check_publication(
-    sigil: &Sigil,
+    sigil: &PublishedSigil,
     covered_through: u64,
     publication: &InclusionResponse,
     ledger_state: &StateRoot,
@@ -62,7 +67,7 @@ pub fn check_publication(
         "publication proof does not verify",
     )?;
     ensure(
-        publication.matches_sigil(sigil),
+        publication.matches_published(sigil),
         "publication proof does not match the signed sigil",
     )?;
 
@@ -101,7 +106,7 @@ mod tests {
         // sigil lands at ordinal 1, right after it.
         let root = publication.root;
         check_publication(
-            &sigil,
+            &sigil.published(),
             0,
             &publication,
             &root,
@@ -132,7 +137,7 @@ mod tests {
             let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
             assert_eq!(publication.block.ordinal, u64::from(b));
             // Exclusion through genesis still composes at n - t = A = B.
-            check_publication(&sigil, 0, &publication, &publication.root, b).unwrap();
+            check_publication(&sigil.published(), 0, &publication, &publication.root, b).unwrap();
 
             // One block later, a previously unseen nullifier with the same
             // genesis anchor is rejected by freshness, not uniqueness.
@@ -163,7 +168,7 @@ mod tests {
 
         let root = publication.root;
         check_publication(
-            &sigil,
+            &sigil.published(),
             0,
             &publication,
             &root,
@@ -186,7 +191,7 @@ mod tests {
         // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
         let root = publication.root;
         check_publication(
-            &sigil,
+            &sigil.published(),
             1,
             &publication,
             &root,
@@ -217,12 +222,18 @@ mod tests {
         vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
         let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
         assert!(matches!(
-            check_publication(&sigil, u64::MAX, &publication, &publication.root, 2),
+            check_publication(
+                &sigil.published(),
+                u64::MAX,
+                &publication,
+                &publication.root,
+                2
+            ),
             Err(RelationError::Violated(
                 "publication block is not later than the exclusion proof's range"
             ))
         ));
-        check_publication(&sigil, 0, &publication, &publication.root, 2).unwrap();
+        check_publication(&sigil.published(), 0, &publication, &publication.root, 2).unwrap();
     }
 
     #[test]
@@ -289,7 +300,13 @@ mod tests {
         // well past `B`, so the honest publication is stale.
         let covered_through = 0;
         assert!(matches!(
-            check_publication(&target, covered_through, &honest, &ledger_state, b),
+            check_publication(
+                &target.published(),
+                covered_through,
+                &honest,
+                &ledger_state,
+                b
+            ),
             Err(RelationError::Violated(
                 "publication landed more than B blocks after the exclusion proof's range"
             )),
@@ -306,8 +323,38 @@ mod tests {
         // The bound root makes the relabelled proof fail verification outright,
         // so the over-window publication is still refused.
         assert!(matches!(
-            check_publication(&target, covered_through, &forged, &ledger_state, b),
+            check_publication(
+                &target.published(),
+                covered_through,
+                &forged,
+                &ledger_state,
+                b
+            ),
             Err(RelationError::Violated("publication proof does not verify")),
         ));
+    }
+
+    /// The relation reads no signature: a sigil whose response scalar alone
+    /// was altered passes it, and only the signed-sigil match its callers
+    /// make refuses it.
+    #[test]
+    fn the_publication_check_reads_no_signature() {
+        let sigil = crate::testing::sigil(1);
+        let mut vrpc = crate::testing::test_vrpc();
+        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
+        let bad = crate::testing::with_bad_response(sigil);
+        assert!(!bad.verify(&bad.sig));
+        assert_eq!(bad.published(), sigil.published());
+        check_publication(
+            &bad.published(),
+            0,
+            &publication,
+            &publication.root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
+        assert!(publication.matches_sigil(&sigil));
+        assert!(!publication.matches_sigil(&bad));
     }
 }

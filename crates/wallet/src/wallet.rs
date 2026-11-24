@@ -1904,10 +1904,10 @@ impl Wallet {
             return Err(WalletError::NothingToRatchet);
         };
         // The publication must be of the pending sigil itself — its key,
-        // its commitment and its signature, as the relations'
-        // `check_publication` matches them — not merely a transition under
-        // the same key, which a node could serve once the nullifier has aged
-        // out of the window.
+        // commitment, anchor, nonce and signature; the ratchet relation
+        // matches all but the signature — not merely a transition under the
+        // same key, which a node could serve once the nullifier has aged out
+        // of the window.
         let nullifier = self.next_nullifier();
         if publication.root != attested.root() || !publication.verify(&nullifier) {
             return Err(WalletError::PublicationRejected);
@@ -2060,6 +2060,16 @@ impl Wallet {
             .finalisation
             .as_ref()
             .ok_or(WalletError::NotFinalised)?;
+        // The relation matches the sigil's published fields only; its
+        // signature is matched here, as the ratchet matched it.
+        if !finalisation
+            .publication
+            .matches_sigil(&finalisation.prepared.sigil)
+        {
+            return Err(WalletError::Relation(RelationError::Violated(
+                "publication proof does not match the signed sigil",
+            )));
+        }
         let (coin, opening) = self.sent_coin_under(&finalisation.prepared, index);
         CoinProof::prove(
             CoinWitness {
@@ -4248,6 +4258,54 @@ mod tests {
         assert_eq!(
             Wallet::from_keyfile(&w.to_keyfile()).unwrap().anchor(),
             landed_again.root
+        );
+    }
+
+    /// The relations read no signature: the wallet matches the signed sigil
+    /// to the publication itself, at the ratchet and at every coin proof, so
+    /// a sigil whose response scalar alone was altered is refused by both.
+    #[test]
+    fn a_sigil_with_a_bad_signature_is_refused_by_the_wallet() {
+        use glass_core::testing::with_bad_response;
+
+        let mut archive = test_archive();
+        let (mut alice, bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        let chain = chain(&archive, &alice, &publication);
+
+        let mut forged = alice.clone();
+        let pending = forged.pending.as_mut().unwrap();
+        pending.prepared.sigil = with_bad_response(pending.prepared.sigil);
+        assert_eq!(
+            forged.ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain,
+                archive.window()
+            ),
+            Err(WalletError::NotOurPublication)
+        );
+
+        alice
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain,
+                archive.window(),
+            )
+            .unwrap();
+        let code = CoinCode::new(&coin);
+        assert!(alice.coin_proof(&code, archive.window()).is_ok());
+        let finalisation = alice.finalisation.as_mut().unwrap();
+        finalisation.prepared.sigil = with_bad_response(finalisation.prepared.sigil);
+        assert_eq!(
+            alice.coin_proof(&code, archive.window()),
+            Err(WalletError::Relation(RelationError::Violated(
+                "publication proof does not match the signed sigil"
+            )))
         );
     }
 

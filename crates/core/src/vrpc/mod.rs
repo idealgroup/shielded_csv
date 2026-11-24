@@ -784,13 +784,21 @@ pub struct InclusionResponse {
 }
 
 impl InclusionResponse {
-    /// Match the signed wallet submission to the compact statement proved on DA.
+    /// Match the signed wallet submission to the compact statement proved on
+    /// DA: its published fields ([`Self::matches_published`]) and its BIP340
+    /// signature, so a different response scalar cannot open the same leaf.
     pub fn matches_sigil(&self, sigil: &crate::claim::sigil::Sigil) -> bool {
+        self.matches_published(&sigil.published()) && sigil.verify(&sigil.sig)
+    }
+
+    /// Match a sigil's published fields — key, commitment, anchor and public
+    /// nonce — to the leaf this response proves. No signature is read: this
+    /// is the half of [`Self::matches_sigil`] a relation makes.
+    pub fn matches_published(&self, sigil: &crate::claim::sigil::PublishedSigil) -> bool {
         self.nullifier == sigil.nullifier()
             && self.commitment == sigil.msg
             && self.anchor == sigil.anchor
-            && self.nonce == sigil.published().nonce
-            && sigil.verify(&sigil.sig)
+            && self.nonce == sigil.nonce
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

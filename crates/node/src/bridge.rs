@@ -3864,6 +3864,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The relation completing a pending coin reads no signature: the
+    /// bridge matches the signed sigil to the publication itself, so a
+    /// handoff whose sigil's response scalar alone was altered is never
+    /// paid.
+    #[tokio::test]
+    async fn a_pending_claim_whose_sigil_has_a_bad_signature_is_refused() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (vrpc, mut pending, sigil_bundle) = sender(&[coin], 0);
+        pending.prepared.sigil = glass_core::testing::with_bad_response(pending.prepared.sigil);
+        pending.receipt = publisher().receipt(&pending.prepared.sigil);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        let root = {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.ingest_block(2, [sigil_bundle]);
+            vrpc.inclusion(nullifier).unwrap().root
+        };
+        land(&index, 2, root, nullifier);
+        let settled = bridge.settle().await.unwrap();
+        assert!(settled.paid.is_empty());
+        assert_eq!(settled.rejected, vec![claim.key()]);
+        assert!(matches!(
+            bridge.record(&claim.key()).unwrap().state,
+            ClaimState::Rejected { reason } if reason.starts_with("superseded by another sigil")
+        ));
+    }
+
     #[tokio::test]
     async fn a_claim_is_acknowledged_then_paid_once_its_sigil_has_depth() {
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
