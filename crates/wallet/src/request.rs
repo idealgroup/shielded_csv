@@ -565,18 +565,18 @@ mod tests {
     fn encodings_are_pinned() {
         assert_eq!(
             bare().encode().unwrap(),
-            "rscsv1qqqsqqjq5ehxwjmln203a7f5gwe4e5u9dlm32hmkmsk55de0w7qqj7temlezyg3zyg\
+            "rscsv1qqqsqqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsgzpzyg3zyg3zyg3zyg3zyg3zyg3\
-             zq5sz9pw6gjrw0kc2m64hffc4mhtz7q34vkjy4au36ymswx36uf5scs42rw3ypx4gnkv3rag\
-             67um0f07t00e6drtp6zf7mwcg4etvgktfxgst6cdy"
+             zq5sqgtal4xnqzuqh0ce8us8mt2v6avknjc2xdp9s5qxvcygx28lqpple4x2yajal9ud7tqm\
+             lzwdrqv79sjlyjeldw52tzjtn8jrz44pkl5u5cuvy"
         );
         assert_eq!(
             full().encode().unwrap(),
-            "tscsv1qqqsqqjq5ehxwjmln203a7f5gwe4e5u9dlm32hmkmsk55de0w7qqj7temlezyg3zyg\
+            "tscsv1qqqsqqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsrr358garswvaz7tec8yhrzd3h9c\
              6rqt3n8qhkxmm4wf5k2us9pqqqqqqqqqqqq9g8qe3k7enxv4jssypnxvenxvenxvenxvenxv\
-             enxvenpfqph70jz64rgk28gz9fyu7xrs2d6ev2cnq68z96jl4kufrkdhw8dyhpzeh026m3yk\
-             25y4ywm3za2060jxy4rhr7wqedx9krpdf53rjp75lheh3p"
+             enxvenpfq8mnuzrtyt5l394xlskhqemkpken9elxzmgcw2pm6zsfp66a9j63w70vra5j437l\
+             wyzhzw9weyhvhfavgkk5vum0dld3ke7xh78ngh6ca4uk8f"
         );
     }
 

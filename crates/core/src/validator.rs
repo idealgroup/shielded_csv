@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash_bytes(&preimage));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "aa14042d4cd407d556be66ab4e32a3dbcc968f024191f67ff30366da907f385d"
+            "728626d2fade5edc4f9385589c1b0b8b67ed6b78b0080c649f39386c5c8ff212"
         );
     }
 
@@ -473,7 +473,7 @@ mod tests {
         assert_ne!(message.as_ref(), &root.digest());
         assert_eq!(
             hex::encode(message.as_ref()),
-            "ba8293d86f9a18f1a6fed905b4b3d93bc84b63ff7665d1c73d034ff6944d5a7a"
+            "0cd13e45849fb8ea3eb76fd406cbd920c1c35f13883c8f4ee9421fef4b497157"
         );
     }
 

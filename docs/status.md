@@ -6,7 +6,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Implemented checks
 
-- The block-structured history MMR, window SMT, per-block sigil tree, Keccak
+- The block-structured history MMR, window SMT, per-block sigil tree, SHA3-256
   commitments, BIP340 verification, and Merkle/MMR openings are executable.
   MMR roots bind their leaf count, so the block ordinals proofs name are
   bound by the signed root. All ledger shapes maintain the same root. Persistence has checkpoint/reopen

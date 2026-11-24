@@ -879,11 +879,11 @@ mod tests {
         assert_eq!(crate::wire::encode(&onchain)[0], 0);
         assert_eq!(
             hex::encode(onchain.commitment().0),
-            "2c62a3e1163ec15777935175efffb1148aa3ec563cb232d2a2194100cf90e6e4"
+            "f819067d642af8c1178c34dfb1ed248bddd382ad2e6c3b8b2c385bb09fae3ff1"
         );
         assert_eq!(
             hex::encode(opening.commitment().0),
-            "bd41851ab53f01dd92b7806e115b75ea99d49fccb36ffa788ef1cec73e02c33a"
+            "0259cf32cd8cab465b074fdfda53e174247b82f0abc7a4c2b9283b41efc82ddf"
         );
         let uppercase = WithdrawalOpening::Lightning {
             invoice: opening.lightning_invoice().unwrap().to_uppercase(),

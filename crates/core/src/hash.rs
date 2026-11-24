@@ -1,38 +1,39 @@
-//! Keccak hashing, used by the accumulators and every commitment.
+//! The one hash function, used by the accumulators and every commitment.
 //!
 //! Everything downstream only ever sees 32-byte digests, so the hash choice is
-//! localised to this module. The construction is the MORPS proof system's
-//! `morps-hash`, replicated bit-for-bit: an **overwrite-mode duplex sponge**
-//! over `Keccak-f[1600]` — state 200 bytes held as 25 little-endian `u64`
-//! lanes, rate 136 bytes (1088 bits), capacity 512 bits — with **no
-//! `pad10*1`**. A raw duplex is collision-safe only across fixed-length or
-//! length-framed inputs, so every absorption here carries a domain tag, and
-//! the variable-length one an absorbed length as well. Matching MORPS exactly
-//! is the point: its GKR prover arithmetizes this one primitive, so every
-//! digest produced here is a statement that prover can prove without a new
-//! domain registry entry.
+//! localised to this module. [`hash_bytes`] is the only hash: FIPS 202
+//! `SHA3-256` (`Keccak-f[1600]`, rate 136 bytes, capacity 512 bits) of a
+//! message in the MORPS proof system's fresh-sponge format, the format its
+//! prover arithmetizes.
+//!
+//! # The format
+//!
+//! The **payload** is `len(data) as u64 LE ‖ data`. A 136-byte rate block
+//! holds 128 payload bytes, lanes 0–15, and an 8-byte side channel, lane 16,
+//! which no payload byte reaches:
+//!
+//! - payload byte `i` is byte `i mod 128` of block `⌊i / 128⌋`;
+//! - block 0's side channel is the domain tag `0x14` (morps-hash's
+//!   `APPLICATION`) and seven zero bytes; a payload under 128 bytes is
+//!   zero-filled to 128, so the tag is always rate byte 128;
+//! - every later block's side channel is zero;
+//! - the last block is closed by FIPS 202's padding: `0x06` after the tag in
+//!   a one-block message, after the payload's last byte otherwise, and `0x80`
+//!   at rate byte 135.
+//!
+//! So the digest is stock `SHA3-256` of the blocks' bytes before the
+//! padding, and a hash of `n` bytes costs `max(1, ⌈(n + 8) / 128⌉)`
+//! permutations. The length keeps a short payload apart from the same one
+//! with zeros after it, which the zero fill alone would not.
 //!
 //! # Domain separation
 //!
-//! Two absorptions live here, and they must never collide: a verifier that
-//! recomputes a leaf must not be able to pass off a node merge as a byte-string
-//! hash or vice versa. Each opens a fresh sponge whose first absorbed byte is
-//! a distinct tag from the MORPS domain registry:
-//!
-//! - [`hash_bytes`] — `H(0x10 ‖ len(data) as u64 LE ‖ data)`, for arbitrary
-//!   byte strings; bit-identical to morps-hash's `hash_leaf`. The length
-//!   prefix keeps concatenations unambiguous even between callers that build
-//!   variable-width preimages.
-//! - [`hash_pair`] — `H(0x11 ‖ left ‖ right)`, the fixed arity-2 merge the
-//!   MMR uses for internal nodes; bit-identical to morps-hash's `hash_node`.
-//!
-//! Both tags and both layouts are consensus format: every node must compute the
-//! same digest for the same input.
-//!
-//! Those two tags separate a byte string from a node merge. What separates
-//! one byte string from another is a second tag, the first byte of the
-//! string itself: every protocol preimage passed to [`hash_bytes`] opens
-//! with its own value from [`crate::resource::id::tag`].
+//! The first byte of every string passed to [`hash_bytes`] is its own tag
+//! from [`crate::resource::id::tag`]. [`hash_pair`], the node merge of the
+//! accumulators, is the string `0x2f ‖ left ‖ right`, so a node is never
+//! also another protocol hash. The tag, the layout and the string tags are
+//! consensus format: every node must compute the same digest for the same
+//! input.
 
 use sparse_merkle_tree::{H256, traits::Hasher};
 
@@ -42,116 +43,58 @@ pub type Digest = [u8; 32];
 /// The all-zero digest, used as the root of an empty accumulator.
 pub const ZERO_DIGEST: Digest = [0u8; 32];
 
-/// Domain tag for variable-length byte-string absorption ([`hash_bytes`]);
-/// morps-hash's `MERKLE_LEAF`.
-const TAG_BYTES: u8 = 0x10;
+/// The domain tag in lane 16 of block 0; morps-hash's `APPLICATION`.
+const TAG: u8 = 0x14;
 
-/// Domain tag for the fixed arity-2 node merge ([`hash_pair`]);
-/// morps-hash's `MERKLE_NODE`.
-const TAG_PAIR: u8 = 0x11;
-
-/// Sponge width in bytes (`Keccak-f[1600]`).
-const WIDTH: usize = 200;
-
-/// Duplex rate in bytes (1088 bits). Capacity is `WIDTH - RATE` = 512 bits,
-/// never touched by input — which is what carries security.
+/// SHA3-256's rate in bytes (1088 bits). The capacity is 512 bits.
 const RATE: usize = 136;
 
-/// The overwrite-mode duplex sponge, operation-for-operation the sponge of
-/// morps-hash (itself spongefish's `Keccak` duplex): `absorb` **overwrites**
-/// rate positions rather than XOR-ing them, permuting when the rate fills;
-/// `squeeze` reads them, permuting when they are exhausted.
-struct Sponge {
-    state: [u8; WIDTH],
-    absorb_pos: usize,
-    squeeze_pos: usize,
-}
+/// Payload bytes of a rate block: lanes 0–15. Lane 16 is the side channel.
+const PAYLOAD: usize = 128;
 
-impl Sponge {
-    fn new() -> Self {
-        Self {
-            state: [0u8; WIDTH],
-            absorb_pos: 0,
-            squeeze_pos: RATE,
+/// Hash an arbitrary byte string: the one hash, of the payload
+/// `len(data) as u64 LE ‖ data` (see the module docs).
+pub fn hash_bytes(data: &[u8]) -> Digest {
+    let mut lanes = [0u64; 25];
+    let (mut rest, mut head) = (data, 8);
+    loop {
+        let mut block = [0u8; RATE];
+        if head == 8 {
+            block[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            block[PAYLOAD] = TAG;
         }
-    }
-
-    /// `Keccak-f[1600]` on the byte state, read and written as little-endian
-    /// lanes (the lane encoding Keccak defines).
-    fn permute(&mut self) {
-        let mut lanes = [0u64; 25];
-        let (bytes, _) = self.state.as_chunks::<8>();
-        for (lane, chunk) in lanes.iter_mut().zip(bytes) {
-            *lane = u64::from_le_bytes(*chunk);
+        let (chunk, tail) = rest.split_at(rest.len().min(PAYLOAD - head));
+        block[head..head + chunk.len()].copy_from_slice(chunk);
+        if tail.is_empty() {
+            // FIPS 202's close: after the tag in a one-block message,
+            // after the payload's last byte otherwise.
+            let end = if head == 8 { PAYLOAD + 1 } else { chunk.len() };
+            block[end] ^= 0x06;
+            block[RATE - 1] ^= 0x80;
+        }
+        for (lane, bytes) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*bytes);
         }
         keccak::f1600(&mut lanes);
-        let (bytes, _) = self.state.as_chunks_mut::<8>();
-        for (lane, chunk) in lanes.iter().zip(bytes) {
-            *chunk = lane.to_le_bytes();
+        if tail.is_empty() {
+            break;
         }
+        (rest, head) = (tail, 0);
     }
-
-    fn absorb(&mut self, mut input: &[u8]) {
-        self.squeeze_pos = RATE;
-        while !input.is_empty() {
-            if self.absorb_pos == RATE {
-                self.permute();
-                self.absorb_pos = 0;
-            } else {
-                let n = input.len().min(RATE - self.absorb_pos);
-                let (chunk, rest) = input.split_at(n);
-                self.state[self.absorb_pos..self.absorb_pos + n].copy_from_slice(chunk);
-                self.absorb_pos += n;
-                input = rest;
-            }
-        }
-    }
-
-    fn squeeze(&mut self, mut output: &mut [u8]) {
-        if output.is_empty() {
-            return;
-        }
-        self.absorb_pos = 0;
-        while !output.is_empty() {
-            if self.squeeze_pos == RATE {
-                self.squeeze_pos = 0;
-                self.permute();
-            }
-            let n = output.len().min(RATE - self.squeeze_pos);
-            let (chunk, rest) = output.split_at_mut(n);
-            chunk.copy_from_slice(&self.state[self.squeeze_pos..self.squeeze_pos + n]);
-            self.squeeze_pos += n;
-            output = rest;
-        }
-    }
-}
-
-/// Squeeze a digest out of a fresh sponge that has absorbed `f`'s writes.
-#[inline]
-fn digest_of(f: impl FnOnce(&mut Sponge)) -> Digest {
-    let mut sponge = Sponge::new();
-    f(&mut sponge);
     let mut out = [0u8; 32];
-    sponge.squeeze(&mut out);
+    for (bytes, lane) in out.as_chunks_mut::<8>().0.iter_mut().zip(&lanes) {
+        *bytes = lane.to_le_bytes();
+    }
     out
 }
 
-/// Hash an arbitrary byte string (tagged and length-prefixed).
-pub fn hash_bytes(data: &[u8]) -> Digest {
-    digest_of(|s| {
-        s.absorb(&[TAG_BYTES]);
-        s.absorb(&(data.len() as u64).to_le_bytes());
-        s.absorb(data);
-    })
-}
-
-/// Hash two digests into one (the arity-2 MMR node merge).
+/// Hash two digests into one (the arity-2 MMR node merge): [`hash_bytes`]
+/// of `0x2f ‖ left ‖ right`.
 pub fn hash_pair(left: &Digest, right: &Digest) -> Digest {
-    digest_of(|s| {
-        s.absorb(&[TAG_PAIR]);
-        s.absorb(left);
-        s.absorb(right);
-    })
+    let mut node = [crate::resource::id::tag::NODE; 65];
+    node[1..33].copy_from_slice(left);
+    node[33..].copy_from_slice(right);
+    hash_bytes(&node)
 }
 
 /// Adapter implementing the [`sparse_merkle_tree`] byte-sink [`Hasher`] on
@@ -211,8 +154,8 @@ mod tests {
         let r = hash_bytes(b"right");
         let node = hash_pair(&l, &r);
 
-        // The two absorptions are tagged apart, so a node merge can never be
-        // passed off as a hash of the concatenated operands.
+        // A node merge opens with its own tag, so it can never be passed
+        // off as a hash of the concatenated operands.
         let mut concat = Vec::new();
         concat.extend_from_slice(&l);
         concat.extend_from_slice(&r);
@@ -231,12 +174,11 @@ mod tests {
         assert_ne!(a, hash_bytes(&tweaked));
     }
 
-    /// Pin the wire format against digests computed by morps-hash itself
-    /// (`hash_leaf` / `hash_node`): these are consensus preimages, and the
-    /// bit-compatibility with MORPS is load-bearing, so an accidental change
-    /// to the tags, the framing, or the sponge must fail here. The 127- and
-    /// 128-byte inputs straddle the rate boundary (tag + length frame + 127
-    /// bytes = exactly one 136-byte block).
+    /// Pin the format against digests computed by the MORPS reference
+    /// (`python/morpsa/sponge.py`, `fresh_hash(0x14, len ‖ data)`): these
+    /// are consensus preimages, so an accidental change to the tag, the
+    /// framing or the padding must fail here. The 120-byte input fills one
+    /// block's payload exactly, and the 248-byte one two.
     #[test]
     fn matches_morps_hash_vectors() {
         let kat = |digest: Digest, expected_hex: &str| {
@@ -244,27 +186,35 @@ mod tests {
         };
         kat(
             hash_bytes(b""),
-            "6d5f5c9265ca2d3c50dd803e89e7b62ae123c6e56af64444d73d2940fae93886",
+            "7503f2cfe87870f46d636bdbb72f31590e32aa8ac8d570afc076169b99e92dfa",
         );
         kat(
             hash_bytes(b"abc"),
-            "d2f388d2061b738806ab6de2e00524a829d9479cc069a1633c776465697f45d3",
+            "b4fe9697495440b1fb987b1f830f97f3d8de83bf192a839c51c119c8e09325ac",
         );
         kat(
-            hash_bytes(&[0xab; 127]),
-            "d738ec95491ec86d02a10dbe97235d6c1d8cdb295e357417a4a43e623f8e9f41",
+            hash_bytes(&[0xab; 119]),
+            "28a24255171e491c30b846725474ece5e5d2a46392e0fd228b482401e78f5b12",
         );
         kat(
-            hash_bytes(&[0xab; 128]),
-            "fb72dea76121522a7ecf1f8130e7ea4e88ff3b91752560d3abb25ff7445f2f72",
+            hash_bytes(&[0xab; 120]),
+            "8d2ad9231bd7f21001ee885e5a544e8369cbffd90f2e8d145328f1b351ebbfdc",
+        );
+        kat(
+            hash_bytes(&[0xab; 121]),
+            "83fc4199dab9ab0c558aa27d6c6612dac5988b27112ef44ea6772f1cc82807a5",
+        );
+        kat(
+            hash_bytes(&[0xab; 248]),
+            "ee9ea8ddddac51df94a48ee8463d65abf4a0307c317d419714ed741220561ad3",
         );
         kat(
             hash_bytes(&[0xab; 4096]),
-            "16a4ac5dee81ab5c5435c0e52855d3680e326b1db4d76757b743daaa0c7ba9fb",
+            "3d6322729f43c7f9eb63829a3bdbc977341dc5721ef80852210034e896f5d5bb",
         );
         kat(
             hash_pair(&[7u8; 32], &[9u8; 32]),
-            "de7f3fe99f9f2aa28903b74e2b55a18cd593d81c7ee5968e523754eeacef5856",
+            "6f5f4f3acd9c8557ccdb01e5472a786f68402de88d2f19a416ea792b1b6a7d13",
         );
     }
 

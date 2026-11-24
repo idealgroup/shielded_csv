@@ -243,6 +243,8 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 32 holds state under consensus version 18's hashes: every
+// commitment, identifier and root a format 31 keyfile holds changed.
 // Format 31 adds the consensus uniqueness window to the account, prepared
 // sigil and coin proof statements, so a proof verifies only under the window
 // it was made for.
@@ -267,7 +269,7 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 31;
+const KEYFILE_FORMAT: u32 = 32;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Address keys).
