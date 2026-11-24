@@ -2455,11 +2455,31 @@ where
 {
     let watched = publisher.lock().await.watched();
     for (bid, bytes, handles) in watched {
-        if !crate::publisher::known(da, &handles).await? {
-            let handle = da.publish(&bytes).await?;
-            println!("republished a payload the DA layer lost: {handle:?}");
-            publisher.lock().await.broadcast(bid, handle);
-        }
+        let republished = match crate::publisher::known(da, &handles).await {
+            Ok(true) => continue,
+            Ok(false) => da.publish(&bytes).await,
+            Err(error) => Err(error),
+        };
+        let handle = match republished {
+            Ok(handle) => handle,
+            // Nothing a dead bundle carries can be accepted, so no receipt
+            // waits on it: the bundles behind it, which may hold its sigils'
+            // replacements, still go out, whether the backend could not say
+            // if it has the bundle or refused it. It is kept as it is and
+            // tried again next round.
+            Err(error) => {
+                if !publisher.lock().await.is_dead_payload(&bytes) {
+                    return Err(error);
+                }
+                eprintln!(
+                    "flush error: looking for or republishing a bundle whose sigils have all \
+                     expired: {error:?}"
+                );
+                continue;
+            }
+        };
+        println!("republished a payload the DA layer lost: {handle:?}");
+        publisher.lock().await.broadcast(bid, handle);
     }
     let mut remaining = publisher.lock().await.ready_items();
     while remaining > 0 {
@@ -2963,6 +2983,227 @@ payout_secret = "{}"
         assert_eq!(pending.len(), 4);
         flush_round(&publisher, &da).await.unwrap();
         assert_eq!(da.tip_height().await.unwrap(), Some(3));
+    }
+
+    /// A DA backend that refuses payloads longer than `cap` bytes.
+    #[derive(Clone)]
+    struct CappedDa {
+        inner: MemoryDa,
+        cap: Arc<std::sync::atomic::AtomicUsize>,
+        /// Whether `known` fails, as a backend that cannot be reached.
+        deaf: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct CappedScanner(crate::da::memory::MemoryScanner);
+    impl crate::da::NullifierScanner for CappedScanner {
+        type Error = &'static str;
+        type Block = crate::da::memory::MemoryBlock;
+        async fn next_block(&mut self) -> Result<Self::Block, Self::Error> {
+            Ok(self.0.next_block().await.unwrap())
+        }
+        async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+            Ok(self.0.try_next_block().await.unwrap())
+        }
+    }
+    impl NullifierDa for CappedDa {
+        type Error = &'static str;
+        type Handle = crate::da::memory::MemoryHandle;
+        type Scanner = CappedScanner;
+        const MAY_LAG: bool = false;
+        async fn publish(&self, bytes: &[u8]) -> Result<Self::Handle, Self::Error> {
+            if bytes.len() > self.cap.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("payload too large");
+            }
+            Ok(self.inner.publish(bytes).await.unwrap())
+        }
+        async fn known(&self, handle: &Self::Handle) -> Result<bool, Self::Error> {
+            if self.deaf.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("status unavailable");
+            }
+            Ok(self.inner.known(handle).await.unwrap())
+        }
+        async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(self.inner.tip_height().await.unwrap())
+        }
+        async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+            Ok(self.inner.block_hash(height).await.unwrap())
+        }
+        fn scanner(&self, from: u32) -> Self::Scanner {
+            CappedScanner(self.inner.scanner(from))
+        }
+    }
+
+    /// A bundle whose sigils have all expired is still retried, but a DA
+    /// backend refusing it does not stop the bundles behind it, which carry
+    /// its sigils' replacements. A refused bundle with a live sigil does
+    /// stop the round. Both flush paths behave the same.
+    #[tokio::test]
+    async fn a_refused_retry_of_an_expired_bundle_does_not_hold_back_fresh_bundles() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        use std::sync::atomic::Ordering;
+        for through_node_loop in [true, false] {
+            let da = CappedDa {
+                inner: MemoryDa::default(),
+                cap: Arc::new(usize::MAX.into()),
+                deaf: Arc::new(false.into()),
+            };
+            let mut publisher = Publisher::new(
+                da.clone(),
+                PublisherConfig {
+                    max_bundle_size: 8,
+                    max_queue: 8,
+                    uniqueness_window: 8,
+                    max_anchor_age: 4,
+                },
+                test_publisher(),
+            );
+            // Signed and logged, never broadcast: two sigils, so the larger.
+            publisher.submit(sigil(1)).unwrap();
+            publisher.submit(sigil(2)).unwrap();
+            let (expired, expired_bytes) = publisher.next_bundle().unwrap();
+            for height in 1..=4 {
+                let root = publisher.validator().lock().unwrap().root();
+                let filler = sigil_anchored(1_000 + height, root);
+                publisher.ingest_block(height as u32, [bundle(&[filler])]);
+            }
+            assert!(publisher.is_dead_payload(&expired_bytes));
+            let root = publisher.validator().lock().unwrap().root();
+            let replacement = sigil_anchored(1, root);
+            publisher.submit(replacement).unwrap();
+            da.cap.store(expired_bytes.len() - 1, Ordering::SeqCst);
+
+            let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+            let flush = async |publisher: &SharedPublisher<CappedDa, Pruned>| {
+                if through_node_loop {
+                    flush_round(publisher, &da).await
+                } else {
+                    publisher.lock().await.flush().await.map(|_| ())
+                }
+            };
+            flush(&publisher).await.unwrap();
+            let sent = da.inner.payloads(0).unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_ne!(sent[0], expired_bytes, "the replacement's bundle");
+            assert!(da.inner.payloads(1).is_none());
+            // The expired bundle is kept, byte for byte, for the next round.
+            flush(&publisher).await.unwrap();
+            assert!(da.inner.payloads(1).is_none());
+            assert_eq!(publisher.lock().await.in_flight_bundles().len(), 2);
+            da.cap.store(usize::MAX, Ordering::SeqCst);
+            flush(&publisher).await.unwrap();
+            assert_eq!(
+                da.inner.payloads(1).unwrap(),
+                std::slice::from_ref(&expired_bytes)
+            );
+
+            // It lands, with its sigils refused, and is then disconnected:
+            // watched again, though no longer in flight, and still expired.
+            // Neither a status check that fails nor a refused rebroadcast
+            // holds back the next sigil's bundle.
+            let mut held = publisher.lock().await;
+            let landed = da.inner.payloads(0).unwrap();
+            assert_eq!(held.ingest_block(5, landed).accepted, 1);
+            assert_eq!(held.ingest_block(6, [expired_bytes.clone()]).accepted, 0);
+            assert!(held.in_flight_bundles().is_empty());
+            held.reorganised(5);
+            assert!(held.watched().iter().any(|(bid, ..)| *bid == expired));
+            let root = held.validator().lock().unwrap().root();
+            let next = sigil_anchored(6, root);
+            held.submit(next).unwrap();
+            drop(held);
+            da.deaf.store(true, Ordering::SeqCst);
+            flush(&publisher).await.unwrap();
+            assert_eq!(da.inner.payloads(2).unwrap().len(), 1, "the next bundle");
+            da.deaf.store(false, Ordering::SeqCst);
+            // The DA chain loses the expired bundle's block and the next.
+            da.inner.reorg(0);
+            da.cap.store(expired_bytes.len() - 1, Ordering::SeqCst);
+            let root = publisher.lock().await.validator().lock().unwrap().root();
+            publisher
+                .lock()
+                .await
+                .submit(sigil_anchored(7, root))
+                .unwrap();
+            flush(&publisher).await.unwrap();
+            assert_eq!(publisher.lock().await.pending(), 0);
+            // The lost live bundle went out again and the new one after it;
+            // the expired one, refused, did not.
+            assert_eq!(da.inner.tip_height().await.unwrap(), Some(2));
+            for height in 1..=2 {
+                assert_ne!(
+                    da.inner.payloads(height).unwrap(),
+                    std::slice::from_ref(&expired_bytes)
+                );
+            }
+            da.cap.store(usize::MAX, Ordering::SeqCst);
+            da.deaf.store(false, Ordering::SeqCst);
+
+            // A refused bundle that holds a live sigil ends the round.
+            let mut held = publisher.lock().await;
+            let root = held.validator().lock().unwrap().root();
+            held.submit(sigil_anchored(3, root)).unwrap();
+            held.submit(sigil_anchored(4, root)).unwrap();
+            held.next_bundle().unwrap();
+            held.submit(sigil_anchored(5, root)).unwrap();
+            drop(held);
+            let tip = da.inner.tip_height().await.unwrap();
+            da.cap.store(0, Ordering::SeqCst);
+            assert_eq!(flush(&publisher).await, Err("payload too large"));
+            assert_eq!(da.inner.tip_height().await.unwrap(), tip);
+            // So does a status check that fails while a live bundle waits.
+            da.cap.store(usize::MAX, Ordering::SeqCst);
+            da.deaf.store(true, Ordering::SeqCst);
+            assert_eq!(flush(&publisher).await, Err("status unavailable"));
+        }
+    }
+
+    /// A bundle the ledger accepted a sigil of keeps its place when a DA
+    /// reorganisation disconnects it, however old its anchors: a node
+    /// rebuilding the ledger needs it back ahead of the bundles that build
+    /// on it, so a refused repost ends the round and nothing overtakes it.
+    #[tokio::test]
+    async fn a_refused_retry_of_an_orphaned_bundle_the_ledger_accepted_ends_the_round() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        use std::sync::atomic::Ordering;
+        let da = CappedDa {
+            inner: MemoryDa::default(),
+            cap: Arc::new(usize::MAX.into()),
+            deaf: Arc::new(false.into()),
+        };
+        da.inner.mine(vec![]);
+        let mut publisher = Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                max_queue: 8,
+                uniqueness_window: 32,
+                max_anchor_age: 4,
+            },
+            test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        let (accepted, bytes) = publisher.next_bundle().unwrap();
+        publisher.broadcast(accepted, da.publish(&bytes).await.unwrap());
+        assert_eq!(publisher.ingest_block(1, [bytes.clone()]).accepted, 1);
+        for height in 2..=5 {
+            let root = publisher.validator().lock().unwrap().root();
+            let filler = sigil_anchored(1_000 + height, root);
+            publisher.ingest_block(height as u32, [bundle(&[filler])]);
+        }
+        // Its block is orphaned, and the backend will not take it back.
+        publisher.reorganised(0);
+        da.inner.reorg(0);
+        da.cap.store(bytes.len() - 1, Ordering::SeqCst);
+        assert!(!publisher.is_dead_payload(&bytes));
+        let root = publisher.validator().lock().unwrap().root();
+        publisher.submit(sigil_anchored(2, root)).unwrap();
+        let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+        assert_eq!(flush_round(&publisher, &da).await, Err("payload too large"));
+        assert_eq!(
+            publisher.lock().await.flush().await.map(|_| ()),
+            Err("payload too large")
+        );
+        assert_eq!(da.inner.tip_height().await.unwrap(), Some(0));
+        assert_eq!(publisher.lock().await.pending(), 1);
     }
 
     /// Under validator sequencing, a block is in the validator's ledger and

@@ -309,6 +309,11 @@ struct Inner {
     /// where a root-qualified lookup shows a sigil whose block has no
     /// complete entry.
     by_root_nullifier: HashMap<(String, String), (usize, usize)>,
+    /// Nullifier hex → every root under which a sigil under it was
+    /// accepted, as the scan verified against the ledger: each use of the
+    /// key, which consensus allows again after `B` blocks, kept whatever the
+    /// ledger's retention.
+    accepted_under: HashMap<String, Vec<String>>,
     /// The blocks that hold a bundle landing there now, in order: block
     /// `landed[i]` is number `i + 1`. Kept as blocks are inserted, so a
     /// listing reads only its page.
@@ -427,6 +432,24 @@ impl PublicationIndex {
             block_hash: block.block_hash.clone(),
             number: inner.landed.partition_point(|&landed| landed <= b),
         })
+    }
+
+    /// Every ledger root under which a sigil with this nullifier was
+    /// accepted, as indexed: one per use of the key. The caller orders them
+    /// by the ledger's history, which is what decides which use came first.
+    pub fn accepted_under(&self, nullifier: &[u8; 32]) -> Vec<StateRoot> {
+        let inner = self.0.lock().unwrap();
+        inner
+            .accepted_under
+            .get(&hex::encode(nullifier))
+            .into_iter()
+            .flatten()
+            .filter_map(|root| {
+                Some(StateRoot(
+                    <[u8; 32]>::try_from(hex::decode(root).ok()?).ok()?,
+                ))
+            })
+            .collect()
     }
 
     /// The earliest DA block still indexed that carries the complete
@@ -612,6 +635,7 @@ impl Inner {
         self.by_ordinal.clear();
         self.by_nullifier.clear();
         self.by_root_nullifier.clear();
+        self.accepted_under.clear();
         self.landed.clear();
         self.seen.clear();
         for block in retained {
@@ -666,6 +690,10 @@ impl Inner {
             for nullifier in &tx.nullifiers {
                 self.by_root_nullifier
                     .insert((block.root.clone(), nullifier.clone()), (b, t));
+                let roots = self.accepted_under.entry(nullifier.clone()).or_default();
+                if !roots.contains(&block.root) {
+                    roots.push(block.root.clone());
+                }
                 if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
                     && earlier < b
                 {

@@ -15,14 +15,14 @@ def startup_index(path):
     db = sqlite3.connect(path)
     db.executescript('''
         PRAGMA journal_mode=WAL;
-        PRAGMA user_version=7;
+        PRAGMA user_version=8;
         CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
         INSERT INTO progress VALUES (1,0);
         CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
         CREATE INDEX unposted ON blocks(batch,ordinal);
         CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB,
             handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]',
-            ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
+            ingested INTEGER NOT NULL DEFAULT 0, refused TEXT, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
         CREATE TABLE carriers (handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);
     ''')
     db.commit()

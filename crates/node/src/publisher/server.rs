@@ -184,7 +184,8 @@ fn submit_error_message(e: SubmitError) -> &'static str {
             "in-ledger: another sigil spent this nullifier within the uniqueness window"
         }
         SubmitError::Conflict => {
-            "conflict: a different sigil under this nullifier is queued or in flight"
+            "conflict: a different sigil under this nullifier is queued or in flight and still \
+             admissible"
         }
         SubmitError::Backlogged => {
             "backlogged: the queue is too long for this anchor to stay admissible; resend later"

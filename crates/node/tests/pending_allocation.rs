@@ -174,6 +174,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
             "id": hex::encode(bundles[1].id()),
             "txids": [handles[1]],
             "nullifiers": [sigil(3).nullifier().to_string()],
+            "expired": [],
         }])
     );
     assert_eq!(pending["in_flight"]["id"], hex::encode(bundles[0].id()));

@@ -32,7 +32,10 @@
 //!   order, [`MAX_PENDING_BUNDLES`] bundles in all, and `in_flight_count`
 //!   counts every unconfirmed bundle.
 //!   Each bundle has its own `id` (the digest of its signed bytes), `txids`
-//!   and `nullifiers`. Under validator
+//!   and `nullifiers`, and `expired`, those of its nullifiers whose sigils'
+//!   anchors have expired and so are no longer pending. `landed` gives,
+//!   for a nullifier listed as expired, where its replacement landed once
+//!   the index has it: a publication above its sigil's anchor block. Under validator
 //!   sequencing, posted batches appear under `/blocks`.
 //! - `GET /bundle/{txid}` — the publication a DA transaction carried,
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
@@ -88,9 +91,9 @@ use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
 use crate::rpc::reading;
-use glass_core::claim::sigil::{PublishedSigil, Sigil, anchor_groups, decode_bundle};
-use glass_core::ledger::SigilStore;
+use glass_core::claim::sigil::{Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
+use glass_core::ledger::{SigilStore, StateRoot};
 use glass_core::parameters::Sequencing;
 
 const DEFAULT_LIMIT: usize = 20;
@@ -109,9 +112,66 @@ pub type Source<T> = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = T> + Send>> + S
 pub struct Pending {
     queued: Vec<String>,
     queued_count: usize,
+    /// Where the replacement of a sigil listed as `expired` in a bundle
+    /// landed, by nullifier, when the publication index has it. Filled in
+    /// for every reader alike, so that no wallet has to name such a key to
+    /// the server to learn it.
+    landed: std::collections::BTreeMap<String, crate::publications::PublicationLocation>,
+    /// For each expired nullifier, the history ordinal from which a sigil
+    /// under it is a replacement ([`replacements_from`](crate::publisher::replacements_from)), and the
+    /// ledger to order the roots it was accepted under by.
+    #[serde(skip)]
+    replacements: Replacements,
     in_flight: Option<InFlightView>,
     additional_in_flight: Vec<InFlightView>,
     in_flight_count: usize,
+}
+
+impl Pending {
+    /// Fill in `landed` from the publication index. Of the roots it holds
+    /// a nullifier accepted under, the replacement's is the one of the
+    /// earliest block at or after its start, by ledger ordinal, whatever
+    /// the DA heights; its carrier is the one the index has under that root.
+    /// A handful of map lookups per nullifier, however long the history.
+    fn locate_expired(&mut self, index: &PublicationIndex) {
+        let Some(ordinal) = &self.replacements.ordinal else {
+            return;
+        };
+        for (nullifier, start) in &self.replacements.from {
+            let Some(root) = index
+                .accepted_under(&nullifier.0)
+                .into_iter()
+                .filter_map(|root| Some((ordinal(&root)?, root)))
+                .filter(|(at, _)| at >= start)
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, root)| root)
+            else {
+                continue;
+            };
+            if let Some(location) = index.publication_under_root(&root, &nullifier.0) {
+                self.landed.insert(nullifier.to_string(), location);
+            }
+        }
+    }
+}
+
+/// The ledger's history ordinal of a root, if it has the root.
+type OrdinalOf = Arc<dyn Fn(&StateRoot) -> Option<u64> + Send + Sync>;
+
+/// What [`Pending::locate_expired`] needs from the publisher: the starts
+/// and a reading of the ledger's history ordinal of a root.
+#[derive(Default)]
+struct Replacements {
+    from: Vec<(Nullifier, u64)>,
+    ordinal: Option<OrdinalOf>,
+}
+
+impl std::fmt::Debug for Replacements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replacements")
+            .field("from", &self.from)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +182,10 @@ struct InFlightView {
     /// The DA backend's handles, serialised: transaction ids on Mutinynet.
     txids: Vec<serde_json::Value>,
     nullifiers: Vec<String>,
+    /// Those of `nullifiers` whose sigils' anchors have expired: the bundle
+    /// still has to land, but consensus will refuse them, so they are not
+    /// pending, and a replacement under the same nullifier may have landed.
+    expired: Vec<String>,
 }
 
 /// Where the explorer reads the publisher's unconfirmed sigils.
@@ -141,23 +205,50 @@ where
             let queued = publisher.queued_nullifiers(MAX_PENDING);
             let queued_count = publisher.pending();
             let (bundles, in_flight_count) = publisher.in_flight_page(MAX_PENDING_BUNDLES);
+            let expired: Vec<_> = bundles
+                .iter()
+                .map(|bundle| publisher.dead_in_flight(&bundle.id()))
+                .collect();
+            let ledger = publisher.validator().clone();
             drop(publisher);
-            let mut views = bundles.into_iter().map(|bundle| InFlightView {
-                id: hex::encode(bundle.id()),
-                txids: bundle
-                    .handles
-                    .iter()
-                    .filter_map(|h| serde_json::to_value(h).ok())
-                    .collect(),
-                nullifiers: bundle
-                    .nullifiers()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            });
+            let replacements = Replacements {
+                from: crate::publisher::replacements_from(
+                    &expired.iter().flatten().copied().collect::<Vec<_>>(),
+                ),
+                ordinal: Some(Arc::new(move |root: &StateRoot| {
+                    ledger
+                        .lock()
+                        .unwrap()
+                        .history_leaf_count_of(&root.0)?
+                        .checked_sub(1)
+                })),
+            };
+            let mut views =
+                bundles
+                    .into_iter()
+                    .zip(expired)
+                    .map(|(bundle, expired)| InFlightView {
+                        expired: expired
+                            .iter()
+                            .map(|(nullifier, _)| nullifier.to_string())
+                            .collect(),
+                        id: hex::encode(bundle.id()),
+                        txids: bundle
+                            .handles
+                            .iter()
+                            .filter_map(|h| serde_json::to_value(h).ok())
+                            .collect(),
+                        nullifiers: bundle
+                            .nullifiers()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                    });
             Pending {
                 queued: queued.iter().map(ToString::to_string).collect(),
                 queued_count,
+                landed: Default::default(),
+                replacements,
                 in_flight: views.next(),
                 additional_in_flight: views.collect(),
                 in_flight_count,
@@ -931,7 +1022,11 @@ async fn block(State(state): State<ExplorerState>, Path(ordinal): Path<u64>) -> 
 
 async fn pending_sigils(State(state): State<ExplorerState>) -> impl IntoResponse {
     match &state.pending {
-        Some(pending) => Json(pending().await),
+        Some(pending) => {
+            let mut pending = pending().await;
+            pending.locate_expired(&state.index);
+            Json(pending)
+        }
         None => Json(Pending::default()),
     }
 }
@@ -1227,6 +1322,109 @@ mod tests {
             let response = bundle(State(state.clone()), Path(absent.to_string())).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{absent:?}");
         }
+    }
+
+    /// `/pending` says which of the sigils in a listed bundle have expired
+    /// and where a replacement of one landed, so a reader neither counts
+    /// them as pending nor has to ask about one by name. The replacement is
+    /// told by ledger ordinal, not DA height: one rescanned at a height no
+    /// greater than the expired anchor's block is found, and still found
+    /// once it has left the uniqueness window, while an earlier use of the
+    /// key, even carried again later, is not a replacement. A queued sigil
+    /// that expires is dropped, not listed.
+    #[tokio::test]
+    async fn pending_names_expired_sigils_and_locates_their_replacements() {
+        use crate::publications::PublishedBlock;
+        use glass_core::testing::{bundle, sigil_anchored};
+        let da = MemoryDa::default();
+        let mut publisher = Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                max_queue: 8,
+                uniqueness_window: 4,
+                max_anchor_age: 4,
+            },
+            test_publisher(),
+        );
+        let root = |publisher: &Publisher<MemoryDa>| publisher.validator().lock().unwrap().root();
+        let index = PublicationIndex::default();
+        let record = |publisher: &Publisher<MemoryDa>, height: u32, payload: &[u8]| {
+            for block in PublishedBlock::scanned(
+                height,
+                [height as u8; 32],
+                [(format!("tx{height}"), payload)],
+                &*publisher.validator().lock().unwrap(),
+            ) {
+                index.record(block).unwrap();
+            }
+        };
+        // The second key is used once, long before: four blocks later the
+        // window lets it be used again.
+        let earlier = bundle(&[sigil(2)]);
+        assert_eq!(publisher.ingest_block(1, [earlier.clone()]).accepted, 1);
+        record(&publisher, 1, &earlier);
+        for height in 2..=5 {
+            let filler = sigil_anchored(1_000 + height, root(&publisher));
+            publisher.ingest_block(height as u32, [bundle(&[filler])]);
+            // A later copy of that publication, at a DA height above the
+            // expired sigils' anchor block.
+            if height == 2 {
+                record(&publisher, 7, &earlier);
+            }
+        }
+        // Two sigils go out in a bundle that never lands, and one waits.
+        publisher
+            .submit(sigil_anchored(1, root(&publisher)))
+            .unwrap();
+        publisher
+            .submit(sigil_anchored(2, root(&publisher)))
+            .unwrap();
+        publisher.flush().await.unwrap();
+        publisher
+            .submit(sigil_anchored(3, root(&publisher)))
+            .unwrap();
+        for height in 6..=9 {
+            let filler = sigil_anchored(1_000 + height, root(&publisher));
+            publisher.ingest_block(height as u32, [bundle(&[filler])]);
+        }
+        // The replacement of the first lands, rescanned after a DA
+        // reorganisation at the height of the expired sigils' anchor block.
+        let payload = bundle(&[sigil_anchored(1, root(&publisher))]);
+        assert_eq!(publisher.ingest_block(5, [payload.clone()]).accepted, 1);
+        record(&publisher, 5, &payload);
+        // It is still found after it leaves the uniqueness window, and the
+        // pruned ledger no longer holds its block.
+        for height in 11..=16 {
+            let filler = sigil_anchored(1_000 + height, root(&publisher));
+            publisher.ingest_block(height as u32, [bundle(&[filler])]);
+        }
+        assert!(
+            !publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .window()
+                .is_spent(&sigil(1).nullifier())
+        );
+
+        let mut pending = pending_from(Arc::new(tokio::sync::Mutex::new(publisher)))().await;
+        pending.locate_expired(&index);
+
+        let hex = |i| sigil(i).nullifier().to_string();
+        assert!(pending.queued.is_empty(), "dropped as it expired");
+        assert_eq!(pending.queued_count, 0);
+        let carrier = pending.in_flight.unwrap();
+        assert_eq!(carrier.nullifiers.len(), 2);
+        assert_eq!(carrier.expired, carrier.nullifiers);
+        assert_eq!(pending.landed.len(), 1);
+        assert_eq!(pending.landed[&hex(1)].txid, "tx5");
+        assert_eq!(pending.landed[&hex(1)].height, 5);
+        assert_eq!(
+            index.publication(&sigil(2).nullifier().0).unwrap().txid,
+            "tx7"
+        );
+        assert!(!pending.landed.contains_key(&hex(2)), "an earlier use");
     }
 
     /// `/pending` lists the first `MAX_PENDING` queued nullifiers and counts
