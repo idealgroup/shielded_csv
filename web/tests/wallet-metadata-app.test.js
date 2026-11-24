@@ -2522,7 +2522,7 @@ test("real App: a request is sent to a contact and taken back", async () => {
     await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,"dinner"]');
     await app.click("Activity"); await app.click("Request");
-    assert.match(app.host.textContent, /1 request sent/);
+    assert.match(app.host.textContent, /1 open request/);
     await app.click("Edit Alice");
     assert.match(app.host.textContent, /Requests sent/);
     await app.click("Cancel the request for ₿ 5");

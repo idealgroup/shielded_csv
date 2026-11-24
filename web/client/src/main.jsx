@@ -2295,6 +2295,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
                 <ContactRows
                   contacts={contacts}
                   introductions={book.introductions}
+                  sent={book.sent}
                   verb="Pay"
                   message={recipientError || sendError ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
                   allContacts={book.contacts}
@@ -3109,6 +3110,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
               <ContactRows
                 contacts={listed}
                 introductions={filter.trim() ? [] : book.introductions}
+                sent={book.sent}
                 empty={named.length === 0}
                 faucet={faucetRow}
                 message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null}
@@ -3345,10 +3347,12 @@ function CardMessage({ message }) {
 // last otherwise, with no pen. `message` is the card's first row; a view's
 // own takes its place while it shows. `allContacts`: every contact, which the
 // form checks a new name against.
-function ContactRows({ contacts, allContacts, introductions = [], empty, verb = "Ask", faucet, message, panel, onPanel, nameField, actions, onPick, onPickFaucet, onEdit, onIntroduction }) {
+function ContactRows({ contacts, allContacts, introductions = [], sent = [], empty, verb = "Ask", faucet, message, panel, onPanel, nameField, actions, onPick, onPickFaucet, onEdit, onIntroduction }) {
   const [own, setOwn] = useState(null);
   useEffect(() => setOwn(null), [panel.view]);
   const view = panel.view;
+  // Requests sent to a contact stay listed once settled; only open ones are counted.
+  const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
   const faucetRow = faucet && (
     <div key="faucet" className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
       <PressDepth
@@ -3413,7 +3417,7 @@ function ContactRows({ contacts, allContacts, introductions = [], empty, verb = 
           >
             <span className="w-full truncate text-[14px] font-medium">{c.name}</span>
             <span className="w-full truncate text-[12px]">
-              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : c.requests.length ? `${c.requests.length} request${c.requests.length === 1 ? "" : "s"} sent` : hostOf(c.card_courier)}
+              {c.pending ? "Waiting for them to accept" : !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : hostOf(c.card_courier)}
             </span>
           </PressDepth>
           <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
