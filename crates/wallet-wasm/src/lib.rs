@@ -271,6 +271,15 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     ) {
         let _ = js_sys::Reflect::set(&value, &"reviewPayment".into(), &true.into());
     }
+    // A `pay` or `withdraw` refused, once, because an earlier one was cut
+    // short after it signed: this attempt made nothing, the earlier
+    // payments (`interruptedIds`) stand, and the refusal is not repeated.
+    // The browser must not offer the attempt again as a retry.
+    if let glass_wallet::service::Error::PaymentInterrupted { ids } = &e {
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paymentInterrupted".into(), &true.into());
+        let _ = js_sys::Reflect::set(&value, &"interruptedIds".into(), &ids.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }

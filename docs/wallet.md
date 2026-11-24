@@ -67,7 +67,8 @@ unmade for a caller that stopped waiting is saved, unmade, before the next
 call that can save the wallet or back it up (`settle`: `pay`, `withdraw`,
 `publish`, `ratchet`, `receive`, issuing an address, changing contacts and
 the rest, before it changes anything), and
-storage agrees with it again. A caller can
+storage agrees with it again. The same goes for an uncertain
+`withdraw` whose last save reported failure after writing. A caller can
 also stop while the save of a freshly signed sigil is under way, and storage
 may or may not hold the sigil. The next of those calls reads storage back
 first: a sigil storage holds stands, as after a process killed once its sigil
@@ -94,7 +95,7 @@ Web Lock across tabs):
   save stores it, and until then every open unmakes the coins again. Coins
   are unmade only if the wallet is exactly the recorded state plus those
   coins: no sigil pending, the payments its newest transfers and newest sent
-  coins, none finalised or a withdrawal, the anchor and received coins
+  coins, none finalised, the anchor and received coins
   unchanged, and the recorded state verifying under its proof and committing
   to the sent coins that are left. Anything else is treated as signed.
 - **A sigil was signed.** `publish` saves the signed sigil, with the coins
@@ -145,10 +146,53 @@ entries are deleted by the next pull, which finds them tombstoned. A caller
 stopped inside that save itself can still lose the answer with the record gone;
 one that pays under an intent is then refused when it asks again. `pay_deferred` records nothing: the faucet keeps
 its own record of each payout against the wallet's history, and after a
-restart publishes the coins it finds there. `withdraw` records nothing either:
-a withdrawal killed before its sigil was signed is not unmade, and its coin,
-kept with its opening ([Withdrawals](#withdrawals)), is finalised by the
-wallet's next sigil.
+restart publishes the coins it finds there.
+
+`withdraw` is covered as `pay` is. The save that holds a withdrawal's coin,
+its opening and its token records the same attempt, and the record is dropped
+once that `withdraw` has returned. A withdrawal stopped before anything was
+signed is unmade at the next open, or by the next `withdraw`, `pay`, `publish`
+or `create_outgoing_coin`: its coin and transfer go, and with them its entry
+in `Wallet::withdrawals`, so the script is not counted as withdrawn to
+([Withdrawals](#withdrawals)) and the token is not counted as used
+(`Wallet::used_withdrawal_token`). The claim, which is what gives the bridge
+the coin and spends the token, is made only after the sigil is signed. Before
+the coin is made the bridge has been asked two things that reserve nothing: at
+a gated bridge whether it would take the token (`POST /tokens/check`, which
+sends the whole token), and for Lightning whether it would pay the invoice
+(`POST /lightning/check`, which sends the invoice and the amount). So the
+bridge has seen the token, or the invoice and amount, but holds no claim: the
+token is still good and the invoice unclaimed. Making the withdrawal again
+then withdraws once. A withdrawal stopped after its sigil was
+signed stands with its opening: the next `withdraw` or `pay` is refused once
+with `Error::PaymentInterrupted`, and `publish`, `ratchet` and
+`claim_withdrawal` (`wallet withdrawals`) carry it on. Unlike a `pay` with
+time to wait, a `withdraw` that returns a publication failure keeps its
+unsigned coin and names it (`WithdrawalAfterSpend`): its caller was told, and
+`publish` signs for it. What the caller is told agrees with what a reopened
+wallet finds. If the save that drops the record fails and storage, read back,
+still holds the record, the record is kept in the running wallet too. A
+withdrawal with nothing signed would then be unmade by the next open, so it is
+unmade at once and the failure is the publication's own, naming no withdrawal:
+nothing was made, the token is not counted as used, and the browser does not
+mark it spent. One that signed stands either way, and the next `withdraw` or
+`pay` is refused once, in this process as after a reopen. If storage cannot be
+read back, it may hold the coin without the record or with it, and a reopen
+finds the one or the other: the record is kept in the running wallet, an
+unsigned withdrawal is unmade there, and the failure is
+`Error::PaymentOutcomeUncertain` (`reviewPayment` from the browser binding),
+naming no withdrawal. The browser then neither spends nor gives back the
+token: it stays reserved, and is settled from the stored wallet once no page
+holds it (`settleTokens`). Nor does it offer the withdrawal again: Send
+closes and the user is pointed at Activity, as for the one-time refusal
+below, since the withdrawal may still be in the stored wallet and for a
+Lightning address a new attempt fetches a new invoice. A caller that stops waiting on a `withdraw` (drops
+its future) has an unsigned withdrawal unmade before any other call can
+change or save the wallet, as for `pay`, so a later change is never saved
+over a record that a reopen would roll back. The browser binding marks the one-time refusal
+(`paymentInterrupted`, with `interruptedIds`), and the app then points at
+Activity instead of offering the attempt again
+([web app](../web/README.md#withdraw)).
 
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which

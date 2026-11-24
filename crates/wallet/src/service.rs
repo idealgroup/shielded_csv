@@ -741,10 +741,10 @@ pub enum Error {
     /// A payment intent was empty, too long
     /// ([`crate::wallet::INTENT_ID_BYTES`]), or named twice in one `pay`.
     InvalidIntent,
-    /// A `pay` was refused, and made nothing, because an earlier one never
-    /// returned (the process was killed, a browser tab closed) after its
-    /// sigil was signed: the payments `ids` were made then and stand. Told
-    /// once; the next `pay` goes ahead.
+    /// A `pay` or `withdraw` was refused, and made nothing, because an
+    /// earlier one never returned (the process was killed, a browser tab
+    /// closed) after its sigil was signed: the payments `ids` were made then
+    /// and stand. Told once; the next `pay` or `withdraw` goes ahead.
     PaymentInterrupted {
         ids: Vec<u64>,
     },
@@ -944,9 +944,10 @@ impl std::fmt::Display for Error {
             ),
             Error::PaymentInterrupted { ids } => write!(
                 f,
-                "nothing was paid now: an earlier pay was cut short after it signed, and its \
-                 payments {ids:?} are recorded in this wallet and stand; `publish` sends their \
-                 sigil, then `ratchet`; pay again only to pay a second time"
+                "nothing was paid now: an earlier pay or withdraw was cut short after it signed, \
+                 and its payments {ids:?} are recorded in this wallet and stand; `publish` sends \
+                 their sigil, then `ratchet`, and `withdrawals` claims a withdrawal among them; \
+                 pay or withdraw again only to do so a second time"
             ),
             Error::WithdrawalAfterSpend { id, key, cause } => write!(
                 f,
@@ -3183,7 +3184,75 @@ impl<P: AccountProver> WalletService<P> {
             .await
     }
 
+    /// A withdrawal is recorded as under way with the save that holds its
+    /// coin, as a payment is ([`Self::pay_inner`];
+    /// [`crate::wallet::PaymentAttempt`]), and the record dropped once the
+    /// attempt has returned. One that never returned and signed nothing is
+    /// unmade, here and at [`Self::open`], with its opening and token, so
+    /// withdrawing again withdraws once; one that signed stands, and this
+    /// withdrawal is refused once, naming it
+    /// ([`Error::PaymentInterrupted`]). The same goes for an earlier `pay`.
     async fn withdraw_opening<S, F>(
+        &mut self,
+        opening: WithdrawalOpening,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        reuse_script: bool,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.settle().await?;
+        // Before the reuse check: an unsigned coin to this script is
+        // unmade, not counted as a withdrawal to it.
+        if !self.unmake_interrupted()
+            && let Some(ids) = self.wallet.interrupted_payment().map(<[u64]>::to_vec)
+        {
+            self.refuse_interrupted().await;
+            return Err(Error::PaymentInterrupted { ids });
+        }
+        // A caller that stops waiting (drops this future) after the coin is
+        // saved leaves the record: it is acted on before another call can
+        // change or save the wallet, as for `pay`.
+        let active = ActivePayment::start(self);
+        let withdrawn = active
+            .0
+            .withdraw_attempt(opening, amount, token, reuse_script, timeout, sleep)
+            .await;
+        let service = &mut *active.0;
+        // The record is dropped with one more save, and what the caller is
+        // told goes by what storage then holds. If storage holds the
+        // record, or cannot say, it is kept here too, so this process goes
+        // by what a reopened wallet might.
+        let Err(readable) = service.drop_payment_record().await else {
+            return withdrawn;
+        };
+        match withdrawn {
+            // The caller would be told its withdrawal is in the wallet,
+            // unsigned, though the next open unmakes it. It is unmade now.
+            // Known to be in storage, the failure is an ordinary one:
+            // nothing was made, here or after a reload. With storage
+            // unreadable a reload might still find the coin, so the outcome
+            // is uncertain, and a caller keeps the withdrawal's token
+            // reserved until the stored wallet can be read.
+            Err(Error::WithdrawalAfterSpend { cause, .. }) if service.unmake_interrupted() => {
+                // Storage may still hold the withdrawal: saved unmade before
+                // anything is backed up or spent ([`Self::settle`]).
+                service.unmade_unsaved = true;
+                if readable {
+                    Err(*cause)
+                } else {
+                    Err(Error::PaymentOutcomeUncertain)
+                }
+            }
+            withdrawn => withdrawn,
+        }
+    }
+
+    async fn withdraw_attempt<S, F>(
         &mut self,
         mut opening: WithdrawalOpening,
         amount: Value,
@@ -3301,6 +3370,9 @@ impl<P: AccountProver> WalletService<P> {
         if let Some(token) = token {
             self.wallet.set_withdrawal_token(id, token);
         }
+        // Saved with the coin: a process stopped from here on leaves the
+        // record of it for the next open.
+        self.wallet.begin_payment(&unspent);
         // From here the withdrawal is in this wallet: every failure says
         // so, so a caller can tell an attempt that made a coin from one
         // that did not without counting transfers.
@@ -3339,7 +3411,8 @@ impl<P: AccountProver> WalletService<P> {
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
-            match self.publish().await {
+            // Not `publish`, which would unmake this coin as interrupted.
+            match self.publish_with(true).await {
                 Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
                     let step = self.poll().min(timeout - waited);
                     sleep(step).await;

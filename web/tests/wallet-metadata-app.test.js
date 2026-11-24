@@ -1011,6 +1011,51 @@ test("real App: a late refusal of a used address returns Send to the address cho
   } finally { await app.close(); }
 });
 
+test("real App: a withdrawal refused over an interrupted one is not offered again", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  let calls = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async () => { calls += 1; throw Object.assign(new Error("nothing was paid now"), { paymentInterrupted: true, interruptedIds: [0] }); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "Send closes: there is nothing to slide for again");
+    assert.match(app.host.textContent, /Check Activity before withdrawing again/);
+    assert.match(app.host.textContent, /already in Activity\. Nothing new was sent/);
+    assert.equal(app.button("Retry"), undefined, "the attempt is not offered again");
+    assert.equal(calls, 1);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal whose outcome is unknown is not offered again", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  let calls = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async () => { calls += 1; throw Object.assign(new Error("payment storage could not be confirmed"), { reviewPayment: true }); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "Send closes: there is nothing to slide for again");
+    assert.match(app.host.textContent, /Check Activity before withdrawing again/);
+    assert.equal(app.button("Retry"), undefined, "the attempt is not offered again");
+    assert.equal(calls, 1);
+  } finally { await app.close(); }
+});
+
 for (const kind of ["single payment", "batch", "withdrawal"]) {
   test(`real App: accepting a ${kind} leaves Send before its background operation finishes`, async () => {
     const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });

@@ -619,3 +619,18 @@ test("without a lock manager reservations are judged by their age", async () => 
   assert.equal(await none.lock(() => 5), 5);
   assert.equal(await none.hold("t0", () => 6), 6);
 });
+
+test("a withdrawal whose outcome the wallet could not read keeps its token reserved", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0"]);
+  let asked = 0;
+  await assert.rejects(withdrawWithTokens({
+    withdraw: async () => { throw Object.assign(new Error("storage could not be confirmed"), { reviewPayment: true }); },
+    // The live wallet is not asked: it may not be what storage holds.
+    used: async () => { asked += 1; return false; },
+    tokens: store, owner: "me", gate,
+  }), (e) => e.reviewPayment === true && e.withdrawalMade === false);
+  assert.equal(asked, 0);
+  assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t0"]);
+  assert.equal(store.left("me", gate), 0);
+});

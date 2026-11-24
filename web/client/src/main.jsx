@@ -5174,6 +5174,34 @@ export function App() {
       // Another wallet was installed before this one's turn came: nothing
       // was spent, and the wallet on screen now did not ask for this.
       if (e?.walletReplaced) return;
+      // An earlier payment or withdrawal was cut short after it was signed
+      // (a closed tab, say), and the wallet refuses this one, once, making
+      // nothing. The earlier one is in Activity and carries on from there.
+      // This attempt is not offered again: the wallet would not refuse it
+      // a second time, and for a Lightning address it would fetch a new
+      // invoice, so both could be paid. Send closes as after a handoff.
+      if (e?.paymentInterrupted) {
+        refresh();
+        report({
+          key: Date.now(),
+          title: "Check Activity before withdrawing again",
+          detail: "An earlier payment or withdrawal was interrupted and is already in Activity. Nothing new was sent.",
+        }, "unknown");
+        return;
+      }
+      // The wallet could not confirm from storage whether this withdrawal
+      // was kept (`reviewPayment`). It may still be in the stored wallet, so
+      // it is not offered again either: for a Lightning address that would
+      // fetch a new invoice, and both could be paid.
+      if (e?.reviewPayment) {
+        refresh();
+        report({
+          key: Date.now(),
+          title: "Check Activity before withdrawing again",
+          detail: "The wallet could not confirm whether this withdrawal was saved. Reload, then check Activity before withdrawing again.",
+        }, "unknown");
+        return;
+      }
       const landing = /not in the ledger yet/.test(e?.message);
       report({
         key: Date.now(),

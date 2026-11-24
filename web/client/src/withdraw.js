@@ -294,7 +294,10 @@ const madeCoin = (error) => error?.withdrawalId != null;
 // attempt's coin was made, for the caller to show a failure or follow the
 // payment. The token went with the coin if so. If not, the wallet is asked
 // about this token alone, and it is given back when the wallet knows of no
-// withdrawal with it; it stays taken if the wallet cannot be asked.
+// withdrawal with it; it stays taken if the wallet cannot be asked. When
+// the wallet could not tell from storage whether the coin was kept
+// (`reviewPayment`), the token stays reserved: `settleTokens` settles it
+// from the stored wallet once nobody holds it.
 export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, lock = (fn) => fn(), hold = (_token, fn) => fn() }) {
   const failed = (error, made) => {
     if (error && typeof error === "object") error.withdrawalMade = made;
@@ -336,6 +339,7 @@ export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, 
         tokens.spend(owner, gate, token);
         continue;
       }
+      if (e?.reviewPayment && !madeCoin(e)) throw failed(e, false);
       const went = madeCoin(e) ? true : await used(token).catch(() => null);
       if (went === true) tokens.spend(owner, gate, token);
       else if (went === false) tokens.release(owner, gate, token);
