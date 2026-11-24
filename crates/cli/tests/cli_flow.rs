@@ -785,5 +785,36 @@ async fn a_withdrawal_goes_through_the_binary() {
     assert!(ok, "{err}");
     assert!(out.contains("ratcheted"), "{out}");
 
+    // The address was withdrawn to: a second withdrawal to it is refused
+    // with nothing spent, until the reuse is asked for.
+    let again = [
+        "withdraw",
+        "--to",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "--amount",
+        "2000",
+        "--timeout",
+        "0",
+    ];
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &again).await;
+    assert!(!ok);
+    assert!(err.contains("already withdrew to this script"), "{err}");
+    assert!(err.contains("--reuse-script"), "{err}");
+    let saved = load(&alice_key);
+    assert_eq!(saved.balance(), Value(5_000));
+    assert_eq!(saved.withdrawals().len(), 1);
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &[&again[..], &["--reuse-script"]].concat(),
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("acknowledged by the bridge"), "{out}");
+    let saved = load(&alice_key);
+    assert_eq!(saved.balance(), Value(3_000));
+    assert_eq!(saved.withdrawals().len(), 2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

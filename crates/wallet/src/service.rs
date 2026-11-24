@@ -679,6 +679,13 @@ pub enum Error {
     Policy(PolicyError),
     /// The invoice, amount or advertised network is unsuitable before spending.
     Lightning(String),
+    /// The wallet has already withdrawn to this script, in the withdrawal
+    /// with history id `payment`. A payout is public on L1, so two payouts
+    /// to one script are linked there. Raised before any coin is made;
+    /// [`WalletService::withdraw_reusing_script`] is the explicit override.
+    WithdrawalScriptReused {
+        payment: u64,
+    },
     /// This bridge does not advertise Lightning payouts.
     LightningUnavailable,
     /// The bridge's acknowledgement does not verify under the pinned
@@ -858,6 +865,10 @@ impl std::fmt::Display for Error {
             Error::Courier(e) => e.fmt(f),
             Error::Bridge(e) => e.fmt(f),
             Error::Policy(e) => write!(f, "the bridge would not pay this withdrawal: {e}"),
+            Error::WithdrawalScriptReused { payment } => write!(
+                f,
+                "this wallet already withdrew to this script (withdrawal {payment}): payouts are public on L1, so a second one to the same script is linked to the first; withdraw to a fresh address, or allow the reuse explicitly"
+            ),
             Error::Lightning(reason) => write!(f, "cannot withdraw over Lightning: {reason}"),
             Error::LightningUnavailable => {
                 f.write_str("this bridge does not support Lightning withdrawals")
@@ -2766,6 +2777,10 @@ impl WalletService {
     /// `timeout` and ratcheted on, as [`Self::pay`] does; a claim not yet
     /// acknowledged is made again with the proof.
     ///
+    /// A script this wallet has already withdrawn to is refused
+    /// ([`Error::WithdrawalScriptReused`]) before any coin is made: a payout
+    /// is public on L1, so the spec has the wallet never reuse one.
+    ///
     /// Needs `bridge` and `bridge_key` in the [`Network`]. An earlier
     /// finalisation still pending is ratcheted on first.
     pub async fn withdraw<S, F>(
@@ -2840,12 +2855,49 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        self.withdraw_onchain(script, amount, token, false, timeout, sleep)
+            .await
+    }
+
+    /// [`Self::withdraw_with`] to a script this wallet may already have
+    /// withdrawn to: the explicit override of the spec's rule that a
+    /// withdrawal script is not reused, for a user with one L1 address. The
+    /// payouts to that script are public on L1 and linked there by it.
+    pub async fn withdraw_reusing_script<S, F>(
+        &mut self,
+        script: Vec<u8>,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.withdraw_onchain(script, amount, token, true, timeout, sleep)
+            .await
+    }
+
+    async fn withdraw_onchain<S, F>(
+        &mut self,
+        script: Vec<u8>,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        reuse_script: bool,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let opening = WithdrawalOpening::Onchain {
             script,
             salt: rand::RngExt::random(&mut rng),
         };
-        self.withdraw_opening(opening, amount, token, timeout, sleep)
+        self.withdraw_opening(opening, amount, token, reuse_script, timeout, sleep)
             .await
     }
 
@@ -2872,7 +2924,7 @@ impl WalletService {
             invoice,
             salt: rand::RngExt::random(&mut rng),
         };
-        self.withdraw_opening(opening, amount, token, timeout, sleep)
+        self.withdraw_opening(opening, amount, token, false, timeout, sleep)
             .await
     }
 
@@ -2881,6 +2933,7 @@ impl WalletService {
         mut opening: WithdrawalOpening,
         amount: Value,
         token: Option<Vec<u8>>,
+        reuse_script: bool,
         timeout: Duration,
         mut sleep: S,
     ) -> Result<Withdrawn, Error>
@@ -2889,6 +2942,16 @@ impl WalletService {
         F: Future<Output = ()>,
     {
         let bridge = self.bridge()?;
+        // A script already withdrawn to is refused before anything else:
+        // the answer is the wallet's own and needs no bridge. Every earlier
+        // withdrawal counts, whatever became of it, since the bridge was
+        // or may yet be handed its opening and may yet pay it.
+        if !reuse_script
+            && let Some(script) = opening.onchain_script()
+            && let Some(payment) = self.wallet.withdrawn_to(script)
+        {
+            return Err(Error::WithdrawalScriptReused { payment });
+        }
         let mut waited = Duration::ZERO;
         if self.wallet.ratchet_pending()
             && self

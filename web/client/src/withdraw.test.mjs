@@ -449,7 +449,7 @@ test("amountless Lightning uses the chosen amount and the same owner-bound withd
   const withdrawals = createWithdrawals({ ...turns(installed), available: true });
   const invoice = await withdrawals.invoice("lntbs1invoice");
   await withdrawals.withdraw("wallet-a", invoice.invoice, 12345, null);
-  assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0]]);
+  assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0, false]]);
 });
 
 test("a withdrawal queued behind a restore does not spend from the replacement wallet", async () => {
@@ -481,7 +481,12 @@ test("a withdrawal queued behind a restore does not spend from the replacement w
 
   // Begun for B, they run on B; and A restored again is A.
   await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null);
-  assert.deepEqual(b.calls, [["withdraw", "bc1qexample", 1000n, undefined, 0]]);
+  assert.deepEqual(b.calls, [["withdraw", "bc1qexample", 1000n, undefined, 0, false]]);
+  // Reuse of an address withdrawn to before is asked for only by `true`.
+  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, "yes");
+  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, true);
+  assert.deepEqual(b.calls.slice(1), [["withdraw", "bc1qexample", 1000n, undefined, 0, false], ["withdraw", "bc1qexample", 1000n, undefined, 0, true]]);
+  b.calls.length = 1;
   installed.wallet = sdkWallet("wallet-a");
   assert.deepEqual(await withdrawals.states("wallet-a"), []);
 });

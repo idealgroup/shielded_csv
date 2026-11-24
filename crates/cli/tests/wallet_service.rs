@@ -6776,6 +6776,120 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
     ));
 }
 
+/// A script the wallet has withdrawn to is refused for a second withdrawal
+/// before anything is spent, across a reload too, since a payout is public
+/// on L1 and two to one script are linked there. A fresh script goes
+/// through, and the explicit override withdraws to the used one.
+#[tokio::test]
+async fn a_withdrawal_script_is_not_reused_without_the_explicit_override() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+
+    let mut nodes = Nodes::start().await;
+    let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                key: bridge_key.clone(),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+    nodes.network.bridge_key = Some(bridge_key.public().0);
+
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let first = alice
+        .withdraw(p2wpkh(1), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(alice.wallet().withdrawn_to(&p2wpkh(1)), Some(first.id));
+    assert_eq!(alice.wallet().withdrawn_to(&p2wpkh(2)), None);
+
+    // Refused while the first is still pending, and nothing is made.
+    let refused = alice
+        .withdraw(p2wpkh(1), Value(2_000), Duration::ZERO, |_| async {})
+        .await;
+    assert!(
+        matches!(refused, Err(Error::WithdrawalScriptReused { payment }) if payment == first.id),
+        "{refused:?}"
+    );
+    assert_eq!(alice.history().len(), 1);
+    assert_eq!(alice.withdrawals().len(), 1);
+    assert_eq!(alice.balance(), Value(8_000));
+
+    // The record is the keyfile's: a reloaded wallet refuses too, with a
+    // token or without, and once the first payout is recorded.
+    nodes.flush_and_scan().await;
+    assert_eq!(bridge.settle().await.unwrap().recorded, vec![first.key]);
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        alice.refresh_withdrawals().await.unwrap()[0].state_name(),
+        "payout_recorded"
+    );
+    assert!(matches!(
+        alice
+            .withdraw_with(
+                p2wpkh(1),
+                Value(2_000),
+                Some(vec![7; 8]),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+        Err(Error::WithdrawalScriptReused { payment }) if payment == first.id
+    ));
+    assert_eq!(alice.history().len(), 1);
+    assert_eq!(alice.balance(), Value(8_000));
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // A fresh script is withdrawn to as before.
+    let fresh = alice
+        .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(fresh.script, p2wpkh(2));
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // The override withdraws to the used script: another coin, another
+    // salt and commitment, another withdrawal key.
+    let again = alice
+        .withdraw_reusing_script(p2wpkh(1), Value(2_000), None, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(again.script, p2wpkh(1));
+    assert_ne!(again.key, first.key);
+    assert!(again.acknowledged.is_some());
+    assert_eq!(alice.withdrawals().len(), 3);
+    assert_ne!(
+        alice.withdrawals()[0].opening.commitment(),
+        alice.withdrawals()[2].opening.commitment()
+    );
+    assert_eq!(alice.balance(), Value(4_000));
+    // The earliest withdrawal to the script is the one named.
+    assert_eq!(alice.wallet().withdrawn_to(&p2wpkh(1)), Some(first.id));
+}
+
 #[derive(Clone)]
 struct SavedPendingStorage(Arc<MemoryStorage>);
 impl Storage for SavedPendingStorage {

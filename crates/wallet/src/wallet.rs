@@ -1787,6 +1787,8 @@ impl Wallet {
     /// claim can be made ([`Self::withdrawal_claim`]). The caller checks the
     /// destination, runtime invoice expiry and amount against the bridge's
     /// policy first: a coin to a destination it cannot pay is spent and unpayable.
+    /// It also decides whether a script withdrawn to before may be used
+    /// again ([`Self::withdrawn_to`]); nothing here refuses one.
     pub fn withdraw(
         &mut self,
         opening: WithdrawalOpening,
@@ -1844,6 +1846,15 @@ impl Wallet {
     /// The withdrawals made, oldest first.
     pub fn withdrawals(&self) -> &[Withdrawal] {
         &self.withdrawals
+    }
+
+    /// The earliest withdrawal to the L1 output script `script`, by its
+    /// payment's history id: what refuses a second withdrawal to it.
+    pub fn withdrawn_to(&self, script: &[u8]) -> Option<u64> {
+        self.withdrawals
+            .iter()
+            .find(|w| w.opening.onchain_script() == Some(script))
+            .map(|w| w.payment)
     }
 
     /// The withdrawal that payment `payment` is, if it is one.

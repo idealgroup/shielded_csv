@@ -57,7 +57,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
     metadata: { owns: () => false }, hasStoredWallet: () => true, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
-    withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
   };
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -354,6 +354,43 @@ test("Send: a Bitcoin URI keeps a comma in its label", async () => {
     await app.pasteFromClipboard();
     assert.equal(app.host.querySelector("textarea"), null);
     assert.ok(app.button("Slide to withdraw"));
+  } finally { await app.close(); }
+});
+
+test("Send: a Bitcoin address already withdrawn to is warned of, and used only when asked for", async () => {
+  const options = {
+    clipboard: async () => "bc1-used",
+    withdrawals: {
+      available: true,
+      isAddress: async value => value.startsWith("bc1-"),
+      addressUsed: async value => value === "bc1-used",
+    },
+  };
+  // A new address instead: the warning goes, and that one withdraws
+  // without asking the wallet to reuse anything.
+  let app = await harness(options);
+  try {
+    await app.pasteFromClipboard();
+    assert.match(app.host.textContent, /You already withdrew to this address\. Payouts are public on Bitcoin/);
+    assert.equal(app.button("Slide to withdraw"), undefined, "no amount is entered before the choice");
+    await app.click("Use a new address");
+    assert.doesNotMatch(app.host.textContent, /You already withdrew/);
+    assert.equal(app.button("Use anyway"), undefined);
+    await app.type("bc1-fresh"); await app.click("5");
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent[0]?.withdraw?.to, "bc1-fresh");
+    assert.equal(app.sent[0].withdraw.reuse, undefined);
+  } finally { await app.close(); }
+  // Use anyway: on to the amount, and the withdrawal says so.
+  app = await harness(options);
+  try {
+    await app.pasteFromClipboard();
+    await app.click("Use anyway");
+    assert.doesNotMatch(app.host.textContent, /You already withdrew/);
+    await app.click("5");
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent[0]?.withdraw?.to, "bc1-used");
+    assert.equal(app.sent[0].withdraw.reuse, true);
   } finally { await app.close(); }
 });
 

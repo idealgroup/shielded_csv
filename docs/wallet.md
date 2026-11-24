@@ -1354,7 +1354,31 @@ like a deposit with a malformed `OP_RETURN`. The policy's minimum already
 covers the payout's fee: a bridge refuses to start with a `min_value` below the
 1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
 claim for a smaller coin whatever its policy says, since it would otherwise
-record as paid a coin no transaction could pay. Then one coin, one `publish`, and
+record as paid a coin no transaction could pay.
+
+A payout is public on L1, so the wallet does not reuse a withdrawal script
+([spec](spec.md#withdrawals)): `WalletService::withdraw` and `withdraw_with`
+refuse a script that any earlier withdrawal in the wallet's record paid to
+(`Error::WithdrawalScriptReused`, naming that withdrawal;
+`Wallet::withdrawn_to`), first of all, before the bridge is asked anything or
+a coin is made. Every recorded withdrawal counts, whatever became of it: the
+bridge was, or may yet be, handed its opening. The record is the keyfile's and
+the backup's, so a reloaded or restored wallet refuses too; a wallet created
+anew from the words alone, without the backup, has no record and cannot. The
+salt is fresh for every withdrawal regardless, so the commitments never match.
+A user with a single L1 address can ask for the reuse explicitly
+(`WalletService::withdraw_reusing_script`): the payouts to that script are
+then linked on L1 by it. Both frontends refuse first, say why, and take the
+reuse only as the user's own choice. The CLI's refusal names `wallet withdraw
+--reuse-script`. The browser binding says beforehand whether an address was
+withdrawn to (`GlassWallet.withdrawal_address_used`), so the app warns before
+an amount is entered and offers a new address or Use anyway
+([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
+with `scriptReused` on the error unless called with `reuse_script: true`.
+Lightning withdrawals have their own rule, one invoice one
+withdrawal, [below](#lightning-withdrawals).
+
+Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
@@ -1492,8 +1516,8 @@ errors also carry its id and key and explicitly warn against repeating
 to recover the existing payment. A publication error does not establish whether
 the publisher accepted the sigil. The opening and signed state remain persisted;
 a publication retry resends that signed state rather than creating another coin.
-The CLI is `wallet withdraw --to <address|hex script> --amount <sats>` and
-`wallet withdrawals`; an address is checked against the DA chain's network
+The CLI is `wallet withdraw --to <address|hex script> --amount <sats>
+[--reuse-script]` and `wallet withdrawals`; an address is checked against the DA chain's network
 (signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
 use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
