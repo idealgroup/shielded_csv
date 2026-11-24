@@ -697,6 +697,58 @@ mod tests {
         );
     }
 
+    /// The wire bytes of both handoffs, of the prepared sigil and of an
+    /// account proof, pinned by length and digest: none of them is
+    /// otherwise pinned, and each is sent or persisted.
+    #[test]
+    fn handoff_and_statement_encodings_are_pinned() {
+        let pin = |bytes: Vec<u8>| (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes)));
+        let landed = landed(&[coin(5), coin(4)]);
+        let proof = CoinProof::prove(landed.witness(1), B).unwrap();
+        let pending = landed.pending(1);
+        let (_, account) =
+            crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
+
+        let handoff = CoinHandoff::Proof(Box::new(proof.clone()));
+        assert_eq!(
+            proof.to_string(),
+            hex::encode(crate::wire::encode(&handoff))
+        );
+        assert_eq!(
+            pin(crate::wire::encode(&handoff)),
+            (
+                202,
+                "c37c9881dc2b37751eea3f0f1d76c014edfc0c2d6a69985ee4a76104055fac8c".to_string()
+            )
+        );
+        let handoff = CoinHandoff::Pending(Box::new(pending.clone()));
+        assert_eq!(
+            pending.to_string(),
+            hex::encode(crate::wire::encode(&handoff))
+        );
+        assert_eq!(
+            pin(crate::wire::encode(&handoff)),
+            (
+                429,
+                "6b5fa8a59fd78f017f29f735ee4bf35f61aa1d62b60e33f28fe3efd1ff0bbd57".to_string()
+            )
+        );
+        assert_eq!(
+            pin(crate::wire::encode(&landed.prepared)),
+            (
+                230,
+                "9d5bd5453148792cbbf78380d10d1dfd35148906ba932f7d6ee258f32eb5dc9f".to_string()
+            )
+        );
+        assert_eq!(
+            pin(crate::wire::encode(&account.proof)),
+            (
+                133,
+                "c0cb344d458e9387dae277a89acbcd813c4b4a8e4fe611afc6816806571c727b".to_string()
+            )
+        );
+    }
+
     /// A receiver holds roots, not their points, and asks the ledger for a
     /// consistency proof by root: a root the ledger has had is answered with
     /// the proof that attests it, and one it never had is not.

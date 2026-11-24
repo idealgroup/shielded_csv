@@ -4309,6 +4309,31 @@ mod tests {
         );
     }
 
+    /// The keyfile of a wallet holding both a finalisation and a pending
+    /// sigil, pinned by length and digest: it persists a prepared sigil, a
+    /// publication, a consistency proof and an account proof.
+    #[test]
+    fn a_keyfile_with_a_pending_and_a_finalisation_is_pinned() {
+        let mut archive = test_archive();
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        land(&mut w, &mut archive, 1, &tx);
+        pay_on(&mut w, &archive, wallet(2).address(), Value(2));
+        assert!(w.pending.is_some() && w.finalisation.is_some());
+        let keyfile = w.to_keyfile();
+        assert_eq!(
+            (
+                keyfile.len(),
+                hex::encode(glass_core::hash::hash_bytes(&keyfile))
+            ),
+            (
+                1753,
+                "db2e3ca703620ed02983b389fab6a30b1865ec7386b8f44e7254b787dd184d92".to_string()
+            )
+        );
+    }
+
     /// The range catches exactly what the window `B` cannot: a spend of this
     /// key that happened longer than `B` blocks ago.
     #[test]
