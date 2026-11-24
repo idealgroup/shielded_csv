@@ -1247,7 +1247,7 @@ function MyCardView({ actions, onMessage }) {
     setBusy(false);
   };
   return (
-    <div ref={area} className="flex min-h-0 flex-1 flex-col items-center justify-center">
+    <div ref={area} className="flex min-h-0 flex-1 flex-col px-2 pt-2">
       {size >= 64 && <QrButton text={card} size={size} label={canShare ? "Share contact card" : "Copy contact card"} onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))} />}
       <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: HAND_OUT_ROW }}>
         <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
@@ -3023,7 +3023,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   // rendered (`Fade`), which the wallet may no longer hold by then: they
   // take no taps while they leave, and the card drops its code.
   // The top section: the field, as on Send; in QR mode what is requested,
-  // as Activity shows its balance (`Balance`); on the pad the message, from
+  // as Activity shows its balance (`Balance`), a press on it opening the pad
+  // as the card's message row does; on the pad the message, from
   // the pane's top down to 8px above the amount line, or from the top
   // section's top where the pane leaves it less than its two lines.
   const top =
@@ -3032,7 +3033,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         <MessageBox value={memo} onChange={setMemo} />
       </div>
     ) : view === "show" && mode === "qr" ? (
-      <Balance balance={askedAmount} usd={askedAmount ? formatUsd(askedAmount, price) || "" : ""} text={askedAmount ? undefined : "Any amount"} label="Requested amount in ₿" />
+      <PressDepth
+        depth={0}
+        tilt={2}
+        onClick={() => openPad()}
+        aria-label={`Change the requested amount, ${askedAmount ? formatBtc(askedAmount) : "any amount"}`}
+        wrapperClassName="h-full w-full"
+        className="h-full! w-full! border-0! bg-transparent! p-0! dark:bg-transparent!"
+      >
+        <Balance balance={askedAmount} usd={askedAmount ? formatUsd(askedAmount, price) || "" : ""} text={askedAmount ? undefined : "Any amount"} label="Requested amount in ₿" />
+      </PressDepth>
     ) : (
       <div className="absolute inset-0">
         <div className="flex items-start gap-2">{field}</div>
@@ -3203,9 +3213,9 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
 }
 
-// The side of a code that fills the room of the box `area` is put on (the
-// card's padding left free), less `reserve` pixels of height for what goes
-// under it, as `[area, size]`.
+// The side of a code that fits the tile filling the box `area` is put on
+// (the card's padding left free above and at the sides), less `reserve`
+// pixels of height for what goes under it, as `[area, size]`.
 function useQrRoom(reserve) {
   const [size, setSize] = useState(0);
   const area = useRef(null);
@@ -3213,7 +3223,7 @@ function useQrRoom(reserve) {
     const measure = () => {
       const el = area.current;
       if (!el) return;
-      const room = Math.min(el.clientWidth, el.clientHeight - reserve) - 2 * CARD_PAD;
+      const room = Math.min(el.clientWidth - 2 * CARD_PAD, el.clientHeight - reserve - CARD_PAD);
       setSize(Math.max(0, Math.floor(room / 4) * 4));
     };
     measure();
@@ -3224,17 +3234,28 @@ function useQrRoom(reserve) {
   return [area, size];
 }
 
-// A code on its white tile that is a button: it leans under the finger.
+// A code centred on a white tile that fills the room above what goes under
+// it, so the tile keeps the card's padding to its border on every side the
+// card has; the tile is a button and leans under the finger.
 function QrButton({ text, size, label, disabled, onClick }) {
   return (
-    <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! border-0! bg-transparent! p-0! dark:bg-transparent!">
-      <QrImage text={text} size={size} className="bg-white ring-1 ring-black/15 dark:ring-0" />
+    <PressDepth
+      depth={0}
+      tilt={2}
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={label}
+      wrapperClassName="flex min-h-0 w-full flex-1"
+      className="h-full! w-full! rounded-[10px]! border-0! bg-white! p-0! ring-1 ring-black/15 dark:bg-white! dark:ring-0"
+    >
+      <QrImage text={text} size={size} />
     </PressDepth>
   );
 }
 
 // The card of QR mode, in the pane: Activity's history card, holding the
-// code, as large as the card's room allows, centred, on a white tile; the
+// code, as large as the card's room allows, centred on a white tile that
+// fills the card less its padding (`QrButton`); the
 // code is a button (`onHandOut`: Share where there is a share sheet, Copy
 // elsewhere), and the same action as text is centred under it; `message` (an
 // error, or a notice) as the card's first row, which the code gives room to;
@@ -3248,7 +3269,7 @@ function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandO
   return (
     <div data-request-card className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {message}
-      <div ref={area} className="flex min-h-0 flex-1 flex-col items-center justify-center">
+      <div ref={area} className="flex min-h-0 flex-1 flex-col px-2 pt-2">
         {size >= 64 && <QrButton text={uri} size={size} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut} />}
         <div className="flex shrink-0 items-center justify-center" style={{ height: HAND_OUT_ROW }}>
           <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
