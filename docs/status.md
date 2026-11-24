@@ -86,8 +86,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
   witness (`da_publish`), and reads both; only the witness carrier is relayed
   by Bitcoin Core. The witness carrier is covered by offline tests; its chain
-  round trip (`regtest_rpc_round_trip`, ignored by default) needs a local
-  bitcoind. A local test pass does not prove a live-chain publication.
+  round trip (`regtest_rpc_round_trip`) and a publication from an address
+  holding thousands of small outputs
+  (`regtest_publishes_from_a_dusted_address`), both ignored by default, need
+  a local bitcoind. A local test pass does not prove a live-chain publication.
 
 ## Missing security and functionality
 

@@ -295,6 +295,51 @@ impl BitcoinNetwork {
         }
     }
 
+    /// Those of `outpoints` that a transaction on the chain or in the mempool
+    /// already spends, asked output by output. This is the check on what
+    /// [`spendable_utxos`](Self::spendable_utxos) listed: esplora filters its
+    /// listing through an address-mempool page capped at 50 transactions,
+    /// which anyone can fill by paying the address, so on an instance whose
+    /// UTXO endpoint is not mempool-aware a listed output may be one a pending
+    /// transaction of ours spends. The per-output answer has no such cap. An
+    /// RPC backend is asked the node's own UTXO set and mempool, which also
+    /// reports an output it does not have at all, where the watch-only
+    /// wallet's listing could be behind.
+    pub async fn spent_among(&self, outpoints: &[OutPoint]) -> Result<Vec<OutPoint>, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                let mut spent = Vec::new();
+                for outpoint in outpoints {
+                    let status = esplora
+                        .client
+                        .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                        .await?;
+                    if status.is_some_and(|status| status.spent) {
+                        spent.push(*outpoint);
+                    }
+                }
+                Ok(spent)
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let outpoints = outpoints.to_vec();
+                blocking(move || {
+                    let mut spent = Vec::new();
+                    for outpoint in outpoints {
+                        if node
+                            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
+                            .is_none()
+                        {
+                            spent.push(outpoint);
+                        }
+                    }
+                    Ok(spent)
+                })
+                .await
+            }
+        }
+    }
+
     /// Snapshot the address mempool once for a payout pass (RPC uses direct
     /// per-transaction lookups instead of an address index).
     pub async fn payout_mempool(
@@ -493,7 +538,9 @@ impl EsploraBackend {
     /// spends. Spending one would double-spend our own in-flight publication
     /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
     /// consumed by a pending tx on this address; unconfirmed outputs are kept
-    /// and marked.
+    /// and marked. The address-mempool page holds at most 50 transactions, so
+    /// this filter can miss a spend: a publication checks the outputs it
+    /// picked with [`BitcoinNetwork::spent_among`] before it signs.
     async fn spendable_utxos(
         &self,
         address: &Address,
