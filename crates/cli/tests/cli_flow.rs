@@ -589,8 +589,8 @@ async fn pay_takes_a_group_per_recipient() {
 
 /// A withdrawal through the binary: `withdraw` checks the bridge's policy,
 /// pays a coin to a withdrawal commitment, publishes and hands the bridge
-/// the claim pending the sigil; `withdrawals` shows it paid once the block
-/// is scanned and the bridge has settled.
+/// the claim pending the sigil. Once the block is scanned, the API and
+/// `withdrawals` report the payout record even before any transaction exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_goes_through_the_binary() {
     use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
@@ -617,7 +617,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     let mut flags = nodes.flags();
     flags.extend([
         "--bridge".to_string(),
-        bridge_url,
+        bridge_url.clone(),
         "--bridge-key".to_string(),
         hex::encode(bridge_key.public().to_bytes()),
     ]);
@@ -734,11 +734,27 @@ async fn a_withdrawal_goes_through_the_binary() {
     // The block lands and is scanned; the bridge settles at depth 1.
     nodes.flush_and_scan().await;
     let settled = bridge.settle().await.unwrap();
-    assert_eq!(settled.paid.len(), 1);
+    assert_eq!(settled.recorded.len(), 1);
+    let key = hex::encode(settled.recorded[0]);
+    let record: serde_json::Value = reqwest::get(format!("{bridge_url}/claims/{key}"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["state"], "payout_recorded");
+    assert!(record.get("txid").is_none());
+    let recorded_at = record["payout"]["recorded_at"].as_u64().unwrap();
+
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
     assert!(ok, "{err}");
-    assert!(out.contains("paid (payout recorded at Unix time"), "{out}");
-    assert!(out.contains(&hex::encode(settled.paid[0])), "{out}");
+    assert!(
+        out.contains(&format!("payout recorded (Unix time {recorded_at})")),
+        "{out}"
+    );
+    assert!(out.contains(&key), "{out}");
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("ratcheted"), "{out}");

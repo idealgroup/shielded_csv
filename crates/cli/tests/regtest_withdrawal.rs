@@ -299,7 +299,6 @@ payout_secret = "{payout_secret}"
         (!rpc.get_raw_mempool().unwrap().is_empty()).then_some(())
     });
     rpc.generate_to_address(1, &p2tr(&[0x77; 32])).unwrap();
-    let sigil_height = rpc.get_block_count().unwrap();
 
     // One confirmation is short of the depth: the claim stays unpaid, and
     // nothing is broadcast, however long the bridge is given.
@@ -314,9 +313,11 @@ payout_secret = "{payout_secret}"
         let record = get_json(&claim_url);
         record.get("txid").is_some().then_some(record)
     });
-    assert_eq!(record["state"], "paid");
+    assert_eq!(record["state"], "payout_recorded");
     assert_eq!(record["payout"]["value"], WITHDRAWN);
-    assert_eq!(record["payout"]["height"], sigil_height);
+    for private_field in ["anchor", "height", "confirmations"] {
+        assert!(record["payout"].get(private_field).is_none());
+    }
     let txid: Txid = record["txid"].as_str().unwrap().parse().unwrap();
     let fee = record["fee"].as_u64().unwrap();
     let paid = record["paid"].as_u64().unwrap();
@@ -345,10 +346,14 @@ payout_secret = "{payout_secret}"
         .unwrap();
     assert_eq!((received * 1e8).round() as u64, paid);
 
-    // The wallet learns it was paid, and its account ratchets.
+    // The wallet learns about the payout record, and its account ratchets.
     let (ok, out, err) = wallet(&dir, &["withdrawals"]);
     assert!(ok, "withdrawals: {err}");
-    assert!(out.contains("paid (payout recorded at Unix time"), "{out}");
+    let recorded_at = record["payout"]["recorded_at"].as_u64().unwrap();
+    assert!(
+        out.contains(&format!("payout recorded (Unix time {recorded_at})")),
+        "{out}"
+    );
     let (ok, out, err) = wallet(&dir, &["ratchet"]);
     assert!(ok, "ratchet: {err}\n{out}");
 

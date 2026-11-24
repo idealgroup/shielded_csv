@@ -28,7 +28,7 @@
 //! - once the sigil is in its ledger, completes the coin proof itself from
 //!   its own publication proof ([`PendingCoin::complete`]), as a payee would;
 //! - once the DA block carrying the sigil's block has [`BridgeConfig::depth`]
-//!   confirmations, records the withdrawal key as paid and the payout it
+//!   confirmations, records the withdrawal key and the payout it
 //!   would make, writing the key before anything else;
 //! - with a payer, signs the payout transaction, logs it, and only then
 //!   broadcasts it ([`Bridge::pay`]). A logged payout the chain does not
@@ -186,8 +186,10 @@ pub enum ClaimState {
         payout: Payout,
         reason: Option<String>,
     },
-    /// The key is in the paid set; the payout is recorded.
-    Paid { payout: Payout },
+    /// An on-chain payout record or a completed Lightning payout.
+    // Keep the original withdrawal log tag so replay retains signed payouts.
+    #[serde(rename = "paid")]
+    Recorded { payout: Payout },
     /// No retained inclusion was found and the anchor is too old to land.
     /// This does not prove it never landed on a pruned node; a completed
     /// proof can replace this unpaid attempt.
@@ -205,8 +207,8 @@ pub struct Record {
     /// Unix seconds when the claim was acknowledged.
     pub received_at: u64,
     pub state: ClaimState,
-    /// The signed payout transaction of a paid claim, once a bridge with a
-    /// payer has logged it. It is the only one this withdrawal ever has.
+    /// The signed Bitcoin payout transaction, once the payer has logged it.
+    /// It is the only transaction this withdrawal ever has.
     pub transaction: Option<SignedPayout>,
     /// Node identity written before the first outbound payment.
     pub lightning_node: Option<String>,
@@ -239,8 +241,7 @@ enum LogEntry {
         node_id: String,
         fee_limit_sats: u64,
     },
-    /// The payout transaction of a paid claim, signed: written before its
-    /// first broadcast.
+    /// The signed Bitcoin payout transaction, written before its first broadcast.
     Signed {
         key: String,
         /// The transaction, consensus-encoded, hex.
@@ -403,9 +404,9 @@ impl Store {
                     .ok_or_else(|| invalid("bad acknowledgement"))?;
                 if self
                     .find(&key)
-                    .is_some_and(|r| matches!(r.state, ClaimState::Paid { .. }))
+                    .is_some_and(|r| matches!(r.state, ClaimState::Recorded { .. }))
                 {
-                    return Err(invalid("replacement of a paid claim"));
+                    return Err(invalid("replacement of a recorded payout"));
                 }
                 if let Some(nonce) = token {
                     self.spent.insert(nonce);
@@ -455,8 +456,8 @@ impl Store {
                     .iter_mut()
                     .find(|r| r.key == key)
                     .ok_or_else(|| invalid("payout of an unknown claim"))?;
-                if !matches!(record.state, ClaimState::Paid { .. }) {
-                    return Err(invalid("payout of an unpaid claim"));
+                if !matches!(record.state, ClaimState::Recorded { .. }) {
+                    return Err(invalid("signed payout without a payout record"));
                 }
                 if record.transaction.is_some() {
                     return Err(invalid("a second payout of one claim"));
@@ -580,7 +581,10 @@ impl std::fmt::Display for SubmitError {
                 f.write_str("the proof's anchor is not a root this ledger has had")
             }
             Self::Settled(state) => match state.as_ref() {
-                ClaimState::Paid { .. } => f.write_str("this coin has been paid"),
+                ClaimState::Recorded { payout } if payout.lightning.is_some() => {
+                    f.write_str("this Lightning payment has settled")
+                }
+                ClaimState::Recorded { .. } => f.write_str("this Bitcoin payout has been recorded"),
                 ClaimState::Expired => f.write_str("this coin's sigil can no longer land"),
                 ClaimState::Rejected { reason } => {
                     write!(f, "this coin's proof was rejected: {reason}")
@@ -624,8 +628,8 @@ pub struct Acknowledged {
 /// What a settlement pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settled {
-    /// The keys paid this pass.
-    pub paid: Vec<Digest>,
+    /// The keys of on-chain payouts recorded this pass.
+    pub recorded: Vec<Digest>,
     pub expired: Vec<Digest>,
     pub rejected: Vec<Digest>,
     /// Claims whose sigil has not landed, or landed without depth yet.
@@ -686,9 +690,8 @@ impl<S: SigilStore> Bridge<S> {
         })
     }
 
-    /// Make the payouts as well as record them: each paid claim gets one
-    /// transaction from `payer`'s address ([`Bridge::pay`]). Requires a durable
-    /// claim log; otherwise a restart could pay a withdrawal twice.
+    /// Enable signing and broadcasting from `payer`'s address ([`Bridge::pay`]).
+    /// A durable claim log prevents a restart from paying a withdrawal twice.
     pub fn with_payer(mut self, payer: Payer) -> io::Result<Self> {
         if self.store.lock().unwrap().file.is_none() {
             return Err(io::Error::new(
@@ -891,14 +894,14 @@ impl<S: SigilStore> Bridge<S> {
             .records
             .iter()
             .filter_map(|r| match &r.state {
-                ClaimState::Paid { payout } => Some(payout.clone()),
+                ClaimState::Recorded { payout } => Some(payout.clone()),
                 _ => None,
             })
             .collect()
     }
 
     /// Take a claim: verify it, acknowledge it and keep it. Idempotent for
-    /// an identical acknowledged claim and for any verified claim of a paid
+    /// an identical acknowledged claim and for any verified claim of a recorded
     /// coin: return its stored acknowledgement and outcome without writing
     /// or paying again. Any unpaid attempt may be replaced
     /// by a later prepared sigil or a completed proof. Replacing a completed
@@ -911,7 +914,7 @@ impl<S: SigilStore> Bridge<S> {
     /// are not refused under a later, tighter one. The policy includes the
     /// payer's own floor: a coin worth less than a payout's fee plus the
     /// script's dust limit ([`Payer::minimum_value`]) is refused
-    /// ([`SubmitError::Unpayable`]), since it would be recorded as paid and
+    /// ([`SubmitError::Unpayable`]), since it would be recorded and
     /// no transaction could ever pay it.
     pub async fn submit(&self, claim: WithdrawalClaim) -> Result<Acknowledged, SubmitError> {
         self.submit_with(claim, None).await
@@ -1036,7 +1039,7 @@ impl<S: SigilStore> Bridge<S> {
         };
         if let Some(held) = store.find(&key) {
             match &held.state {
-                ClaimState::Paid { .. } | ClaimState::LightningPending { .. } => {
+                ClaimState::Recorded { .. } | ClaimState::LightningPending { .. } => {
                     return Ok(Acknowledged {
                         key,
                         acknowledgement: held.acknowledgement,
@@ -1269,7 +1272,7 @@ impl<S: SigilStore> Bridge<S> {
                             reason: None,
                         }
                     } else {
-                        ClaimState::Paid { payout }
+                        ClaimState::Recorded { payout }
                     }
                 }
             };
@@ -1291,7 +1294,7 @@ impl<S: SigilStore> Bridge<S> {
                 .expect("held");
             held.state = state.clone();
             match state {
-                ClaimState::Paid { .. } => settled.paid.push(record.key),
+                ClaimState::Recorded { .. } => settled.recorded.push(record.key),
                 ClaimState::Expired => settled.expired.push(record.key),
                 ClaimState::Rejected { .. } => settled.rejected.push(record.key),
                 ClaimState::LightningPending { .. } => settled.waiting += 1,
@@ -1430,7 +1433,7 @@ impl<S: SigilStore> Bridge<S> {
                         preimage,
                         fee_msat,
                     });
-                    let state = ClaimState::Paid { payout };
+                    let state = ClaimState::Recorded { payout };
                     let mut store = self.store.lock().unwrap();
                     store.append(&LogEntry::Settled {
                         key: hex::encode(record.key),
@@ -1495,10 +1498,9 @@ impl<S: SigilStore> Bridge<S> {
     /// One payout pass, for a bridge with a payer; a no-op without one.
     ///
     /// Signed payouts are checked in signing order until six confirmations,
-    /// and broadcast again, unchanged, if the chain has them
-    /// neither in a block nor in the mempool. Then each paid claim without
-    /// a transaction gets one: built from the bridge's spendable outputs,
-    /// logged, and only then broadcast. A crash between the log and the
+    /// and broadcast again, unchanged, if absent from both the chain and mempool.
+    /// Next the bridge builds a transaction for each unsigned on-chain payout
+    /// using its spendable outputs. It logs each transaction before broadcast. A crash between the log and the
     /// broadcast leaves a logged transaction the next pass broadcasts; one
     /// before the log leaves nothing outside this process, so building anew
     /// is safe. Failed retries are isolated and retain their input reservations.
@@ -1513,19 +1515,19 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(Vec::new());
         };
         let _one_pass = self.paying.lock().await;
-        // What a payout needs of each paid claim, without its handoff: the
-        // paid set only grows, and a claim is up to `MAX_CLAIM_BYTES`.
-        let paid: Vec<PaidClaim> = self
+        // Keep just what the payer needs. Each claim can hold a handoff
+        // up to `MAX_CLAIM_BYTES`.
+        let recorded: Vec<RecordedClaim> = self
             .store
             .lock()
             .unwrap()
             .records
             .iter()
             .filter(|r| {
-                matches!(r.state, ClaimState::Paid { .. })
+                matches!(r.state, ClaimState::Recorded { .. })
                     && r.claim.opening.onchain_script().is_some()
             })
-            .map(|r| PaidClaim {
+            .map(|r| RecordedClaim {
                 key: r.key,
                 script: r
                     .claim
@@ -1538,7 +1540,7 @@ impl<S: SigilStore> Bridge<S> {
             })
             .collect();
         // Dust entries describe only unresolved claims, never historical payouts.
-        let active: HashSet<_> = paid
+        let active: HashSet<_> = recorded
             .iter()
             .filter(|r| r.transaction.is_none())
             .map(|r| r.key)
@@ -1558,7 +1560,7 @@ impl<S: SigilStore> Bridge<S> {
         // The bridge's own transactions: their unconfirmed change is spendable.
         let mut own: HashSet<Txid> = HashSet::new();
         let order = self.store.lock().unwrap().signing_order.clone();
-        let by_key: std::collections::HashMap<_, _> = paid.iter().map(|r| (r.key, r)).collect();
+        let by_key: std::collections::HashMap<_, _> = recorded.iter().map(|r| (r.key, r)).collect();
         let signed_records: Vec<_> = order
             .iter()
             .filter_map(|key| by_key.get(key).copied())
@@ -1580,7 +1582,7 @@ impl<S: SigilStore> Bridge<S> {
                 .iter()
                 .map(|r| r.transaction.as_ref().unwrap().txid()),
         );
-        let unsigned: Vec<_> = paid
+        let unsigned: Vec<_> = recorded
             .iter()
             .filter(|r| {
                 if r.transaction.is_some() || self.dust_impossible.lock().unwrap().contains(&r.key)
@@ -1712,7 +1714,7 @@ impl<S: SigilStore> Bridge<S> {
                     .records
                     .iter_mut()
                     .find(|r| r.key == record.key)
-                    .expect("paid records are never removed");
+                    .expect("payout records are never removed");
                 held.transaction = Some(signed.clone());
                 store.signing_order.push(record.key);
             }
@@ -1776,8 +1778,8 @@ struct LightningClaim {
     lightning_fee_limit_sats: Option<u64>,
 }
 
-/// A paid claim as a payout pass reads it.
-struct PaidClaim {
+/// A recorded on-chain payout as the payer reads it.
+struct RecordedClaim {
     key: Digest,
     script: Vec<u8>,
     /// The coin's value in satoshis.
@@ -1809,6 +1811,7 @@ struct StatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<GateResponse>,
     claims: usize,
+    payouts_recorded: usize,
     paid: usize,
     /// `recorded`: no L1 transaction is made. `broadcast`: each payout is
     /// a transaction from `address`.
@@ -1874,7 +1877,7 @@ struct RecordResponse {
     transaction: Option<TransactionResponse>,
 }
 
-/// A paid claim's payout transaction, once signed.
+/// The transaction details recorded at signing.
 #[derive(Serialize)]
 struct TransactionResponse {
     txid: String,
@@ -1928,8 +1931,7 @@ impl From<&Payout> for PublicPayout {
     }
 }
 
-/// [`ClaimState`] as the API tells it: a paid claim's payout without its
-/// place on the ledger.
+/// [`ClaimState`] as the API tells it, with the payout type and no ledger location.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum StateResponse {
@@ -1937,6 +1939,9 @@ enum StateResponse {
     LightningPending {
         payout: PublicPayout,
         reason: Option<String>,
+    },
+    PayoutRecorded {
+        payout: PublicPayout,
     },
     Paid {
         payout: PublicPayout,
@@ -1955,7 +1960,10 @@ impl From<&ClaimState> for StateResponse {
                 payout: payout.into(),
                 reason: reason.clone(),
             },
-            ClaimState::Paid { payout } => Self::Paid {
+            ClaimState::Recorded { payout } if payout.lightning.is_some() => Self::Paid {
+                payout: payout.into(),
+            },
+            ClaimState::Recorded { payout } => Self::PayoutRecorded {
                 payout: payout.into(),
             },
             ClaimState::Expired => Self::Expired,
@@ -2048,8 +2056,8 @@ where
             tokio::time::sleep(Duration::from_secs(SETTLE_SECS)).await;
             match bridge.settle().await {
                 Ok(settled) => {
-                    for key in &settled.paid {
-                        println!("bridge: paid withdrawal {}", hex::encode(key));
+                    for key in &settled.recorded {
+                        println!("bridge: recorded Bitcoin payout {}", hex::encode(key));
                     }
                 }
                 Err(e) => eprintln!("bridge: settlement failed: {e}"),
@@ -2090,6 +2098,16 @@ where
     let store = bridge.store.lock().unwrap();
     let records = &store.records;
     let config = bridge.config();
+    let (payouts_recorded, paid) =
+        records
+            .iter()
+            .fold((0, 0), |(recorded, paid), record| match &record.state {
+                ClaimState::Recorded { payout } if payout.lightning.is_some() => {
+                    (recorded, paid + 1)
+                }
+                ClaimState::Recorded { .. } => (recorded + 1, paid),
+                _ => (recorded, paid),
+            });
     Json(StatusResponse {
         bridge: hex::encode(config.key.public().to_bytes()),
         receipt_key: hex::encode(config.receipt_key.to_bytes()),
@@ -2110,10 +2128,8 @@ where
             require: gate.config().require.clone(),
         }),
         claims: records.len(),
-        paid: records
-            .iter()
-            .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
-            .count(),
+        payouts_recorded,
+        paid,
         payouts: if bridge.payer.is_some() {
             "broadcast"
         } else {
@@ -2328,7 +2344,7 @@ where
         .records
         .iter()
         .filter_map(|record| match &record.state {
-            ClaimState::Paid { payout } if payout.lightning.is_none() => Some(PayoutResponse {
+            ClaimState::Recorded { payout } if payout.lightning.is_none() => Some(PayoutResponse {
                 payout: payout.into(),
                 transaction: TransactionResponse::of(record),
             }),
@@ -2478,7 +2494,9 @@ mod tests {
         bridge.pay_lightning().await.unwrap();
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         let waiting = bridge.record(&claim.key()).unwrap();
-        assert!(matches!(waiting.state, ClaimState::LightningPending { .. }));
+        let response = serde_json::to_value(record_response(&waiting)).unwrap();
+        assert_eq!(response["state"], "lightning_pending");
+        assert!(response["payout"].get("lightning").is_none());
         assert_eq!(waiting.lightning_node.as_deref(), Some(lnd.node_id()));
         drop(bridge);
         let bridge = Bridge::open(config(2), ledger, index, Some(&dir))
@@ -2487,13 +2505,13 @@ mod tests {
             .unwrap();
         // Expiry does not hide an earlier successful payment from recovery.
         bridge.pay_lightning_at(now() + 7_200).await.unwrap();
-        let ClaimState::Paid { payout } = bridge.record(&claim.key()).unwrap().state else {
-            panic!("successful payment recovered")
-        };
-        let proof = payout.lightning.unwrap();
-        assert_eq!(proof.invoice, invoice);
-        assert_eq!(proof.preimage, hex::encode([7u8; 32]));
-        assert_eq!(proof.fee_msat, 1_000);
+        let response =
+            serde_json::to_value(record_response(&bridge.record(&claim.key()).unwrap())).unwrap();
+        assert_eq!(response["state"], "paid");
+        let proof = &response["payout"]["lightning"];
+        assert_eq!(proof["invoice"], invoice);
+        assert_eq!(proof["preimage"], hex::encode([7u8; 32]));
+        assert_eq!(proof["fee_msat"], 1_000);
         assert_eq!(
             sends.load(Ordering::SeqCst),
             1,
@@ -2582,7 +2600,7 @@ mod tests {
             "sent with no amount of its own"
         );
         bridge.pay_lightning().await.unwrap();
-        let ClaimState::Paid { payout } = bridge.record(&claim.key()).unwrap().state else {
+        let ClaimState::Recorded { payout } = bridge.record(&claim.key()).unwrap().state else {
             panic!("the lost success is found by lookup")
         };
         assert_eq!(payout.value, 5_000);
@@ -2968,7 +2986,12 @@ mod tests {
         vrpc.lock().await.ingest_block(2, [sigil_bundle]);
         let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
+        // Keep the original JSON log tag for claims recorded by earlier versions.
+        let log = std::fs::read_to_string(dir.join("withdrawals.jsonl")).unwrap();
+        let settlement: serde_json::Value =
+            serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(settlement["state"], "paid");
         let signed = payer()
             .build(
                 &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 5_100)],
@@ -2997,10 +3020,16 @@ mod tests {
             None
         );
 
+        let response =
+            serde_json::to_value(record_response(&bridge.record(&claim.key()).unwrap())).unwrap();
+        assert!(broadcasts.lock().unwrap().is_empty());
+        assert_eq!(response["state"], "payout_recorded");
+        assert_eq!(response["txid"], signed.txid().to_string());
+        let fee = response["fee"].as_u64().unwrap();
+        assert_eq!(response["paid"].as_u64().unwrap() + fee, 5_000);
+        assert_eq!(response["transaction_fee"], fee + 100);
+
         bridge.pay().await.unwrap();
-        let response = TransactionResponse::of(&bridge.record(&claim.key()).unwrap()).unwrap();
-        assert_eq!(response.paid + response.fee, 5_000);
-        assert_eq!(response.transaction_fee, response.fee + 100);
         bridge.pay().await.unwrap(); // observes confirmation
         assert_eq!(broadcasts.lock().unwrap().len(), 1);
         status.store(0, Ordering::SeqCst); // reorg and mempool eviction
@@ -3147,7 +3176,7 @@ mod tests {
         vrpc.lock().await.ingest_block(2, [sigil_bundle]);
         let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid.len(), 6);
+        assert_eq!(bridge.settle().await.unwrap().recorded.len(), 6);
         let parent = payer()
             .build(
                 &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 20_000)],
@@ -3625,7 +3654,7 @@ mod tests {
         assert_eq!(bridge.settle().await.unwrap().waiting, 1);
         assert!(bridge.payouts().is_empty());
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
     }
 
     #[tokio::test]
@@ -3661,7 +3690,7 @@ mod tests {
         // Not landed: nothing moves.
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.waiting, 1);
-        assert!(settled.paid.is_empty());
+        assert!(settled.recorded.is_empty());
 
         // Publish in the last eligible block and index the landing. It has
         // one confirmation, below the required depth of 2.
@@ -3691,9 +3720,9 @@ mod tests {
             [bundle(&[sigil_anchored(2_000_000, root)])],
         );
         let settled = bridge.settle().await.unwrap();
-        assert_eq!(settled.paid, vec![claim.key()]);
+        assert_eq!(settled.recorded, vec![claim.key()]);
         let record = bridge.record(&claim.key()).unwrap();
-        let ClaimState::Paid { payout } = &record.state else {
+        let ClaimState::Recorded { payout } = &record.state else {
             panic!("paid")
         };
         assert_eq!(payout.script, hex::encode(p2wpkh(1)));
@@ -3759,7 +3788,7 @@ mod tests {
         let publication = vrpc.lock().await.inclusion(nullifier).unwrap();
         let root = publication.root;
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
         let paid_record = bridge.record(&claim.key()).unwrap();
         let chain = vrpc
             .lock()
@@ -3835,7 +3864,7 @@ mod tests {
             assert_eq!(bridge.record(&claim.key()).unwrap(), paid_record);
             assert_eq!(bridge.records().len(), 1);
             assert_eq!(bridge.payouts().len(), 1);
-            assert!(bridge.settle().await.unwrap().paid.is_empty());
+            assert!(bridge.settle().await.unwrap().recorded.is_empty());
             assert_eq!(
                 std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(),
                 log_len
@@ -3934,7 +3963,7 @@ mod tests {
             repaired_len
         );
         let settled = bridge.settle().await.unwrap();
-        assert_eq!(settled.paid, vec![claim.key()]);
+        assert_eq!(settled.recorded, vec![claim.key()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4004,7 +4033,7 @@ mod tests {
     /// Regression: a coin worth less than its payout's own fee plus the
     /// script's dust limit can never be paid, so it is refused at admission
     /// whatever `min_value` says, before any key is recorded. It used to be
-    /// admitted, recorded as paid and then skipped by every payout pass.
+    /// admitted, recorded and then skipped by every payout pass.
     #[tokio::test]
     async fn a_coin_no_payout_could_carry_is_refused_at_admission() {
         let minimum = Payer::minimum_value(&p2wpkh(4));
@@ -4164,7 +4193,7 @@ mod tests {
         vrpc.lock().await.ingest_block(2, [sigil_bundle]);
         let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
 
         let url = crate::testing::spawn_router(router(bridge.clone())).await;
         let get = |path: String| {
@@ -4178,6 +4207,9 @@ mod tests {
                     .unwrap()
             }
         };
+        let status = get("status".into()).await;
+        assert_eq!(status["payouts_recorded"], 1);
+        assert_eq!(status["paid"], 0);
         let payouts = get("payouts".into()).await;
         let listed = payouts[0].as_object().unwrap();
         let mut fields: Vec<_> = listed.keys().map(String::as_str).collect();
@@ -4201,7 +4233,8 @@ mod tests {
             .await
             .unwrap();
         for reply in [&record, &again] {
-            assert_eq!(reply["state"], "paid");
+            assert_eq!(reply["state"], "payout_recorded");
+            assert!(reply.get("txid").is_none());
             let payout = reply["payout"].as_object().unwrap();
             let mut fields: Vec<_> = payout.keys().map(String::as_str).collect();
             fields.sort_unstable();
@@ -4382,7 +4415,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(record["state"], "paid");
+        assert_eq!(record["state"], "payout_recorded");
+        assert!(record.get("txid").is_none());
         assert_eq!(record["value"], 5_000);
         assert_eq!(record["script"], hex::encode(p2wpkh(5)));
         assert_eq!(record["payout"]["value"], 5_000);
@@ -4509,13 +4543,16 @@ mod tests {
                     let root = vrpc.lock().await.inclusion(new.nullifier()).unwrap().root;
                     land(&index, a + 3, root, new.nullifier());
                 }
-                assert_eq!(bridge.settle().await.unwrap().paid, vec![replacement.key()]);
+                assert_eq!(
+                    bridge.settle().await.unwrap().recorded,
+                    vec![replacement.key()]
+                );
                 drop(bridge);
                 let bridge = Bridge::open(config(1), vrpc, index, Some(&dir)).unwrap();
                 let duplicate = bridge.submit(replacement).await.unwrap();
                 assert!(!duplicate.new);
-                assert!(matches!(duplicate.state, ClaimState::Paid { .. }));
-                assert!(bridge.settle().await.unwrap().paid.is_empty());
+                assert!(matches!(duplicate.state, ClaimState::Recorded { .. }));
+                assert!(bridge.settle().await.unwrap().recorded.is_empty());
                 assert_eq!(bridge.payouts().len(), 1);
                 std::fs::remove_dir_all(dir).unwrap();
             }
@@ -4601,7 +4638,7 @@ mod tests {
         let root = publication.root;
         land(&index, height, root, new.nullifier());
         let settled = bridge.settle().await.unwrap();
-        assert_eq!(settled.paid, vec![old_claim.key()]);
+        assert_eq!(settled.recorded, vec![old_claim.key()]);
         // The replacement finalised this coin: its completed proof verifies.
         let chain = vrpc
             .lock()
@@ -4618,7 +4655,7 @@ mod tests {
         for claim in [proven, replacement] {
             let duplicate = bridge.submit(claim).await.unwrap();
             assert!(!duplicate.new);
-            assert!(matches!(duplicate.state, ClaimState::Paid { .. }));
+            assert!(matches!(duplicate.state, ClaimState::Recorded { .. }));
         }
         assert_eq!(bridge.payouts().len(), 1);
     }
@@ -4771,7 +4808,10 @@ mod tests {
                     Err(SubmitError::Claim(ClaimError::Policy(_)))
                 ));
                 assert!(bridge.submit(replacement.clone()).await.unwrap().new);
-                assert_eq!(bridge.settle().await.unwrap().paid, vec![old_claim.key()]);
+                assert_eq!(
+                    bridge.settle().await.unwrap().recorded,
+                    vec![old_claim.key()]
+                );
                 assert_eq!(bridge.records().len(), 1);
                 assert_eq!(bridge.payouts().len(), 1);
                 assert_eq!(bridge.payouts()[0].value, 5_000);
@@ -4813,7 +4853,7 @@ mod tests {
         vrpc.lock().await.ingest_block(2, [payload]);
         let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -3089,7 +3089,8 @@ impl WalletService {
         payment: u64,
         state: &bridge::ClaimState,
     ) -> Result<Option<WithdrawalOutcome>, Error> {
-        if let bridge::ClaimState::Paid { payout }
+        if let bridge::ClaimState::PayoutRecorded { payout }
+        | bridge::ClaimState::Paid { payout }
         | bridge::ClaimState::LightningPending { payout, .. } = state
         {
             let key = self
@@ -3112,7 +3113,7 @@ impl WalletService {
             }
             match &withdrawal.opening {
                 WithdrawalOpening::Onchain { script, .. } => {
-                    if !matches!(state, bridge::ClaimState::Paid { .. })
+                    if !matches!(state, bridge::ClaimState::PayoutRecorded { .. })
                         || hex::decode(&payout.script).ok().as_deref() != Some(script.as_slice())
                         || payout.lightning.is_some()
                     {
@@ -3129,6 +3130,9 @@ impl WalletService {
                         }
                         return Ok(outcome_of(state));
                     }
+                    if !matches!(state, bridge::ClaimState::Paid { .. }) {
+                        return Err(Error::WrongPayout);
+                    }
                     let evidence = payout.lightning.as_ref().ok_or(Error::WrongPayout)?;
                     let parsed = parse_lightning_invoice(invoice, None, 0)
                         .map_err(|_| Error::WrongPayout)?;
@@ -3136,8 +3140,7 @@ impl WalletService {
                         .ok()
                         .and_then(|bytes| bytes.try_into().ok())
                         .ok_or(Error::WrongPayout)?;
-                    if !payout.script.is_empty()
-                        || evidence.invoice != parsed.invoice
+                    if evidence.invoice != parsed.invoice
                         || hex::decode(&evidence.payment_hash).ok().as_deref()
                             != Some(parsed.payment_hash.as_slice())
                         || !parsed.verifies_preimage(&preimage)
@@ -5213,9 +5216,11 @@ fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
                 reason: reason.clone(),
             })
         }
-        bridge::ClaimState::Paid { payout } => Some(WithdrawalOutcome::Paid {
-            recorded_at: payout.recorded_at,
-        }),
+        bridge::ClaimState::PayoutRecorded { payout } | bridge::ClaimState::Paid { payout } => {
+            Some(WithdrawalOutcome::Recorded {
+                recorded_at: payout.recorded_at,
+            })
+        }
         bridge::ClaimState::Expired => Some(WithdrawalOutcome::Expired),
         bridge::ClaimState::Rejected { reason } => {
             Some(WithdrawalOutcome::Rejected(reason.clone()))

@@ -374,7 +374,7 @@ export async function claimWithdrawals({ list, gate, tokens, lock = (fn) => fn()
 export const WITHDRAWAL_LABELS = {
   unclaimed: "Withdrawing",
   acknowledged: "Withdrawing",
-  paid: "Payout recorded",
+  payout_recorded: "Payout recorded",
   expired: "Withdrawal expired",
   rejected: "Withdrawal rejected",
 };
@@ -383,7 +383,7 @@ export const WITHDRAWAL_MEMOS = {
   // payout request; Activity keeps sending it.
   unclaimed: "Requesting the Bitcoin payout",
   acknowledged: "Waiting for the Bitcoin payout",
-  paid: "",
+  payout_recorded: "",
   expired: "The payment did not land in time; trying again",
   rejected: "The bridge could not pay this; trying again",
 };

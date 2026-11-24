@@ -1191,8 +1191,7 @@ async fn withdraw(
     println!("  key:       {}", hex::encode(withdrawn.key));
     match &withdrawn.acknowledged {
         Some(acknowledged) => println!(
-            "  claim:     acknowledged by the bridge ({}); it pays once the sigil's block has \
-             its depth — `withdrawals` to check",
+            "  claim:     acknowledged by the bridge ({}). Run `wallet withdrawals` to check.",
             state_name(&acknowledged.state)
         ),
         None => println!(
@@ -1233,6 +1232,7 @@ fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     match state {
         glass_wallet::bridge::ClaimState::Acknowledged => "acknowledged",
         glass_wallet::bridge::ClaimState::LightningPending { .. } => "lightning_pending",
+        glass_wallet::bridge::ClaimState::PayoutRecorded { .. } => "payout_recorded",
         glass_wallet::bridge::ClaimState::Paid { .. } => "paid",
         glass_wallet::bridge::ClaimState::Expired => "expired",
         glass_wallet::bridge::ClaimState::Rejected { .. } => "rejected",
@@ -1273,7 +1273,7 @@ async fn withdrawals(
             !matches!(
                 w.outcome,
                 Some(
-                    glass_wallet::WithdrawalOutcome::Paid { .. }
+                    glass_wallet::WithdrawalOutcome::Recorded { .. }
                         | glass_wallet::WithdrawalOutcome::LightningPending { .. }
                 )
             )
@@ -1316,8 +1316,13 @@ async fn withdrawals(
             .cloned()
             .context("a withdrawal's payment is in the history")?;
         let standing = match (&w.outcome, w.claimed()) {
-            (Some(WithdrawalOutcome::Paid { recorded_at }), _) => {
-                format!("paid (payout recorded at Unix time {recorded_at})")
+            (Some(WithdrawalOutcome::Recorded { recorded_at }), _)
+                if w.opening.lightning_invoice().is_some() =>
+            {
+                format!("paid (Lightning settlement recorded at Unix time {recorded_at})")
+            }
+            (Some(WithdrawalOutcome::Recorded { recorded_at }), _) => {
+                format!("payout recorded (Unix time {recorded_at})")
             }
             (Some(WithdrawalOutcome::Expired), _) => {
                 "expired: no retained inclusion; retry with a later handoff or completed proof"

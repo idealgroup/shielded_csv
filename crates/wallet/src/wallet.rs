@@ -361,14 +361,31 @@ impl Withdrawal {
     pub fn claimed(&self) -> bool {
         self.acknowledgement.is_some()
     }
+
+    /// The last known claim status, using the bridge's status names.
+    pub fn state_name(&self) -> &'static str {
+        match &self.outcome {
+            Some(WithdrawalOutcome::Recorded { .. })
+                if self.opening.lightning_invoice().is_some() =>
+            {
+                "paid"
+            }
+            Some(WithdrawalOutcome::Recorded { .. }) => "payout_recorded",
+            Some(WithdrawalOutcome::LightningPending { .. }) => "lightning_pending",
+            Some(WithdrawalOutcome::Expired) => "expired",
+            Some(WithdrawalOutcome::Rejected(_)) => "rejected",
+            None if self.claimed() => "acknowledged",
+            None => "unclaimed",
+        }
+    }
 }
 
 /// How the bridge settled a withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithdrawalOutcome {
-    /// Paid: the bridge recorded the payout to the destination at `recorded_at`
-    /// (Unix seconds). Ledger location is kept private by the bridge.
-    Paid { recorded_at: u64 },
+    /// An on-chain payout record or a verified Lightning settlement.
+    /// `recorded_at` is the Unix time the bridge recorded it.
+    Recorded { recorded_at: u64 },
     /// The Glass coin is final, but its Lightning payment is still unpaid.
     /// A reason may require operator recovery; the original claim is retained.
     LightningPending { reason: Option<String> },

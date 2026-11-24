@@ -5490,7 +5490,7 @@ fn p2wpkh(byte: u8) -> Vec<u8> {
 /// sigil lands and records the payout once the block has depth; the wallet
 /// learns the outcome from the bridge and keeps it in its keyfile.
 #[tokio::test]
-async fn a_withdrawal_is_claimed_and_paid_through_the_bridge() {
+async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
     use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, verify_acknowledgement};
     use glass_node::bridge::{Bridge, BridgeConfig, ClaimState};
     use glass_wallet::WithdrawalOutcome;
@@ -5572,7 +5572,7 @@ async fn a_withdrawal_is_claimed_and_paid_through_the_bridge() {
     assert_eq!(bridge.settle().await.unwrap().waiting, 1);
     nodes.flush_and_scan().await;
     let settled = bridge.settle().await.unwrap();
-    assert_eq!(settled.paid, vec![withdrawn.key]);
+    assert_eq!(settled.recorded, vec![withdrawn.key]);
     let payouts = bridge.payouts();
     assert_eq!(payouts.len(), 1);
     assert_eq!(payouts[0].script, hex::encode(p2wpkh(1)));
@@ -5584,20 +5584,21 @@ async fn a_withdrawal_is_claimed_and_paid_through_the_bridge() {
     let withdrawals = alice.refresh_withdrawals().await.unwrap();
     assert!(matches!(
         withdrawals[0].outcome,
-        Some(WithdrawalOutcome::Paid { .. })
+        Some(WithdrawalOutcome::Recorded { .. })
     ));
+    assert_eq!(withdrawals[0].state_name(), "payout_recorded");
     let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
         panic!("the sigil landed");
     };
     assert_eq!(alice.history()[0].status, Status::Delivered);
 
-    // A proof retry of the paid coin returns its stored acknowledgement and
+    // A proof retry of the coin returns its stored acknowledgement and
     // outcome; it neither replaces the claim nor produces another payout.
     let duplicate = alice.claim_withdrawal(0).await.unwrap();
     assert!(!duplicate.new);
     assert!(matches!(
         duplicate.state,
-        glass_wallet::bridge::ClaimState::Paid { .. }
+        glass_wallet::bridge::ClaimState::PayoutRecorded { .. }
     ));
     assert_eq!(bridge.payouts().len(), 1);
 
@@ -6151,16 +6152,16 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
     assert_eq!(retry.withdrawals()[0].outcome, None);
     assert!(!retry.claim_withdrawal(withdrawn.id).await.unwrap().new);
     nodes.flush_and_scan().await;
-    assert_eq!(bridge.settle().await.unwrap().paid, vec![withdrawn.key]);
+    assert_eq!(bridge.settle().await.unwrap().recorded, vec![withdrawn.key]);
     assert!(matches!(
         retry.refresh_withdrawals().await.unwrap()[0].outcome,
-        Some(WithdrawalOutcome::Paid { .. })
+        Some(WithdrawalOutcome::Recorded { .. })
     ));
     retry.ratchet().await.unwrap();
     assert_eq!(retry.balance(), Value(5_000));
     assert_eq!(bridge.records().len(), 1);
     assert_eq!(bridge.payouts().len(), 1);
-    assert!(bridge.settle().await.unwrap().paid.is_empty());
+    assert!(bridge.settle().await.unwrap().recorded.is_empty());
 }
 
 /// Claim delivery failures must not turn a published withdrawal into an
@@ -7174,7 +7175,7 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
             RatchetOutcome::Landed(_)
         ));
         retry.claim_withdrawal(id).await.unwrap();
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![key]);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![key]);
         retry.refresh_withdrawals().await.unwrap();
         assert_eq!(retry.balance(), Value(5_000));
         assert_eq!(retry.history().len(), 1);
@@ -7183,10 +7184,10 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
     }
 }
 
-/// The bridge pays after accepting a claim whose acknowledgement was lost.
-/// Pending and completed retries must recover its stored outcome after reload.
+/// The bridge records a payout after accepting a claim whose acknowledgement
+/// was lost. Pending and completed retries must recover the outcome after reload.
 #[tokio::test]
-async fn a_paid_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
+async fn a_recorded_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
     use axum::{
         extract::Request,
         middleware::{self, Next},
@@ -7322,8 +7323,8 @@ async fn a_paid_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
         assert!(result.claim_error.is_some());
         assert!(!alice.withdrawals()[0].claimed());
         nodes.flush_and_scan().await;
-        assert_eq!(bridge.settle().await.unwrap().paid, vec![result.key]);
-        let paid_record = bridge.record(&result.key).unwrap();
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![result.key]);
+        let payout_record = bridge.record(&result.key).unwrap();
         if completed {
             alice.ratchet().await.unwrap();
         }
@@ -7365,20 +7366,20 @@ async fn a_paid_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
         assert!(!recovered.new);
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
         assert_eq!(recovered.key, result.key);
-        assert_eq!(recovered.acknowledgement, paid_record.acknowledgement);
+        assert_eq!(recovered.acknowledgement, payout_record.acknowledgement);
         assert!(matches!(
             recovered.state,
-            glass_wallet::bridge::ClaimState::Paid { .. }
+            glass_wallet::bridge::ClaimState::PayoutRecorded { .. }
         ));
         assert!(retry.withdrawals()[0].claimed());
         assert!(matches!(
             retry.withdrawals()[0].outcome,
-            Some(WithdrawalOutcome::Paid { .. })
+            Some(WithdrawalOutcome::Recorded { .. })
         ));
         assert_eq!(retry.balance(), Value(5_000));
         assert_eq!(retry.history().len(), 1);
-        assert_eq!(bridge.record(&result.key).unwrap(), paid_record);
-        assert!(bridge.settle().await.unwrap().paid.is_empty());
+        assert_eq!(bridge.record(&result.key).unwrap(), payout_record);
+        assert!(bridge.settle().await.unwrap().recorded.is_empty());
         assert_eq!(bridge.payouts().len(), 1);
         assert!(!retry.claim_withdrawal(result.id).await.unwrap().new);
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
@@ -7393,7 +7394,7 @@ async fn a_paid_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
         assert!(reopened.withdrawals()[0].claimed());
         assert!(matches!(
             reopened.withdrawals()[0].outcome,
-            Some(WithdrawalOutcome::Paid { .. })
+            Some(WithdrawalOutcome::Recorded { .. })
         ));
         assert_eq!(reopened.balance(), Value(5_000));
         subscribe(&mut reopened);
@@ -7440,10 +7441,9 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
             serde_json::json!({
                 "key": hex::encode(key),
                 "acknowledgement": hex::encode(acknowledgement.0.serialize()),
-                "received_at": 0, "state": "paid",
+                "received_at": 0, "state": "payout_recorded",
                 "payout": {"key": hex::encode(key), "script": hex::encode(script),
-                    "value": amount, "anchor": hex::encode([0u8; 32]),
-                    "height": 1, "confirmations": 1, "recorded_at": 0}
+                    "value": amount, "recorded_at": 0}
             }),
         );
     }
@@ -7470,6 +7470,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
     for mode in [
         "wrong-key",
         "bad-ack",
+        "payout-state",
         "payout-key",
         "payout-script",
         "payout-value",
@@ -7490,6 +7491,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
                     invalid["acknowledgement"] =
                         hex::encode(other_key.acknowledge(&expected).0.serialize()).into()
                 }
+                "payout-state" => invalid["state"] = "paid".into(),
                 "payout-key" => invalid["payout"]["key"] = hex::encode([42u8; 32]).into(),
                 "payout-script" => invalid["payout"]["script"] = hex::encode(p2wpkh(42)).into(),
                 "payout-value" => invalid["payout"]["value"] = 1.into(),
@@ -7514,7 +7516,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
                 ("wrong-key", Error::WrongClaim)
                     | ("bad-ack", Error::BadAcknowledgement)
                     | (
-                        "payout-key" | "payout-script" | "payout-value",
+                        "payout-state" | "payout-key" | "payout-script" | "payout-value",
                         Error::WrongPayout
                     )
                     | ("unavailable" | "malformed", Error::Bridge(_))
@@ -7546,7 +7548,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
             let rows = reopened.refresh_withdrawals().await.unwrap();
             assert!(
                 rows.iter()
-                    .all(|row| matches!(row.outcome, Some(WithdrawalOutcome::Paid { .. })))
+                    .all(|row| matches!(row.outcome, Some(WithdrawalOutcome::Recorded { .. })))
             );
             assert_eq!(reopened.balance(), Value(14_997));
         }
@@ -8711,6 +8713,7 @@ async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid(
         "value",
         "script",
         "missing-evidence",
+        "payout-state",
         "payout-key",
     ] {
         let mut bad = paid.clone();
@@ -8719,6 +8722,7 @@ async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid(
             "script" => bad["payout"][field] = serde_json::json!("00"),
             "payout-key" => bad["payout"]["key"] = serde_json::json!(hex::encode([99; 32])),
             "missing-evidence" => bad["payout"]["lightning"] = serde_json::Value::Null,
+            "payout-state" => bad["state"] = "payout_recorded".into(),
             _ => bad["payout"]["lightning"][field] = serde_json::json!("invalid"),
         }
         records.lock().unwrap().insert(coin_key.clone(), bad);
@@ -8731,13 +8735,14 @@ async fn lightning_withdrawal_recovers_and_verifies_payment_before_marking_paid(
     records.lock().unwrap().insert(coin_key, paid);
     assert!(matches!(
         alice.refresh_withdrawals().await.unwrap()[0].outcome,
-        Some(WithdrawalOutcome::Paid { .. })
+        Some(WithdrawalOutcome::Recorded { .. })
     ));
     let alice = open_saved_wallet(nodes.network, &alice.wallet().to_keyfile()).await;
     assert!(matches!(
         alice.withdrawals()[0].outcome,
-        Some(WithdrawalOutcome::Paid { .. })
+        Some(WithdrawalOutcome::Recorded { .. })
     ));
+    assert_eq!(alice.withdrawals()[0].state_name(), "paid");
     assert_eq!(alice.balance(), Value(5000));
     assert_eq!(alice.history().len(), 1);
 }
