@@ -161,8 +161,9 @@ learns only the address's name besides; the service sees the bridge, not the
 browser. The browser does not take the bridge's word for the invoice: it
 checks it as above.
 
-Activity keeps polling pending Lightning payouts across reloads. It shows
-Withdrawn to Lightning once the wallet verifies the settlement preimage.
+Activity keeps polling pending Lightning payouts across reloads. Its row's
+meta names the invoice by its start and end ("to lntb1u1p5…q9xyz"), and it
+shows Withdrawn to Lightning once the wallet verifies the settlement preimage.
 An invoice that expires after the coin is spent remains unpaid and needs
 bridge-operator recovery. There is no automatic refund or replacement invoice.
 Use an invoice with ample expiry and use it for only one withdrawal. The
