@@ -2754,6 +2754,24 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   // What the pad holds: the amount typed, and the message.
   const amount = useAmount({ price, initial: shown?.amount ?? 0 });
   const [memo, setMemo] = useState(shown?.memo ?? "");
+  // The pad's message: from the top section's top to the bottom of the room
+  // the keys leave.
+  const padTop = useRef(null);
+  const padRoom = useRef(null);
+  const [padHeight, setPadHeight] = useState(0);
+  useLayoutEffect(() => {
+    if (view !== "pad") return;
+    const measure = () => {
+      const room = padRoom.current?.getBoundingClientRect();
+      const top = padTop.current?.getBoundingClientRect();
+      if (room && top) setPadHeight(Math.round(room.bottom - top.top));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    if (padRoom.current) watch.observe(padRoom.current);
+    if (padTop.current) watch.observe(padTop.current);
+    return () => watch.disconnect();
+  }, [view, header]);
   // What the code asks while the wallet makes the request for it: shown
   // at once, in the tag, with the placeholder in place of the code.
   const [taking, setTaking] = useState(null);
@@ -2953,9 +2971,15 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   // rendered (`Fade`), which the wallet may no longer hold by then: they
   // take no taps while they leave, and the card drops its code.
   // The top section: the field, as on Send; in QR mode what is requested,
-  // as Activity shows its balance (`Balance`).
+  // as Activity shows its balance (`Balance`); on the pad the message, from
+  // the pane's top down to 8px above the amount line, or from the top
+  // section's top where the pane leaves it less than its two lines.
   const top =
-    view === "show" && mode === "qr" ? (
+    view === "pad" && !picked?.faucet ? (
+      <div ref={padTop} className="absolute inset-x-0 top-0 z-10 flex flex-col" style={{ height: padHeight, paddingTop: padHeight - PANE_TOP >= 80 ? PANE_TOP : 0 }}>
+        <MessageBox value={memo} onChange={setMemo} />
+      </div>
+    ) : view === "show" && mode === "qr" ? (
       <Balance balance={askedAmount} usd={askedAmount ? formatUsd(askedAmount, price) || "" : ""} text={askedAmount ? undefined : "Any amount"} label="Requested amount in ₿" />
     ) : (
       <div className="absolute inset-0">
@@ -2967,7 +2991,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       {header &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            <Fade key={view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
+            <Fade key={view === "pad" && !picked?.faucet ? "pad" : view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
               {top}
             </Fade>
           </AnimatePresence>,
@@ -2989,11 +3013,11 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              {/* The message is the pad's first row and takes the height the keys
-                  leave; nothing scrolls. */}
+              {/* The room the keys leave, which the message in the top section
+                  reaches down to; nothing scrolls. */}
               <div className="flex min-h-0 flex-1 flex-col">
                 <div className="flex min-h-0 flex-1 flex-col">
-                  {!picked?.faucet ? <div className="flex min-h-0 flex-1 flex-col"><MessageBox value={memo} onChange={setMemo} /></div> : <div className="flex-1" />}
+                  <div ref={padRoom} className="pointer-events-none min-h-0 flex-1" />
                   <div className="shrink-0 pt-2">
                     <AmountLine
                       amount={amount}
