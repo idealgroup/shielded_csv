@@ -740,11 +740,13 @@ that window into one to rebuild. The node makes these proofs on its
 blocking pool, at most four at once (`rpc::proving`), and inclusion proofs
 there too without taking a turn (`rpc::reading`), so neither the wait for the
 ledger nor the hashing stops a thread its services' connections share. A standalone archive owns its ledger, and its proofs take
-it the same way through the archive's own lock. Two paths remain as long as
-what they read: an inclusion lookup on the vRPC scans the retained blocks in
-memory, measured at about 5 ns a record, which on a node sharing a full
-ledger is all of them; and the root index and the sigil log's index each
-hold an entry per leaf or nullifier in memory.
+it the same way through the archive's own lock. An inclusion lookup on the
+vRPC finds its block through an in-memory index of the retained blocks'
+nullifiers (`RetainedIndex`), so a miss reads no block and a hit reads one,
+however many are retained; the index is derived from the retained blocks,
+rebuilt when a ledger opens and never written. What remains as long as what
+it describes is memory: that index, the root index and the sigil log's index
+each hold an entry per retained nullifier, leaf or logged nullifier.
 
 The prepared-coin lookup starts strictly after the history root where the
 sigil's exclusion proof ended. The vRPC returns the first retained occurrence,
