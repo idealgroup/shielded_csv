@@ -2589,7 +2589,9 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   const [inUsd, setInUsd] = useState(false);
   const [sats, setSats] = useState(initial || 0);
   const [scope, animate] = useAnimate();
-  const shake = () => animate(scope.current, { x: [0, -10, 10, -6, 6, 0] }, { duration: 0.36 });
+  // The figure sits on the pane's clipped left edge, so it shakes to the
+  // right of where it rests and back, never past that edge.
+  const shake = () => animate(scope.current, { x: [0, 10, 0, 7, 0, 3, 0] }, { duration: 0.4 });
   // Set for a moment when a key was refused for the limit: the figure shakes
   // and what is available is emphasised.
   const [hit, setHit] = useState(false);
