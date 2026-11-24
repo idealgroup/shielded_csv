@@ -1200,7 +1200,7 @@ function MyCardView({ actions, onMessage }) {
   const [attempt, setAttempt] = useState(0);
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [area, size] = useQrRoom(HAND_OUT_ROW);
+  const [area, size] = useQrRoom();
   // Copy and Share hand the card out only while the stored wallet holds its
   // address (`handOut`).
   const offered = useOffered(card);
@@ -1247,9 +1247,9 @@ function MyCardView({ actions, onMessage }) {
     setBusy(false);
   };
   return (
-    <div ref={area} className="flex min-h-0 flex-1 flex-col px-2 pt-2">
+    <div ref={area} className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD}px ${CARD_PAD}px 0` }}>
       {size >= 64 && <QrButton text={card} size={size} label={canShare ? "Share contact card" : "Copy contact card"} onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))} />}
-      <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: HAND_OUT_ROW }}>
+      <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
         <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
           {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
         </TextAction>
@@ -2747,10 +2747,9 @@ function requestState(entry) {
 const REQUEST_MODE_KEY = "glass_request_mode";
 // A contact card as text: a request, bech32m, for any network.
 const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
-// The code's padding in its card.
-const CARD_PAD = 8;
-// The row of Share or Copy under the code, in the card.
-const HAND_OUT_ROW = 32;
+// The code's tile's padding in its card, the same on every side; the row of
+// Share or Copy sits in the bottom one.
+const CARD_PAD = 36;
 
 export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, faucet }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
@@ -3213,17 +3212,16 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
 }
 
-// The side of a code that fits the tile filling the box `area` is put on
-// (the card's padding left free above and at the sides), less `reserve`
-// pixels of height for what goes under it, as `[area, size]`.
-function useQrRoom(reserve) {
+// The side of a code that fits the tile filling the box `area` is put on,
+// less the card's padding on every side, as `[area, size]`.
+function useQrRoom() {
   const [size, setSize] = useState(0);
   const area = useRef(null);
   useLayoutEffect(() => {
     const measure = () => {
       const el = area.current;
       if (!el) return;
-      const room = Math.min(el.clientWidth - 2 * CARD_PAD, el.clientHeight - reserve - CARD_PAD);
+      const room = Math.min(el.clientWidth, el.clientHeight) - 2 * CARD_PAD;
       setSize(Math.max(0, Math.floor(room / 4) * 4));
     };
     measure();
@@ -3234,9 +3232,9 @@ function useQrRoom(reserve) {
   return [area, size];
 }
 
-// A code centred on a white tile that fills the room above what goes under
-// it, so the tile keeps the card's padding to its border on every side the
-// card has; the tile is a button and leans under the finger.
+// A code centred on a white tile that fills its card less the card's
+// padding (`CARD_PAD`), the same on all four sides; the tile is a button and
+// leans under the finger.
 function QrButton({ text, size, label, disabled, onClick }) {
   return (
     <PressDepth
@@ -3265,13 +3263,13 @@ function QrButton({ text, size, label, disabled, onClick }) {
 function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandOut, onEdit }) {
   // A card fading out keeps the request it last rendered: no code to scan.
   const uri = useIsPresent() ? current : "";
-  const [area, size] = useQrRoom(HAND_OUT_ROW);
+  const [area, size] = useQrRoom();
   return (
     <div data-request-card className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {message}
-      <div ref={area} className="flex min-h-0 flex-1 flex-col px-2 pt-2">
+      <div ref={area} className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD}px ${CARD_PAD}px 0` }}>
         {size >= 64 && <QrButton text={uri} size={size} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut} />}
-        <div className="flex shrink-0 items-center justify-center" style={{ height: HAND_OUT_ROW }}>
+        <div className="flex shrink-0 items-center justify-center" style={{ height: CARD_PAD }}>
           <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
             {canShare ? "Share" : copied ? "Copied" : "Copy"}
           </TextAction>
