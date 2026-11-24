@@ -713,10 +713,10 @@ pub enum Error {
         ids: Vec<u64>,
         cause: Box<Error>,
     },
-    /// A `pay` was refused, and made nothing, because an earlier one never
-    /// returned (the process was killed, a browser tab closed) after its
-    /// sigil was signed: the payments `ids` were made then and stand. Told
-    /// once; the next `pay` goes ahead.
+    /// A `pay` or `withdraw` was refused, and made nothing, because an
+    /// earlier one never returned (the process was killed, a browser tab
+    /// closed) after its sigil was signed: the payments `ids` were made then
+    /// and stand. Told once; the next `pay` or `withdraw` goes ahead.
     PaymentInterrupted {
         ids: Vec<u64>,
     },
@@ -902,9 +902,10 @@ impl std::fmt::Display for Error {
             ),
             Error::PaymentInterrupted { ids } => write!(
                 f,
-                "nothing was paid now: an earlier pay was cut short after it signed, and its \
-                 payments {ids:?} are recorded in this wallet and stand; `publish` sends their \
-                 sigil, then `ratchet`; pay again only to pay a second time"
+                "nothing was paid now: an earlier pay or withdraw was cut short after it signed, \
+                 and its payments {ids:?} are recorded in this wallet and stand; `publish` sends \
+                 their sigil, then `ratchet`, and `withdrawals` claims a withdrawal among them; \
+                 pay or withdraw again only to do so a second time"
             ),
             Error::WithdrawalAfterSpend { id, key, cause } => write!(
                 f,
@@ -2928,7 +2929,48 @@ impl WalletService {
             .await
     }
 
+    /// A withdrawal is recorded as under way with the save that holds its
+    /// coin, as a payment is ([`Self::pay_inner`];
+    /// [`crate::wallet::PaymentAttempt`]), and the record dropped once the
+    /// attempt has returned. One that never returned and signed nothing is
+    /// unmade, here and at [`Self::open`], with its opening and token, so
+    /// withdrawing again withdraws once; one that signed stands, and this
+    /// withdrawal is refused once, naming it
+    /// ([`Error::PaymentInterrupted`]). The same goes for an earlier `pay`.
     async fn withdraw_opening<S, F>(
+        &mut self,
+        opening: WithdrawalOpening,
+        amount: Value,
+        token: Option<Vec<u8>>,
+        reuse_script: bool,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        // Before the reuse check: an unsigned coin to this script is
+        // unmade, not counted as a withdrawal to it.
+        if !self.unmake_interrupted()
+            && let Some(ids) = self.wallet.interrupted_payment().map(<[u64]>::to_vec)
+        {
+            let before = self.wallet.clone();
+            self.wallet.end_payment();
+            self.persist_or_restore(before).await?;
+            return Err(Error::PaymentInterrupted { ids });
+        }
+        let withdrawn = self
+            .withdraw_attempt(opening, amount, token, reuse_script, timeout, sleep)
+            .await;
+        // Best effort, as for a payment.
+        if self.wallet.end_payment() {
+            let _ = self.persist().await;
+        }
+        withdrawn
+    }
+
+    async fn withdraw_attempt<S, F>(
         &mut self,
         mut opening: WithdrawalOpening,
         amount: Value,
@@ -3046,6 +3088,9 @@ impl WalletService {
         if let Some(token) = token {
             self.wallet.set_withdrawal_token(id, token);
         }
+        // Saved with the coin: a process stopped from here on leaves the
+        // record of it for the next open.
+        self.wallet.begin_payment(&unspent);
         // From here the withdrawal is in this wallet: every failure says
         // so, so a caller can tell an attempt that made a coin from one
         // that did not without counting transfers.
@@ -3082,7 +3127,8 @@ impl WalletService {
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
-            match self.publish().await {
+            // Not `publish`, which would unmake this coin as interrupted.
+            match self.publish_with(true).await {
                 Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
                     let step = self.poll().min(timeout - waited);
                     sleep(step).await;

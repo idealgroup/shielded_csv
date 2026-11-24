@@ -319,15 +319,16 @@ pub struct Pending {
     pub receipt: Option<Signature>,
 }
 
-/// The payment a `pay` is making, saved with its coins and dropped once that
-/// `pay` has returned, whatever it returned. A wallet opened with one still
+/// The payment a `pay` or a `withdraw` is making, saved with its coins and
+/// dropped once that call has returned, whatever it returned. A wallet opened with one still
 /// here was stopped part-way (the process killed, a browser tab closed), and
 /// nobody was told how the payment stood.
 ///
 /// If no sigil was signed since, nothing binds the account to the coins and
 /// they are unmade ([`Wallet::unmake_payment`]): the account goes back to the
-/// state and proof kept here, so paying again pays once. Once a sigil is
-/// signed the payment stands, and the next `pay` is refused once, naming it.
+/// state and proof kept here, so paying again pays once; a withdrawal's
+/// opening and token go with its coin. Once a sigil is signed the payment
+/// stands, and the next `pay` or `withdraw` is refused once, naming it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentAttempt {
     /// The payments it made: the wallet's newest transfers when it was
@@ -1654,7 +1655,7 @@ impl Wallet {
         self.pending.is_some()
     }
 
-    /// Record that a `pay` is making the payments added since `before`,
+    /// Record that a `pay` or `withdraw` is making the payments added since `before`,
     /// which is this wallet without them ([`PaymentAttempt`]).
     pub(crate) fn begin_payment(&mut self, before: &Wallet) {
         self.attempt = Some(PaymentAttempt {
@@ -1685,10 +1686,15 @@ impl Wallet {
     /// `None`, and nothing changes, with no such payment, with a sigil
     /// pending, or if the wallet is anything but the recorded state plus
     /// exactly those coins: the payments must be its newest transfers and
-    /// its newest sent coins, none of them finalised or a withdrawal, on the
-    /// same anchor and received coins, and the recorded state must verify
-    /// under its proof and commit to the sent coins that are left. Only the
-    /// trusted ledger state may have moved, and it moves back.
+    /// its newest sent coins, none of them finalised, on the same anchor and
+    /// received coins, and the recorded state must verify under its proof
+    /// and commit to the sent coins that are left. Only the trusted ledger
+    /// state may have moved, and it moves back.
+    ///
+    /// A withdrawal among them goes too, with its opening and the token
+    /// kept for its claim: the claim is made only after the sigil is
+    /// signed, so the bridge was handed neither, and the token is no longer
+    /// counted as used ([`Self::used_withdrawal_token`]).
     pub(crate) fn unmake_payment(&mut self) -> Option<Vec<u64>> {
         let attempt = self.attempt.as_ref()?;
         if self.pending.is_some() {
@@ -1706,10 +1712,6 @@ impl Wallet {
                 .iter()
                 .zip(&self.sent_coins[coins..])
                 .all(|(t, coin)| t.direction == Direction::Sent && t.coin == coin.identifier)
-            && self
-                .withdrawals
-                .iter()
-                .all(|w| (w.payment as usize) < transfers)
             && coins >= self.state.finalised_index as usize
             && attempt.state.finalised_index == self.state.finalised_index
             && attempt.state.anchor == self.state.anchor
@@ -1731,6 +1733,8 @@ impl Wallet {
         self.rotate_keys();
         self.sent_coins.truncate(coins);
         self.history.truncate(transfers);
+        self.withdrawals
+            .retain(|w| (w.payment as usize) < transfers);
         for hash in &attempt.tombstones {
             self.contacts.untombstone(hash);
         }

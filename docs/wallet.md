@@ -66,7 +66,7 @@ Web Lock across tabs):
   save stores it, and until then every open unmakes the coins again. Coins
   are unmade only if the wallet is exactly the recorded state plus those
   coins: no sigil pending, the payments its newest transfers and newest sent
-  coins, none finalised or a withdrawal, the anchor and received coins
+  coins, none finalised, the anchor and received coins
   unchanged, and the recorded state verifying under its proof and committing
   to the sent coins that are left. Anything else is treated as signed.
 - **A sigil was signed.** `publish` saves the signed sigil, with the coins
@@ -98,10 +98,24 @@ stands is named once more to the next `pay`, and coins a zero-timeout `pay`
 kept unsigned for background publishing are unmade although its caller was
 told they were in the wallet. `pay_deferred` records nothing: the faucet keeps
 its own record of each payout against the wallet's history, and after a
-restart publishes the coins it finds there. `withdraw` records nothing either:
-a withdrawal killed before its sigil was signed is not unmade, and its coin,
-kept with its opening ([Withdrawals](#withdrawals)), is finalised by the
-wallet's next sigil.
+restart publishes the coins it finds there.
+
+`withdraw` is covered as `pay` is. The save that holds a withdrawal's coin,
+its opening and its token records the same attempt, and the record is dropped
+once that `withdraw` has returned. A withdrawal stopped before anything was
+signed is unmade at the next open, or by the next `withdraw`, `pay`, `publish`
+or `create_outgoing_coin`: its coin and transfer go, and with them its entry
+in `Wallet::withdrawals`, so the script is not counted as withdrawn to
+([Withdrawals](#withdrawals)) and the token is not counted as used
+(`Wallet::used_withdrawal_token`). The claim is made only after the sigil is
+signed, so the bridge was handed neither the opening nor the token. Making the
+withdrawal again then withdraws once. A withdrawal stopped after its sigil was
+signed stands with its opening: the next `withdraw` or `pay` is refused once
+with `Error::PaymentInterrupted`, and `publish`, `ratchet` and
+`claim_withdrawal` (`wallet withdrawals`) carry it on. Unlike a `pay` with
+time to wait, a `withdraw` that returns a publication failure keeps its
+unsigned coin and names it (`WithdrawalAfterSpend`): its caller was told, and
+`publish` signs for it.
 
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
