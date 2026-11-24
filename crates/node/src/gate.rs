@@ -751,8 +751,11 @@ pub fn post_text(html: &str) -> String {
     let body = html
         .find("<p")
         .and_then(|start| {
+            // The paragraph ends after its opening tag does: in markup
+            // like `<p</p>` the first `>` is the closing tag's own.
             let rest = &html[start..];
-            Some(&rest[rest.find('>')? + 1..rest.find("</p>")?])
+            let rest = &rest[rest.find('>')? + 1..];
+            Some(&rest[..rest.find("</p>")?])
         })
         .unwrap_or("");
     let mut text = String::with_capacity(body.len());
@@ -818,6 +821,11 @@ mod tests {
         assert!(!text.contains("May 1"), "{text}");
         assert!(!text.contains("href"), "{text}");
         assert_eq!(post_text("no paragraph"), "");
+        // Markup that is not a paragraph has no text, whatever its order.
+        for broken in ["<p</p>", "<p", "<p>", "</p><p", "<p></p>", "</p>"] {
+            assert_eq!(post_text(broken), "", "{broken}");
+        }
+        assert_eq!(post_text("<p>a</p>b</p>"), "a");
     }
 
     #[test]
