@@ -11722,3 +11722,49 @@ async fn a_wallet_backup_does_not_lose_contact_rotations_to_a_stale_copy() {
     later.back_up().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A wallet restored from its backup differs from it (two more addresses
+/// count as issued), so it is a later revision of it. Opened again before
+/// anything else changes it, as each CLI command opens it, it still backs
+/// up over the backup it was restored from.
+#[tokio::test]
+async fn a_restored_wallet_backs_up_in_its_next_session() {
+    let nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let (mut alice, _) = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    alice.back_up().await.unwrap();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+
+    let stored = Arc::new(MemoryStorage::new());
+    let restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert!(alice.wallet().precedes(restored.wallet()));
+    drop(restored);
+
+    let mut reopened = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored)),
+    )
+    .await
+    .unwrap();
+    reopened.back_up().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
