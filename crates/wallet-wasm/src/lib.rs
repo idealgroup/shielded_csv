@@ -1397,9 +1397,10 @@ impl GlassWallet {
         card.encode().map_err(error)
     }
 
-    /// Add the owner of the public card `card` as contact `name`: sends them
-    /// an anonymous introduction carrying a card issued for them. Returns the
-    /// contact's id. The contact is `pending` until they accept.
+    /// Add the owner of the public card `card` as contact `name`: issues a
+    /// card for them and sends nothing; they can be paid at once. Returns the
+    /// contact's id. The contact is `pending` until they accept, which they
+    /// do after being asked for a payment (`send_contact_request`).
     pub async fn add_contact(&self, name: String, card: String) -> Result<u32, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -1416,8 +1417,8 @@ impl GlassWallet {
     /// The contacts, oldest first: `[{ id, name, card, pending, courier,
     /// applied_at, sent_at, requests: [{ request, hash, amount, memo }] }]`.
     /// `card` is the contact's current card, the `to` to `pay` it with;
-    /// `pending` while it has not accepted the introduction (nothing but an
-    /// introduction can be sent it); `courier` the one this wallet's cards
+    /// `pending` while it has not accepted (a request to it goes in an
+    /// introduction, and cannot be cancelled); `courier` the one this wallet's cards
     /// for it name if not the wallet's own; `card_courier` the one its card
     /// names (`null`: it takes payments directly only and no messages);
     /// `applied_at` and `sent_at` the times (unix seconds) of the last update from it and to it;
@@ -1487,15 +1488,26 @@ impl GlassWallet {
     }
 
     /// The introductions waiting for a decision, oldest first, as the last
-    /// `receive` found them: `[{ card, address, timestamp }]`, `address` the
-    /// card's address in hex, which names the introduction to
-    /// `accept_introduction` and `dismiss_introduction`.
+    /// `receive` found them: `[{ card, address, timestamp, requests: [{
+    /// request, hash, amount, memo, timestamp }] }]`, `address` the card's
+    /// address in hex, which names the introduction to `accept_introduction`
+    /// and `dismiss_introduction`; `requests` those the card's holder asked
+    /// to be paid, which become requests from the contact on acceptance.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct RequestView {
+            request: String,
+            hash: String,
+            amount: Option<u64>,
+            memo: Option<String>,
+            timestamp: u64,
+        }
         #[derive(Serialize)]
         struct View {
             card: String,
             address: String,
             timestamp: u64,
+            requests: Vec<RequestView>,
         }
         let views = self
             .service()?
@@ -1506,6 +1518,19 @@ impl GlassWallet {
                     card: i.card.encode().map_err(error)?,
                     address: hex::encode(i.card.address().to_bytes()),
                     timestamp: i.posted_at,
+                    requests: i
+                        .requests
+                        .iter()
+                        .map(|r| {
+                            Ok(RequestView {
+                                request: r.request.encode().map_err(error)?,
+                                hash: hex::encode(r.request.request_hash().map_err(error)?),
+                                amount: r.request.amount.map(|a| a.0),
+                                memo: r.request.memo.clone(),
+                                timestamp: r.posted_at,
+                            })
+                        })
+                        .collect::<Result<_, JsValue>>()?,
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1513,7 +1538,8 @@ impl GlassWallet {
     }
 
     /// Accept the introduction from the card at `address` as contact `name`;
-    /// they are sent a card of their own. Returns the contact's id.
+    /// they are sent a card of their own, and the requests it carried are
+    /// listed by `requests` as the contact's. Returns the contact's id.
     pub async fn accept_introduction(&self, address: String, name: String) -> Result<u32, JsValue> {
         let address = glass_core::resource::id::Address(parse_hash32(&address)?);
         let turn = self.turn.clone();
@@ -1542,7 +1568,8 @@ impl GlassWallet {
 
     /// Ask contact `id` to pay `amount` (`undefined`: any amount) with an
     /// optional memo: a signed request on a fresh address, sent
-    /// authenticated. Returns `{ request, hash }`; `hash` names it to
+    /// authenticated (to a `pending` contact, in an introduction to its public
+    /// card). Returns `{ request, hash }`; `hash` names it to
     /// `cancel_contact_request`.
     pub async fn send_contact_request(
         &self,
@@ -1569,7 +1596,8 @@ impl GlassWallet {
         })
     }
 
-    /// Take back the request with `hash` (hex) sent to contact `id`.
+    /// Take back the request with `hash` (hex) sent to contact `id`; refused
+    /// while the contact is `pending`.
     pub async fn cancel_contact_request(&self, id: u32, hash: String) -> Result<(), JsValue> {
         let hash = parse_hash32(&hash)?;
         let turn = self.turn.clone();

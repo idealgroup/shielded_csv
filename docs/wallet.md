@@ -916,15 +916,50 @@ it is still collected, but it is no longer the public card: an introduction post
 to it is refused.
 
 **Introduction.** `add_contact(name, card)` issues a fresh address as this
-wallet's card for the owner of a public card and posts an anonymous
-`Introduction` carrying it to the public card's mailbox; the contact is `pending`,
-and nothing but an introduction can be sent it (`Error::ContactPending`), since
-the mailbox it is known by takes anonymous messages only. A pull lists the
-introductions on the public card (`introductions`, session memory like requests;
-the entries stay at the courier until decided). `accept_introduction(card, name)`
-issues a card for the introducer and posts a `ContactUpdate` to the card the
-introduction carried, authenticated under the public card's key, with the current
-time; `dismiss_introduction` deletes the entry. The introducer applies the update
+wallet's card for the owner of a public card and records the contact, `pending`,
+and sends nothing: a contact need not know it was added, and paying its card works
+at once, as for any card (a pending contact's card takes anonymous payments, so no
+attribution is sent). Alice makes herself known by asking: `send_contact_request`
+to a pending contact posts an `Introduction { card, request, attribution }` to the
+public card's mailbox, where `card` is her card for it, `request` the signed
+request, and `attribution` her proof that she sent exactly these (below). Each
+request made while the contact is still pending is posted so, and is recorded in
+the contact's `requests` as for an accepted contact, so that its payment is found
+and shown. It is not sent again after acceptance. An `Introduction` with no
+`request` is still read, but nothing in the wallet sends one.
+`cancel_contact_request` fails with `Error::ContactPending` for a pending contact:
+the public card takes introductions only, so the introduction cannot be withdrawn;
+the user may cancel once the contact has accepted, and a late payment is still
+collected.
+
+**Introductions are encrypted and authenticated.** The message is sealed in base
+mode to the public card, like any message on it, and `attribution` is an
+HPKE-authenticated seal (purpose `2`, as handoff attribution) of the hash of the
+wire-encoded card and request, made under the key of the card the introduction
+carries. A pull opens it in base mode, then accepts the introduction only if the
+attribution opens under that card's key, so nobody can post a request that carries
+someone else's card, and replaying an observed envelope adds nothing (the
+attribution is sealed to this wallet and inside the envelope). One that fails, is
+unsigned or names no courier is deleted unlisted as malformed. What the wallet can
+conclude: the request comes from whoever holds the card it carries, and that the
+card's holder chose to send it to this public card. It does not tell who that is: the card
+is a bearer identity, not a name, and a user who accepts is choosing to trust that
+card. The courier sees only the envelope.
+
+A pull lists the introductions on the public card (`introductions`, session
+memory like requests; the entries stay at the courier until decided), grouping
+those from one card address: each lists the requests they carried
+(`Introduction::requests`). Before acceptance they are not requests from a
+contact. `accept_introduction(card, name)` issues a card for the introducer and
+posts a `ContactUpdate` to the card the introduction carried, authenticated under
+the public card's key, with the current time, and lists each carried request as a
+request from the new contact (`requests`, `Requested::from`), exactly as one that
+contact sent authenticated; they can be paid or dismissed at once (accept and pay),
+or left to pay later (add only), and the entries stay in the public mailbox until
+dealt with. A later pull lists them again from those entries: an introduction whose
+card is the one accepted, authenticated under it, and not tombstoned or cancelled,
+is a request from that contact. `dismiss_introduction` deletes every entry of the
+introduction, requests included. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
@@ -971,7 +1006,7 @@ on the payment (`Transfer::sender_card`) for delivery retries. Missing or unveri
 attribution leaves the handoff anonymous, and it still has to pass the coin
 checks.
 
-Introductions arrive in base mode on the public card. Requests, cancellations,
+Introductions arrive in base mode on the public card, with their own attribution (above). Requests, cancellations,
 updates and rotation acknowledgements arrive in authenticated mode under the
 contact's current key. The previous key may authenticate an exact replay of the
 last applied rotation, solely to get another acknowledgement. Other unopenable
@@ -981,7 +1016,8 @@ discarded.
 
 **Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
 fresh address naming the courier this wallet's cards for that contact name, and
-keeps it with the contact: its address counts as one of the wallet's cards for
+keeps it with the contact (to a pending contact it travels in an introduction,
+above): its address counts as one of the wallet's cards for
 the contact, so the receiver can verify the payer's optional attribution. The recipient
 lists it with the contact whose key authenticated it (`requests`,
 `Requested::from`); one request posted by two contacts is listed for each. Paying

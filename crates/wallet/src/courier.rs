@@ -236,8 +236,9 @@ impl CourierClient {
         .await
     }
 
-    /// Post a message sealed to the address `to` opens. For a handoff,
-    /// `sender` adds authenticated attribution inside the base envelope.
+    /// Post a message sealed to the address `to` opens. For a handoff or an
+    /// introduction, `sender` adds authenticated attribution inside the base
+    /// envelope.
     pub async fn send(
         &self,
         to: &AddressOpening,

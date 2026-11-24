@@ -352,10 +352,16 @@ impl Contacts {
         now.max(self.get(id).map_or(0, |c| c.sent_at + 1))
     }
 
+    /// Whether this wallet paid or dismissed the request with hash
+    /// `request_hash`.
+    pub fn is_dismissed(&self, request_hash: &Digest) -> bool {
+        self.tombstones.contains(request_hash)
+    }
+
     /// Whether a request with hash `request_hash` from contact `from` is to
     /// be ignored: paid or dismissed, or cancelled by that contact.
     pub fn is_tombstoned(&self, request_hash: &Digest, from: ContactId) -> bool {
-        self.tombstones.contains(request_hash)
+        self.is_dismissed(request_hash)
             || self
                 .get(from)
                 .is_some_and(|c| c.cancelled.contains(request_hash))

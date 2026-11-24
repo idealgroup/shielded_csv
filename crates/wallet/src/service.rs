@@ -41,7 +41,9 @@ use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::contacts::{ContactId, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
-use crate::message::{CourierMessage, DetachedHandoff, open_message, verifies_attribution};
+use crate::message::{
+    CourierMessage, DetachedHandoff, open_message, verifies_attribution, verifies_introduction,
+};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use crate::rpc;
@@ -57,7 +59,7 @@ use crate::{
     CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
     WithdrawalOutcome,
 };
-pub use contacts::Introduction;
+pub use contacts::{IntroducedRequest, Introduction};
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
@@ -4542,23 +4544,7 @@ impl WalletService {
                 }
                 self.finish_rotation(from, index, None, courier).await?;
                 self.seen.insert(entry.id);
-                if !self
-                    .requests
-                    .iter()
-                    .any(|r| r.request == request && r.from == from)
-                {
-                    self.requests.push(Requested {
-                        request,
-                        posted_at: entry.posted_at,
-                        from,
-                        mailbox: mailbox.address(),
-                        courier: courier.to_string(),
-                        entry: entry.id,
-                    });
-                    if self.requests.len() > REQUESTS_KEPT {
-                        self.requests.remove(0);
-                    }
-                }
+                self.list_request(request, from, mailbox, courier, entry);
                 Ok(Taken::Kept)
             }
             (Some(from), CourierMessage::Cancel { request_hash }) => {
@@ -4587,34 +4573,129 @@ impl WalletService {
                     .await?;
                 Ok(Taken::Done(None))
             }
-            (None, CourierMessage::Introduction { card }) if role == Role::Public => {
+            (
+                None,
+                CourierMessage::Introduction {
+                    card,
+                    request,
+                    attribution,
+                },
+            ) if role == Role::Public => {
+                // Only the holder of the card's key can have sent it, with
+                // exactly this request: anyone else's card is refused.
                 if card
                     .check_scope(self.network.chain, self.network.id())
                     .is_err()
                     || card.courier.is_none()
                     || self.wallet.index_of(card.address()).is_some()
+                    || !verifies_introduction(
+                        self.network.chain.hrp(),
+                        mailbox.address(),
+                        &mailbox.key,
+                        &card,
+                        request.as_deref(),
+                        &attribution,
+                    )
+                    || request.as_ref().is_some_and(|r| {
+                        r.check_scope(self.network.chain, self.network.id())
+                            .is_err()
+                            || r.request_hash().is_err()
+                    })
                 {
                     return Err(Error::Courier(courier::ClientError::Malformed));
                 }
-                if self.wallet.contacts().holding(card.address()).is_some() {
+                let request = request.map(|r| *r);
+                let hash = request.as_ref().map(|r| r.request_hash().expect("checked"));
+                if let Some(contact) = self.wallet.contacts().holding(card.address()) {
+                    // The card was accepted: its request, if it is the card
+                    // accepted and not since cancelled, paid or dismissed, is
+                    // the contact's, kept in the mailbox until dealt with.
+                    let from = contact.id;
+                    let accepted = contact
+                        .cards()
+                        .last()
+                        .is_some_and(|c| c.address() == card.address());
+                    let Some(request) = request.filter(|_| {
+                        accepted
+                            && hash.is_some_and(|h| !self.wallet.contacts().is_tombstoned(&h, from))
+                    }) else {
+                        return Ok(Taken::Done(None));
+                    };
+                    self.seen.insert(entry.id);
+                    self.list_request(request, from, mailbox, courier, entry);
+                    return Ok(Taken::Kept);
+                }
+                if hash.is_some_and(|h| self.wallet.contacts().is_dismissed(&h)) {
                     return Ok(Taken::Done(None));
                 }
                 self.seen.insert(entry.id);
-                if !self.introductions.iter().any(|i| i.card == card) {
-                    self.introductions.push(Introduction {
-                        card,
-                        posted_at: entry.posted_at,
-                        mailbox: mailbox.address(),
-                        courier: courier.to_string(),
-                        entry: entry.id,
-                    });
-                    if self.introductions.len() > REQUESTS_KEPT {
-                        self.introductions.remove(0);
+                let at = match self
+                    .introductions
+                    .iter()
+                    .position(|i| i.card.address() == card.address())
+                {
+                    Some(at) => at,
+                    None => {
+                        self.introductions.push(Introduction {
+                            card,
+                            posted_at: entry.posted_at,
+                            requests: Vec::new(),
+                            mailbox: mailbox.address(),
+                            bare: Vec::new(),
+                        });
+                        if self.introductions.len() > REQUESTS_KEPT {
+                            self.introductions.remove(0);
+                        }
+                        self.introductions.len() - 1
                     }
+                };
+                let introduction = &mut self.introductions[at];
+                match request {
+                    Some(request)
+                        if !introduction.requests.iter().any(|r| r.request == request) =>
+                    {
+                        introduction.requests.push(IntroducedRequest {
+                            request,
+                            posted_at: entry.posted_at,
+                            courier: courier.to_string(),
+                            entry: entry.id,
+                        })
+                    }
+                    _ => introduction.bare.push((courier.to_string(), entry.id)),
                 }
                 Ok(Taken::Kept)
             }
             _ => Err(Error::Courier(courier::ClientError::Malformed)),
+        }
+    }
+
+    /// List `request` as sent by contact `from`, found as `entry` in
+    /// `mailbox` at `courier`, unless it already is.
+    fn list_request(
+        &mut self,
+        request: PaymentRequest,
+        from: ContactId,
+        mailbox: &Mailbox,
+        courier: &str,
+        entry: &courier::Entry,
+    ) {
+        if self
+            .requests
+            .iter()
+            .any(|r| r.request == request && r.from == from)
+        {
+            return;
+        }
+        self.requests.push(Requested {
+            request,
+            posted_at: entry.posted_at,
+            from,
+            mailbox: mailbox.address(),
+            courier: courier.to_string(),
+            entry: entry.id,
+        });
+        if self.requests.len() > REQUESTS_KEPT {
+            self.requests.remove(0);
         }
     }
 

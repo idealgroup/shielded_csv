@@ -11,7 +11,7 @@
 //!    --memo add those. --new issues a fresh diversified address; addresses
 //!    are unlinkable, so give each payer its own)
 //! wallet contact card [--rotate]               # print the public card, new with --rotate
-//! wallet contact add <name> <card>             # introduce yourself to a public card
+//! wallet contact add <name> <card>             # add the owner of a public card
 //! wallet contact list｜introductions            # contacts, and who asked to be one
 //! wallet contact accept <address> <name>｜dismiss <address>
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
@@ -388,16 +388,18 @@ enum ContactCommand {
         #[arg(long)]
         rotate: bool,
     },
-    /// Add the owner of a public card as a contact: issue a card for them and
-    /// send them an introduction carrying it. They are pending until they
-    /// accept.
+    /// Add the owner of a public card as a contact: issue a card for them.
+    /// Nothing is sent: they can be paid at once, and learn of this wallet
+    /// when it asks them for a payment (`request send`), which they see as an
+    /// introduction. They are pending until they accept.
     Add { name: String, card: String },
     /// List the contacts and the card to pay each.
     List,
     /// Pull the courier and list the introductions waiting for a decision.
     Introductions,
     /// Accept the introduction from a card's address (hex, from
-    /// `introductions`) as a contact.
+    /// `introductions`) as a contact; the requests it carried are then listed
+    /// by `request list` as the contact's, to pay or dismiss.
     Accept { address: String, name: String },
     /// Dismiss the introduction from a card's address.
     Dismiss { address: String },
@@ -426,7 +428,8 @@ enum ContactCommand {
 #[derive(Subcommand, Debug)]
 enum RequestCommand {
     /// Ask a contact to pay: a signed request on a fresh address, sent
-    /// authenticated.
+    /// authenticated (to a pending contact, in an introduction to its public
+    /// card, which cannot be taken back).
     Send {
         contact: u32,
         #[arg(long)]
@@ -700,7 +703,7 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
         ContactCommand::Add { name, card } => {
             let card = wallet.parse_request(&card)?;
             let id = wallet.add_contact(name, &card).await?;
-            println!("introduced to contact {id}; it is pending until they accept");
+            println!("contact {id} added; it is pending until they accept");
         }
         ContactCommand::List => {
             if wallet.contacts().is_empty() {
@@ -724,9 +727,10 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             }
             for i in wallet.introductions() {
                 println!(
-                    "{}  {}",
+                    "{}  {}  {} request(s)",
                     hex::encode(i.card.address().to_bytes()),
-                    i.posted_at
+                    i.posted_at,
+                    i.requests.len()
                 );
             }
         }

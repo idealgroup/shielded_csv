@@ -442,8 +442,9 @@ async fn a_wallet_is_restored_from_its_words_through_the_binary() {
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
 }
 
-/// Contacts through the binary: introduction, acceptance, a request sent and
-/// listed with the sender's name, then dismissed and cancelled.
+/// Contacts through the binary: a contact added, a request to it in an
+/// introduction, acceptance, the request listed with the sender's name, then
+/// cancelled, and another dismissed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contacts_and_requests_through_the_binary() {
     let nodes = Nodes::spawn().await;
@@ -467,18 +468,28 @@ async fn contacts_and_requests_through_the_binary() {
             .await
             .contains("pending")
     );
-    let introductions = run(&bob_key, &["contact", "introductions"]).await;
-    let address = introductions.split_whitespace().next().unwrap().to_owned();
-    run(&bob_key, &["contact", "accept", &address, "alice"]).await;
-    run(&alice_key, &["receive"]).await;
-    let list = run(&alice_key, &["contact", "list"]).await;
-    assert!(list.contains("bob") && !list.contains("pending"), "{list}");
-
+    // Adding sends nothing: asking does, in an introduction that carries the request.
+    assert_eq!(
+        run(&bob_key, &["contact", "introductions"]).await,
+        "no introductions waiting"
+    );
     let hash = run(
         &alice_key,
         &["request", "send", "0", "--amount", "5", "--memo", "lunch"],
     )
     .await;
+    let introductions = run(&bob_key, &["contact", "introductions"]).await;
+    assert!(introductions.contains("1 request(s)"), "{introductions}");
+    let address = introductions.split_whitespace().next().unwrap().to_owned();
+    assert_eq!(
+        run(&bob_key, &["request", "list"]).await,
+        "no requests waiting"
+    );
+    // Accepting makes it a request from the new contact.
+    run(&bob_key, &["contact", "accept", &address, "alice"]).await;
+    run(&alice_key, &["receive"]).await;
+    let list = run(&alice_key, &["contact", "list"]).await;
+    assert!(list.contains("bob") && !list.contains("pending"), "{list}");
     let listed = run(&bob_key, &["request", "list"]).await;
     assert!(
         listed.starts_with(&hash) && listed.contains("from alice") && listed.contains("lunch"),
