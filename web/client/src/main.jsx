@@ -3715,7 +3715,7 @@ function GiftLanding({ secret, onCreate }) {
                   </PressDepth>
                 )}
                 <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
-                  I have a wallet on this phone
+                  I have a wallet on this device
                 </PressDepth>
                 <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
                   Create a new wallet here
