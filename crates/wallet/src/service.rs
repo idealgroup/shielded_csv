@@ -4401,11 +4401,12 @@ impl<P: AccountProver> WalletService<P> {
             return Err(WalletError::NotOurPublication.into());
         }
         // The sigil is under a root the pinned validator attested: its
-        // payments are L2-confirmed. Kept even if the ratchet below fails.
-        if self.network.consensus.sequencing == Sequencing::Validator
-            && self.wallet.mark_l2_confirmed(&nullifier)
-        {
-            self.persist().await?;
+        // payments are L2-confirmed, under either sequencing. Kept even if
+        // the ratchet below fails. A save that fails takes the mark back,
+        // so the next ratchet records and saves it again.
+        let unconfirmed = self.wallet.clone();
+        if self.wallet.mark_l2_confirmed(&nullifier) {
+            self.persist_or_restore(unconfirmed).await?;
         }
         let published_at = publication.attested.root();
         self.wallet.ratchet(
