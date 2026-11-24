@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import { createRequire } from "node:module";
+import { shellActions } from "./shell-actions.js";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -270,7 +271,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
-        TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
+        ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
         WalletFrame: ({ top, foot, children, onSelect }) => React.createElement("main", null, top, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
         ActivityLayout: ({ top, history }) => React.createElement("section", null, top, history),

@@ -45,7 +45,7 @@ import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { ActivityLayout, BackupWordsButton, Balance, EmptyState, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, CLOSE_ICON, EmptyState, ExplorerLink, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
 
@@ -488,16 +488,12 @@ const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 1
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
-const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
-const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
-const SETTINGS_ICON =
-  "m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -2770,7 +2766,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   // The contact picked in contacts mode, on the pad.
   const [picked, setPicked] = useState(null);
   const [filter, setFilter] = useState("");
-  const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
@@ -2894,15 +2889,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     setView("settings");
   };
 
-  // Contact book views, in a modal (`ContactModal`): this wallet's card,
-  // adding a contact, a contact's page or an introduction's.
-  const [modal, setModal] = useState(null);
-  const [courierModal, setCourierModal] = useState(false);
-  const nameField = useRef(null);
-  const edit = (next) => {
-    flushSync(() => setModal(next));
-    nameField.current?.focus({ preventScroll: true });
-  };
+  // The contact book's modals and the courier, shared with Activity.
+  const people = usePeople({ book, actions, onCourier, onCourierChanged: () => showOnly(null) });
+  const { edit } = people;
   // The field filters the contacts; a contact card pasted into it opens
   // Add contact with the card in place.
   const takeField = (value) => {
@@ -2931,29 +2920,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   const footContent =
     view === "pad" ? null : (
       <>
-        <span className="flex min-w-0 flex-1 justify-start">
-          <TextAction
-            icon={inContacts ? QR_ICON : PERSON_ICON}
-            label={inContacts ? "Show the QR code" : "Contacts"}
-            pressed={inContacts}
-            onClick={() => {
-              setMode(inContacts ? "qr" : "contacts");
-              back();
-            }}
-          >
-            {inContacts ? "QR code" : "Contacts"}
-          </TextAction>
-        </span>
-        <span className="flex min-w-0 flex-1 justify-end">
-          <TextAction
-            icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON}
-            label={settingsOn ? "Close settings" : "Request settings"}
-            pressed={settingsOn}
-            onClick={gear}
-          >
-            {settingsOn ? "Close" : "Settings"}
-          </TextAction>
-        </span>
+        <PeopleToggles
+          contacts={inContacts}
+          back={{ icon: QR_ICON, label: "QR code", aria: "Show the QR code" }}
+          settingsOn={settingsOn}
+          onContacts={() => {
+            setMode(inContacts ? "qr" : "contacts");
+            back();
+          }}
+          onSettings={gear}
+        />
       </>
     );
   useEffect(() => onFoot(!!footContent), [!!footContent]);
@@ -3099,23 +3075,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 </div>
               </div>
             </Slide>
-          ) : view === "settings" ? (
-            <Slide key="settings" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <SettingsList courier={courier} onCourier={() => setView("courier")} />
-            </Slide>
-          ) : view === "courier" ? (
-            <Slide key="courier" dir={turn} className="flex min-h-0 flex-1 flex-col">
-              <CourierList
-                courier={courier}
-                onAdd={() => setCourierModal(true)}
-                onPick={async (url) => {
-                  await wallet.setCourier(url);
-                  setCourierState(wallet.courier());
-                  await onCourier();
-                  showOnly(null);
-                }}
-              />
-            </Slide>
+          ) : view === "settings" || view === "courier" ? (
+            people.settingsSlide(view, turn, setView)
           ) : mode === "contacts" ? (
             <Slide key="list" dir={turn} className="flex min-h-0 flex-1 flex-col">
               <ContactRows
@@ -3148,14 +3109,51 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           )}
         </AnimatePresence>
       </div>
+      {people.modals}
+    </>
+  );
+}
+
+// What Request and Activity share of the contact book and the settings: the
+// courier, and the modals that open over either (a contact's page, My card,
+// adding a contact, adding a courier). `onCourier` names the courier in the
+// request on show; `onCourierChanged` runs once a new courier is taken.
+function usePeople({ book, actions, onCourier, onCourierChanged }) {
+  const [courier, setCourierState] = useState(() => wallet.courier());
+  // Contact book views, in a modal (`ContactModal`): this wallet's card,
+  // adding a contact, a contact's page or an introduction's.
+  const [modal, setModal] = useState(null);
+  const [courierModal, setCourierModal] = useState(false);
+  const nameField = useRef(null);
+  const edit = (next) => {
+    flushSync(() => setModal(next));
+    nameField.current?.focus({ preventScroll: true });
+  };
+  const take = async (url) => {
+    await wallet.setCourier(url);
+    setCourierState(wallet.courier());
+    await onCourier();
+    onCourierChanged();
+  };
+  // The settings page (or the courier page deeper), as a pane's view; `turn`
+  // is the direction it slides in from, `setView` goes between the two.
+  const settingsSlide = (view, turn, setView, onBack) =>
+    view === "settings" ? (
+      <Slide key="settings" dir={turn} className="flex min-h-0 flex-1 flex-col">
+        <SettingsList courier={courier} onCourier={() => setView("courier")} />
+      </Slide>
+    ) : (
+      <Slide key="courier" dir={turn} className="flex min-h-0 flex-1 flex-col">
+        <CourierList courier={courier} onAdd={() => setCourierModal(true)} onPick={take} onBack={onBack} />
+      </Slide>
+    );
+  const modals = (
+    <>
       <Modal open={courierModal} onClose={() => setCourierModal(false)} title="Add a courier">
         <AddCourier
           onAdd={async (url) => {
             await wallet.checkCourier(url);
-            await wallet.setCourier(url);
-            setCourierState(wallet.courier());
-            await onCourier();
-            showOnly(null);
+            await take(url);
             setCourierModal(false);
           }}
         />
@@ -3163,6 +3161,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
     </>
   );
+  return { edit, settingsSlide, modals };
 }
 
 // The card of QR mode, in the pane: Activity's history card, holding the
@@ -3242,18 +3241,6 @@ function Switch({ on, onClick, label, children }) {
         />
       </span>
       {children}
-    </PressDepth>
-  );
-}
-
-// An action as text with its icon.
-function TextAction({ icon, onClick, disabled, children, label, pressed }) {
-  return (
-    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} aria-pressed={pressed} wrapperClassName="shrink-0" className={TEXT_ACTION}>
-      <Swap id={icon}>
-        <Icon path={icon} className="size-[20px]" />
-      </Swap>
-      <Swap id={String(children)}>{children}</Swap>
     </PressDepth>
   );
 }
@@ -3446,7 +3433,7 @@ function SettingsList({ courier, onCourier }) {
 // The couriers known to this browser, the current one inverted: this
 // network's, any added here, and none, when each payer hands the proof
 // over as a file, for Import.
-function CourierList({ courier, onPick, onAdd }) {
+function CourierList({ courier, onPick, onAdd, onBack }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pick = async (choice) => {
@@ -3484,6 +3471,14 @@ function CourierList({ courier, onPick, onAdd }) {
   };
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {onBack && (
+        <div className="border-b border-black dark:border-white">
+          <PressDepth depth={0} onClick={onBack} aria-label="Back to settings" wrapperClassName="w-full" className="h-12! w-full justify-start! gap-2! border-0! px-3.5! font-normal!">
+            <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
+            Settings
+          </PressDepth>
+        </div>
+      )}
       {courier.standard && <Row value={courier.standard} title={hostOf(courier.standard)} hint="This network's" />}
       {others.map((c) => (
         <Row key={c} value={c} title={hostOf(c)} />
