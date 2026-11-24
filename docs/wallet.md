@@ -1784,7 +1784,7 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 36, which adds the record of a payment a `pay` is making and the
+format 38; format 36 adds the record of a payment a `pay` is making and the
 intent each sent payment was made under. Format 35
 is for consensus version 21. Older
 formats are refused and a wallet
