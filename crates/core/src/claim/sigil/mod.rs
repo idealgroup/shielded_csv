@@ -673,7 +673,7 @@ mod tests {
         let commitment = AccountStateCommitment([1u8; 32]);
         assert_eq!(
             hex::encode(signing_message(&commitment, [2u8; 32]).as_ref()),
-            "8237b1fee8286d4a9217bc10ca9d7882f6cec6f207d4111a5e14a7fb680cdca0"
+            "dc4112882d7b4482607becb53a63016d052d9b7002c70f30cf54dcc92981da58"
         );
         let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
 
@@ -685,7 +685,7 @@ mod tests {
                 &[3; 32],
                 &publisher,
             )),
-            "abf84ddce9be27b7bb3d6671b6ff3edb4830d52687379f1c03b94c287160e3c3"
+            "6bf72918b98ab24852049679fb7ed84b7fad70ac6c6196eb2ba0d0e4940feb46"
         );
     }
 
@@ -755,7 +755,7 @@ mod tests {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "d4ef90159d24594792e830282be6384d0a1e50484faad11d5f6e4c289472489b"
+            "66b73ca062694cc30e2cc4ebf51eb686f7ac2c32ab478e7dfd958dfdbcaa86a7"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));

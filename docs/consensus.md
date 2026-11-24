@@ -47,7 +47,7 @@ Three structures hang off that one root:
    `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` — one flat tagged `hash_bytes`
    (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree,
    with no duplicated trailing node, and
-   `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
+   the node tag `0x2f` of `hash_pair` rules out leaf/inner-node ambiguity.
    The block's sigil root is the tree's root bound to the sigil count,
    `H(0x2b ‖ leaf_count_le32 ‖ tree_root)`: a path alone is laid out by its
    leaf's node in the tree's heap, which leaf 1 of 4, leaf 2 of 3 and leaf 0
@@ -399,7 +399,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 23 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 31 and refuse older keyfiles without migration.
+Wallets require keyfile format 32 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -470,6 +470,8 @@ sequencing (whose blocks carry only their sigils' anchor groups, the
 validator being their publisher and their only signer), and binds anchors
 and public nonces in inclusion leaves. Version 17 checks the configured
 uniqueness window at every proof verification boundary in both modes.
+Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
+tag, the node merge included; it changes every hash, root and signature.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -936,10 +938,13 @@ range. The validator signs each block, and each root, together with the
 which covers the consensus version, so none of them verifies under the new
 version whatever else the version changed, and the rescan rejects and skips
 them: the new ledger cannot take up the old history, and no wallet of the new
-network takes an old root as signed. A receipt names no network, so a
-receipt of the old network still verifies under the key the new one pins.
+network takes an old root as signed. A receipt names no network, so after
+a rebuild under the same consensus version a receipt of the old network
+still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
-network, which the new ledger refuses as stale. The L1-sequenced demo, which
+network, which the new ledger refuses as stale. A version that changes the
+hash, as version 18 does, changes the digest a receipt signs, and an earlier
+receipt then fails verification outright. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
 publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added

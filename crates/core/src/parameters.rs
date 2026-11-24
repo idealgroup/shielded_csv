@@ -46,7 +46,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // commits anchors and public nonces in inclusion leaves.
 // Version 17 binds the configured uniqueness window in the proof statements
 // and passes it through recursive verification.
-pub const CONSENSUS_VERSION: u32 = 17;
+// Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
+// tag, the node merge included. It changes every hash, root and signature.
+pub const CONSENSUS_VERSION: u32 = 18;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
@@ -438,7 +440,7 @@ mod tests {
         let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
         assert_eq!(
             id.to_string(),
-            "df6e4fb34acb568d8f933fa5d15609d41d561fcdcda58f741ee63ccadedecdc0"
+            "f52638068f0b6b382ed158700e692f5544827722d1375c4e88c8f53465c47daa"
         );
         let mut preimage = vec![tag::NETWORK];
         preimage.extend_from_slice(&13u32.to_le_bytes());

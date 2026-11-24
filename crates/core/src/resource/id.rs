@@ -63,9 +63,12 @@ impl ID {
 /// them hash the seed — the salt, the address blinds and the key-schedule
 /// master — so without distinct tags two different quantities could collide.
 ///
-/// **These tags are protocol format.** They are inside the byte string that
-/// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
-/// byte-string hash from an accumulator node merge (see [`crate::hash`]).
+/// **These tags are protocol format.** Each is the first byte of the string
+/// [`hash_bytes`] absorbs. The hash itself tells no two strings apart: an
+/// accumulator node merge is kept from every other preimage by a tag of this
+/// registry, [`tag::NODE`], which [`hash_pair`] applies (see [`crate::hash`]).
+///
+/// [`hash_pair`]: crate::hash::hash_pair
 pub(crate) mod tag {
     /// [`identity`] — the account id addresses are built on.
     pub const IDENTITY: u8 = 0x01;
@@ -193,6 +196,11 @@ pub(crate) mod tag {
     ///
     /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
     pub const BLOCK_BODY: u8 = 0x2e;
+    /// [`hash_pair`] — an internal node of the history MMR and of a block's
+    /// sigil tree.
+    ///
+    /// [`hash_pair`]: crate::hash::hash_pair
+    pub const NODE: u8 = 0x2f;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -768,38 +776,38 @@ mod tests {
 
         assert_eq!(
             hex(&seed.salt()),
-            "f38302a325afb8852490bfdafe741cff8310a2ad19c06930164c17e489777de8"
+            "753a1ad26e7ccf6b130848d19dc8f511169d19f14880a86e28d45d7b47161caf"
         );
         assert_eq!(
             hex(&seed
                 .genesis_privkey(&accumulator)
                 .derive_pubkey()
                 .to_bytes()),
-            "3ff64486ff2bbf5213819603c1fc4f1e86ebe19563865284e4c9d9a2ae7001b5"
+            "145872a34cd92482831fc1134f0f2a17fca94e8701c9951ccd91cff9ee296016"
         );
         assert_eq!(
             hex(&seed
                 .ephemeral_privkey(&accumulator, 1)
                 .derive_pubkey()
                 .to_bytes()),
-            "9a223830169aafae37baf9ac11574ace28d4c387d8ef992b01ea966175e31a6d"
+            "c81d7db1aa5bcdae6c970f451fd6194fa3c51596b860fe4c5b513a3e0a4e1197"
         );
         let identity = seed.identity(&accumulator);
         assert_eq!(
             hex(&identity),
-            "1fac9267f988348d54766c39607c8eebb2cd8966820e517eb0b33f00f881759e"
+            "729649fdd208960b8d5bdd15b56b6026427a827da336bb192a1ab04bac0b0bd3"
         );
         assert_eq!(
             hex(&seed.address_blind(0)),
-            "674631f74160bed2e8248a7a5f1948d70ae3002745658c77e1f3ccba27358772"
+            "bcd1738c521ab59663deba090a70a5e70047727ffb1a5dd7b578a2dc2e97b79d"
         );
         assert_eq!(
             hex(&seed.address_key(0).derive_pubkey().to_bytes()),
-            "a66e674b7f9a9f1ef93443b35cd3856ff7155f76dc2d4a372f7780097979dff2"
+            "18e579fc924ae2decac038f768e22735733a2ecd83bfc28e1e6b69edd436f5d8"
         );
         assert_eq!(
             hex(&Address::binding(&identity, &seed.address_blind(0))),
-            "3830fc474ed364db52acf6b30f42462f4c5baee716eb634619e498ee999ba3a8"
+            "9425cb4816704245ea2ed37b81df6f05ae1a56e4ec7a8daa36123b5e35695994"
         );
         assert_eq!(
             hex(&Address::open(
@@ -808,19 +816,19 @@ mod tests {
                 &seed.address_blind(0)
             )
             .0),
-            "fbaa598867a77c6688c3ea07c84250c0522d1f4ada93786576e452de16880192"
+            "cad96cdffd814f1c9832d4e424eeb5ab7259ede9d813852102fc102469e6b93a"
         );
         assert_eq!(
             hex(&seed.backup_key().derive_pubkey().to_bytes()),
-            "489aa1ab64f1e3c1b84524299b8b4371848434b4184bbe2be9f4699dd8c21f9e"
+            "983d75938575bb339e763b36d7a462db0adcaa345888b75db8edbb0feca2d438"
         );
         assert_eq!(
             hex(&seed.backup_cipher_key()),
-            "3ed1fca8106d80c93e97c5d5600983dc24515d2c452171b2e6940c3ca27c18ba"
+            "df0528d7c4dbb9567e6e41385664c278c8ebd53fc4394b24df87bb99c3bfce4c"
         );
         assert_eq!(
             hex(&seed.faucet_token_key()),
-            "f52abab02077f4379fd00ae58ed184c784d5774072ccc6698f2941bf8b77232e"
+            "b2b1c1023ce7329dacd6742a7f5a30543234590e241ad980bba977bf006c25c6"
         );
     }
 }

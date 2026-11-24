@@ -180,8 +180,8 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     assert_eq!(
         pending["in_flight"]["nullifiers"],
         serde_json::json!([
-            sigil(1).nullifier().to_string(),
-            sigil(2).nullifier().to_string()
+            sigil(2).nullifier().to_string(),
+            sigil(1).nullifier().to_string()
         ])
     );
     let handle = &handles[0];

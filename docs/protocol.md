@@ -157,6 +157,11 @@ format 2. Earlier files are refused. The version changes the network identity
 and genesis root. L2 block and signature encodings and the ledger sidecar
 layout (format 23) remain the same, and nodes require a fresh version-17 history.
 
+Consensus version 18 replaces the hash function (see [Hashing](#hashing)). It
+changes every hash, root, signature and network identity. Wallet keyfiles and
+backups use format 32. No encoding changes, and nodes require a fresh
+version-18 history.
+
 Consensus version 16 changed bundle verification, inclusion leaves, and
 publication proof fields. Wallet keyfile format 29 introduced the compact
 publication proofs, and format 30 stored the complete account proof statement
@@ -610,21 +615,33 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
 
 ## Hashing
 
-- **Hashing is MORPS Keccak everywhere** — `crates/core/src/hash.rs` (`hash_bytes` /
-  `hash_pair`), a bit-exact port of the MORPS proof system's `morps-hash`:
-  an overwrite-mode duplex sponge over Keccak-f[1600] (rate 1088 bits,
-  capacity 512), **no `pad10*1`** — collision safety comes from domain tags
-  and length framing instead. Every commitment,
-  coin id, address, accumulator node, and BIP340 signing message goes through
-  those two functions, which are **domain separated by a leading tag byte**
-  from the MORPS domain registry: `hash_bytes` is `H(0x10 ‖ len_le ‖ data)`
-  (morps `hash_leaf`) and `hash_pair` is `H(0x11 ‖ l ‖ r)` (morps
-  `hash_node`), so a node merge can never collide with a byte-string hash.
-  Both layouts are consensus format, pinned in tests against digests computed
-  by morps-hash itself; the bit-compatibility is what lets the MORPS GKR
-  prover prove these digests with no new domain entry. (BIP340 signatures and the BIP 458 randomizer
-  hash with SHA-256 internally — that is part of the signature scheme,
-  not of these preimages.)
+- **One hash function everywhere** — `hash_bytes` in
+  `crates/core/src/hash.rs`: FIPS 202 SHA3-256 (Keccak-f[1600], rate 1088
+  bits, capacity 512) of a message in the MORPS proof system's fresh-sponge
+  format, the one its prover arithmetizes. The **payload** is
+  `len_le ‖ data`, the 8-byte little-endian length of `data` and then `data`.
+  A 136-byte rate block holds 128 payload bytes (lanes 0–15) and an 8-byte
+  side channel (lane 16) that no payload byte reaches:
+  - payload byte `i` is byte `i mod 128` of block `⌊i / 128⌋`;
+  - block 0's side channel is the domain tag `0x14` (morps-hash's
+    `APPLICATION`) and seven zero bytes, and a payload under 128 bytes is
+    zero-filled to 128, so the tag is always rate byte 128;
+  - every later block's side channel is zero;
+  - the last block is closed by FIPS 202's padding: `0x06` after the tag in a
+    one-block message, after the payload's last byte otherwise, and `0x80` at
+    rate byte 135.
+
+  So a digest is stock SHA3-256 of the blocks' bytes before the padding, and
+  hashing `n` bytes costs `max(1, ⌈(n + 8) / 128⌉)` permutations. The length
+  keeps a short payload apart from the same one followed by zeros. Every
+  commitment, coin id, address, accumulator node, and BIP340 signing message
+  goes through this function. `hash_pair`, the accumulators' node merge, is
+  `hash_bytes(0x2f ‖ l ‖ r)`. The format is consensus format, pinned in tests
+  against digests computed by the MORPS reference implementation. (BIP340
+  signatures and the BIP 458 randomizer hash with SHA-256 internally — that
+  is part of the signature scheme, not of these preimages. The courier's
+  tagged hashes, Lightning payment hashes and the faucet's tokens are SHA-256
+  as their own formats fix, and are not protocol preimages.)
 - **Non-empty MMR roots** use application tag `0x0d` (`tag::MMR_ROOT`):
   `hash_bytes(0x0d ‖ leaf_count_le ‖ bagged_peaks)`. The count is an 8-byte
   little-endian integer and the bagged-peaks digest is 32 bytes, making a
@@ -633,8 +650,8 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   leaf's ordinal by claiming another MMR size. This changes every non-empty
   MMR root, including ledger genesis, and is identified by consensus version 3.
 - **Every byte string hashed opens with a tag of its own.** `hash_bytes`
-  separates a byte string from a node merge, not one byte string from
-  another, so each protocol preimage starts with one byte from the registry
+  does not separate one byte string from another, so each protocol preimage,
+  the node merge included, starts with one byte from the registry
   in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
   such as a sparse Merkle tree base node and a sigil's signing message at 65
   bytes each, are then different hashes whatever their contents. Values
@@ -659,6 +676,7 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
+  | `0x2f` | left ‖ right | `hash_pair`, an internal node of the history and sent-coin MMRs and of a block's sigil tree (`hash.rs`) |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these

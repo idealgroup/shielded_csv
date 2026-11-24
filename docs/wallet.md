@@ -1302,8 +1302,9 @@ typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
 identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
-account proof statement. The wallet requires format 31, which adds the
-consensus window to proof statements. Older formats are refused and a wallet
+account proof statement. Format 31 adds the
+consensus window to proof statements. The wallet requires format 32, which
+holds state under consensus version 18's hashes. Older formats are refused and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
