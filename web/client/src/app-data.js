@@ -13,8 +13,11 @@ export const PAYEES = "glass_payees";
 export const HIDDEN = "glass_hidden_requests";
 export const COURIERS = "glass_couriers";
 export const GIFTS = "glass_given_gifts";
+// The addresses of gifts removed here, so a blob that still holds one does
+// not bring it back.
+export const REMOVED_GIFTS = "glass_removed_gifts";
 // Wallet-scoped metadata among them; the rest live in plain `localStorage`.
-export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, HIDDEN]);
+export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, HIDDEN, REMOVED_GIFTS]);
 const PAYEES_KEPT = 200;
 const STATUSES = ["not_ready", "ready", "claimed"];
 
@@ -29,7 +32,7 @@ export function encodeAppData(keys) {
     if (Array.isArray(value) ? value.length : isObject(value) && Object.keys(value).length) kept[name] = value;
   }
   if (!Object.keys(kept).length) return "";
-  for (const name of [REQUESTS, HIDDEN, GIFTS, PAYEES]) {
+  for (const name of [REQUESTS, HIDDEN, GIFTS, PAYEES, REMOVED_GIFTS]) {
     while (bytes(kept) > APP_DATA_BUDGET && Object.keys(kept[name] ?? {}).length) {
       // Requests are newest first; the others are oldest first.
       if (name === REQUESTS) kept[name] = kept[name].slice(0, -1);
@@ -65,7 +68,7 @@ export function mergeKey(name, local, incoming) {
   if (name === PAYEES) {
     return isObject(incoming) ? Object.fromEntries(Object.entries({ ...incoming, ...local }).slice(-PAYEES_KEPT)) : local;
   }
-  if (name === HIDDEN) return Array.isArray(incoming) ? union(local, incoming.filter((hash) => typeof hash === "string")).slice(-PAYEES_KEPT) : local;
+  if (name === HIDDEN || name === REMOVED_GIFTS) return Array.isArray(incoming) ? union(local, incoming.filter((hash) => typeof hash === "string")).slice(-PAYEES_KEPT) : local;
   if (name === COURIERS) return Array.isArray(incoming) ? union(local, incoming.filter((url) => typeof url === "string")) : local;
   return local;
 }
@@ -127,8 +130,10 @@ export function createAppData({ metadata, storage, gifts, addressOf }) {
       }
       if (Array.isArray(incoming[GIFTS])) {
         const held = new Set(gifts.list().map((gift) => gift.secret));
+        const removed = new Set(parse(view.getItem(REMOVED_GIFTS), []));
         for (const { status, ...gift } of incoming[GIFTS]) {
           if (!isObject(gift) || typeof gift.secret !== "string" || held.has(gift.secret)) continue;
+          if (removed.has(gift.address ?? addressOf(gift.secret))) continue;
           try {
             const added = gifts.add(gift);
             if (STATUSES.includes(status)) gifts.advance(added.id, status);
