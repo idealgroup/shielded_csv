@@ -1613,6 +1613,9 @@ async fn scan_loop<D: NullifierDa>(
             // The publisher logs the fork before the trail forgets it, so a
             // restart in between still knows which bundles to watch.
             // The log entry is synced to disk before the call returns.
+            // The index and trail rewinds below are one step to a reader
+            // counting depth. Released before anything waits on the DA.
+            let rewinding = services.index.hold_rewinds().await;
             match &services.publisher {
                 Some(PubHandle::Pruned(p)) => {
                     let mut p = p.lock().await;
@@ -1634,6 +1637,11 @@ async fn scan_loop<D: NullifierDa>(
             {
                 die(e);
             }
+            // What follows only moves the cursor back (a replay) or fills in
+            // predecessors behind the same cursor (restore_replay_trail,
+            // which retries DA reads until they succeed): neither can add
+            // depth, so a reader need not wait for it.
+            drop(rewinding);
             // A fork may end at the current tip: do not wait for another DA
             // block before servicing retained deferred sources made ready by
             // the rewind (or by concurrent validator sequencing).
@@ -1720,6 +1728,9 @@ async fn reconcile_replay_chain<D: NullifierDa>(
         let chain_tip = chain_tip.context("the DA chain vanished while reconciling replay")?;
         // Keep the same durable ordering as the normal reorg path: publisher
         // log, publication index, then ledger scan checkpoint. A crash retries.
+        // As there, the rewinds are one step to a reader counting depth,
+        // and the guard is released before anything waits on the DA.
+        let rewinding = services.index.hold_rewinds().await;
         match &services.publisher {
             Some(PubHandle::Pruned(p)) => {
                 let mut p = p.lock().await;
@@ -1738,6 +1749,7 @@ async fn reconcile_replay_chain<D: NullifierDa>(
             .with_trail(|ledger| ledger.reconcile_replay_reorg(fork, chain_tip))
             .await
             .context("reconciling replay scan boundary")?;
+        drop(rewinding);
         restore_replay_trail(services, da).await?;
         // A shorter replacement may end exactly at the retained cursor. Finish
         // that pass and start any now-ready deferred pass without awaiting a

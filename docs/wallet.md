@@ -1585,6 +1585,12 @@ over a later root and its receipt. A held completed
 proof may be replaced by a different verified completed proof only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
+While a held completed proof lacks that evidence the bridge reports it
+`acknowledged` with a `reason` saying so (`GET /claims/{key}`, and the reply
+to a retry of the claim), rather than leaving it to look like a claim waiting
+for confirmations; it is paid with no further request if the bridge's index
+comes to hold the anchor's block. The wallet does not show that reason yet:
+`wallet withdrawals` reports such a claim as acknowledged.
 The withdrawal key stays the same; replay replaces that key's unpaid record,
 so reopening preserves one claim. A recorded on-chain payout or settled
 Lightning payment makes that claim final. A verified retry returns the stored

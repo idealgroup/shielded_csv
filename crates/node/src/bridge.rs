@@ -60,7 +60,9 @@
 //!   coin now: `204`, or `403` with the reason.
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
-//!   once it is signed (JSON); `404` unknown.
+//!   once it is signed (JSON); `404` unknown. An acknowledged completed
+//!   proof whose anchor has no complete publication indexed says so in
+//!   `reason` ([`Record::waiting`]).
 //! - `GET /payouts` — every payout recorded, oldest first: its key, script,
 //!   value and time, and its transaction once signed (JSON).
 //!
@@ -98,7 +100,7 @@ use glass_core::claim::withdrawal::{
 };
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
-use glass_core::ledger::{SigilStore, StateRoot};
+use glass_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
 use glass_core::relations::coin::CoinProof;
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::PublicKey;
@@ -128,6 +130,13 @@ const FORMAT_FILE: &str = "withdrawals.format";
 pub const MAX_CLAIM_BYTES: usize = 512 * 1024;
 /// Seconds between settlement passes on a running node.
 pub const SETTLE_SECS: u64 = 5;
+/// Most acknowledged claims settlement weighs under one hold of the ledger
+/// lock, which ingest and proof serving share: a pass over many claims
+/// releases it between batches instead of holding it throughout.
+const SETTLE_BATCH: usize = 16;
+/// Why a completed proof stays acknowledged when confirmations are not what
+/// it waits for.
+const NO_PUBLICATION_EVIDENCE: &str = "no complete publication of the ledger block at this proof's anchor is indexed here, so its confirmations cannot be counted; the claim settles once one is indexed, and a completed proof at an indexed anchor replaces it";
 
 /// How the bridge runs.
 #[derive(Clone)]
@@ -223,6 +232,10 @@ pub struct Record<P: AccountProver = Mock> {
     /// prover on every reopen and before any payment. `None` for a
     /// completed-proof handoff, whose own proof is that evidence.
     pub completed: Option<CoinProof<P>>,
+    /// Why an acknowledged claim is not settled, when it waits for something
+    /// other than its sigil landing with depth. Not logged: each settlement
+    /// pass says it anew.
+    pub waiting: Option<String>,
 }
 
 impl<P: AccountProver> Record<P> {
@@ -510,6 +523,7 @@ impl<P: AccountProver> Store<P> {
                     lightning_node: None,
                     lightning_fee_limit_sats: None,
                     completed: None,
+                    waiting: None,
                 });
             }
             LogEntry::LightningAttempt {
@@ -746,6 +760,8 @@ pub struct Acknowledged {
     /// acknowledgement is returned.
     pub new: bool,
     pub state: ClaimState,
+    /// [`Record::waiting`] of a claim already held.
+    pub waiting: Option<String>,
 }
 
 /// What a settlement pass did.
@@ -799,6 +815,10 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
+    /// The held completed proofs that verified, so one waiting for
+    /// publication evidence is verified once, not every pass. A replacement
+    /// is verified anew.
+    verified_proofs: std::sync::Mutex<HashSet<Digest>>,
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
     final_payouts: std::sync::Mutex<HashSet<Digest>>,
     build_reported: std::sync::Mutex<HashSet<Digest>>,
@@ -872,6 +892,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             lnurl: None,
             gate: None,
             paying: Mutex::new(()),
+            verified_proofs: Default::default(),
             final_payouts: Default::default(),
             build_reported: Default::default(),
             deferred_inputs: Default::default(),
@@ -1230,6 +1251,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                         acknowledgement: held.acknowledgement,
                         new: false,
                         state: held.state.clone(),
+                        waiting: held.waiting.clone(),
                     });
                 }
                 ClaimState::Acknowledged if held.claim == claim => {
@@ -1238,6 +1260,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                         acknowledgement: held.acknowledgement,
                         new: false,
                         state: held.state.clone(),
+                        waiting: held.waiting.clone(),
                     });
                 }
                 ClaimState::Acknowledged | ClaimState::Expired | ClaimState::Rejected { .. }
@@ -1289,12 +1312,16 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             lightning_node: None,
             lightning_fee_limit_sats: None,
             completed: None,
+            waiting: None,
         });
+        // What was verified was the claim this one replaced.
+        self.verified_proofs.lock().unwrap().remove(&key);
         Ok(Acknowledged {
             key,
             acknowledgement,
             new: true,
             state: ClaimState::Acknowledged,
+            waiting: None,
         })
     }
 
@@ -1317,129 +1344,245 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     /// One settlement pass over every acknowledged claim: complete the coin
     /// proof of each whose sigil has landed, and pay those whose block has
     /// depth. Each outcome is logged before it is applied.
+    ///
+    /// The vRPC lock is held [`SETTLE_BATCH`] claims at a time, to weigh
+    /// pending handoffs against the ledger, and never across a log write:
+    /// ingest and proof serving wait behind one batch at most. Each proven
+    /// claim's depth is read, and its payout logged, while the scan's
+    /// rewinds are held off ([`Self::apply_outcome`]); the shared ledger's
+    /// own lock is taken only to read the scan trail. A completed proof is
+    /// verified once and then costs an index lookup a pass, however long its
+    /// evidence takes.
     pub async fn settle(&self) -> io::Result<Settled> {
         let mut settled = Settled::default();
         // Only these are copied: a pass costs what is unsettled, not what
-        // the log has ever held.
-        let pending: Vec<Record<P>> = self
+        // the log has ever held. Each with its slot: records are never
+        // removed or moved, so the slot finds it again without a search.
+        let pending: Vec<(usize, Record<P>)> = self
             .store
             .lock()
             .unwrap()
             .records
             .iter()
-            .filter(|r| r.state == ClaimState::Acknowledged)
-            .cloned()
+            .enumerate()
+            .filter(|(_, r)| r.state == ClaimState::Acknowledged)
+            .map(|(slot, r)| (slot, r.clone()))
             .collect();
-        if pending.is_empty() {
-            return Ok(settled);
+        {
+            let held: HashSet<Digest> = pending.iter().map(|(_, r)| r.key).collect();
+            self.verified_proofs
+                .lock()
+                .unwrap()
+                .retain(|key| held.contains(key));
         }
-        let ledger = self.ledger.lock().await;
-        let prover = &self.prover;
-        let scanned = ledger.tip_height();
-        for record in pending {
-            let outcome = match &record.claim.handoff {
-                handoff if handoff_window(handoff) != self.uniqueness_window => Outcome::Rejected(
-                    "the handoff is not under this ledger's consensus window".into(),
-                ),
-                CoinHandoff::Proof(proof) if prover.verify_coin(proof) => {
-                    Outcome::Proven(proof.clone())
-                }
-                CoinHandoff::Proof(_) => {
-                    Outcome::Rejected("completed proof does not verify".into())
-                }
-                CoinHandoff::Pending(pending) => pending_outcome(ledger.ledger(), pending, prover),
-            };
-            let mut completed = None;
-            let state = match outcome {
-                Outcome::Waiting => {
-                    settled.waiting += 1;
-                    continue;
-                }
-                Outcome::Expired => ClaimState::Expired,
-                Outcome::Rejected(reason) => ClaimState::Rejected { reason },
-                Outcome::Proven(proof) => {
-                    // The DA block that carried the sigil's block: known once
-                    // the scan indexed it, which under validator sequencing
-                    // is when its batch landed.
-                    let landed = match &record.claim.handoff {
-                        CoinHandoff::Pending(pending) => self
-                            .index
-                            .publication_in_block(&proof.anchor, &pending.nullifier().0)
-                            .map(|location| BlockPublications {
-                                height: location.height,
-                                block_hash: location.block_hash,
-                                txids: vec![location.txid],
-                            }),
-                        // A completed coin proof keeps its publication key
-                        // private. Complete canonical block availability at
-                        // its verified anchor is the required L1 evidence.
-                        CoinHandoff::Proof(_) => self.index.publications_at(&proof.anchor),
-                    };
-                    let confirmations = match (landed.as_ref(), scanned) {
-                        (Some(landed), Some(scanned)) if scanned >= landed.height => {
-                            scanned - landed.height + 1
+        for batch in pending.chunks(SETTLE_BATCH) {
+            let (outcomes, scan) = {
+                let ledger = self.ledger.lock().await;
+                let prover = &self.prover;
+                let outcomes: Vec<Outcome<P>> = batch
+                    .iter()
+                    .map(|(_, record)| match &record.claim.handoff {
+                        handoff if handoff_window(handoff) != self.uniqueness_window => {
+                            Outcome::Rejected(
+                                "the handoff is not under this ledger's consensus window".into(),
+                            )
                         }
-                        _ => 0,
-                    };
-                    if confirmations < self.config.depth.max(1) {
-                        settled.waiting += 1;
-                        continue;
-                    }
-                    let payout = Payout {
-                        key: hex::encode(record.key),
-                        script: hex::encode(
-                            record.claim.opening.onchain_script().unwrap_or_default(),
-                        ),
-                        value: proof.coin.amount.0,
-                        anchor: hex::encode(proof.anchor.digest()),
-                        height: landed.expect("counted").height,
-                        confirmations,
-                        recorded_at: now(),
-                        lightning: None,
-                    };
-                    if let CoinHandoff::Pending(_) = &record.claim.handoff {
-                        completed = Some(*proof);
-                    }
-                    if record.claim.opening.lightning_invoice().is_some() {
-                        ClaimState::LightningPending {
-                            payout,
-                            reason: None,
+                        CoinHandoff::Proof(proof) => self.proof_outcome(&record.key, proof),
+                        CoinHandoff::Pending(pending) => {
+                            pending_outcome(ledger.ledger(), pending, prover)
                         }
-                    } else {
-                        ClaimState::Recorded { payout }
-                    }
-                }
+                    })
+                    .collect();
+                (outcomes, ledger.ledger().clone())
             };
-            let mut store = self.store.lock().unwrap();
-            // A submit may have replaced this snapshot while settlement awaited the ledger.
-            if !store.find(&record.key).is_some_and(|held| {
-                held.claim == record.claim && held.state == ClaimState::Acknowledged
-            }) {
-                continue;
+            for ((slot, record), outcome) in batch.iter().zip(outcomes) {
+                // A payout's depth check and log write are one step to the
+                // scan's rewinds ([`PublicationIndex::hold_rewinds`]).
+                let _rewinds = match outcome {
+                    Outcome::Proven(_) => Some(self.index.hold_rewinds().await),
+                    _ => None,
+                };
+                // Waits for the store and the disk: off the async workers.
+                crate::rpc::in_place(|| {
+                    self.apply_outcome(*slot, record, outcome, &scan, &mut settled)
+                })?;
             }
-            store.append(&LogEntry::Settled {
-                key: hex::encode(record.key),
-                state: state.clone(),
-                completed: completed.as_ref().map(ToString::to_string),
-            })?;
-            let held = store
-                .records
-                .iter_mut()
-                .find(|r| r.key == record.key)
-                .expect("held");
-            held.state = state.clone();
-            if completed.is_some() {
-                held.completed = completed;
-            }
-            match state {
-                ClaimState::Recorded { .. } => settled.recorded.push(record.key),
-                ClaimState::Expired => settled.expired.push(record.key),
-                ClaimState::Rejected { .. } => settled.rejected.push(record.key),
-                ClaimState::LightningPending { .. } => settled.waiting += 1,
-                ClaimState::Acknowledged => unreachable!("settled to a settled state"),
-            }
+            // Let whoever waits for the ledger have it before the next batch.
+            tokio::task::yield_now().await;
         }
         Ok(settled)
+    }
+
+    /// The DA block that carried the ledger block `record`'s coin is proved
+    /// under, at `anchor`, as the index has it: known once the scan indexed
+    /// it, which under validator sequencing is when its batch landed.
+    fn landed(&self, record: &Record<P>, anchor: &StateRoot) -> Option<BlockPublications> {
+        match &record.claim.handoff {
+            CoinHandoff::Pending(pending) => self
+                .index
+                .publication_in_block(anchor, &pending.nullifier().0)
+                .map(|location| BlockPublications {
+                    height: location.height,
+                    block_hash: location.block_hash,
+                    txids: vec![location.txid],
+                }),
+            // A completed coin proof keeps its publication key private.
+            // Complete canonical block availability at its verified anchor
+            // is the required L1 evidence.
+            CoinHandoff::Proof(_) => self.index.publications_at(anchor),
+        }
+    }
+
+    /// The confirmations `landed`, as the index had it, has on the scan
+    /// `scan` holds: zero unless its DA block is on the scan's trail, and
+    /// counted to the trail's last block, not to the highest block ever
+    /// scanned, which a reorganisation leaves at the abandoned tip. A block
+    /// above the cursor (one a deferred replay indexed ahead of the scan)
+    /// has none yet. A ledger with no trail (an in-memory one fed blocks
+    /// directly) is counted to its last height.
+    fn confirmations<S2: SigilStore>(scan: &Ledger<S2>, landed: &BlockPublications) -> u32 {
+        let Some(scanned) = scan
+            .cursor()
+            .map(|cursor| cursor.height)
+            .or_else(|| scan.last_height())
+        else {
+            return 0;
+        };
+        if scanned < landed.height || !on_scanned_branch(scan.trail(), landed) {
+            return 0;
+        }
+        scanned - landed.height + 1
+    }
+
+    /// Whether a held completed proof verifies: checked once for each claim
+    /// held, since nothing it rests on changes while the bridge runs.
+    fn proof_outcome(&self, key: &Digest, proof: &CoinProof<P>) -> Outcome<P> {
+        if !self.verified_proofs.lock().unwrap().contains(key) {
+            if !self.prover.verify_coin(proof) {
+                return Outcome::Rejected("completed proof does not verify".into());
+            }
+            self.verified_proofs.lock().unwrap().insert(*key);
+        }
+        Outcome::Proven(Box::new(proof.clone()))
+    }
+
+    /// Log and apply what a settlement pass found for `record`, held at
+    /// `slot`. For a proven coin the caller holds the scan's rewind guard
+    /// ([`PublicationIndex::hold_rewinds`]) from before the depth is read
+    /// until the payout is logged: no rewind is half done while the depth
+    /// is read (the index rewound, the trail not yet), and none lands
+    /// before the log write. The scan trail is read from `scan`, the shared
+    /// ledger, under its lock only for that read; ordinary commits in
+    /// between only add depth.
+    fn apply_outcome(
+        &self,
+        slot: usize,
+        record: &Record<P>,
+        outcome: Outcome<P>,
+        scan: &glass_core::ledger::SharedLedger<S>,
+        settled: &mut Settled,
+    ) -> io::Result<()> {
+        // A submit may have replaced this snapshot while settlement awaited
+        // the ledger: then this outcome is not the held claim's.
+        let still_held = |held: &Record<P>| {
+            held.key == record.key
+                && held.claim == record.claim
+                && held.state == ClaimState::Acknowledged
+        };
+        let mut completed = None;
+        let state = match outcome {
+            Outcome::Waiting => {
+                settled.waiting += 1;
+                return Ok(());
+            }
+            Outcome::Expired => ClaimState::Expired,
+            Outcome::Rejected(reason) => ClaimState::Rejected { reason },
+            Outcome::Proven(proof) => {
+                let landed = self.landed(record, &proof.anchor);
+                // A completed proof whose anchor has no indexed complete
+                // publication is not waiting for confirmations: no block
+                // will supply them unless the index comes to hold the
+                // anchor's block (a re-scan, or a reorganisation landing it
+                // whole again). It stays acknowledged, since the coin may be
+                // as good as any, but says so, and its wallet can replace it
+                // with a proof at an indexed anchor. One the index holds
+                // but the scan has not reached waits for depth like any.
+                let waiting = (landed.is_none()
+                    && matches!(record.claim.handoff, CoinHandoff::Proof(_)))
+                .then(|| NO_PUBLICATION_EVIDENCE.to_string());
+                let confirmations = landed.as_ref().map_or(0, |landed| {
+                    Self::confirmations(&scan.lock().unwrap(), landed)
+                });
+                if confirmations < self.config.depth.max(1) {
+                    settled.waiting += 1;
+                    // The snapshot carries the reason as it was: most passes
+                    // change nothing, and take no lock for it.
+                    if record.waiting != waiting {
+                        let mut store = self.store.lock().unwrap();
+                        if let Some(held) =
+                            store.records.get_mut(slot).filter(|held| still_held(held))
+                        {
+                            if waiting.is_some() {
+                                eprintln!(
+                                    "bridge: claim {} has a completed proof without publication evidence at its anchor",
+                                    hex::encode(record.key)
+                                );
+                            }
+                            held.waiting = waiting;
+                        }
+                    }
+                    return Ok(());
+                }
+                let payout = Payout {
+                    key: hex::encode(record.key),
+                    script: hex::encode(record.claim.opening.onchain_script().unwrap_or_default()),
+                    value: proof.coin.amount.0,
+                    anchor: hex::encode(proof.anchor.digest()),
+                    height: landed.expect("counted").height,
+                    confirmations,
+                    recorded_at: now(),
+                    lightning: None,
+                };
+                // The evidence that authorised this payout, decided again
+                // on every reopen; a completed proof's handoff is its own.
+                if let CoinHandoff::Pending(_) = &record.claim.handoff {
+                    completed = Some(*proof);
+                }
+                if record.claim.opening.lightning_invoice().is_some() {
+                    ClaimState::LightningPending {
+                        payout,
+                        reason: None,
+                    }
+                } else {
+                    ClaimState::Recorded { payout }
+                }
+            }
+        };
+        let mut store = self.store.lock().unwrap();
+        if !store.records.get(slot).is_some_and(still_held) {
+            return Ok(());
+        }
+        store.append(&LogEntry::Settled {
+            key: hex::encode(record.key),
+            state: state.clone(),
+            completed: completed.as_ref().map(ToString::to_string),
+        })?;
+        let held = &mut store.records[slot];
+        held.state = state.clone();
+        held.waiting = None;
+        if completed.is_some() {
+            held.completed = completed;
+        }
+        drop(store);
+        self.verified_proofs.lock().unwrap().remove(&record.key);
+        match state {
+            ClaimState::Recorded { .. } => settled.recorded.push(record.key),
+            ClaimState::Expired => settled.expired.push(record.key),
+            ClaimState::Rejected { .. } => settled.rejected.push(record.key),
+            ClaimState::LightningPending { .. } => settled.waiting += 1,
+            ClaimState::Acknowledged => unreachable!("settled to a settled state"),
+        }
+        Ok(())
     }
 
     /// Pay finalised Lightning claims, retaining unknown outcomes across
@@ -1969,6 +2112,22 @@ fn pending_outcome<S: SigilStore, P: AccountProver>(
     }
 }
 
+/// Whether `landed`'s DA block is on the branch the scan holds, by the
+/// scan trail of its last blocks. A block below the trail is past the
+/// deepest reorganisation the node repairs; with no trail (an in-memory
+/// ledger fed blocks directly) there is no branch to tell apart.
+fn on_scanned_branch(
+    trail: &std::collections::VecDeque<Cursor>,
+    landed: &BlockPublications,
+) -> bool {
+    match trail.front() {
+        Some(oldest) if landed.height >= oldest.height => trail.iter().any(|scanned| {
+            scanned.height == landed.height && hex::encode(scanned.block_hash) == landed.block_hash
+        }),
+        _ => true,
+    }
+}
+
 /// The ordinal of `root`'s newest block in `ledger`'s history, if the
 /// ledger has had `root`.
 fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Option<u64> {
@@ -2147,7 +2306,12 @@ impl From<&Payout> for PublicPayout {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum StateResponse {
-    Acknowledged,
+    Acknowledged {
+        /// Why the claim is not settled, when it waits for something other
+        /// than its sigil landing with depth ([`Record::waiting`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     LightningPending {
         payout: PublicPayout,
         reason: Option<String>,
@@ -2164,10 +2328,14 @@ enum StateResponse {
     },
 }
 
-impl From<&ClaimState> for StateResponse {
-    fn from(state: &ClaimState) -> Self {
+impl StateResponse {
+    /// `state` as the API tells it, with what an acknowledged claim waits
+    /// for if that is known.
+    fn of(state: &ClaimState, waiting: Option<&str>) -> Self {
         match state {
-            ClaimState::Acknowledged => Self::Acknowledged,
+            ClaimState::Acknowledged => Self::Acknowledged {
+                reason: waiting.map(str::to_string),
+            },
             ClaimState::LightningPending { payout, reason } => Self::LightningPending {
                 payout: payout.into(),
                 reason: reason.clone(),
@@ -2203,7 +2371,7 @@ fn record_response<P: AccountProver>(record: &Record<P>) -> RecordResponse {
         value: record.claim.coin().amount.0,
         acknowledgement: hex::encode(record.acknowledgement.0.serialize()),
         received_at: record.received_at,
-        state: (&record.state).into(),
+        state: StateResponse::of(&record.state, record.waiting.as_deref()),
         transaction: TransactionResponse::of(record),
     }
 }
@@ -2524,7 +2692,7 @@ where
                 key: hex::encode(acknowledged.key),
                 acknowledgement: hex::encode(acknowledged.acknowledgement.0.serialize()),
                 new: acknowledged.new,
-                state: (&acknowledged.state).into(),
+                state: StateResponse::of(&acknowledged.state, acknowledged.waiting.as_deref()),
             }),
         )
             .into_response(),
@@ -3012,6 +3180,133 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A completed proof whose anchor has no complete publication indexed
+    /// says what it waits for, costs one verification however long it
+    /// waits, and settles once the index holds the anchor's block.
+    #[tokio::test]
+    async fn a_proof_without_publication_evidence_says_so_and_settles_once_indexed() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (mut vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        vrpc.ingest_block(2, [sigil_bundle]);
+        let publication = vrpc.inclusion(nullifier).unwrap();
+        let root = publication.root;
+        let chain = vrpc
+            .root_consistency_between(&pending.prepared.end, &root)
+            .unwrap()
+            .proof;
+        let proof = pending.complete(publication, root, chain, &MOCK).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Proof(Box::new(proof)),
+            opening,
+        };
+        let key = claim.key();
+        // The ledger has the anchor; the index has only one of its block's
+        // carriers, as after a reorganisation that did not land it whole.
+        let index = PublicationIndex::default();
+        index
+            .record(PublishedBlock {
+                ordinal: None,
+                height: 2,
+                block_hash: format!("{:064x}", 2),
+                root: hex::encode(root.digest()),
+                complete: false,
+                txs: vec![PublishedTx {
+                    txid: format!("{:064x}", 2),
+                    nullifiers: vec![nullifier.to_string()],
+                }],
+            })
+            .unwrap();
+        let bridge = Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index.clone(), None)
+            .await
+            .unwrap();
+        let acknowledged = bridge.submit(claim.clone()).await.unwrap();
+        assert!(acknowledged.new && acknowledged.waiting.is_none());
+
+        for _ in 0..3 {
+            let settled = bridge.settle().await.unwrap();
+            assert_eq!((settled.waiting, settled.recorded.len()), (1, 0));
+        }
+        assert!(bridge.verified_proofs.lock().unwrap().contains(&key));
+        let record = bridge.record(&key).unwrap();
+        assert_eq!(record.state, ClaimState::Acknowledged);
+        assert_eq!(record.waiting.as_deref(), Some(NO_PUBLICATION_EVIDENCE));
+        let response = serde_json::to_value(record_response(&record)).unwrap();
+        assert_eq!(response["state"], "acknowledged");
+        assert_eq!(response["reason"], NO_PUBLICATION_EVIDENCE);
+        // The wallet's retry of the same claim is told too.
+        let retried = bridge.submit(claim.clone()).await.unwrap();
+        assert!(!retried.new);
+        assert_eq!(retried.waiting.as_deref(), Some(NO_PUBLICATION_EVIDENCE));
+
+        // Once the block is indexed complete, the same claim is paid.
+        land(&index, 2, root, nullifier);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![key]);
+        let record = bridge.record(&key).unwrap();
+        assert!(matches!(record.state, ClaimState::Recorded { .. }));
+        assert!(record.waiting.is_none());
+        assert!(
+            serde_json::to_value(record_response(&record))
+                .unwrap()
+                .get("reason")
+                .is_none()
+        );
+        assert!(bridge.verified_proofs.lock().unwrap().is_empty());
+    }
+
+    /// A settlement pass over many claims gives the ledger up between
+    /// batches, so ingest and proof serving are not kept waiting for all.
+    #[tokio::test]
+    async fn settlement_releases_the_ledger_between_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let withdrawals: Vec<(WithdrawalOpening, Coin)> = (0..2 * SETTLE_BATCH as u8 + 1)
+            .map(|i| withdrawal(p2wpkh(i), i, 5_000, i))
+            .collect();
+        let coins: Vec<Coin> = withdrawals.iter().map(|(_, coin)| *coin).collect();
+        let (vrpc, _, sigil_bundle) = sender(&coins, 0);
+        let ledger = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(1), ledger.clone(), index.clone(), None)
+            .await
+            .unwrap();
+        let mut nullifier = None;
+        for (i, (opening, _)) in withdrawals.iter().enumerate() {
+            let pending = sender(&coins, i).1;
+            nullifier = Some(pending.nullifier());
+            bridge
+                .submit(WithdrawalClaim {
+                    handoff: CoinHandoff::Pending(Box::new(pending)),
+                    opening: opening.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        let nullifier = nullifier.unwrap();
+        ledger.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = ledger.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        // Another user of the ledger, as ingest is: it runs whenever the
+        // pass lets go.
+        let turns = Arc::new(AtomicUsize::new(0));
+        let other = tokio::spawn({
+            let (ledger, turns) = (ledger.clone(), turns.clone());
+            async move {
+                loop {
+                    drop(ledger.lock().await);
+                    turns.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let settled = bridge.settle().await.unwrap();
+        other.abort();
+        assert_eq!(settled.recorded.len(), withdrawals.len());
+        assert!(
+            turns.load(Ordering::SeqCst) >= 3,
+            "the ledger was free after each of three batches"
+        );
+    }
+
     #[test]
     fn old_bridge_logs_require_a_fresh_directory() {
         let dir = temp_dir("old-format");
@@ -3291,6 +3586,7 @@ mod tests {
             lightning_node: None,
             lightning_fee_limit_sats: None,
             completed: None,
+            waiting: None,
         });
     }
 
@@ -4011,6 +4307,268 @@ mod tests {
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(e) if e.kind() == io::ErrorKind::InvalidData)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A publication the index still holds for a DA block the scan has
+    /// reorganised away is not counted, however tall the replacement branch
+    /// grows: the index and the scan move apart, so only a block on the
+    /// scan's own trail supplies depth.
+    #[tokio::test]
+    async fn a_publication_on_an_abandoned_branch_supplies_no_depth() {
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 5_000, 8);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(2), vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        let hash = |height: u8, branch: u8| {
+            let mut hash = [branch; 32];
+            hash[31] = height;
+            hash
+        };
+        let carried = |block_hash: [u8; 32], root: StateRoot| PublishedBlock {
+            ordinal: None,
+            height: 3,
+            block_hash: hex::encode(block_hash),
+            root: hex::encode(root.digest()),
+            complete: true,
+            txs: vec![PublishedTx {
+                txid: hex::encode(block_hash),
+                nullifiers: vec![nullifier.to_string()],
+            }],
+        };
+        let none: [&[u8]; 0] = [];
+        {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.commit_block(2, hash(2, 0xa), none).unwrap();
+            vrpc.commit_block(3, hash(3, 0xa), [&sigil_bundle]).unwrap();
+        }
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        index.record(carried(hash(3, 0xa), root)).unwrap();
+        assert_eq!(
+            bridge.settle().await.unwrap().waiting,
+            1,
+            "one confirmation"
+        );
+
+        // DA block 3 is reorganised away and the scan goes on to 4 on the
+        // replacement branch, while the index still holds the old carrier.
+        {
+            let vrpc = vrpc.lock().await;
+            vrpc.ledger().lock().unwrap().rewind_trail(2).unwrap();
+        }
+        {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.commit_block(3, hash(3, 0xb), none).unwrap();
+            vrpc.commit_block(4, hash(4, 0xb), none).unwrap();
+        }
+        assert_eq!(bridge.settle().await.unwrap().waiting, 1);
+        assert!(
+            bridge.payouts().is_empty(),
+            "no depth from an orphaned block"
+        );
+
+        // Carried on the scan's own branch, it counts.
+        index.record(carried(hash(3, 0xb), root)).unwrap();
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
+    }
+
+    /// A DA block hash for these tests: `branch` repeated, ending in `height`.
+    fn da_hash(height: u8, branch: u8) -> [u8; 32] {
+        let mut hash = [branch; 32];
+        hash[31] = height;
+        hash
+    }
+
+    /// A complete carrier of `nullifier`'s block at `root`, in the DA block
+    /// at `height` with `block_hash`.
+    fn carrier(
+        height: u32,
+        block_hash: [u8; 32],
+        root: StateRoot,
+        nullifier: Nullifier,
+    ) -> PublishedBlock {
+        PublishedBlock {
+            ordinal: None,
+            height,
+            block_hash: hex::encode(block_hash),
+            root: hex::encode(root.digest()),
+            complete: true,
+            txs: vec![PublishedTx {
+                txid: hex::encode(block_hash),
+                nullifiers: vec![nullifier.to_string()],
+            }],
+        }
+    }
+
+    /// Depth is counted to the scan's retained cursor. A rewind leaves the
+    /// ledger's highest scanned height at the abandoned tip; a carrier
+    /// that survives at the fork gets no depth from the blocks above it
+    /// that were orphaned, even for a claim made after the rewind.
+    #[tokio::test]
+    async fn depth_is_counted_to_the_retained_cursor_after_a_rewind() {
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 5_000, 8);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let none: [&[u8]; 0] = [];
+        {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.commit_block(2, da_hash(2, 0xa), [&sigil_bundle])
+                .unwrap();
+            vrpc.commit_block(3, da_hash(3, 0xa), none).unwrap();
+        }
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        index
+            .record(carrier(2, da_hash(2, 0xa), root, nullifier))
+            .unwrap();
+        // DA block 3 is reorganised away; the carrier at 2 survives.
+        vrpc.lock()
+            .await
+            .ledger()
+            .lock()
+            .unwrap()
+            .rewind_trail(2)
+            .unwrap();
+        let bridge = Bridge::open(config(2), vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        assert_eq!(
+            bridge.settle().await.unwrap().waiting,
+            1,
+            "one confirmation"
+        );
+        assert!(bridge.payouts().is_empty());
+        vrpc.lock()
+            .await
+            .commit_block(3, da_hash(3, 0xb), none)
+            .unwrap();
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
+    }
+
+    /// A rewind's two steps, the index's and then the trail's, are one to
+    /// settlement: a pass that comes between them waits, and then counts
+    /// no depth from the blocks the rewind abandoned.
+    #[tokio::test]
+    async fn settlement_waits_out_a_half_done_rewind() {
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 5_000, 8);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let none: [&[u8]; 0] = [];
+        {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.commit_block(2, da_hash(2, 0xa), [&sigil_bundle])
+                .unwrap();
+        }
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        index
+            .record(carrier(2, da_hash(2, 0xa), root, nullifier))
+            .unwrap();
+        let bridge = Arc::new(
+            Bridge::open(config(2), vrpc.clone(), index.clone(), None)
+                .await
+                .unwrap(),
+        );
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        assert_eq!(
+            bridge.settle().await.unwrap().waiting,
+            1,
+            "one confirmation"
+        );
+        // Block 3 lands, and is then reorganised away: the scan has rewound
+        // the index (the carrier at 2 survives) but not yet the trail.
+        vrpc.lock()
+            .await
+            .commit_block(3, da_hash(3, 0xa), none)
+            .unwrap();
+        let rewinding = index.hold_rewinds().await;
+        index.rewind_after(2).unwrap();
+        let pass = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.settle().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pass.is_finished(), "the pass waits for the rewind");
+        vrpc.lock()
+            .await
+            .ledger()
+            .lock()
+            .unwrap()
+            .rewind_trail(2)
+            .unwrap();
+        drop(rewinding);
+        assert_eq!(pass.await.unwrap().waiting, 1);
+        assert!(
+            bridge.payouts().is_empty(),
+            "no depth from the abandoned block"
+        );
+        vrpc.lock()
+            .await
+            .commit_block(3, da_hash(3, 0xb), none)
+            .unwrap();
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
+    }
+
+    /// A completed proof whose carrier the index holds ahead of the scan
+    /// (as a deferred replay indexes it) waits for depth without saying
+    /// its publication is missing, and settles once the scan reaches it.
+    #[tokio::test]
+    async fn a_carrier_ahead_of_the_scan_is_waited_for_not_called_missing() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (mut vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        vrpc.commit_block(2, da_hash(2, 0xa), [&sigil_bundle])
+            .unwrap();
+        let publication = vrpc.inclusion(nullifier).unwrap();
+        let root = publication.root;
+        let chain = vrpc
+            .root_consistency_between(&pending.prepared.end, &root)
+            .unwrap()
+            .proof;
+        let proof = pending.complete(publication, root, chain, &MOCK).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Proof(Box::new(proof)),
+            opening,
+        };
+        let index = PublicationIndex::default();
+        index
+            .record(carrier(4, da_hash(4, 0xa), root, nullifier))
+            .unwrap();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let bridge = Bridge::open(config(1), vrpc.clone(), index, None)
+            .await
+            .unwrap();
+        bridge.submit(claim.clone()).await.unwrap();
+        assert_eq!(bridge.settle().await.unwrap().waiting, 1);
+        let record = bridge.record(&claim.key()).unwrap();
+        assert_eq!(record.state, ClaimState::Acknowledged);
+        assert_eq!(record.waiting, None, "indexed, so not missing");
+        let none: [&[u8]; 0] = [];
+        {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.commit_block(3, da_hash(3, 0xa), none).unwrap();
+            vrpc.commit_block(4, da_hash(4, 0xa), none).unwrap();
+        }
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
     }
 
     #[tokio::test]

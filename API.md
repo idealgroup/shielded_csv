@@ -233,7 +233,7 @@ the prover rejects.
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
 | `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, payouts_recorded, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`), recorded on-chain payouts (`payouts_recorded`) and settled Lightning payments (`paid`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts and settled Lightning claims, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `payout_recorded`, `lightning_pending`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts and settled Lightning claims, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `lightning_pending`, `paid`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
@@ -403,6 +403,44 @@ different proof bytes alone do not append another claim record. This also
 covers superseded sigils and completed claims waiting for absent or rewound
 publication evidence. A recorded on-chain payout or settled Lightning payment
 makes the claim final.
+
+A completed proof is paid once the DA block that carried the whole ledger
+block at its anchor has depth, and the publication index knows that block
+only when it indexed every carrier of it together: not for an anchor that is
+no block's own root, a block the index holds only some carriers of (a
+reorganisation that did not land it whole again), or an index entry written
+before completeness was recorded. Such a claim stays `acknowledged`, since
+its coin may be as good as any other, and is not waiting for confirmations:
+it reports `reason` saying that no complete publication of its anchor's
+block is indexed. It settles with no further request if the index comes to
+hold the block, and its wallet can replace it at any time with a completed
+proof at an indexed anchor. The reason is kept in memory, set by the first
+settlement pass after a start. A held completed proof is verified once per
+process and costs one index lookup a pass after that.
+
+Three locks decide what settlement may count. The **vRPC lock** (the vRPC service's, which
+proof requests take) is held sixteen claims at a time while pending handoffs
+are weighed against the ledger, released between batches and never held
+across a log write, so a long list of unsettled claims does not keep proof
+serving waiting. The **shared ledger lock** (the ledger's own, which every
+scanner commits and rewinds the scan trail through, a publisher's scanner
+included) is taken only to read the scan trail, never across a log write.
+The **rewind guard** is held by the scanner across both steps of a
+reorganisation rewind (the publication index's, then the scan trail's),
+released before it reads anything from the DA layer, and by
+settlement from reading a claim's depth to logging its payout, so a payout is
+never decided on a half-done rewind or logged after one landed. Ordinary
+commits only add depth and are not held off.
+
+A publication's confirmations are counted to the scan trail's last block,
+not to the highest height ever scanned, which a reorganisation leaves at the
+abandoned tip. Its DA block must be on the trail when it is at or above the
+trail's oldest block. The trail holds the last 25 scanned blocks, the deepest
+reorganisation a node repairs on its own; a carrier older than that is
+counted without the trail check, and a ledger with no trail (one fed blocks
+directly, as tests do) is counted to its last height. A carrier indexed ahead
+of the scan (as a deferred replay indexes it) has no confirmations until the
+scan reaches it, and is not reported as missing.
 The default depth of 1 gives no reorg margin. `/status` is unsigned, including
 its policy; the pinned bridge key authenticates acknowledgements only.
 The bridge's acknowledgement is a record of what was claimed, which
