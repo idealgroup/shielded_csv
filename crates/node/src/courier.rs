@@ -209,6 +209,56 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// The prefix of a file still being written: never an entry or a backup,
+/// and never counted against a cap.
+const TEMP_PREFIX: &str = ".tmp-";
+
+fn is_temp(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(TEMP_PREFIX)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next [`write_durably`] on this thread fail partway, as a
+    /// full disk does.
+    static FAIL_NEXT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write `bytes` to `dest` in `dir` through a temporary file, synced before
+/// it is renamed into place. A write that fails leaves no temporary file
+/// behind where it can be removed; one it cannot remove, or one a crash
+/// leaves, is dropped by the next sweep or open, uncounted.
+fn write_durably(dir: &Path, temp_name: &str, dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{TEMP_PREFIX}{temp_name}"));
+    let written = (|| {
+        let mut file = create_private_file(&tmp)?;
+        #[cfg(test)]
+        if FAIL_NEXT_WRITE.replace(false) {
+            file.write_all(&bytes[..bytes.len().min(3)])?;
+            return Err(io::Error::other("injected write failure"));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dest)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Remove the temporary files an interrupted write left in `dir`. Only
+/// called under the store lock, so none is still being written.
+fn remove_temp_files(dir: &Path) -> io::Result<()> {
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        if is_temp(&file.file_name()) {
+            fs::remove_file(file.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -220,6 +270,27 @@ fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// What `entry` counts against the store cap.
 fn charge(entry: &Entry) -> u64 {
     entry.size.max(ENTRY_FLOOR)
+}
+
+/// What a backup file of `len` bytes counts against the backup cap.
+fn backup_charge(len: usize) -> u64 {
+    (len as u64).max(ENTRY_FLOOR)
+}
+
+impl Store {
+    /// Stop counting `charged` bytes of a removed entry. Each counter is the
+    /// sum of what is on disk: counted at open, added when a file is renamed
+    /// into place and released when one is removed. Saturating, so a file
+    /// the store did not count (one put there by hand) cannot wrap the
+    /// counter and close the store to every later upload.
+    fn release(&mut self, charged: u64) {
+        self.bytes = self.bytes.saturating_sub(charged);
+    }
+
+    /// [`Self::release`], for a removed backup.
+    fn release_backup(&mut self, charged: u64) {
+        self.backup_bytes = self.backup_bytes.saturating_sub(charged);
+    }
 }
 
 fn entry_path(dir: &Path, entry: &Entry) -> PathBuf {
@@ -236,7 +307,7 @@ fn expire(store: &mut Store, dir: &Path, ttl: u64, now: u64) -> io::Result<(Vec<
     for entry in entries(dir)? {
         if now >= entry.posted_at.saturating_add(ttl) {
             fs::remove_file(entry_path(dir, &entry))?;
-            store.bytes -= charge(&entry);
+            store.release(charge(&entry));
             removed += 1;
         } else {
             kept.push(entry);
@@ -257,7 +328,7 @@ fn held_backup(store: &mut Store, path: &Path, ttl: u64, now: u64) -> io::Result
         }
         _ => {
             fs::remove_file(path)?;
-            store.backup_bytes -= (held.len() as u64).max(ENTRY_FLOOR);
+            store.release_backup(backup_charge(held.len()));
             Ok(None)
         }
     }
@@ -280,15 +351,10 @@ impl CourierStore {
             if !mailbox.file_type()?.is_dir() {
                 continue;
             }
-            for file in fs::read_dir(mailbox.path())? {
-                let file = file?;
-                if file.file_name().to_string_lossy().starts_with(".tmp-") {
-                    fs::remove_file(file.path())?;
-                }
-            }
+            remove_temp_files(&mailbox.path())?;
             if mailbox.file_name() == BACKUPS {
                 for backup in fs::read_dir(mailbox.path())? {
-                    backup_bytes += backup?.metadata()?.len().max(ENTRY_FLOOR);
+                    backup_bytes += backup_charge(backup?.metadata()?.len() as usize);
                 }
             } else {
                 bytes += entries(&mailbox.path())?.iter().map(charge).sum::<u64>();
@@ -334,12 +400,10 @@ impl CourierStore {
         }
         create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
-        let tmp = dir.join(format!(".tmp-{}", hex::encode(id)));
-        let mut file = create_private_file(&tmp)?;
-        file.write_all(body)?;
-        file.sync_all()?;
-        fs::rename(&tmp, entry_path(&dir, &entry))?;
-        store.bytes += charge(&entry);
+        write_durably(&dir, &hex::encode(id), &entry_path(&dir, &entry), body)?;
+        // Counted as soon as the entry is in place: a failure after this
+        // leaves a file that expiry and deletion will release.
+        store.bytes = store.bytes.saturating_add(charge(&entry));
         File::open(&dir)?.sync_all()?;
         Ok(Posted { id, new: true })
     }
@@ -359,7 +423,7 @@ impl CourierStore {
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         if let Some(entry) = entries.iter().find(|e| &e.id == id) {
             fs::remove_file(entry_path(&dir, entry))?;
-            store.bytes -= charge(entry);
+            store.release(charge(entry));
             File::open(&dir)?.sync_all()?;
         }
         Ok(())
@@ -413,26 +477,21 @@ impl CourierStore {
         {
             return Err(BackupError::NotLatest);
         }
-        let freed = held.map_or(0, |held| (held.len() as u64).max(ENTRY_FLOOR));
+        let freed = held.map_or(0, |held| backup_charge(held.len()));
         let stored = [&now.to_be_bytes()[..], backup].concat();
-        let charged = (stored.len() as u64).max(ENTRY_FLOOR);
-        if charged
-            > self
-                .limits
-                .backup_cap_bytes
-                .saturating_sub(store.backup_bytes - freed)
-        {
+        let charged = backup_charge(stored.len());
+        let others = store.backup_bytes.saturating_sub(freed);
+        if charged > self.limits.backup_cap_bytes.saturating_sub(others) {
             return Err(BackupError::StoreFull);
         }
         create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
-        let tmp = dir.join(format!(".tmp-{name}"));
-        let mut file = create_private_file(&tmp)?;
-        file.write_all(&stored)?;
-        file.sync_all()?;
-        fs::rename(&tmp, dir.join(&name))?;
+        write_durably(&dir, &name, &dir.join(&name), &stored)?;
+        // Counted as soon as the rename replaced the held backup, and not
+        // before: a failed write leaves the held one, still counted, and a
+        // failure after this leaves the new one, counted too.
+        store.backup_bytes = others.saturating_add(charged);
         File::open(&dir)?.sync_all()?;
-        store.backup_bytes = store.backup_bytes - freed + charged;
         Ok(())
     }
 
@@ -457,6 +516,9 @@ impl CourierStore {
                 continue;
             }
             if mailbox.file_name() == BACKUPS {
+                // A temporary file is not a backup: it was never counted,
+                // so it goes without the counter being touched.
+                remove_temp_files(&mailbox.path())?;
                 for backup in fs::read_dir(mailbox.path())? {
                     let path = backup?.path();
                     if held_backup(&mut store, &path, self.limits.backup_ttl_secs, now)?.is_none() {
@@ -465,6 +527,7 @@ impl CourierStore {
                 }
                 continue;
             }
+            remove_temp_files(&mailbox.path())?;
             removed += expire(&mut store, &mailbox.path(), self.limits.ttl_secs, now)?.1;
             if fs::read_dir(mailbox.path())?.next().is_none() {
                 fs::remove_dir(mailbox.path())?;
@@ -1225,6 +1288,112 @@ mod tests {
         store
             .put_backup(&other, ORIGIN, &ZERO_DIGEST, &signature, b"other", 30)
             .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the store counts against its two caps.
+    fn counted(store: &CourierStore) -> (u64, u64) {
+        let store = store.store.lock().unwrap();
+        (store.bytes, store.backup_bytes)
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_counters_right_and_uploads_working() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let temp_files = |sub: &Path| {
+            fs::read_dir(sub)
+                .unwrap()
+                .filter(|file| is_temp(&file.as_ref().unwrap().file_name()))
+                .count()
+        };
+
+        // A backup write that fails partway, as on a full disk, leaves no
+        // temporary file and counts nothing.
+        let (key, signature) = signed(1, &ZERO_DIGEST, b"first");
+        FAIL_NEXT_WRITE.set(true);
+        assert!(matches!(
+            store.put_backup(&key, ORIGIN, &ZERO_DIGEST, &signature, b"first", 1),
+            Err(BackupError::Io(_))
+        ));
+        assert_eq!(temp_files(&dir.join(BACKUPS)), 0);
+        assert_eq!(counted(&store), (0, 0));
+
+        // One the failed write could not remove (or a crash left) is shorter
+        // than a stored time. A sweep drops it without releasing bytes that
+        // were never counted: before, that wrapped the counter and refused
+        // every later backup as "backups full".
+        fs::write(dir.join(BACKUPS).join(".tmp-leftover"), b"par").unwrap();
+        assert_eq!(store.sweep(2).unwrap(), 0);
+        assert_eq!(temp_files(&dir.join(BACKUPS)), 0);
+        assert_eq!(counted(&store), (0, 0));
+        store
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &signature, b"first", 2)
+            .unwrap();
+        assert_eq!(counted(&store), (0, ENTRY_FLOOR));
+
+        // A failed replacement keeps the held backup, still counted once.
+        let (_, signature) = signed(1, &backup_digest(b"first"), b"second");
+        FAIL_NEXT_WRITE.set(true);
+        assert!(
+            store
+                .put_backup(
+                    &key,
+                    ORIGIN,
+                    &backup_digest(b"first"),
+                    &signature,
+                    b"second",
+                    3,
+                )
+                .is_err()
+        );
+        assert_eq!(store.backup(&key, 3).unwrap().unwrap(), b"first");
+        assert_eq!(counted(&store), (0, ENTRY_FLOOR));
+        store
+            .put_backup(
+                &key,
+                ORIGIN,
+                &backup_digest(b"first"),
+                &signature,
+                b"second",
+                3,
+            )
+            .unwrap();
+        assert_eq!(counted(&store), (0, ENTRY_FLOOR));
+
+        // The same for a mailbox entry: nothing counted, nothing left, and
+        // the mailbox directory goes with the next sweep.
+        let address = MailboxId([1; 32]);
+        let mailbox = dir.join(hex::encode(address.0));
+        FAIL_NEXT_WRITE.set(true);
+        assert!(matches!(
+            store.post(&address, b"proof", 3),
+            Err(PostError::Io(_))
+        ));
+        assert_eq!(temp_files(&mailbox), 0);
+        assert_eq!(counted(&store), (0, ENTRY_FLOOR));
+        fs::write(mailbox.join(".tmp-leftover"), b"par").unwrap();
+        assert_eq!(store.sweep(3).unwrap(), 0);
+        assert!(!mailbox.exists());
+        assert!(store.post(&address, b"proof", 3).unwrap().new);
+        assert_eq!(counted(&store), (ENTRY_FLOOR, ENTRY_FLOOR));
+
+        // A file the store never counted cannot wrap a counter when it goes.
+        fs::write(dir.join(BACKUPS).join("ff".repeat(32)), b"short").unwrap();
+        assert_eq!(store.sweep(3).unwrap(), 1);
+        store.sweep(100).unwrap();
+        assert_eq!(counted(&store), (0, 0));
+
+        // What is counted is what a reopened store counts from disk.
+        let (key, signature) = signed(2, &ZERO_DIGEST, b"again");
+        store
+            .put_backup(&key, ORIGIN, &ZERO_DIGEST, &signature, b"again", 100)
+            .unwrap();
+        store.post(&address, b"proof", 100).unwrap();
+        let before = counted(&store);
+        drop(store);
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        assert_eq!(counted(&store), before);
         fs::remove_dir_all(dir).unwrap();
     }
 

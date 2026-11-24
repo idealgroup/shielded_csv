@@ -618,7 +618,12 @@ of the backup it replaces and that of the new one (`glass_core::backup`), and
 replaces the backup held only when `previous` is the SHA-256 digest of that
 backup, so a signed upload cannot be replayed once another has replaced it or
 at another courier, and of two writers only the one that read the latest wins.
-Replacement is atomic (temporary file, sync, rename). `MAX_BACKUP_BYTES` is 1
+Replacement is atomic (temporary file, sync, rename). A write that fails
+before its rename, of a backup or a mailbox entry, removes its temporary file
+and counts nothing against either cap; one left behind all the same (a crash,
+or a removal that failed too) is dropped, uncounted, by the next sweep or
+start. One that fails after the rename (syncing the directory) returns an
+error, but the new file is in place and counted as what it is. `MAX_BACKUP_BYTES` is 1
 MiB. Backups count against a cap of their own, apart from the mailboxes', so
 they cannot crowd deliveries out: 256 MiB by default (`[courier]
 backup_cap_mb`), each backup at least 4 KiB. A backup expires a year after its
