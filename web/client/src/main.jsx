@@ -2141,6 +2141,30 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
     </div>
   );
 
+  // Scan, Paste and Gift take the balance's place in the top section while
+  // the contacts card shows My card or Add contact, which need its room.
+  const lifted = mode === "to" && !start.withdraw && !listed.length && panel.view !== "list";
+  const tiles = (
+    <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
+      <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
+        <Icon path={SCAN_ICON} className="size-[24px]" />
+        Scan
+      </PressDepth>
+      <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
+        <Icon path={PASTE_ICON} className="size-[24px]" />
+        Paste
+      </PressDepth>
+      {/* A gift is made on its own, not among payments kept, and
+          not when Send is opened for a withdrawal. */}
+      {!listed.length && !start.withdraw && (
+        <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
+          <Icon path={REDEEM_ICON} className="size-[24px]" />
+          Gift
+        </PressDepth>
+      )}
+    </div>
+  );
+
   const top =
     mode === "pad" ? (
       <Slide key={listTop ? "balance" : "pad-list"} dir={side} className="absolute inset-0">
@@ -2154,6 +2178,10 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         <Slide key="to-list" dir={side} className="absolute inset-0">
           {paymentList}
         </Slide>
+      ) : lifted ? (
+        <motion.div key="tiles" initial={{ y: 100, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 100, opacity: 0 }} transition={SPRING} className="absolute inset-0 z-10">
+          {tiles}
+        </motion.div>
       ) : (
         <Slide key="balance" dir={side} className="absolute inset-0">
           {start.withdraw ? (
@@ -2213,24 +2241,14 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
           <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
-            <div className={`grid gap-2 ${listed.length || start.withdraw ? "grid-cols-2" : "grid-cols-3"}`}>
-              <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
-                <Icon path={SCAN_ICON} className="size-[24px]" />
-                Scan
-              </PressDepth>
-              <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
-                <Icon path={PASTE_ICON} className="size-[24px]" />
-                Paste
-              </PressDepth>
-              {/* A gift is made on its own, not among payments kept, and
-                  not when Send is opened for a withdrawal. */}
-              {!listed.length && !start.withdraw && (
-                <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[14px]!">
-                  <Icon path={REDEEM_ICON} className="size-[24px]" />
-                  Gift
-                </PressDepth>
+            {/* Out of the pane while they are in the top section. */}
+            <AnimatePresence initial={false}>
+              {!lifted && (
+                <Collapse key="tiles">
+                  <div className="pb-3">{tiles}</div>
+                </Collapse>
               )}
-            </div>
+            </AnimatePresence>
             {(start.withdraw || reading) && (
               <div className="flex items-center justify-between gap-2 pt-2 text-[12px]">
                 {start.withdraw && <TextAction icon={EDIT_ICON} onClick={paste}>Enter address or invoice</TextAction>}
@@ -2250,7 +2268,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
             </AnimatePresence>
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {!start.withdraw && (
-              <div className="flex min-h-0 flex-1 flex-col pt-3">
+              <div className="flex min-h-0 flex-1 flex-col">
                 <ContactRows
                   contacts={contacts}
                   introductions={book.introductions}
@@ -3160,8 +3178,8 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
 }
 
-// The side of a code that fits the tile filling the box `area` is put on,
-// less the card's padding on every side, as `[area, size]`.
+// The side of a code whose tile fits the box `area` is put on, less the
+// card's padding on every side and the tile's margin, as `[area, size]`.
 function useQrRoom() {
   const [size, setSize] = useState(0);
   const area = useRef(null);
@@ -3169,7 +3187,7 @@ function useQrRoom() {
     const measure = () => {
       const el = area.current;
       if (!el) return;
-      const room = Math.min(el.clientWidth, el.clientHeight) - 2 * CARD_PAD;
+      const room = Math.min(el.clientWidth, el.clientHeight) - 2 * CARD_PAD - 24;
       setSize(Math.max(0, Math.floor(room / 4) * 4));
     };
     measure();
@@ -3180,22 +3198,17 @@ function useQrRoom() {
   return [area, size];
 }
 
-// A code centred on a white tile that fills its card less the card's
-// padding (`CARD_PAD`), the same on all four sides; the tile is a button and
-// leans under the finger.
+// A code on its white tile, which is as large as the code with the same
+// white margin on every side, centred in its card with at least the card's
+// padding (`CARD_PAD`) around it; the tile is a button and leans under the
+// finger.
 function QrButton({ text, size, label, disabled, onClick }) {
   return (
-    <PressDepth
-      depth={0}
-      tilt={2}
-      onClick={onClick}
-      disabled={disabled}
-      aria-label={label}
-      wrapperClassName="flex min-h-0 w-full flex-1"
-      className="h-full! w-full! rounded-[10px]! border-0! bg-white! p-0! ring-1 ring-black/15 dark:bg-white! dark:ring-0"
-    >
-      <QrImage text={text} size={size} />
-    </PressDepth>
+    <div className="flex min-h-0 flex-1 items-center justify-center">
+      <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-[12px]! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
+        <QrImage text={text} size={size} />
+      </PressDepth>
+    </div>
   );
 }
 
