@@ -272,3 +272,25 @@ fn same_consensus<T>(
         .map_err(ClientError::OtherConsensus)?;
     Ok(response)
 }
+
+/// How much of a service's own words the wallet keeps or shows: a refusal's
+/// body, or the reason a signed-for answer carries beside what is signed. A
+/// service's own refusals are a line, and the endpoint may be any URL a
+/// configuration or a payment request names, so whatever else it answers is
+/// not kept whole.
+pub(crate) const SERVICE_TEXT_CHARS: usize = 200;
+
+/// `text` as the wallet keeps or shows a service's words: without control
+/// characters (a terminal escape, say), and no longer than
+/// [`SERVICE_TEXT_CHARS`].
+pub(crate) fn service_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(SERVICE_TEXT_CHARS)
+        .collect()
+}
+
+/// [`service_text`] of a response body.
+pub(crate) fn service_body(body: &[u8]) -> String {
+    service_text(&String::from_utf8_lossy(body))
+}

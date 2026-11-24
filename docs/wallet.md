@@ -574,6 +574,11 @@ main wallet's persisted publication pause.
 `429 backlogged` leaves the sigil pending, and `pay` resends it
 until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
+Whatever a publisher answers a refusal with, the wallet's error keeps its
+status and the first 200 characters of the body, control characters removed
+(`rpc::service_text`), as the courier and bridge clients do; the codes a
+refusal is told by (`in-ledger`, `conflict`, `persistence-required`) open the
+body.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
 `Ledger::anchor_is_fresh`). On that answer `publish` proves the sigil
@@ -1445,7 +1450,10 @@ original attempt by payment hash instead of creating a fresh payout.
 Invoice expiry can happen while waiting for finality or routing. After the coin
 is spent, its invoice cannot be changed, and there is no automatic refund or
 replacement-invoice mechanism. The pending status retains the reason for
-operator recovery. Use an invoice with enough lifetime for confirmations and
+operator recovery. A reason the bridge gives, for a pending or a rejected
+claim, is no part of what it signs, and the wallet keeps it in the keyfile
+and the backup: it is read without control characters and cut to 200
+characters (`rpc::service_text`). Use an invoice with enough lifetime for confirmations and
 routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
 from another Signet, so the Lightning node and receiving wallet must both be
 configured for Mutinynet.
