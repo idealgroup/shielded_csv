@@ -5578,6 +5578,7 @@ export function App() {
                           <ContactRows
                             contacts={book.contacts}
                             introductions={book.introductions}
+                            sent={book.sent}
                             empty={book.contacts.length === 0}
                             verb="Open"
                             allContacts={book.contacts}
