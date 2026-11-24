@@ -529,8 +529,8 @@ the BIP340 tagged SHA-256 hash with tag `scsv/request` (`glass_core::courier`),
 of the network's human-readable part, length-prefixed (BigSize), and the bytes
 of the records in order without the signature record (**protocol format**,
 pinned in tests). The signed records include the full deployment ID.
-Unknown odd records are covered: a payer keeps them and
-re-encodes to the signed bytes. A request whose signature does not verify is
+Unknown odd records are signed and retained so the payer can re-encode the
+request to the signed bytes. A request whose signature does not verify is
 refused when read (`PaymentRequest::decode`), and the hash also names the
 request (`PaymentRequest::request_hash`). The signature shows that the owner of
 the paid address made the request with exactly these fields, and names no
@@ -538,6 +538,10 @@ sender. A wallet signs requests for its own issued addresses only
 (`Wallet::signed_request`); a contact card is such a request for any amount.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`).
+
+A typed request must use the dedicated fields for the courier, amount and
+memo. The wallet rejects those types in the extension records before
+debiting so the payment uses the signed terms.
 
 ## Account backups
 

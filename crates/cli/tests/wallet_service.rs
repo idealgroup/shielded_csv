@@ -9645,6 +9645,55 @@ async fn a_foreign_or_modified_request_cannot_mutate_the_payer() {
     assert_eq!(nodes.publisher.lock().await.pending(), 1);
 }
 
+#[tokio::test]
+async fn a_known_optional_record_in_unknown_is_rejected_before_debit() {
+    use glass_wallet::request::RequestError;
+
+    let nodes = Nodes::start().await;
+    let storage = FailNextSave::default();
+    let (mut payer, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    payer.mint(Value(10)).await.unwrap();
+    let (payee, _) = nodes.wallet().await;
+    let signed = signed_request(&payee, None, Some(Value(5)));
+    let mut edited = signed.clone();
+    let amount = edited.amount.take().unwrap();
+    edited.unknown.push((5, amount.0.to_be_bytes().to_vec()));
+    let batch = || {
+        let file = Some(Destination::FileDownload);
+        vec![
+            recipient(&signed, None, file.clone()),
+            recipient(&edited, Some(2), file),
+        ]
+    };
+
+    let before = storage.load().await.unwrap();
+    assert!(matches!(
+        payer.create_outgoing_coin(&edited, Value(2)).await,
+        Err(Error::Request(RequestError::Malformed(_)))
+    ));
+    assert!(matches!(
+        payer.pay_deferred(batch()).await,
+        Err(Error::Request(RequestError::Malformed(_)))
+    ));
+    assert!(matches!(
+        payer.pay(batch(), Duration::ZERO, |_| async {}).await,
+        Err(Error::Request(RequestError::Malformed(_)))
+    ));
+    assert_eq!(payer.balance(), Value(10));
+    assert!(payer.history().is_empty());
+    assert!(
+        storage.load().await.unwrap() == before,
+        "rejected requests changed the persisted wallet"
+    );
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+}
+
 /// A request that names its amount is paid that amount by a coin made on its
 /// own, as by `pay`: the check is the service's, so the CLI and the browser
 /// binding share it.

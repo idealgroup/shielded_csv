@@ -97,8 +97,8 @@ pub struct PaymentRequest {
     pub nonce: [u8; 16],
     /// `opening.key`'s signature over [`Self::request_hash`].
     pub signature: Option<Signature>,
-    /// Unknown odd records read from the request, by type: covered by the
-    /// signature, so kept to re-encode it.
+    /// Unrecognized odd record types and their bytes, kept under the signature
+    /// for re-encoding. Courier, amount and memo use their dedicated fields.
     pub unknown: Vec<(u64, Vec<u8>)>,
 }
 
@@ -343,8 +343,14 @@ impl PaymentRequest {
         if let Some(memo) = &self.memo {
             records.push((TYPE_MEMO, memo.as_bytes().to_vec()));
         }
-        if let Some((kind, _)) = self.unknown.iter().find(|(kind, _)| kind % 2 == 0) {
-            return Err(RequestError::UnknownRequiredType(*kind));
+        for &(kind, _) in &self.unknown {
+            match kind {
+                TYPE_COURIER | TYPE_AMOUNT | TYPE_MEMO => {
+                    return Err(RequestError::Malformed("known type in unknown records"));
+                }
+                kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
+                _ => {}
+            }
         }
         records.extend(self.unknown.iter().cloned());
         if with_signature {
@@ -846,6 +852,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn known_optional_types_require_their_typed_fields() {
+        let request = full();
+        let mut hidden_courier = request.clone();
+        let courier = hidden_courier.courier.take().unwrap();
+        hidden_courier
+            .unknown
+            .push((TYPE_COURIER, courier.into_bytes()));
+        let mut hidden_amount = request.clone();
+        let amount = hidden_amount.amount.take().unwrap();
+        hidden_amount
+            .unknown
+            .push((TYPE_AMOUNT, amount.0.to_be_bytes().to_vec()));
+        let mut hidden_memo = request;
+        let memo = hidden_memo.memo.take().unwrap();
+        hidden_memo.unknown.push((TYPE_MEMO, memo.into_bytes()));
+
+        // Keep the original signature while moving a signed field to `unknown`.
+        let error = RequestError::Malformed("known type in unknown records");
+        for request in [hidden_courier, hidden_amount, hidden_memo] {
+            assert_eq!(
+                request.verify_for(Chain::Test, DEPLOYMENT),
+                Err(error.clone())
+            );
+            assert_eq!(request.encode(), Err(error.clone()));
+            assert_eq!(request.signed(&key(7)), Err(error.clone()));
+        }
+    }
+
     /// An unknown odd record is skipped, but the signature covers it: it is
     /// kept, and the request re-encodes to the bytes that were signed.
     /// Changing it, or removing it, breaks the signature.
@@ -858,6 +893,7 @@ mod tests {
         let s = sealed(Chain::Test, &unsigned, &key(7));
         let request = PaymentRequest::decode(&s).unwrap();
         assert_eq!(request.unknown, [(9, vec![1; 32]), (13, b"later".to_vec())]);
+        request.verify_for(Chain::Test, DEPLOYMENT).unwrap();
         assert_eq!(request.encode().unwrap(), s);
 
         let signature = request.signature.unwrap().0.serialize();
