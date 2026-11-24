@@ -958,6 +958,59 @@ test("real App: entering a pasted list preserves review across tabs and sends on
   } finally { await app.close(); }
 });
 
+test("real App: a withdrawal to a used address asks the wallet to reuse it only after Use anyway", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  const calls = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => true,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async (...args) => { calls.push(args); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination");
+    assert.match(app.host.textContent, /You already withdrew to this address/);
+    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    await app.click("Use anyway");
+    await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(calls, [["wallet-a", "bitcoin-destination", 2, null, true]]);
+  } finally { await app.close(); }
+});
+
+test("real App: a late refusal of a used address returns Send to the address choices", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  // Unused when Send reads it; another tab withdraws to it before the slide.
+  let used = false;
+  const calls = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => used,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async (...args) => {
+      calls.push(args);
+      if (!args[4]) throw Object.assign(new Error("this wallet already withdrew to this script"), { scriptReused: true });
+    },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    used = true;
+    await app.click("Slide to withdraw");
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "the pad is left: sliding again would be refused again");
+    assert.ok(app.button("Use a new address"));
+    await app.click("Use anyway");
+    await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(calls.map(args => args[4]), [false, true]);
+  } finally { await app.close(); }
+});
+
 for (const kind of ["single payment", "batch", "withdrawal"]) {
   test(`real App: accepting a ${kind} leaves Send before its background operation finishes`, async () => {
     const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
@@ -968,7 +1021,7 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
     app.wallet.getBalance = async () => ({ available: 20 });
     app.wallet.pay = app.wallet.payMany = operation;
     if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
-      available: true, isAddress: async value => value === "bitcoin-destination",
+      available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
       owner: async () => "wallet-a", states: async () => [], list: async () => [],
       status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
       withdraw: operation,
@@ -1007,7 +1060,7 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
     app.wallet.getBalance = async () => ({ available: 20 });
     app.wallet.pay = app.wallet.payMany = fail;
     if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
-      available: true, isAddress: async value => value === "bitcoin-destination",
+      available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
       owner: async () => "wallet-a", states: async () => [], list: async () => [],
       status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
       withdraw: fail,

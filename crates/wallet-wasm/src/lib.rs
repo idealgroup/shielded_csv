@@ -274,6 +274,14 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
+    // A script already withdrawn to, refused before any coin was made: the
+    // browser warns the user, who may ask for it all the same.
+    if matches!(
+        e,
+        glass_wallet::service::Error::WithdrawalScriptReused { .. }
+    ) {
+        let _ = js_sys::Reflect::set(&value, &"scriptReused".into(), &true.into());
+    }
     value.into()
 }
 
@@ -2251,6 +2259,17 @@ impl GlassWallet {
         Ok(script_of_address(to.trim(), network).is_ok())
     }
 
+    /// Whether this wallet has already withdrawn to the Bitcoin address
+    /// `to`, from its own record: `withdraw` refuses such an address unless
+    /// told to reuse it, so the app warns before an amount is entered. False for
+    /// anything that is not an address of this network's L1 chain.
+    pub fn withdrawal_address_used(&self, to: String) -> Result<bool, JsValue> {
+        let service = self.service()?;
+        let network = l1_network(service.network().chain);
+        Ok(script_of_address(to.trim(), network)
+            .is_ok_and(|script| service.wallet().withdrawn_to(&script).is_some()))
+    }
+
     /// Inspect a signed BOLT11 invoice with enough lifetime left before
     /// showing the withdrawal confirmation: `{ invoice, payment_hash,
     /// expires_at, amount_msat?, description_hash? }`, the last two when the
@@ -2296,13 +2315,19 @@ impl GlassWallet {
     /// a bridge with a post gate. Asks the ledger for up to `timeout_ms`.
     /// Returns `{ id, key, balance, claimed, claim_error?, landed }`: with
     /// `claimed` false the coin is spent and the claim still to be made,
-    /// which `withdrawals` does.
+    /// which `withdrawals` does. A Bitcoin address this wallet has already
+    /// withdrawn to is refused before anything is spent, with `scriptReused`
+    /// set on the error: payouts are public on L1 and two to one script are
+    /// linked there. `withdrawal_address_used` says so beforehand, and
+    /// `reuse_script: true` withdraws to it all the same: the user's
+    /// explicit choice, after the app's warning.
     pub async fn withdraw(
         &self,
         to: String,
         amount: u64,
         token: Option<String>,
         timeout_ms: u32,
+        reuse_script: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -2338,12 +2363,18 @@ impl GlassWallet {
             let script =
                 script_of_address(destination, l1_network(service.borrow().network().chain))
                     .map_err(error)?;
-            service
-                .borrow_mut()
-                .withdraw_with(script, Value(amount), token, timeout, |d| {
-                    sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
-                })
-                .await
+            let mut service = service.borrow_mut();
+            let sleep =
+                |d: std::time::Duration| sleep(d.as_millis().try_into().unwrap_or(u32::MAX));
+            if reuse_script == Some(true) {
+                service
+                    .withdraw_reusing_script(script, Value(amount), token, timeout, sleep)
+                    .await
+            } else {
+                service
+                    .withdraw_with(script, Value(amount), token, timeout, sleep)
+                    .await
+            }
         }
         .map_err(service_error)?;
         to_js(&View {
