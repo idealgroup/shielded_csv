@@ -142,8 +142,9 @@ struct Settings {
     courier: Option<CourierSettings>,
     validator: Option<ValidatorSettings>,
     /// A validator elsewhere whose signatures the proof services relay, when
-    /// this node does not run one.
-    validator_url: Option<String>,
+    /// this node does not run one, and the key the node pins it to: only
+    /// that key's signatures are relayed.
+    validator_relay: Option<(String, secp256k1::XOnlyPublicKey)>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
@@ -427,6 +428,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
              itself and signs its proofs' roots in-process — remove one of the two"
         );
     }
+
+    // A relay hands wallets what `[validator] url` answers as the
+    // validator's signatures, so it needs the key to hold that answer to.
+    // Under L1 sequencing nothing else names the validator: the network
+    // identity signatures are made under does not commit its key.
+    let validator_relay = match &file.validator.url {
+        Some(url) => {
+            let hex = file.validator.pubkey.as_deref().context(
+                "[validator] pubkey is required with [validator] url: the node relays only \
+                 signatures made by the validator key it pins",
+            )?;
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .context("parsing [validator] pubkey as an x-only key")?;
+            Some((url.clone(), pinned))
+        }
+        None => None,
+    };
 
     let validator_enabled = file.validator.enable.unwrap_or(false);
     let validator_pubkey = match sequencing {
@@ -758,7 +776,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8120".into()),
                 key: ValidatorKey::new(validator_secret),
             }),
-        validator_url: file.validator.url,
+        validator_relay,
         courier,
         explorer: file.explorer.enable.unwrap_or(false).then(|| {
             file.explorer
@@ -2069,10 +2087,10 @@ where
     // one at `[validator] url`, if any.
     let attestations = match (&services.validator, &s.validator) {
         (Some(ledger), Some(cfg)) => Attestations::local(cfg.key.clone(), ledger.clone()),
-        _ => match &s.validator_url {
-            Some(url) => {
-                println!("proofs relay the signatures of the validator at {url}");
-                Attestations::remote(url, s.consensus, s.marker, s.network())
+        _ => match &s.validator_relay {
+            Some((url, validator)) => {
+                println!("proofs relay the signatures of the validator {validator} at {url}");
+                Attestations::remote(url, *validator, s.consensus, s.marker, s.network())
             }
             None => Attestations::None,
         },
@@ -2735,6 +2753,17 @@ payout_secret = "{}"
             unnamed.contains("[validator] pubkey is required"),
             "{unnamed}"
         );
+        // A relay with no pinned key would hand wallets whatever key its
+        // upstream signs with: refused under either sequencing mode.
+        let unpinned_relay = run_with(
+            "[vrpc]\nenable = true\n[validator]\nurl = \"http://127.0.0.1:8120\"\n",
+            "unpinned-relay",
+        )
+        .await;
+        assert!(
+            unpinned_relay.contains("[validator] pubkey is required with [validator] url"),
+            "{unpinned_relay}"
+        );
         let unknown = run_with(
             "sequencing = \"l2\"\n[publisher]\nenable = true\n",
             "unknown-mode",
@@ -3024,7 +3053,7 @@ payout_secret = "{}"
             archive: None,
             courier: None,
             validator: None,
-            validator_url: None,
+            validator_relay: None,
             explorer: None,
             bridge: None,
             bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),

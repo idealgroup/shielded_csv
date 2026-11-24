@@ -124,8 +124,12 @@ style. The ledger takes the most capable shape any enabled role needs:
   over its root when they have it (`glass_node::validator::Attestations`) — signed in-process when
   the node runs the validator, else fetched from `[validator] url` and cached per root — and the
   wallet takes a relayed signature only if it is the pinned key's over exactly that root, asking the
-  validator otherwise. A relayed signature is a convenience, not a trust path: a vRPC can withhold
-  one, never forge one. Everything
+  validator otherwise. A relaying node holds what the URL answers to the validator key it pins itself
+  (`[validator] pubkey`, without which a node with `[validator] url` refuses to start): a signature
+  by any other key is logged with both public keys, not cached and not served, under either
+  sequencing mode. Under L1 sequencing that pin is the only thing naming the validator to the node,
+  since the network identity does not commit its key. A relayed signature is a convenience, not a
+  trust path: a vRPC can withhold one, never forge one. Everything
   that signs or verifies a root is in those three `validator` modules, and outside `glass-core` a
   root is signed only through `ValidatorKey::attest`. The wallet's flows and the relations' receive
   check handle an `AttestedRoot`, not a signature, so replacing the signature with a chain-state

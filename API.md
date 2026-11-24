@@ -31,9 +31,10 @@ compares with its own before anything else and refuses on a mismatch;
 node has it — its own signature if it runs the validator, else one fetched
 from `[validator] url` and cached — and `None` otherwise. A node relays a
 fetched signature only from a validator whose `RootAttestation` names the
-node's own consensus and DA marker and whose signature verifies under the
-node's own network identity; across a mismatch its proofs go out with
-`None`. A client uses `attestation` only if it is the pinned key's over exactly
+node's own consensus and DA marker and whose signature is the one of the
+validator key the node pins (`[validator] pubkey`, required with `url`),
+under the node's own network identity; across a mismatch, or for a signature
+by any other key, its proofs go out with `None` and nothing is cached. A client uses `attestation` only if it is the pinned key's over exactly
 the response's root, and asks the validator itself if not. A consistency proof names no root; it is served bare
 and checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
 `{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a history-MMR
@@ -121,7 +122,7 @@ reads the ledger of the node it runs in.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ validator }`: the x-only public key clients pin. |
-| `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. It is over the root together with the ledger's network identity (`H(0x2d ‖ network ‖ root)`, see [network identity](docs/consensus.md#network-identity)), so it verifies only for a client configured with that network's consensus settings, DA marker and publisher key (under validator sequencing the validator key, which is the publisher there). `consensus` and `marker` are unsigned labels: a wallet compares the consensus first, to report a mismatch as one, and then verifies the signature under its own identity; a node relaying signatures from `[validator] url` relays none made under another consensus, marker or network identity than its own. |
+| `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. It is over the root together with the ledger's network identity (`H(0x2d ‖ network ‖ root)`, see [network identity](docs/consensus.md#network-identity)), so it verifies only for a client configured with that network's consensus settings, DA marker and publisher key (under validator sequencing the validator key, which is the publisher there). `consensus` and `marker` are unsigned labels: a wallet compares the consensus first, to report a mismatch as one, and then verifies the signature under its own identity; a node relaying signatures from `[validator] url` relays none made under another consensus, marker or network identity than its own, or by another key than the `[validator] pubkey` it pins. |
 
 ## Explorer
 
