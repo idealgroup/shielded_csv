@@ -47,7 +47,8 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
     },
     async pay() { calls.pay++; addPending(); return w.publish(); },
     async give() { calls.give++; addPending(); return w.publish(); },
-    async ratchet() {
+    async ratchet(observeOnly) {
+      calls.observeOnly = observeOnly;
       calls.ratchet++;
       if (!state.landed) throw new Error("not (yet) on the ledger");
       state.pending = false;
@@ -142,6 +143,7 @@ for (const historyRows of [[], [{ id: 0, direction: "received", status: "confirm
     assert.equal(b.w.calls.publish, 1, "a permanent refusal stops automatic resubmission without a sent row");
     const failed = (await b.context.getHistory()).publicationFailure;
     assert.match(failed, /publisher needs durable storage/);
+    assert.equal(b.w.calls.observeOnly, true);
     assert.equal(b.map.size, 1);
 
     const reopened = browser({ w: b.w, map: b.map });

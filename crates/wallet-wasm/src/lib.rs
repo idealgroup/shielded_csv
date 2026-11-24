@@ -2000,28 +2000,45 @@ impl GlassWallet {
     /// Ratchet on the pending finalisation's publication. Returns
     /// `{ landed: true, ratcheted: { nullifier, publication, anchored_at,
     /// confirmed } }`, or `{ landed: false, blocks_until_stale }` while the
-    /// sigil has not landed.
-    pub async fn ratchet(&self) -> Result<JsValue, JsValue> {
+    /// sigil has not landed; with `replaced: true` when a sigil that could
+    /// no longer land was proven dead here and the state signed again and
+    /// submitted, the new sigil then being the one pending.
+    pub async fn ratchet(&self, observe_only: Option<bool>) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let outcome = service.borrow_mut().ratchet().await.map_err(error)?;
+        let mut wallet = service.borrow_mut();
+        let outcome = if observe_only.unwrap_or(false) {
+            wallet.ratchet_once().await
+        } else {
+            wallet.ratchet().await
+        }
+        .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             landed: bool,
             ratcheted: Option<RatchetedView>,
             blocks_until_stale: Option<u64>,
+            replaced: bool,
         }
         to_js(&match outcome {
             RatchetOutcome::Landed(ratcheted) => View {
                 landed: true,
                 ratcheted: Some((&ratcheted).into()),
                 blocks_until_stale: None,
+                replaced: false,
             },
             RatchetOutcome::NotLanded { blocks_until_stale } => View {
                 landed: false,
                 ratcheted: None,
                 blocks_until_stale: Some(blocks_until_stale),
+                replaced: false,
+            },
+            RatchetOutcome::Replaced { .. } => View {
+                landed: false,
+                ratcheted: None,
+                blocks_until_stale: None,
+                replaced: true,
             },
         })
     }

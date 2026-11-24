@@ -152,7 +152,7 @@ export function createWalletDriver({
       // lost): the same sigil is sent again, which a publisher that has it
       // answers with its receipt.
       if (!(await step(() => w.holds_receipt())) && !(await step(() => publicationRetries.failure(w)))) await step(() => w.publish()).catch(() => {});
-      await step(() => w.ratchet()).catch(async (e) => {
+      await step(() => w.ratchet(Boolean(publicationRetries.failure(w)))).catch(async (e) => {
         // A settled in-memory account whose save failed is not safe to deliver
         // from. Only an unchanged pending account can continue maintenance.
         if (!(await step(() => w.ratchet_pending()))) throw e;
