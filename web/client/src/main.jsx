@@ -2254,9 +2254,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                 {reading && <span role="status">Reading request…</span>}
               </div>
             )}
-            {/* Over the list's foot, so the list keeps its place. */}
+            {/* A withdrawal has no list: its refusal floats over the foot. */}
             <AnimatePresence initial={false}>
-              {(recipientError || sendError) && (
+              {start.withdraw && (recipientError || sendError) && (
                 <motion.div key={recipientError || sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
                   <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                   <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
@@ -2272,6 +2272,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                   contacts={contacts}
                   introductions={book.introductions}
                   verb="Pay"
+                  message={recipientError || sendError ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
                   onPick={(c) => resolve(c.card)}
                   onEdit={(c) => edit({ contact: c })}
                   onIntroduction={(intro) => edit({ introduction: intro })}
@@ -3050,7 +3051,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           foot,
         )}
       <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-        {error && view !== "pad" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+        {error && view !== "pad" && !(view === "show" && mode === "contacts") && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
@@ -3116,6 +3117,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 introductions={filter.trim() ? [] : book.introductions}
                 empty={named.length === 0}
                 faucet={faucetRow}
+                message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null}
                 onPick={(c) => openPad(c)}
                 onPickFaucet={() => faucet.onOpen()}
                 onEdit={(c) => edit({ contact: c })}
@@ -3403,13 +3405,38 @@ function MessageBox({ value, onChange }) {
   );
 }
 
+// A short message as the first row of a list card, above its rows: it opens
+// to its height, so the rows move down with it, and closes the same way. A
+// row like the others, in red for an error, with its × where it can be
+// dismissed. `message`: `{ key, text, error, onDismiss }`, or none.
+function CardMessage({ message }) {
+  return (
+    <div className="shrink-0">
+      <AnimatePresence initial={false}>
+        {message && (
+          <Collapse key={message.key}>
+            <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
+              <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
+              {message.onDismiss && (
+                <PressDepth depth={0} aria-label="Dismiss" onClick={message.onDismiss} className="h-8! w-8! shrink-0 border-0! px-0!">
+                  <Icon path={CLOSE_ICON} className="size-[12px]" />
+                </PressDepth>
+              )}
+            </div>
+          </Collapse>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
 // The contacts as rows in Activity's frame, for Request and Send: a tap
 // picks one to ask or pay (`verb`; one still pending cannot be, and opens its
 // page instead), its pen opens its page. `introductions` come first, each
 // opening its own page to accept or dismiss. `faucet`: the faucet's row,
 // `{ first, line }`, first while it has something to pay and last otherwise,
 // with no pen.
-function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, onPick, onPickFaucet, onEdit, onIntroduction }) {
+function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, message, onPick, onPickFaucet, onEdit, onIntroduction }) {
   const faucetRow = faucet && (
     <div key="faucet" className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
       <PressDepth
@@ -3425,7 +3452,9 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
     </div>
   );
   return (
-    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+      <CardMessage message={message} />
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {introductions.map((intro) => (
         <div key={intro.address} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
@@ -3467,6 +3496,7 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
       ) : contacts.length === 0 && !introductions.length && !faucet ? (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ) : null}
+      </div>
     </div>
   );
 }
