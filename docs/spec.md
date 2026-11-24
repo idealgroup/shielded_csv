@@ -264,7 +264,7 @@ The formal definitions below use the following notation. Ledger heights count L2
 | $\pi_{\mathsf{prep}}$ | Prepared-sigil proof, constructed before publication |
 | $\Pi_{\mathsf{pub}}$; $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs |
 | $\pi_{\mathsf{hist}}$; $\pi_c$ | Ledger-history proof and coin proof |
-| $R$, $N$; $i$ | Sent-coin accumulator descriptor and length; a zero-based coin index |
+| $R$, $N$; $i$ | Sent-coin accumulator root and length; a zero-based coin index |
 | $A$; $B$ | Maximum sigil-anchor age and nullifier uniqueness window, in L2 blocks; $A\le B$ |
 | L1 confirmation height | Height of the Bitcoin block carrying a sigil or L2 batch; distinct from the ledger’s L2 height |
 
@@ -307,7 +307,7 @@ The client generates fresh nullifier keys. Random sampling is a key-generation r
 | --- | --- |
 | $\mathsf{balance}$ | Integer balance, bounded by $\mathsf{MAX\_MONEY}$. |
 | $\mathsf{receivedCoins}$ | Root of an authenticated map of received coins, keyed by $\mathsf{coinID}$. |
-| $\mathsf{sentCoins}$ | Authenticated descriptor of an append-only accumulator of outgoing coins, in sending order. It binds the contents and length $N$; for an MMR, it includes the leaf count and peaks. |
+| $\mathsf{sentCoins}$ | Root $R$ of an append-only Merkle mountain range of outgoing leaves, in sending order, together with its length $N$. $R$ binds $N$: it is $\mathsf{H}(0x0d\,\|\,N_{\mathrm{le64}}\,\|\,p)$, where $p$ is the 32-byte digest of the bagged peaks, and the canonical empty root when $N=0$. The peaks are not part of the state; the client keeps them to append and to open leaves. |
 | $\mathsf{finalisedIndex}$ | Number of leading entries of $\mathsf{sentCoins}$ that have been finalised. Entries at zero-based indices $i<\mathsf{finalisedIndex}$ are finalised; the rest are pending. |
 
 The client retains the data needed for $\mathsf{receivedCoins}$ non-inclusion and update proofs, and the outgoing coins and membership-proof data for $\mathsf{sentCoins}$. An outgoing leaf never changes after it is appended.
@@ -732,7 +732,7 @@ $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coi
 5. Set $\sigma.\mathsf{pubkey}:=P$.
 6. Set $\sigma.\mathsf{nullifier}$ to the supplied next key.
 7. Set $\mathsf{receivedCoins}$ to its canonical empty root.
-8. Set $\mathsf{sentCoins}$ to its canonical empty descriptor, with $N=0$.
+8. Set $\mathsf{sentCoins}$ to its canonical empty root, with $N=0$.
 9. Set $\sigma.\mathsf{finalisedIndex}:=0$.
 
 No transition changes $\mathsf{id}$. Only $\mathsf{Ratchet}$ changes $\mathsf{pubkey}$ or $\mathsf{anchor}$. Hence the ID fixes both the account’s first publication key and the start of its first exclusion interval.
@@ -836,7 +836,7 @@ $\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is th
 4. Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
 5. Set $\sigma'.\mathsf{nullifier}$ to a newly generated ephemeral public key.
 6. Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
-7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and the complete $\mathsf{sentCoins}$ descriptor.
+7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and $\mathsf{sentCoins}$, both root and length.
 
 The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
 
@@ -900,7 +900,7 @@ $\mathsf{PrepareSigil}$ proves, before publication, everything about a sigil tha
 | --- | --- |
 | $\xi$ | Exact sigil committing to the prepared state. |
 | $\ell_t$ | Exclusion endpoint root, with $t=h(\ell_t)$. |
-| $R$, $N$ | Descriptor of $\Sigma.\mathsf{sentCoins}$ and its authenticated length. |
+| $R$, $N$ | Root of $\Sigma.\mathsf{sentCoins}$ and the length it binds. |
 
 **Private witness**
 
@@ -927,13 +927,13 @@ $\mathsf{PrepareSigil}$ proves, before publication, everything about a sigil tha
    \end{align*}
    $$
    Each snapshot is authenticated under $\ell_t$ or under a prefix of $\ell_t$, shown by a history proof. The bound uses $h(\Sigma.\mathsf{anchor})$ as a height in the history of $\ell_t$. That is sound because $\Sigma.\mathsf{anchor}$ is a prefix of $\ell_t$: it is a prefix of $\Sigma.\mathsf{ledgerState}$ by the [anchor-prefix invariant](#anchor-prefix-invariant), which constraint 1 certifies for $\Sigma$, and constraint 2 shows $\Sigma.\mathsf{ledgerState}$ a prefix of $\ell_t$. Open the newest leaf under the account anchor to authenticate its height. The invariant establishes the prefix relationship without another consistency proof.
-7. Expose $\Sigma.\mathsf{sentCoins}$ and its length $N$, obtained from the private accumulator descriptor and checked against the authenticated accumulator commitment.
+7. Expose the root $R$ and length $N$ of $\Sigma.\mathsf{sentCoins}$, as the opened state commitment holds them.
 
 $R$ and $N$ are public so that the sender proves its state once per sigil, however many coins the sigil finalises. Each coin is then proved by a membership opening under $R$ at an index below $N$, which any holder of the handoff completes without the sender (see [Coin proofs](#4-coin-proofs)). A payment to many recipients costs one $\pi_{\mathsf{prep}}$, not one proof over the sender’s state per coin.
 
 Everything else about $\Sigma$ stays private. That includes $\Sigma.\mathsf{anchor}$, the publication root of the account’s previous sigil. Exposing it would name the block of the sender’s previous finalisation to every recipient.
 
-Across finalisations, a matching MMR subtree hash at the same position is evidence of shared sent-coin history when recipients can see or reconstruct it. For an MMR, $R$ includes the peaks (see [Account](#account)). A peak may remain visible in both descriptors or, after it merges, appear in a later membership path. Which hashes recipients can compare depends on the appends and the descriptors and openings they hold. $N$ is the account’s lifetime sent-coin count at that finalisation. Once two finalisations are linked and ordered, the difference in $N$ gives the number of coins appended between those snapshots.
+Finalising again without appending leaves repeats the same $R$ and $N$. An identical nonempty root directly links the two snapshots. Otherwise $R$ alone links nothing: it is one digest over the count and the bagged peaks (see [Account](#account)), it changes with every append, and the peaks are not exposed. What can then link two finalisations of one account is the membership paths recipients hold. A path consists of the sibling subtree hashes from the leaf up to the peak of its mountain, the peaks to the left of that mountain, and one digest covering the peaks to its right. A complete subtree’s hash never changes once its leaves are appended. Two paths opened under different roots of the same account can therefore contain the same subtree hash at the same position, or one can contain a hash the other’s holder computes from its own leaf and path. Such a match is evidence of shared sent-coin history. Whether one occurs depends on the positions of the two leaves and the appends between them. A single later path can also reveal an earlier root: when the second leaf is appended, its sibling gives the sole peak needed to reconstruct the one-leaf root. A path reveals no other coin’s identifier, recipient or value, since leaves and subtrees appear only as hashes. $N$ is the account’s lifetime sent-coin count at that finalisation. Once two finalisations are linked and ordered, the difference in $N$ gives the number of coins appended between them.
 
 <a id="publication-proofs"></a>
 
@@ -1007,13 +1007,13 @@ Both cases below expose the same public statement. The [account-coin case](#fina
 | $\mathsf{coinID}$ | Identifier in the opened leaf: derived by $\mathsf{Send}$ for an account coin, and from the outpoint for a deposit coin. |
 | $\mathsf{value}$, $\mathsf{recipient}$ | Value and recipient of the opened coin. |
 | $\mathsf{anchor}$ | Supplied publication root under which the coin is finalised. |
-| $R$, $N$ | Sent-coin accumulator descriptor and authenticated length under which the leaf is opened. |
+| $R$, $N$ | Sent-coin accumulator root, and the length it binds, under which the leaf is opened. |
 
 $\mathsf{Receive}$ verifies a coin proof under a single verification key. The proof establishes one of the two cases below and binds the coin identifier and terms to its leaf (see [Coin](#coin)).
 
 $R$, $N$ and the anchor are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of that sigil’s coin proofs. This is why $R$ and $N$ are public: a batch payment costs the sender one proof over its state, and each recipient completes its own coin proof from a membership opening. Recipients can recognise coins paid in the same finalisation.
 
-Across finalisations, recipients can correlate payments when the accumulator data they hold exposes or lets them reconstruct a matching subtree hash at the same position (see [Prepare sigil](#1-prepare-sigil)).
+Across finalisations, equal nonempty roots directly link snapshots. After an append, a later opening can also reveal the peaks needed to reconstruct an earlier root. Recipients who compare their membership paths can still correlate payments when the paths contain, or let them compute, a matching subtree hash at the same position (see [Prepare sigil](#1-prepare-sigil)).
 
 A recipient holding $\pi_{\mathsf{prep}}$ also learns the exact sigil $\xi$ and its signed anchor $\ell_t$. The sigil identifies which publication to look for in the block at $\ell_{\mathsf{pub}}$. The sender’s remaining state, including its account anchor, stays private.
 
@@ -1340,7 +1340,7 @@ Clients verify every proof they accept; proof-serving services are not trusted f
 
 A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients verify self-contained coin proofs and need no further sender participation after the handoff.
 
-On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator descriptor $R$, its length $N$ and the publication root. Recipients can compare these fields to recognise coins proved under the same finalisation. Across finalisations, recipients can correlate payments when the accumulator data they hold exposes or lets them reconstruct a matching subtree at the same position. Once linked and ordered, the difference in $N$ gives the number of coins appended between the finalisations (see [Prepare sigil](#1-prepare-sigil)). The rest of the sender’s state, including its account anchor, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
+On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator root $R$, its length $N$ and the publication root, and the membership path of its own leaf. Recipients can compare $R$, $N$ and the root to recognise coins proved under the same finalisation. Across finalisations, equal nonempty roots link the payments directly. After an append, an opening can reveal an earlier root or a subtree shared with another opening. Once linked and ordered, the difference in $N$ gives the number of coins appended between the finalisations (see [Prepare sigil](#1-prepare-sigil)). The rest of the sender’s state, including its account anchor, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
 
 The bridge learns the coin proof’s public fields; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 

@@ -227,15 +227,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 - **Coin proof statements and handoffs.** The spec's account coin proof
   exposes the coin's public fields, the sent-coin descriptor and length, and
-  the publication root. The spec's MMR descriptor includes its peaks. The
-  implementation sends a count-bound bagged root and the count. Both pending
+  the publication root. The descriptor is the count-bound bagged MMR root and
+  the count, in the spec and the implementation alike. Both pending
   and completed handoffs carry the coin's index and opening so the receiver
   can redo the hash-only membership check. The pending handoff also carries
   the prepared sigil with the signed sigil, exclusion root and its ordinal.
   Recipients can compare the sent-coin commitment, count and publication root
-  to recognise coins proved under the same finalisation. Across finalisations,
-  a matching subtree hash that recipients can see or reconstruct at the same
-  position is evidence of shared sent-coin history. A pending coin's receipt
+  to recognise coins proved under the same finalisation. Across finalisations
+  an unchanged nonempty root directly links snapshots, and a later opening may reveal the peaks of an earlier root; a subtree hash that two membership paths
+  contain, or let their holders compute, at the same position is evidence of
+  shared sent-coin history. A pending coin's receipt
   is a promise checked under a pinned key. Publication evidence comes from
   the ledger. Anyone can sign a demo receipt because the demo publisher's
   secret key is public.
