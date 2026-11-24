@@ -65,6 +65,30 @@ pub fn coin_identifier(
     hash_bytes(&preimage)
 }
 
+/// Derive a deposit coin's identifier from its L1 outpoint: the spec's
+/// `H_dep(txid, vout)`.
+///
+/// ```text
+/// hash_bytes(0x30 ‖ txid ‖ vout_le32)   // 1 + 32 + 4 = 37 bytes
+/// ```
+///
+/// `txid` is the transaction's 32-byte double-SHA-256 hash in Bitcoin's
+/// internal byte order, the order an outpoint serialises it in, which is the
+/// reverse of the hex a block explorer displays. `vout` is the output index
+/// as an unsigned 32-bit little-endian integer, as in an outpoint.
+///
+/// This preimage is protocol format, reserved for the spec's deposit flow:
+/// the ledger extracts no deposits yet, so nothing calls it outside tests.
+/// Its tag differs from [`coin_identifier`]'s, so no account coin shares a
+/// deposit's identifier without a hash collision.
+pub fn deposit_coin_identifier(txid: [u8; 32], vout: u32) -> CoinId {
+    let mut preimage = [0u8; 37];
+    preimage[0] = tag::DEPOSIT_COIN_IDENTIFIER;
+    preimage[1..33].copy_from_slice(&txid);
+    preimage[33..].copy_from_slice(&vout.to_le_bytes());
+    hash_bytes(&preimage)
+}
+
 /// A coin: `amount` sent to `recipient`, identified by `identifier`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Coin {
@@ -540,5 +564,48 @@ mod tests {
         let mut forged = proof.clone();
         forged.anchor = StateRoot([0xab; 32]);
         assert!(!forged.anchor_is_attested(&tip, &consistency.proof));
+    }
+
+    /// The txid of Bitcoin's genesis coinbase, as explorers display it.
+    const GENESIS_COINBASE_TXID_HEX: &str =
+        "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+
+    fn internal_order(displayed: &str) -> [u8; 32] {
+        let mut txid: [u8; 32] = hex::decode(displayed).unwrap().try_into().unwrap();
+        txid.reverse();
+        txid
+    }
+
+    /// Pin the deposit identifiers of two outpoints of one real transaction,
+    /// so the preimage, the txid byte order and the vout encoding cannot
+    /// drift. Vout 0 encodes the same in either byte order; vout 1 pins the
+    /// little-endian encoding.
+    #[test]
+    fn deposit_coin_identifier_matches_its_test_vectors() {
+        let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
+        assert_eq!(
+            hex::encode(deposit_coin_identifier(txid, 0)),
+            "788d300ad36c2924f7350e88d8336837463b1cf6a8b6d5812f81e3047079b4d1"
+        );
+        assert_eq!(
+            hex::encode(deposit_coin_identifier(txid, 1)),
+            "d9151cc00eb10b18cf2a114f68e9190b4a1032785855e9bf4f79363688d6e2f7"
+        );
+        let mut preimage = vec![0x30];
+        preimage.extend_from_slice(&txid);
+        preimage.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(preimage.len(), 37);
+        assert_eq!(deposit_coin_identifier(txid, 0), hash_bytes(&preimage));
+    }
+
+    #[test]
+    fn deposit_coin_identifiers_bind_the_txid_order_and_the_vout() {
+        let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
+        let id = deposit_coin_identifier(txid, 0);
+        assert_ne!(id, deposit_coin_identifier(txid, 1));
+        assert_ne!(id, deposit_coin_identifier(txid, 1 << 24));
+        let mut displayed = txid;
+        displayed.reverse();
+        assert_ne!(id, deposit_coin_identifier(displayed, 0));
     }
 }

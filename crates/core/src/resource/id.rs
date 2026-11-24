@@ -201,6 +201,12 @@ pub(crate) mod tag {
     ///
     /// [`hash_pair`]: crate::hash::hash_pair
     pub const NODE: u8 = 0x2f;
+    /// [`deposit_coin_identifier`] — a deposit coin's identifier, derived
+    /// from its L1 outpoint. Reserved for the spec's deposit flow, which the
+    /// ledger does not implement yet.
+    ///
+    /// [`deposit_coin_identifier`]: crate::claim::coin::deposit_coin_identifier
+    pub const DEPOSIT_COIN_IDENTIFIER: u8 = 0x30;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

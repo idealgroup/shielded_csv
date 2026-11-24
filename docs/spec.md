@@ -350,14 +350,14 @@ To receive a coin, the recipient proves that the coin’s address opens to the r
 
 A coin contains:
 
-* **$\mathsf{coinID}$**: The 32-byte identifier under which the recipient records the coin. For an account coin, [Send](#send-outgoing-coin) derives and commits it in the outgoing leaf. The [deposit coin proof](#deposit-coin-proof) derives the deposit identifier from the authenticated deposit leaf under its own domain separator.
+* **$\mathsf{coinID}$**: The 32-byte identifier under which the recipient records the coin. For an account coin, [Send](#send-outgoing-coin) derives it from the sender’s state and commits it in the outgoing leaf. For a [deposit coin](#deposit-coin), consensus derives it from the deposit’s outpoint under a separate domain. Neither is chosen freely by a sender.
 * **$\mathsf{recipient}$**: The recipient’s address, or a withdrawal commitment.
 * **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
 * **$\mathsf{anchor}$**: A ledger root under which the coin is proved finalised, supplied by the coin proof.
 
-The immutable outgoing leaf for an account coin consists of $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$. The sender identity and authenticated append index in the derivation distinguish debits from different accounts and successive debits from the same account, including payments with equal terms. The coin proof establishes membership of the leaf without disclosing the sender state used to derive its identifier.
+The immutable outgoing leaf of a coin, in an account’s or a deposit account’s $\mathsf{sentCoins}$, consists of $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$. It has no anchor. The sender identity and authenticated append index in the derivation distinguish debits from different accounts and successive debits from the same account, including payments with equal terms. The coin proof establishes membership of the leaf without disclosing the sender state used to derive its identifier.
 
-The account and deposit derivations have separate domains. Colliding an account coin with the identifier of a known deposit requires finding a hash collision or preimage.
+The account and deposit derivations use different one-byte tags, so their preimages never coincide. Giving an account coin the identifier of a deposit, or of another account’s coin, requires a hash collision. A sender therefore cannot make another party’s coin unreceivable by sending the same recipient a coin with its identifier first.
 
 The coin proof supplies the publication root of a sigil that finalises the coin. This may be later than the publication that first finalised it. Outgoing entries never change or leave the account’s accumulator, so every later sigil of the same account finalises them too.
 
@@ -420,11 +420,17 @@ A **deposit output** is an output paying $\mathsf{BRIDGE\_SCRIPT}$ in an L1 tran
 Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{value}$ satoshis, becomes the **deposit coin** with leaf
 
 $$
-(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})
-=(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address},\ \mathsf{value}),
+(\mathsf{coinID},\mathsf{recipient},\mathsf{value})
+=(\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address},\ \mathsf{value}).
 $$
 
-using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
+$\mathsf{H}_{\mathsf{dep}}$ is the byte-string hash of [Send](#send-outgoing-coin) over a 37-byte preimage:
+
+$$
+\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout})=\mathsf{H}(0x30\,\|\,\mathsf{txid}\,\|\,\mathsf{vout}_{\mathrm{le32}}).
+$$
+
+$\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte order, the order an outpoint serialises it in and the reverse of its usual hex display. $\mathsf{vout}$ is the output index as an unsigned 32-bit little-endian integer, as in an outpoint. For the genesis coinbase transaction, $\mathsf{txid}$ displayed as `4a5e1e4b…7afdeda33b`, the identifier is `788d300ad36c2924f7350e88d8336837463b1cf6a8b6d5812f81e3047079b4d1` for $\mathsf{vout}=0$ and `d9151cc00eb10b18cf2a114f68e9190b4a1032785855e9bf4f79363688d6e2f7` for $\mathsf{vout}=1$; the second fixes the byte order of $\mathsf{vout}$. The tag $0x30$ is reserved for deposit identifiers in the [tag registry](protocol.md#hashing). It differs from every other tag of the protocol, in particular from the $0x22$ of an account coin’s identifier, so no account coin has a deposit’s identifier. Distinct outpoints give distinct identifiers. The leaf has the same form as an account’s outgoing leaf. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
 
 #### Deposit account
 
@@ -989,7 +995,7 @@ Both cases below expose the same public statement. The [account-coin case](#fina
 
 | Field | Meaning |
 | --- | --- |
-| $\mathsf{coinID}$ | Identifier authenticated by account-coin leaf membership or derived from the proved deposit leaf. |
+| $\mathsf{coinID}$ | Identifier in the opened leaf: derived by $\mathsf{Send}$ for an account coin, and from the outpoint for a deposit coin. |
 | $\mathsf{value}$, $\mathsf{recipient}$ | Value and recipient of the opened coin. |
 | $\mathsf{anchor}$ | Supplied publication root under which the coin is finalised. |
 | $R$, $N$ | Sent-coin accumulator descriptor and authenticated length under which the leaf is opened. |
@@ -1045,10 +1051,9 @@ A recipient holding $\pi_{\mathsf{prep}}$ also learns the exact sigil $\xi$ and 
 >
 > 1. Compute $P_{\mathsf{dep}}(\ell)$ and $\Sigma_{\mathsf{dep}}$ from $\ell$ and the deposit outputs, as given under the [deposit account](#deposit-account).
 > 2. Verify that $\Pi_{\mathsf{pub}}$ places the sigil $(P_{\mathsf{dep}}(\ell),\mathsf{cm}(\Sigma_{\mathsf{dep}}),\ell,\bot)$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$.
-> 3. Check that $(\mathsf{coinTag},\mathsf{recipient},\mathsf{value})$ is the leaf of the $i$-th deposit coin, with $0\le i<N$. The statement’s $R$ and $N$ are $\Sigma_{\mathsf{dep}}.\mathsf{sentCoins}$ and its length.
-> 4. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$.
-> 5. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.
-> 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
+> 3. Check that $(\mathsf{coinID},\mathsf{recipient},\mathsf{value})$ is the leaf of the $i$-th deposit coin of $\Sigma_{\mathsf{dep}}$, with $0\le i<N$. Step 1 derived its identifier as $\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout})$ from that deposit’s outpoint. The statement’s $R$ and $N$ are $\Sigma_{\mathsf{dep}}.\mathsf{sentCoins}$ and its length.
+> 4. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.
+> 5. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
 >
 > No prepared-sigil proof and no exclusion proof are involved. Nobody can sign for the deposit key, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block. Consensus inserts one per block, under a key specific to that block’s $\ell$, so no earlier publication of the key can exist.
 >

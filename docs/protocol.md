@@ -719,6 +719,7 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
   | `0x2f` | left ‖ right | `hash_pair`, an internal node of the history and sent-coin MMRs and of a block's sigil tree (`hash.rs`) |
+  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's identifier `H_dep` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these
