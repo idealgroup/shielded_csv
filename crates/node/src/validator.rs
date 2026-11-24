@@ -31,7 +31,7 @@ use axum::{
 use serde::Serialize;
 
 use crate::archive::SharedArchive;
-use crate::rpc::{OCTET_STREAM, parse_root};
+use crate::rpc::{OCTET_STREAM, parse_root, reading};
 use glass_core::hash::Digest;
 use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
 use glass_core::parameters::{Consensus, NetworkId};
@@ -48,10 +48,18 @@ pub enum ValidatorLedger {
 
 impl ValidatorLedger {
     async fn attest(&self, key: &ValidatorKey, root: &StateRoot) -> Option<RootAttestation> {
-        match self {
-            Self::Pruned(ledger) => attest(key, &ledger.lock().unwrap(), root),
-            Self::Full(ledger) => attest(key, &ledger.lock().unwrap(), root),
-            Self::Archive(archive) => attest(key, archive.lock().await.ledger(), root),
+        // The shared ledger is read off the async runtime
+        // ([`crate::rpc::reading`]); a standalone archive's is behind the
+        // archive's own async lock.
+        let (key, root) = (key.clone(), *root);
+        match self.clone() {
+            Self::Pruned(ledger) => {
+                reading(move || attest(&key, &ledger.lock().unwrap(), &root)).await
+            }
+            Self::Full(ledger) => {
+                reading(move || attest(&key, &ledger.lock().unwrap(), &root)).await
+            }
+            Self::Archive(archive) => attest(&key, archive.lock().await.ledger(), &root),
         }
     }
 }

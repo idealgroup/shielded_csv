@@ -35,7 +35,7 @@
 //!   and a root's block sit on the DA layer (JSON); see
 //!   [`PublicationIndex`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
@@ -54,6 +54,7 @@ use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::serving::WithLedger;
 use glass_core::ledger::{Archival, Ledger, StateRoot};
+use glass_core::parameters::Consensus;
 use glass_core::vrpc::{self, FullVrpc};
 
 /// Shared handle to the (standalone) archive backing the API.
@@ -115,6 +116,8 @@ struct StatusResponse {
 struct ArchiveState<A> {
     archive: Arc<Mutex<A>>,
     attestations: Attestations,
+    /// The consensus the ledger runs, once read: it never changes.
+    consensus: Arc<OnceLock<Consensus>>,
 }
 
 impl<A> Clone for ArchiveState<A> {
@@ -122,6 +125,7 @@ impl<A> Clone for ArchiveState<A> {
         Self {
             archive: self.archive.clone(),
             attestations: self.attestations.clone(),
+            consensus: self.consensus.clone(),
         }
     }
 }
@@ -135,7 +139,15 @@ impl<A: ServedArchive> ArchiveState<A> {
     /// `response`, which verifies under `root`, as a proof route's body,
     /// carrying the consensus the ledger runs ([`Attestations::serve`]).
     async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
-        let consensus = self.archive.lock().await.ledger_config().consensus;
+        let consensus = match self.consensus.get() {
+            Some(consensus) => *consensus,
+            None => {
+                let ledger = self.reader();
+                let read =
+                    reading(move || ledger.with_ledger(|ledger| ledger.config().consensus)).await;
+                *self.consensus.get_or_init(|| read)
+            }
+        };
         self.attestations.serve(response, root, consensus).await
     }
 }
@@ -174,6 +186,7 @@ pub fn router<A: ServedArchive>(
         .with_state(ArchiveState {
             archive,
             attestations,
+            consensus: Arc::default(),
         })
         .merge(index.router())
         .layer(crate::rpc::timeout())
@@ -196,8 +209,10 @@ async fn health() -> &'static str {
 }
 
 async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl IntoResponse {
-    let archive = state.archive.lock().await;
-    let config = archive.ledger_config();
+    let ledger = state.reader();
+    let (config, tip_height) =
+        reading(move || ledger.with_ledger(|ledger| (*ledger.config(), ledger.last_height())))
+            .await;
     Json(StatusResponse {
         consensus_version: config.consensus.version,
         uniqueness_window: config.consensus.uniqueness_window,
@@ -205,7 +220,7 @@ async fn status<A: ServedArchive>(State(state): State<ArchiveState<A>>) -> impl 
         sequencing: config.consensus.sequencing.name(),
         marker: config.marker,
         scan_start_height: config.scan_start_height,
-        tip_height: archive.tip_height(),
+        tip_height,
     })
 }
 

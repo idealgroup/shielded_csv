@@ -739,14 +739,55 @@ the tip takes the tip's tile when it begins, before another block can turn
 that window into one to rebuild. The node makes these proofs on its
 blocking pool, at most four at once (`rpc::proving`), and inclusion proofs
 there too without taking a turn (`rpc::reading`), so neither the wait for the
-ledger nor the hashing stops a thread its services' connections share. A standalone archive owns its ledger, and its proofs take
+ledger nor the hashing stops a thread its services' connections share. The
+same holds for every other handler that reads the ledger or writes beside it:
+the `/status` routes, the vRPC's tip non-inclusion and the validator's
+`/root` read on the blocking pool. The publisher's `/status` and `POST /tx`
+do not: they check the sigil against the ledger and write the queue on a
+Tokio worker thread that first hands its other tasks to the runtime's other
+workers (`rpc::holding`, through `tokio::task::block_in_place` in
+`rpc::in_place`), so waiting for the publisher never queues on the blocking
+pool that proofs and Bitcoin Core calls share. Each request's work is a task
+of its own, which waits for the publisher holding no thread and does the
+work in the poll that gets it; the request only awaits that task, so its
+deadline still answers it. A request dropped while its task waits (its
+deadline passing while the publisher is busy) cancels the task while it is
+suspended waiting, and the publisher is never taken for it. A Tokio abort
+cannot interrupt a poll in progress, and the poll that takes the publisher
+also does the work, so a deadline that passes during that poll does not stop
+admission. Work that has begun cannot be stopped either: it finishes with
+the publisher held, and a request it outlasts is answered an empty `503`. A
+`503` therefore leaves the outcome unknown. The wallet treats any `503` from
+`POST /tx` as resend-later and keeps its pending signed transaction. A resend
+of a sigil the publisher admitted is answered with the same receipt while the
+sigil is queued or in flight, and with `409 in-ledger` once it has landed;
+the wallet then fetches the sigil's publication proof and accepts it as its
+own only if the published sigil matches the one it signed. A landed sigil
+may also be answered `422 stale`: admission checks the anchor's freshness
+before the spent nullifier, so once `A` roots have passed the anchor (the
+next block, with `A = 1`) a resend is refused as stale whether or not the
+first submission landed. A `422` leaves that outcome unresolved; a client
+looks for a matching publication before treating the submission as failed.
+The wallet does not re-sign on `422` alone: it first proves the sigil absent
+from the `A` blocks after its anchor, and keeps the signed candidate when
+that proof is not to be had, as it is not for a sigil that landed. The node's own
+writers, the scan commit, replay reconciliation and the sequencing loop, do
+the same before they block: the ledger commit, the publisher's reorganisation
+log entry, and the scan journal and publication index writes around it,
+which sync to disk as well. The publication and explorer routes read that
+index on the blocking pool, since the scan holds it through a sync. So a
+block reaching disk does not stop a runtime thread either. The bridge's
+handlers still read the publication index where they run. A standalone archive owns its ledger, and its proofs take
 it the same way through the archive's own lock. An inclusion lookup on the
-vRPC finds its block through an in-memory index of the retained blocks'
-nullifiers (`RetainedIndex`), so a miss reads no block and a hit reads one,
-however many are retained; the index is derived from the retained blocks,
-rebuilt when a ledger opens and never written. What remains as long as what
-it describes is memory: that index, the root index and the sigil log's index
-each hold an entry per retained nullifier, leaf or logged nullifier.
+vRPC finds its block through an in-memory index of nullifiers, so a miss
+reads no block and a hit reads one, however many are retained. A ledger
+without a sigil log keeps that index over its retained blocks
+(`RetainedIndex`), derived from them, rebuilt when the ledger opens and never
+written; a ledger with a sigil log, which an archive's is, asks the log's
+index and keeps no second one. Both find a recurring nullifier's first
+occurrence from a given block by binary search. What remains as long as what
+it describes is memory: those indexes and the root index each hold an entry
+per retained nullifier, logged nullifier or leaf.
 
 The prepared-coin lookup starts strictly after the history root where the
 sigil's exclusion proof ended. The vRPC returns the first retained occurrence,

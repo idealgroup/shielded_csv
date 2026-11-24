@@ -4,7 +4,10 @@
 //! decodes it, checks the placeholder proof, and hands the sigil to
 //! [`Publisher::submit`]. Publishing to the DA layer and ingesting scanned
 //! blocks are driven separately (by the `node` binary), so the API layer
-//! only needs shared access to the [`Publisher`].
+//! only needs shared access to the [`Publisher`]. Admitting a sigil reads
+//! the ledger and writes the queue to disk, and `/status` reads the ledger,
+//! so both hold the publisher off the async runtime
+//! ([`crate::rpc::holding`]).
 //!
 //! Routes:
 //! - `GET  /health` — liveness probe.
@@ -27,6 +30,7 @@ use tokio::sync::Mutex;
 
 use crate::da::NullifierDa;
 use crate::publisher::{Publisher, SubmitError};
+use crate::rpc::holding;
 use glass_core::ledger::{Pruned, SigilStore};
 use glass_core::transaction::Transaction;
 
@@ -100,17 +104,20 @@ async fn health() -> &'static str {
 
 async fn status<D, S>(State(state): State<AppState<D, S>>) -> impl IntoResponse
 where
-    D: NullifierDa,
-    S: SigilStore,
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send,
+    D::Error: Send,
+    D::Scanner: Send,
+    S: SigilStore + Send + 'static,
 {
-    let publisher = state.publisher.lock().await;
-    let (config, root) = {
+    let (config, root, pending) = holding(&state.publisher, |publisher| {
         let ledger = publisher.validator().lock().unwrap();
-        (*ledger.config(), ledger.root())
-    };
+        (*ledger.config(), ledger.root(), publisher.pending())
+    })
+    .await;
     Json(StatusResponse {
         consensus_version: config.consensus.version,
-        pending: publisher.pending(),
+        pending,
         uniqueness_window: config.consensus.uniqueness_window,
         max_anchor_age: config.consensus.max_anchor_age,
         sequencing: config.consensus.sequencing.name(),
@@ -122,8 +129,11 @@ where
 
 async fn submit_tx<D, S>(State(state): State<AppState<D, S>>, body: Bytes) -> impl IntoResponse
 where
-    D: NullifierDa,
-    S: SigilStore,
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send,
+    D::Error: Send,
+    D::Scanner: Send,
+    S: SigilStore + Send + 'static,
 {
     let tx = match Transaction::from_bytes(&body) {
         Ok(tx) => tx,
@@ -133,8 +143,11 @@ where
         return (StatusCode::BAD_REQUEST, "invalid proof").into_response();
     }
 
-    let mut publisher = state.publisher.lock().await;
-    match publisher.submit(tx.sigil) {
+    match holding(&state.publisher, move |publisher| {
+        publisher.submit(tx.sigil)
+    })
+    .await
+    {
         Ok(receipt) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -257,5 +270,70 @@ mod tests {
         let (status, reason) = submit(&Arc::new(Mutex::new(transient)), &refused).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(reason.starts_with(b"backlogged:"));
+    }
+
+    /// Admitting a sigil and `/status` wait for the ledger, and write the
+    /// queue, off the runtime's threads. With the ledger held, as it is
+    /// while a block is committed, and a single runtime thread, the route
+    /// is asked; `/health` is still answered, where a handler that took the
+    /// ledger itself would have the only thread stopped. Once the ledger
+    /// comes free, the request is served. Each route has a publisher and a
+    /// held ledger of its own: the two wait for the same publisher, so asked
+    /// together only the first would get as far as the ledger. `/health` is
+    /// probed only once the handler holds the publisher, so it is waiting
+    /// for the ledger and not merely yet to start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn submissions_do_not_stop_the_runtime_while_the_ledger_is_held() {
+        for route in ["/status", "/tx"] {
+            let config = PublisherConfig {
+                max_bundle_size: 1,
+                max_queue: 10,
+                uniqueness_window: 200,
+                max_anchor_age: MAX_ANCHOR_AGE,
+            };
+            let publisher = Publisher::new(MemoryDa::default(), config, test_publisher());
+            let ledger = publisher.validator().clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let publisher = Arc::new(Mutex::new(publisher));
+            tokio::spawn(crate::rpc::serve(listener, router(publisher.clone())));
+
+            let (let_go, held_until) = std::sync::mpsc::channel::<()>();
+            let (holding, held) = tokio::sync::oneshot::channel();
+            let holder = std::thread::spawn(move || {
+                let _ledger = ledger.lock().unwrap();
+                holding.send(()).unwrap();
+                let _ = held_until.recv();
+            });
+            held.await.unwrap();
+
+            let client = reqwest::Client::new();
+            let request = match route {
+                "/status" => client.get(format!("{base}/status")),
+                _ => client
+                    .post(format!("{base}/tx"))
+                    .body(Transaction::new(sigil(1), TxProof).to_bytes()),
+            };
+            let asked =
+                tokio::spawn(async move { request.send().await.unwrap().status().as_u16() });
+            // Wait, off the runtime's threads, until the handler has the
+            // publisher: from then on it can only be waiting for the ledger.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while publisher.try_lock().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{route}: the handler never took the publisher"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!asked.is_finished(), "{route}");
+            let answer = crate::testing::health(&base)
+                .unwrap_or_else(|| panic!("{route}: no answer while the ledger is held"));
+            assert!(answer.starts_with("HTTP/1.1 200"), "{route}: {answer}");
+
+            let_go.send(()).unwrap();
+            holder.join().unwrap();
+            assert_eq!(asked.await.unwrap(), 200, "{route}");
+        }
     }
 }

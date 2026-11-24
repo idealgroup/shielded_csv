@@ -52,6 +52,7 @@ use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{LogOfAnotherVersion, Publisher, PublisherConfig, server::SharedPublisher};
 use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
+use crate::rpc::in_place;
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
@@ -992,12 +993,27 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 }
 
 impl<D: NullifierDa> Committer<D> {
+    // Each of these waits for the service as a task, then for the ledger
+    // and the disk as blocking work ([`in_place`]): the scan loop and the
+    // explorer's handlers call them on the runtime's threads.
     async fn cursor(&self) -> Option<Cursor> {
         match self {
-            Self::PublisherPruned(p) => p.lock().await.cursor(),
-            Self::PublisherFull(p) => p.lock().await.cursor(),
-            Self::VrpcPruned(v) => v.lock().await.cursor(),
-            Self::VrpcFull(v) => v.lock().await.cursor(),
+            Self::PublisherPruned(p) => {
+                let p = p.lock().await;
+                in_place(|| p.cursor())
+            }
+            Self::PublisherFull(p) => {
+                let p = p.lock().await;
+                in_place(|| p.cursor())
+            }
+            Self::VrpcPruned(v) => {
+                let v = v.lock().await;
+                in_place(|| v.cursor())
+            }
+            Self::VrpcFull(v) => {
+                let v = v.lock().await;
+                in_place(|| v.cursor())
+            }
             Self::Archive(a) => a.lock().await.cursor(),
         }
     }
@@ -1005,11 +1021,26 @@ impl<D: NullifierDa> Committer<D> {
     /// Run `f` on the shared ledger's scan trail.
     async fn with_trail<R>(&self, f: impl FnOnce(&mut dyn ScanTrail) -> R) -> R {
         match self {
-            Self::PublisherPruned(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
-            Self::PublisherFull(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
-            Self::VrpcPruned(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
-            Self::VrpcFull(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
-            Self::Archive(a) => f(a.lock().await.ledger_mut()),
+            Self::PublisherPruned(p) => {
+                let p = p.lock().await;
+                in_place(|| f(&mut *p.validator().lock().unwrap()))
+            }
+            Self::PublisherFull(p) => {
+                let p = p.lock().await;
+                in_place(|| f(&mut *p.validator().lock().unwrap()))
+            }
+            Self::VrpcPruned(v) => {
+                let v = v.lock().await;
+                in_place(|| f(&mut *v.ledger().lock().unwrap()))
+            }
+            Self::VrpcFull(v) => {
+                let v = v.lock().await;
+                in_place(|| f(&mut *v.ledger().lock().unwrap()))
+            }
+            Self::Archive(a) => {
+                let mut a = a.lock().await;
+                in_place(|| f(a.ledger_mut()))
+            }
         }
     }
 
@@ -1021,27 +1052,25 @@ impl<D: NullifierDa> Committer<D> {
     ) -> std::io::Result<glass_core::ledger::BlockOutcome> {
         match self {
             Self::PublisherPruned(p) => {
-                p.lock()
-                    .await
-                    .commit_block(height, block_hash, payloads.iter())
+                let mut p = p.lock().await;
+                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
             }
             Self::PublisherFull(p) => {
-                p.lock()
-                    .await
-                    .commit_block(height, block_hash, payloads.iter())
+                let mut p = p.lock().await;
+                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
             }
-            Self::VrpcPruned(v) => v
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
-            Self::VrpcFull(v) => v
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
-            Self::Archive(a) => a
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
+            Self::VrpcPruned(v) => {
+                let mut v = v.lock().await;
+                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+            }
+            Self::VrpcFull(v) => {
+                let mut v = v.lock().await;
+                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+            }
+            Self::Archive(a) => {
+                let mut a = a.lock().await;
+                in_place(|| a.commit_block(height, block_hash, payloads.iter()))
+            }
         }
     }
 }
@@ -1583,12 +1612,19 @@ async fn scan_loop<D: NullifierDa>(
             };
             // The publisher logs the fork before the trail forgets it, so a
             // restart in between still knows which bundles to watch.
+            // The log entry is synced to disk before the call returns.
             match &services.publisher {
-                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
-                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
+                Some(PubHandle::Pruned(p)) => {
+                    let mut p = p.lock().await;
+                    in_place(|| p.reorganised(fork));
+                }
+                Some(PubHandle::Full(p)) => {
+                    let mut p = p.lock().await;
+                    in_place(|| p.reorganised(fork));
+                }
                 None => {}
             }
-            if let Err(e) = services.index.rewind_after(fork) {
+            if let Err(e) = in_place(|| services.index.rewind_after(fork)) {
                 die(e);
             }
             if let Err(e) = services
@@ -1685,13 +1721,17 @@ async fn reconcile_replay_chain<D: NullifierDa>(
         // Keep the same durable ordering as the normal reorg path: publisher
         // log, publication index, then ledger scan checkpoint. A crash retries.
         match &services.publisher {
-            Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork.height),
-            Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork.height),
+            Some(PubHandle::Pruned(p)) => {
+                let mut p = p.lock().await;
+                in_place(|| p.reorganised(fork.height));
+            }
+            Some(PubHandle::Full(p)) => {
+                let mut p = p.lock().await;
+                in_place(|| p.reorganised(fork.height));
+            }
             None => {}
         }
-        services
-            .index
-            .rewind_after(fork.height)
+        in_place(|| services.index.rewind_after(fork.height))
             .context("rewinding replay publications")?;
         let from = services
             .committer
@@ -1774,10 +1814,8 @@ async fn recover_publications<D: NullifierDa>(services: &Services<D>) -> std::io
     // Empty/replayed blocks may not checkpoint the trail. Their index writes
     // can be ahead of the durable cursor and must be replayed too: the DA
     // chain could have changed beyond that cursor while the node was down.
-    services
-        .index
-        .rewind_to(cursor.map(|cursor| cursor.height))?;
-    let Some(pending) = services.journal.pending()? else {
+    in_place(|| services.index.rewind_to(cursor.map(|cursor| cursor.height)))?;
+    let Some(pending) = in_place(|| services.journal.pending())? else {
         return Ok(());
     };
     if cursor
@@ -1788,7 +1826,7 @@ async fn recover_publications<D: NullifierDa>(services: &Services<D>) -> std::io
     {
         index_scanned(services, &pending).await?;
     }
-    services.journal.finish()
+    in_place(|| services.journal.finish())
 }
 
 async fn index_scanned<D: NullifierDa>(
@@ -1809,19 +1847,24 @@ async fn index_scanned<D: NullifierDa>(
             )
         })
         .await;
-    for indexed in indexed {
-        services.index.record(indexed)?;
-    }
-    Ok(())
+    // Each record is appended and synced under the index's lock.
+    in_place(|| {
+        for indexed in indexed {
+            services.index.record(indexed)?;
+        }
+        Ok(())
+    })
 }
 
 /// The journal is durable before the ledger advances; the index is durable
 /// before the journal is cleared. Either crash boundary can therefore retry.
+/// The journal and the index sync to disk as the ledger does, so each write
+/// is blocking work too ([`in_place`]).
 async fn commit_scanned<D: NullifierDa>(
     services: &Services<D>,
     pending: &PendingScan,
 ) -> std::io::Result<()> {
-    services.journal.begin(pending)?;
+    in_place(|| services.journal.begin(pending))?;
     let payloads: Vec<_> = pending
         .publications
         .iter()
@@ -1829,7 +1872,7 @@ async fn commit_scanned<D: NullifierDa>(
         .collect();
     commit_all(services, pending.height, pending.block_hash, &payloads).await;
     index_scanned(services, pending).await?;
-    services.journal.finish()
+    in_place(|| services.journal.finish())
 }
 
 /// Run [`scan`] in the background; the node stops if it gives up, with the
@@ -2324,7 +2367,12 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(block_time).await;
-            if let Some(block) = publisher.lock().await.sequence() {
+            // Sequencing appends to the ledger and writes the block to disk.
+            let block = {
+                let mut publisher = publisher.lock().await;
+                in_place(|| publisher.sequence())
+            };
+            if let Some(block) = block {
                 println!(
                     "sequenced block {} with {} sigils",
                     block.ordinal,

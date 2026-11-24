@@ -86,6 +86,7 @@ use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
+use crate::rpc::reading;
 use glass_core::claim::sigil::{PublishedSigil, Sigil, anchor_groups, decode_bundle};
 use glass_core::ledger::SigilStore;
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -546,10 +547,15 @@ struct StatusResponse {
 async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
     let (shielded_blocks, sequencing) = match &state.l2 {
         Some(l2) => (l2(None, 0).await.count, Sequencing::Validator),
-        None if state.sequencing == Sequencing::Validator => {
-            (state.index.l2_block_count() as u64, state.sequencing)
+        None => {
+            let (index, sequencing) = (state.index.clone(), state.sequencing);
+            let count = reading(move || match sequencing {
+                Sequencing::Validator => index.l2_block_count(),
+                _ => index.landed_blocks(),
+            })
+            .await;
+            (count as u64, sequencing)
         }
-        None => (state.index.landed_blocks() as u64, state.sequencing),
     };
     Json(StatusResponse {
         marker: state.marker.clone(),
@@ -574,21 +580,23 @@ async fn blocks(
     if let Some(l2) = &state.l2 {
         let scanned = (state.scanned)().await;
         let listing = l2(q.before.map(|before| before as u64), limit).await;
-        return Json(
+        let index = state.index.clone();
+        let views = reading(move || {
             listing
                 .blocks
                 .into_iter()
-                .map(|entry| l2_block_view(&state.index, scanned, entry))
-                .collect::<Vec<_>>(),
-        )
-        .into_response();
+                .map(|entry| l2_block_view(&index, scanned, entry))
+                .collect::<Vec<_>>()
+        })
+        .await;
+        return Json(views).into_response();
     }
     if state.sequencing == Sequencing::Validator {
         let scanned = (state.scanned)().await;
+        let index = state.index.clone();
+        let recent = reading(move || index.recent_l2(q.before.map(|n| n as u64), limit)).await;
         return Json(
-            state
-                .index
-                .recent_l2(q.before.map(|n| n as u64), limit)
+            recent
                 .into_iter()
                 .map(|(ordinal, block)| {
                     let nullifiers = block
@@ -618,10 +626,10 @@ async fn blocks(
         )
         .into_response();
     }
+    let index = state.index.clone();
+    let recent = reading(move || index.recent_numbered(q.before, limit)).await;
     Json(
-        state
-            .index
-            .recent_numbered(q.before, limit)
+        recent
             .into_iter()
             .map(|(number, block)| NumberedBlock { number, block })
             .collect::<Vec<_>>(),
@@ -897,11 +905,13 @@ async fn block(State(state): State<ExplorerState>, Path(ordinal): Path<u64>) -> 
         return StatusCode::NOT_FOUND.into_response();
     };
     let txids = match entry.state {
-        L2State::L1Confirmed => state
-            .index
-            .publications_at(&entry.block.root)
-            .map(|landed| landed.txids)
-            .unwrap_or(entry.txids),
+        L2State::L1Confirmed => {
+            let (index, root) = (state.index.clone(), entry.block.root);
+            reading(move || index.publications_at(&root))
+                .await
+                .map(|landed| landed.txids)
+                .unwrap_or(entry.txids)
+        }
         _ => entry.txids,
     };
     Json(SequencedBlockView {
