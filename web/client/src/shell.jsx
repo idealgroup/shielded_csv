@@ -191,7 +191,7 @@ export function ActivityLayout({ top, history, foot }) {
       {top}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-        {foot && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
+        {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
       </div>
     </div>
   );
@@ -260,16 +260,13 @@ export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettin
 }
 
 
-// The history card's foot: the backup on the left, and on the right the
-// withdrawal where the network has a bridge, and the block explorer.
-export function ActivityFoot({ backup, withdraw }) {
+// Activity's foot row, under the history card: the backup on the left, and on
+// the right `right`, the withdrawal where the network has a bridge.
+export function WalletCorners({ backup, right }) {
   return (
     <>
       {backup}
-      <div className="flex items-center">
-        {withdraw}
-        <ExplorerLink />
-      </div>
+      {right}
     </>
   );
 }
@@ -335,9 +332,10 @@ export function NewWalletShell({ balance, withdraw = false }) {
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
+      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} right={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot backup={<BackupWordsButton onClick={() => {}} />} withdraw={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />} />
+        <ActivityLayout history={<NoTransactions />} foot={<ExplorerLink />} />
       </div>
     </WalletFrame>
   );
