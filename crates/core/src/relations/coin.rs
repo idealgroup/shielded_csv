@@ -1,6 +1,7 @@
 //! Coin proofs: a coin is among the sent coins of a state whose sigil is
-//! published as the first publication of its key — so the coin is finalised
-//! — and the handoff a payee completes such a proof from.
+//! published as the first publication of its key — so the coin is finalised.
+//! The handoffs a payee completes such a proof from, and their encodings, are
+//! in [`crate::claim::coin`].
 //!
 //! The spec's account coin case builds on a prepared sigil
 //! ([`PreparedSigil`], the spec's `π_prep`): the sender proved, before
@@ -10,12 +11,10 @@
 //! [`CoinProof::prove`] then checks the sigil landed under `ℓ_pub`
 //! ([`verify_sigil`]) and opens the coin's leaf under `R` at an index below
 //! `N`. Nothing in it needs the sender's account: whoever holds the prepared
-//! sigil and a publication proof can run it. A [`PendingCoin`] is what a
-//! sender hands a payee for that — the prepared sigil, the coin, its opening
-//! and the receipt that promises the sigil will land — and
-//! [`PendingCoin::complete`] turns it into the coin proof once it has. A
-//! sender that stays online can complete the proof itself; the proof is the
-//! same either way, and it never depends on the sender's own ratchet.
+//! sigil and a publication proof can run it — the payee, from the
+//! [`PendingCoin`](crate::claim::coin::PendingCoin) a sender hands it, or the
+//! sender itself. The proof is the same either way, and it never depends on
+//! the sender's own ratchet.
 //!
 //! The proof's **statement** is the coin — as its sender appended it to its
 //! sent coins, untimed — the accumulator `(R, N)` it is opened under, and
@@ -44,10 +43,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::{
-        coin::{Coin, CoinAccumulatorRoot},
-        sigil::{Nullifier, Signature},
-    },
+    claim::coin::{Coin, CoinAccumulatorRoot},
     ledger::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
@@ -226,175 +222,11 @@ impl CoinProof {
     }
 }
 
-/// What a sender hands a payee before its sigil lands: everything but the
-/// publication proof, which the payee fetches once the sigil is published
-/// and completes the coin proof with ([`Self::complete`]). The sender can
-/// go offline as soon as it is delivered.
-///
-/// The receipt is the admitting party's signature over the sigil
-/// ([`crate::claim::sigil::verify_receipt`]), its promise that the sigil
-/// will land: with it the payee holds the same preconfirmation the sender
-/// does. It settles which sigil will land under the key, since the admitting
-/// party admits one sigil per nullifier, but it is a promise, not evidence:
-/// nothing is credited until the publication proof completes the coin proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingCoin {
-    pub prepared: PreparedSigil,
-    /// The coin, untimed, at `index` in the sent coins `prepared` exposes.
-    pub coin: Coin,
-    pub index: u64,
-    pub opening: MmrInclusionProof,
-    pub receipt: Signature,
-}
-
-impl PendingCoin {
-    /// What a payee checks on delivery: the prepared sigil verifies and the
-    /// coin opens under the sent coins it exposes, below their count. The
-    /// receipt is checked by the payee against the key its network pins,
-    /// which no relation holds.
-    pub fn verify(&self, uniqueness_window: u32) -> bool {
-        self.prepared.verify(uniqueness_window)
-            && self.opens_under(&self.prepared.sent_root, self.prepared.sent_count)
-    }
-
-    /// Whether the coin opens under the sent-coin root `root` of length
-    /// `count`, at an index below it: the part of [`Self::verify`] that needs
-    /// no proof, so a payee holding the `R` and `N` of a prepared sigil it
-    /// verified can check another handoff on that sigil against them.
-    pub fn opens_under(&self, root: &CoinAccumulatorRoot, count: u64) -> bool {
-        !self.coin.is_finalised()
-            && self.index < count
-            && MmrAccumulator::verify_inclusion_at(
-                &root.digest(),
-                &self.coin.outgoing_leaf(),
-                self.index,
-                &self.opening,
-            )
-    }
-
-    /// The key the sigil exposes: what the payee looks up on the ledger.
-    pub fn nullifier(&self) -> Nullifier {
-        self.prepared.sigil.nullifier()
-    }
-
-    /// The coin proof, once the sigil landed: `publication` proves it under
-    /// `published_at`, which `chain` proves an extension of the exclusion
-    /// evidence's root ([`CoinProof::prove`]).
-    pub fn complete(
-        self,
-        publication: InclusionResponse,
-        published_at: StateRoot,
-        chain: MmrConsistencyProof,
-        uniqueness_window: u32,
-    ) -> Result<CoinProof, RelationError> {
-        CoinProof::prove(
-            CoinWitness {
-                prepared: self.prepared,
-                publication,
-                published_at,
-                chain,
-                coin: self.coin,
-                index: self.index,
-                opening: self.opening,
-            },
-            uniqueness_window,
-        )
-    }
-}
-
-/// What a sender hands over for one coin: the proof, or the pending coin
-/// the payee completes. One wire encoding covers both, tagged, so neither
-/// can be read as the other. Boxed: either carries whole Merkle paths.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CoinHandoff {
-    Proof(Box<CoinProof>),
-    Pending(Box<PendingCoin>),
-}
-
-/// [`CoinHandoff`] by reference, encoding identically, so a proof or pending
-/// coin can be written without cloning it.
-#[derive(Serialize)]
-enum CoinHandoffRef<'a> {
-    Proof(&'a CoinProof),
-    Pending(&'a PendingCoin),
-}
-
-impl CoinHandoff {
-    /// The coin handed over.
-    pub fn coin(&self) -> &Coin {
-        match self {
-            Self::Proof(proof) => &proof.coin,
-            Self::Pending(pending) => &pending.coin,
-        }
-    }
-}
-
-/// The handoff was not a hex-encoded coin proof or pending coin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParseCoinProofError;
-impl std::fmt::Display for ParseCoinProofError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("not a valid coin proof")
-    }
-}
-impl std::error::Error for ParseCoinProofError {}
-
-fn write_hex<T: Serialize>(value: &T, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(&hex::encode(crate::wire::encode(value)))
-}
-
-impl std::fmt::Display for CoinHandoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(self, f)
-    }
-}
-
-impl std::str::FromStr for CoinHandoff {
-    type Err = ParseCoinProofError;
-
-    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
-        let bytes = hex::decode(s.trim()).map_err(|_| ParseCoinProofError)?;
-        crate::wire::decode_exact(&bytes).ok_or(ParseCoinProofError)
-    }
-}
-
-impl std::fmt::Display for CoinProof {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Proof(self), f)
-    }
-}
-
-impl std::str::FromStr for CoinProof {
-    type Err = ParseCoinProofError;
-
-    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
-        match s.parse()? {
-            CoinHandoff::Proof(proof) => Ok(*proof),
-            CoinHandoff::Pending(_) => Err(ParseCoinProofError),
-        }
-    }
-}
-
-impl std::fmt::Display for PendingCoin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Pending(self), f)
-    }
-}
-
-impl std::str::FromStr for PendingCoin {
-    type Err = ParseCoinProofError;
-
-    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
-        match s.parse()? {
-            CoinHandoff::Pending(pending) => Ok(*pending),
-            CoinHandoff::Proof(_) => Err(ParseCoinProofError),
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::claim::coin::{CoinHandoff, PendingCoin};
+    use crate::claim::sigil::Nullifier;
     use crate::{
         ledger::StateRoot,
         relations::prepare_sigil::prepare_sigil,
@@ -407,9 +239,9 @@ mod tests {
         vrpc::FullVrpc,
     };
 
-    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    pub(crate) const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
 
-    fn coin(i: u8) -> Coin {
+    pub(crate) fn coin(i: u8) -> Coin {
         Coin {
             identifier: [i; 32],
             recipient: Address([3u8; 32]),
@@ -421,15 +253,15 @@ mod tests {
     /// A sender that sent `coins`, prepared the sigil over them, and whose
     /// sigil then landed in block 2: the vRPC, the prepared sigil, the
     /// publication and the chain from the exclusion root to it.
-    struct Landed {
+    pub(crate) struct Landed {
         vrpc: FullVrpc,
         coins: Vec<Coin>,
-        prepared: PreparedSigil,
-        publication: InclusionResponse,
-        chain: MmrConsistencyProof,
+        pub(crate) prepared: PreparedSigil,
+        pub(crate) publication: InclusionResponse,
+        pub(crate) chain: MmrConsistencyProof,
     }
 
-    fn landed(coins: &[Coin]) -> Landed {
+    pub(crate) fn landed(coins: &[Coin]) -> Landed {
         let (id, mut account) =
             crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
         for coin in coins {
@@ -467,7 +299,7 @@ mod tests {
     }
 
     impl Landed {
-        fn witness(&self, index: usize) -> CoinWitness {
+        pub(crate) fn witness(&self, index: usize) -> CoinWitness {
             CoinWitness {
                 prepared: self.prepared.clone(),
                 publication: self.publication.clone(),
@@ -479,7 +311,7 @@ mod tests {
             }
         }
 
-        fn pending(&self, index: usize) -> PendingCoin {
+        pub(crate) fn pending(&self, index: usize) -> PendingCoin {
             PendingCoin {
                 prepared: self.prepared.clone(),
                 coin: self.coins[index],
@@ -637,64 +469,6 @@ mod tests {
         let mut other = landed.witness(0);
         other.publication.commitment = crate::claim::sigil::AccountStateCommitment::dummy(99);
         assert!(CoinProof::prove(other, B).is_err());
-    }
-
-    /// A pending coin is checked on delivery the way its proof will be, and
-    /// completes into exactly the proof the sender would have made.
-    #[test]
-    fn a_pending_coin_completes_into_the_coin_proof() {
-        let landed = landed(&[coin(5), coin(4)]);
-        let pending = landed.pending(1);
-        assert!(pending.verify(B));
-        assert_eq!(pending.nullifier(), landed.prepared.sigil.nullifier());
-        let mut beyond = pending.clone();
-        beyond.index = 5;
-        assert!(!beyond.verify(B));
-        let mut swapped = pending.clone();
-        swapped.coin = coin(5);
-        assert!(!swapped.verify(B));
-
-        let completed = pending
-            .complete(
-                landed.publication.clone(),
-                landed.publication.root,
-                landed.chain.clone(),
-                B,
-            )
-            .unwrap();
-        assert_eq!(completed, CoinProof::prove(landed.witness(1), B).unwrap());
-    }
-
-    /// The two handoffs share one tagged encoding: each round-trips, and
-    /// neither reads as the other.
-    #[test]
-    fn handoffs_round_trip_and_are_told_apart() {
-        let landed = landed(&[coin(4)]);
-        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
-        let pending = landed.pending(0);
-
-        assert_eq!(proof.to_string().parse::<CoinProof>().unwrap(), proof);
-        assert_eq!(pending.to_string().parse::<PendingCoin>().unwrap(), pending);
-        assert_eq!(
-            proof.to_string().parse::<CoinHandoff>().unwrap(),
-            CoinHandoff::Proof(Box::new(proof.clone()))
-        );
-        assert_eq!(
-            pending.to_string().parse::<CoinHandoff>().unwrap(),
-            CoinHandoff::Pending(Box::new(pending.clone()))
-        );
-        assert_eq!(
-            proof.to_string(),
-            CoinHandoff::Proof(Box::new(proof.clone())).to_string()
-        );
-        assert!(proof.to_string().parse::<PendingCoin>().is_err());
-        assert!(pending.to_string().parse::<CoinProof>().is_err());
-        assert!("zz".parse::<CoinHandoff>().is_err());
-        assert!(
-            hex::encode(crate::wire::encode(&proof))
-                .parse::<CoinHandoff>()
-                .is_err()
-        );
     }
 
     /// The wire bytes of both handoffs, of the prepared sigil and of an

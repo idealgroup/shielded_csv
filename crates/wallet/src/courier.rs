@@ -424,9 +424,10 @@ mod tests {
     use crate::message::open_message;
     use crate::request::Chain;
     use crate::transport::ReqwestTransport;
+    use glass_core::claim::coin::CoinHandoff;
     use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
-    use glass_core::relations::coin::{CoinHandoff, CoinProof, CoinRelationProof};
+    use glass_core::relations::coin::{CoinProof, CoinRelationProof};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_node::courier::{CourierLimits, CourierStore};

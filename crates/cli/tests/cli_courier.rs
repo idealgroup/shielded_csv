@@ -340,7 +340,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
                 &bob.opening_at(0),
                 None,
                 &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: glass_core::relations::coin::CoinHandoff::Proof(Box::new(forged)),
+                    handoff: glass_core::claim::coin::CoinHandoff::Proof(Box::new(forged)),
                 },
             )
             .unwrap(),

@@ -9,12 +9,12 @@ use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 
 use glass_core::archive::Archive;
+use glass_core::claim::coin::CoinHandoff;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
-use glass_core::relations::coin::CoinHandoff;
 use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -6333,7 +6333,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
 /// though an ordinary zero-timeout payment can hand its coin over immediately.
 #[tokio::test]
 async fn deferred_pay_keeps_receipt_backed_handoffs_and_earlier_proofs_off_the_network() {
-    use glass_core::relations::coin::CoinHandoff;
+    use glass_core::claim::coin::CoinHandoff;
     use glass_wallet::service::DeliveryBatch;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

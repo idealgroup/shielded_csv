@@ -125,6 +125,7 @@ use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
 use glass_core::claim::coin::{Coin, CoinId};
+use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
@@ -133,7 +134,7 @@ use glass_core::ledger::mmr::MmrInclusionProof;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use glass_core::parameters::{NetworkId, UNIQUENESS_WINDOW};
 use glass_core::relations::RelationError;
-use glass_core::relations::coin::{CoinHandoff, CoinWitness, PendingCoin};
+use glass_core::relations::coin::CoinWitness;
 use glass_core::relations::prepare_sigil::{PreparedSigil, prepare_sigil};
 use glass_core::relations::state_transition::{
     Account, AccountValidityProof, genesis::genesis,
@@ -4547,7 +4548,7 @@ mod tests {
         // Garbage does not parse.
         assert_eq!(
             "not hex".parse::<CoinProof>().err(),
-            Some(glass_core::relations::coin::ParseCoinProofError)
+            Some(glass_core::claim::coin::ParseCoinProofError)
         );
     }
 

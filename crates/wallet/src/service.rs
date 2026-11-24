@@ -60,6 +60,7 @@ use crate::{
 pub use contacts::Introduction;
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
+use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{
     L1Network, PolicyError, WithdrawalOpening, parse_lightning_invoice, verify_acknowledgement,
@@ -72,7 +73,6 @@ use glass_core::ledger::{
 use glass_core::parameters::{
     Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing, check_da_marker,
 };
-use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::relations::prepare_sigil::PreparedSigil;
 use glass_core::resource::{
     id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},

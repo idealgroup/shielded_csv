@@ -91,6 +91,7 @@ use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex32};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_lightning_invoice,
@@ -98,7 +99,7 @@ use glass_core::claim::withdrawal::{
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{SigilStore, StateRoot};
-use glass_core::relations::coin::{CoinHandoff, CoinProof, PendingCoin};
+use glass_core::relations::coin::CoinProof;
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
 use std::collections::HashSet;
