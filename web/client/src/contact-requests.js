@@ -15,11 +15,11 @@ const SETTLED = new Set(["declined", "cancelled", "dismissed"]);
 // whether the row is greyed out.
 function outcome(row) {
     if (row.kind === "sent") {
-    if (row.state === "declined") return { label: "Declined", phrase: "Never paid", muted: true };
+    if (row.state === "declined") return { label: "Deleted", phrase: "Never paid", muted: true };
     if (row.state === "cancelled") return { label: "Cancelled", phrase: "Never paid", muted: true };
   } else {
     if (row.state === "dismissed") return { label: "Declined", phrase: "Never paid", muted: true };
-    if (row.state === "cancelled") return { label: "Cancelled", phrase: "Never paid", muted: true };
+    if (row.state === "cancelled") return { label: "Deleted", phrase: "Never paid", muted: true };
   }
   return { label: row.state === "paid" ? "Paid" : "Open", phrase: "", muted: false };
 }
@@ -85,9 +85,11 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   return { rows: shown, paid };
 }
 
-// The row's title: who asked whom, or who paid.
+// The row's title: who asked whom, who paid, or that the contact deleted it
+// (declined one sent to it, or took back one it sent).
 export function requestTitle(row) {
-  if (row.kind === "received") return `${row.name} requests`;
+  if (row.kind === "received") return row.state === "cancelled" ? `${row.name} deleted their request` : `${row.name} requests`;
+  if (row.state === "declined") return `${row.name} deleted your request`;
   return row.state === "paid" ? `${row.name} paid` : `You asked ${row.name}`;
 }
 

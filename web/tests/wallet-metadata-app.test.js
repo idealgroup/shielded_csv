@@ -2572,11 +2572,11 @@ test("real App: a request alice declined stays in history, greyed, until it is r
   app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "declined-hash", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "declined", changed_at: 1_800_000_100 }];
   try {
     await app.activate("wallet-a");
-    assert.match(app.host.textContent, /You asked Alice/);
+    assert.match(app.host.textContent, /Alice deleted your request/);
     assert.match(app.host.textContent, /Never paid · dinner/);
-    await app.expand("You asked Alice");
+    await app.expand("Alice deleted your request");
     await app.click("Remove from history");
-    assert.doesNotMatch(app.host.textContent, /You asked Alice/);
+    assert.doesNotMatch(app.host.textContent, /Alice deleted your request/);
     assert.equal(app.metadata.getItem("glass_hidden_requests"), '["declined-hash"]');
     assert.equal(app.contactCalls.length, 0, "hiding never changes the wallet");
   } finally { await app.close(); }
