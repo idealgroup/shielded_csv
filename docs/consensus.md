@@ -399,7 +399,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 23 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 33 and refuse older keyfiles without migration.
+Wallets require keyfile format 34 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -1004,7 +1004,7 @@ retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
 Consensus version 19 binds signed payment requests and detached handoffs to
-the deployment. Wallet keyfile and backup format 33 holds its network and
+the deployment. Wallet keyfile and backup format 34 holds its network and
 signed requests.
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements and passes it through every
