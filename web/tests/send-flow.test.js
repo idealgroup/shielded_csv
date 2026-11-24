@@ -50,7 +50,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
 } } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
-  const sent = [], gifts = [], navigationTimers = new Map();
+  const sent = [], gifts = [], shares = [], navigationTimers = new Map();
   let scanner, done = 0;
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
@@ -116,14 +116,14 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
   await act(async () => {
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
-      book, requested, nameAtMailbox, actions: {},
+      book, requested, nameAtMailbox, actions: { shareCard: async () => false, setShareCard: async on => { shares.push(on); } },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
     await tick();
   });
   return {
-    host, sent, gifts, wallet, draft, done: () => done,
+    host, sent, gifts, shares, wallet, draft, done: () => done,
     async postChecked() { assert.ok(checks.length, "unlock step shown"); await this.settle(() => checks.at(-1)()); },
     checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
     lastCheck() { assert.ok(checks.length, "unlock step shown"); return checks.at(-1); },
@@ -1113,6 +1113,27 @@ test("Send: a request a contact sent offers the opt-in, and one nobody vouches f
     await stranger.click("Slide to send");
     assert.equal(stranger.sent[0].contact, null);
     assert.equal(stranger.sent[0].tell, false);
+  } finally { await stranger.close(); }
+});
+
+test("Send: Settings, in the foot of the contacts, hold the share-my-card switch, a wallet setting", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    assert.equal(app.button("Share my card with payments"), undefined, "the contacts card does not have it");
+    await app.click("Send settings");
+    assert.ok(app.button("Close settings"));
+    assert.equal(app.button("Pay Alice"), undefined, "the settings take the contacts card's place");
+    await app.click("Share my card with payments");
+    assert.equal(JSON.stringify(app.shares), "[true]");
+    await app.click("Share my card with payments");
+    assert.equal(JSON.stringify(app.shares), "[true,false]");
+    await app.click("Close settings");
+    assert.ok(app.button("Pay Alice"));
+  } finally { await app.close(); }
+  const stranger = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await stranger.type("someone-else"); await stranger.click("5");
+    assert.equal(stranger.button("Share my card with payments"), undefined, "not on the pad");
   } finally { await stranger.close(); }
 });
 

@@ -1460,11 +1460,14 @@ function filterSendDraft(saved, keep) {
 // send. + beside 0 keeps that payment and begins again for another; the
 // payments kept are listed over the pad, every one paid by the slide. Or,
 // for a gift, the amount alone, and the link it makes. While the contacts
-// show, `onFoot` asks for the row above the tab bar, empty (the contacts card
-// holds My card and Add contact), so the card ends where Request's does.
+// show, `onFoot` asks for the row above the tab bar, which `foot` is and Send
+// fills with Settings at its right (the contacts card holds My card and Add
+// contact), so the card ends where Request's does. Settings take the
+// contacts card's place: whether a payment to a payee that is no contact
+// carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, onFoot, book, requested: incoming, nameAtMailbox, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameAtMailbox, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
@@ -1512,6 +1515,18 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
   // warning shows: the user takes a new one or asks for it all the same.
   const [reused, setReused] = useState(null);
   const [tell, setTell] = useState(false);
+  // Whether payments to non-contacts carry this wallet's card (a wallet
+  // setting), and whether Send's settings are open in the contacts card's place.
+  const [shareCard, setShareCard] = useState(false);
+  const [settings, setSettings] = useState(false);
+  useEffect(() => {
+    actions.shareCard().then(setShareCard, () => {});
+  }, []);
+  const toggleShareCard = () => {
+    const next = !shareCard;
+    setShareCard(next);
+    actions.setShareCard(next).catch(() => setShareCard(!next));
+  };
   // The contact modals (`ContactModal`).
   const [modal, setModal] = useState(null);
   const nameField = useRef(null);
@@ -1813,7 +1828,10 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
     if (next.view === "add") nameField.current?.focus({ preventScroll: true });
   };
   useEffect(() => {
-    if (mode !== "to") setPanel({ view: "list" });
+    if (mode !== "to") {
+      setPanel({ view: "list" });
+      setSettings(false);
+    }
   }, [mode]);
 
   // Focus in the tap so iOS brings up the keyboard and its paste menu.
@@ -2434,6 +2452,28 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
           </AnimatePresence>,
           header,
         )}
+      {foot &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            {mode === "to" && !start.withdraw && (
+              <Fade as="span" key="toggles" className="flex w-full min-w-0 items-center justify-end gap-1">
+                <TextAction
+                  icon={settings ? CLOSE_ICON : SETTINGS_ICON}
+                  label={settings ? "Close settings" : "Send settings"}
+                  pressed={settings}
+                  onClick={() => {
+                    cancelRead();
+                    setPanel({ view: "list" });
+                    setSettings(!settings);
+                  }}
+                >
+                  {settings ? "Close" : "Settings"}
+                </TextAction>
+              </Fade>
+            )}
+          </AnimatePresence>,
+          foot,
+        )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
           <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
@@ -2466,22 +2506,26 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {!start.withdraw && (
               <div className="flex min-h-0 flex-1 flex-col">
-                <ContactRows
-                  contacts={contacts}
-                  introductions={book.introductions}
-                  sent={book.sent}
-                  empty={contacts.length === 0}
-                  verb="Pay"
-                  message={(recipientError || sendError) && !reuseChoice ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
-                  allContacts={book.contacts}
-                  panel={panel}
-                  onPanel={setContactPanel}
-                  nameField={nameField}
-                  actions={actions}
-                  onPick={(c) => resolve(c.card)}
-                  onEdit={(c) => edit({ contact: c })}
-                  onIntroduction={(intro) => edit({ introduction: intro })}
-                />
+                {settings ? (
+                  <SendSettings shareCard={shareCard} onShareCard={toggleShareCard} />
+                ) : (
+                  <ContactRows
+                    contacts={contacts}
+                    introductions={book.introductions}
+                    sent={book.sent}
+                    empty={contacts.length === 0}
+                    verb="Pay"
+                    message={(recipientError || sendError) && !reuseChoice ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
+                    allContacts={book.contacts}
+                    panel={panel}
+                    onPanel={setContactPanel}
+                    nameField={nameField}
+                    actions={actions}
+                    onPick={(c) => resolve(c.card)}
+                    onEdit={(c) => edit({ contact: c })}
+                    onIntroduction={(intro) => edit({ introduction: intro })}
+                  />
+                )}
               </div>
             )}
           </Slide>
@@ -3428,6 +3472,23 @@ function Switch({ on, onClick, label, children }) {
   );
 }
 
+// Send's settings, in the contacts card's place.
+function SendSettings({ shareCard, onShareCard }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+      <CardNotice />
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+        <div className="flex flex-col items-start gap-1 border-b border-black pb-3 pl-2 pr-3.5 pt-1 dark:border-white">
+          <Switch on={shareCard} onClick={onShareCard} label="Share my card with payments">
+            Share my card with payments
+          </Switch>
+          <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">A payment to someone who is not a contact carries your contact card, so they can add you. Off by default.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // The message the payer sees with the request, in a box of two lines under
 // a floating label (the field's own look), Paste inside it while empty
 // and × to clear, with the characters used of 60 in its corner.
@@ -4334,7 +4395,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, contactCards, onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // The unclaimed gift whose Remove was tapped once: its row is the only
@@ -4443,7 +4504,12 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
                 // The sender's sigil: the explorer's block that carries it,
                 // and its DA transaction once a node located it (only where
                 // the block carries one publication). Who sent it stays unknown.
-                actions = tx.anchor ? <BarAction icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} /> : null;
+                // A payer that attached a card can be added as a contact.
+                const list = [
+                  tx.anchor && <BarAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
+                  tx.payerCard && !contactCards.has(tx.payerCard) && <BarAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
+                ].filter(Boolean);
+                actions = list.length ? list : null;
               } else {
                 const list = [
                   explorer,
@@ -4620,7 +4686,8 @@ export function App() {
   // Request's foot above the tab bar, which Request fills by view: none on
   // its pad, whose room then goes to the pane, as on Send.
   const [requestFoot, setRequestFoot] = useState(null);
-  // Send's foot above the tab bar: the contacts' two actions, which Send puts there while it asks who to pay.
+  // Send's foot above the tab bar: its settings toggle, which Send puts there while it asks who to pay.
+  const [sendFoot, setSendFoot] = useState(null);
   const [sendHasFoot, setSendHasFoot] = useState(false);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
@@ -4772,6 +4839,8 @@ export function App() {
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
       dismissRequest: act(contactBook.dismissRequest),
+      shareCard: contactBook.shareCard,
+      setShareCard: act(contactBook.setShareCard),
       setContactCourier: act(contactBook.setCourier),
     };
   }, []);
@@ -5887,7 +5956,7 @@ export function App() {
                 ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
-                  <span />
+                  <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
               top={
@@ -5966,6 +6035,11 @@ export function App() {
                                   labelOf={labelOfTransfer}
                                   onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
                                   contactOf={contactOfTransfer}
+                                  contactCards={new Set(book.contacts.map((c) => c.card))}
+                                  onAddContact={(card) => {
+                                    setActivityView("contacts");
+                                    people.setPanel({ view: "add", card });
+                                  }}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
@@ -6030,6 +6104,7 @@ export function App() {
                         start={sendStart}
                         draft={sendDraft.current}
                         header={sendTop}
+                        foot={sendHasFoot ? sendFoot : null}
                         onFoot={setSendHasFoot}
                         book={book}
                         requested={shownRequested}

@@ -75,3 +75,12 @@ test("the wallet's request outcomes pass through to the app", () => {
   const result = activityHistory({ history: [], receipt: false, incoming: [], requests: [], sentRequests, receivedRequests });
   assert.deepEqual([result.sentRequests, result.receivedRequests], [sentRequests, receivedRequests]);
 });
+
+test("a received payment carries the card its payer attached", () => {
+  const history = [
+    { id: 1, coin: "a", direction: "received", amount: 5, counterparty: "me", status: "confirmed", confirmation: "confirmed", timestamp: 2, payer_card: "rscsv1payer" },
+    { id: 2, coin: "b", direction: "received", amount: 5, counterparty: "me", status: "confirmed", confirmation: "confirmed", timestamp: 3 },
+  ];
+  const { transfers } = activityHistory({ history, receipt: false, incoming: [], requests: [] });
+  assert.deepEqual(transfers.map((t) => t.payerCard), ["rscsv1payer", null]);
+});

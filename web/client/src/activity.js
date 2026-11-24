@@ -56,6 +56,8 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       memo: transferProgress(t, receipt).memo,
       // A withdrawal: the script paid and where the bridge's claim stands.
       withdrawal: t.withdrawal ?? null,
+      // A received payment's card from its payer, to add them as a contact.
+      payerCard: t.payer_card ?? null,
     };
   });
   // Requests contacts sent this wallet, not yet paid or dismissed, found in

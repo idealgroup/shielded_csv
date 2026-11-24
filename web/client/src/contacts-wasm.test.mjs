@@ -54,6 +54,12 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     assert.deepEqual([moved.address, moved.courier], [address, "https://other.invalid"]);
     assert.equal(GlassWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
 
+    // Sharing a card with payments is a wallet setting, off by default.
+    assert.equal(wallet.share_card(), false);
+    await wallet.set_share_card(true);
+    assert.equal(wallet.share_card(), true);
+    await wallet.set_share_card(false);
+
     // A bare address is not a payment.
     assert.throws(() => GlassWallet.parse_request(network, address));
 
