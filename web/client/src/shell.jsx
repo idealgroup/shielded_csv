@@ -182,15 +182,16 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
 }
 
 // The Activity pane's layout: notices on top, then the history in a closed
-// frame filling the space left, its rows scrolling inside (no scrollbar),
-// and `foot`, a menu bar under the rows behind a line. A notice
+// frame filling the space left, with `message` above its rows, which scroll
+// inside (no scrollbar), and `foot`, a menu bar under the rows behind a line. A notice
 // brings its own space below it, so it can open and close without a gap
 // jumping.
-export function ActivityLayout({ top, history, foot }) {
+export function ActivityLayout({ top, message, history, foot }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {top}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+        {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
         {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
       </div>

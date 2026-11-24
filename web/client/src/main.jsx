@@ -12,7 +12,7 @@
 // waiting on the wallet's queue, but only once the wasm has read the stored
 // keyfile as the wallet that issued it (`openRequest`).
 
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
@@ -393,11 +393,22 @@ function trackReceivedTransfers(transfers, seen) {
 }
 
 // Something that happened while Request or Send was open (a payment came in,
-// a contact asked, the faucet's page opened): it floats over the bottom of
-// the pane, takes the taps only on itself, and goes by itself. With `onOpen`
+// a contact asked, the faucet's page opened): the first row of the list card
+// on show, which opens to make room and closes as it goes, and goes by
+// itself. A view with no list card (Request's code) has it float over the
+// bottom of the pane instead, taking the taps only on itself. With `onOpen`
 // a tap opens Activity.
-// `bottom` lifts it over the foot bar of the card it sits on.
-function ReceivedNotice({ text, onOpen, onDismiss, bottom }) {
+const NoticeContext = createContext({ message: null, claim: () => () => {} });
+
+// A list card's slot for the notice: it says where one belongs, and the
+// floating one stands down while a card has it.
+function CardNotice() {
+  const { message, claim } = useContext(NoticeContext);
+  useEffect(claim, [claim]);
+  return <CardMessage message={message} />;
+}
+
+function ReceivedNotice({ text, onOpen, onDismiss }) {
   const reduced = useReducedMotion();
   const body = (
     <>
@@ -412,7 +423,7 @@ function ReceivedNotice({ text, onOpen, onDismiss, bottom }) {
       exit={{ opacity: 0, y: reduced ? 0 : 12 }}
       transition={SPRING}
       role="status"
-      className={`absolute inset-x-0 ${bottom} z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black`}
+      className={`absolute inset-x-0 bottom-4 z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black`}
     >
       {onOpen ? (
         <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
@@ -2197,7 +2208,21 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
 
   // The payments listed, in Activity's frame.
   const paymentList = (
-    <div inert={submitting || undefined} className="no-scrollbar h-full overflow-y-auto rounded-[12px] border border-black dark:border-white">
+    <div inert={submitting || undefined} className="flex h-full flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+      <CardMessage
+        message={
+          mode === "pad" && sendError
+            ? {
+                key: sendError,
+                text: sentence(sendError),
+                error: true,
+                action: queueOffer?.error === sendError ? { label: "Queue it", onClick: () => { queueOffer.run(); setQueued(true); onDone(); } } : null,
+                onDismiss: () => setSendError(""),
+              }
+            : null
+        }
+      />
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       <AnimatePresence initial={false} mode="popLayout">
         {listed.map((p) => (
           <motion.div key={p.id} {...FADE} className={`flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white ${many && p.i === at ? "bg-black/[0.06] dark:bg-white/10" : ""}`}>
@@ -2227,6 +2252,7 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         ))}
       </AnimatePresence>
       {mode === "pad" && !withdrawing && <p className="px-3.5 py-3 text-[12px] opacity-60">+ adds another payee</p>}
+      </div>
     </div>
   );
 
@@ -2260,17 +2286,6 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
         {listTop > 0 && <Balance balance={balance} usd={formatUsd(balance, price)} />}
         <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight, paddingTop: listTop }}>
           {paymentList}
-          {/* Over the list's foot, inside its frame, so a tap reaches it. */}
-          <AnimatePresence initial={false}>
-            {sendError && (
-              <motion.div key={sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
-                <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(sendError)}</p>
-                {queueOffer?.error === sendError && (
-                  <PressDepth depth={2} onClick={() => { queueOffer.run(); setQueued(true); onDone(); }} className="h-8! shrink-0 text-[12px]!">Queue it</PressDepth>
-                )}
-              </motion.div>
-            )}
-          </AnimatePresence>
         </div>
       </Slide>
     ) : mode === "to" ? (
@@ -3383,7 +3398,7 @@ function MessageBox({ value, onChange }) {
 // A short message as the first row of a list card, above its rows: it opens
 // to its height, so the rows move down with it, and closes the same way. A
 // row like the others, in red for an error, with its × where it can be
-// dismissed. `message`: `{ key, text, error, onDismiss }`, or none.
+// dismissed. `message`: `{ key, text, error, onDismiss, onOpen, action }`, or none.
 function CardMessage({ message }) {
   return (
     <div className="shrink-0">
@@ -3391,7 +3406,17 @@ function CardMessage({ message }) {
         {message && (
           <Collapse key={message.key}>
             <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
-              <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
+              {message.onOpen ? (
+                <PressDepth depth={0} onClick={message.onOpen} aria-label={`${message.text}. Open Activity`} wrapperClassName="min-w-0 flex-1" className="h-auto! w-full justify-between! gap-2! border-0! px-0! text-left text-[14px]! font-medium!">
+                  <span role="status" className="min-w-0 flex-1 truncate">{message.text}</span>
+                  <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
+                </PressDepth>
+              ) : (
+                <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
+              )}
+              {message.action && (
+                <PressDepth depth={2} onClick={message.action.onClick} className="h-8! shrink-0 text-[12px]!">{message.action.label}</PressDepth>
+              )}
               {message.onDismiss && (
                 <PressDepth depth={0} aria-label="Dismiss" onClick={message.onDismiss} className="h-8! w-8! shrink-0 border-0! px-0!">
                   <Icon path={CLOSE_ICON} className="size-[12px]" />
@@ -3441,6 +3466,7 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       <CardMessage message={own ?? message} />
+      <CardNotice />
       <div className="relative min-h-0 flex-1">
         <AnimatePresence initial={false}>
           <Fade key={view} className="absolute inset-0 flex flex-col">
@@ -4642,6 +4668,12 @@ export function App() {
   live.current = { tab, nameOf, requestView };
   // A payment that came in while the user was elsewhere than Activity.
   const [notice, setNotice] = useState(null);
+  // The list cards on show, each of which takes the notice in as its first row.
+  const [noticeCards, setNoticeCards] = useState(0);
+  const claimNotice = useCallback(() => {
+    setNoticeCards((n) => n + 1);
+    return () => setNoticeCards((n) => n - 1);
+  }, []);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(null), NOTICE_MS);
@@ -5592,6 +5624,12 @@ export function App() {
     ),
   ].filter(Boolean);
 
+  // A pad's foot is its slide or Ask button, which a notice must not cover:
+  // there the notice waits, as Send and Request have a foot row only off
+  // their pads.
+  const shownNotice = notice && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) ? notice : null;
+  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); showTab("activity"); }, onDismiss: () => setNotice(null) };
+
   // The login and the wallet cross-fade, as do the top sections; a pane
   // slides in from its tab's side while the one it replaces fades out toward
   // the other (popLayout takes the leaving one out of the layout at once).
@@ -5639,6 +5677,7 @@ export function App() {
           </motion.div>
         ) : (
           <motion.div key="wallet" {...FADE}>
+            <NoticeContext.Provider value={{ message: noticeMessage, claim: claimNotice }}>
             <WalletFrame
               key={walletFrameKey}
               tab={tab}
@@ -5677,11 +5716,9 @@ export function App() {
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false}>
-                  {/* A pad's foot is its slide or Ask button, which a notice
-                      must not cover: there the notice waits, as Send and
-                      Request have a foot row only off their pads. */}
-                  {notice && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) && (
-                    <ReceivedNotice key={notice.key} bottom={tab === "activity" ? "bottom-[3rem]" : "bottom-4"} text={notice.text} onOpen={notice.plain ? undefined : () => { setNotice(null); showTab("activity"); }} onDismiss={() => setNotice(null)} />
+                  {/* A view with no list card has the notice float over its foot. */}
+                  {shownNotice && !noticeCards && (
+                    <ReceivedNotice key={shownNotice.key} text={shownNotice.text} onOpen={noticeMessage.onOpen} onDismiss={noticeMessage.onDismiss} />
                   )}
                 </AnimatePresence>
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
@@ -5712,6 +5749,7 @@ export function App() {
                       ) : (
                       <Slide key="history" dir={activityTurn} className="flex min-h-0 flex-1 flex-col">
                       <ActivityLayout
+                        message={<CardNotice />}
                         foot={<ActivityFoot backup={<BackupWords />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} />}
                         top={
                           <AnimatePresence initial={false}>
@@ -5820,6 +5858,7 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
+            </NoticeContext.Provider>
           </motion.div>
         )}
       </AnimatePresence>
