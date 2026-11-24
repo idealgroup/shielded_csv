@@ -58,14 +58,20 @@ Three structures hang off that one root:
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
    `uniqueness_window` (**B**), its post-block root in that block's history leaf.
    Answers "is this unspent right now?" → **uniqueness** within the window.
-3. **History MMR** itself — authenticates both of the above at a specific block
-   **ordinal**, so old proofs check against the current root.
+3. **History MMR** itself — authenticates each block's two roots above at
+   that block's **ordinal**. A historical non-inclusion snapshot can be opened
+   under the root right after its own block or under any later root, with an
+   MMR path generated for the root chosen; a sigil inclusion proof checks
+   only against the root right after its block, and keeps verifying under
+   that root once the ledger has advanced.
 
 An inclusion proof is therefore two levels (`vrpc::InclusionResponse`, the one
 inclusion proof type, which the `Claim` seam also names): a
 path from the sigil's leaf to its block's `sigil_root`, then the block's
-`BlockCommitment` — height, ordinal, both roots, and an MMR path bound at that
-ordinal via `MmrAccumulator::verify_inclusion_at`. It attests *which transition*
+`BlockCommitment` — height, ordinal, both roots, and an MMR path. The path is
+bound at that ordinal and the block must be the newest leaf under the root
+(`BlockCommitment::verify_tip`, `MmrAccumulator::verify_tip_inclusion`), so
+the proof verifies only under the root right after its block. It attests *which transition*
 landed, *who submitted it*, and *in which block* — the last of which is what the
 account-chain PCD needs and a flat all-sigils MMR cannot express.
 
