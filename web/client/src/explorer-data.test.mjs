@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, readPublications, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
 const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
 const pageFrom = (chain, url, byteLimit = Infinity) => {
@@ -350,6 +350,14 @@ test('a truncated pending list is a lower bound and is marked partial', () => {
   // An older node gives no counts: what it lists is taken as everything.
   const old = pendingSummary({queued: ['q'], in_flight: bundle('a')});
   assert.deepEqual({count: old.count, atLeast: old.atLeast, partial: old.partial}, {count: 2, atLeast: false, partial: false});
+});
+
+test('pending bundles that open with the same nullifier have their own keys', () => {
+  const dead = {id: 'aa', txids: ['t1'], nullifiers: ['n', 'm']};
+  const replacement = {id: 'bb', txids: ['t2'], nullifiers: ['n']};
+  assert.notEqual(pendingBundleKey(dead), pendingBundleKey(replacement));
+  // A node from before bundles had an id.
+  assert.equal(pendingBundleKey({txids: [], nullifiers: ['n']}), 'n');
 });
 
 test('a pending list not read yet is partial', () => {

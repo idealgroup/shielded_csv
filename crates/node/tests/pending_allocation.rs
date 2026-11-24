@@ -162,6 +162,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
         l1.submit(sigil(i)).unwrap();
     }
     let handles = l1.flush().await.unwrap();
+    let bundles = l1.in_flight_bundles();
     let l1 = Arc::new(Mutex::new(l1));
     let source = pending_from(l1.clone());
     let pending = serde_json::to_value(source().await).unwrap();
@@ -169,10 +170,14 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     assert_eq!(pending["queued"], serde_json::json!([]));
     assert_eq!(
         pending["additional_in_flight"],
-        serde_json::json!([
-            {"txids": [handles[1]], "nullifiers": [sigil(3).nullifier().to_string()]}
-        ])
+        serde_json::json!([{
+            "id": hex::encode(bundles[1].id()),
+            "txids": [handles[1]],
+            "nullifiers": [sigil(3).nullifier().to_string()],
+        }])
     );
+    assert_eq!(pending["in_flight"]["id"], hex::encode(bundles[0].id()));
+    assert_ne!(bundles[0].id(), bundles[1].id());
     assert_eq!(
         pending["in_flight"]["txids"],
         serde_json::json!([handles[0]])

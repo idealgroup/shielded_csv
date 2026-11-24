@@ -16,7 +16,7 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
+import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, readPublications, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
@@ -476,9 +476,9 @@ function Pending({ pending, mine }) {
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {bundles.map((bundle) => (
-            <Row key={`mempool-${bundle.nullifiers[0]}`}>
+            <Row key={`mempool-${pendingBundleKey(bundle)}`}>
               {bundle.txids.length ? (
-                <Opener open={open === bundle.nullifiers[0]} onToggle={() => setOpen(open === bundle.nullifiers[0] ? null : bundle.nullifiers[0])}>
+                <Opener open={open === pendingBundleKey(bundle)} onToggle={() => setOpen(open === pendingBundleKey(bundle) ? null : pendingBundleKey(bundle))}>
                   <span className="flex items-baseline justify-between gap-2">
                     <span className="text-[14px] font-medium">In the mempool</span>
                     <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
@@ -493,7 +493,7 @@ function Pending({ pending, mine }) {
               <div className="mt-1.5 flex flex-col gap-0.5">
                 {bundle.txids.length ? (
                   bundle.txids.map((txid, i) => (
-                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? bundle.nullifiers : []} mine={mine} open={open === bundle.nullifiers[0]} />
+                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? bundle.nullifiers : []} mine={mine} open={open === pendingBundleKey(bundle)} />
                   ))
                 ) : (
                   <YoursMark nullifiers={bundle.nullifiers} mine={mine} />

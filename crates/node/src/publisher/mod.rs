@@ -164,6 +164,13 @@ pub struct InFlight<H> {
 }
 
 impl<H> InFlight<H> {
+    /// The digest of its signed bytes, which the publication log knows it
+    /// by: one per bundle, where two bundles in flight can hold the same
+    /// nullifier.
+    pub fn id(&self) -> Digest {
+        hash_bytes(&self.bytes)
+    }
+
     /// The nullifiers it carries; none should its bytes not decode.
     pub fn nullifiers(&self) -> Vec<Nullifier> {
         decode_bundle(&self.bytes)

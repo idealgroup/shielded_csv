@@ -84,6 +84,14 @@ export function createBlockRefresh(get, pageSize) {
 // given. `partial` says some pending nullifier is not listed, so one absent
 // from the lists is not thereby known to have landed. Before the first answer
 // (`unread`) nothing is listed at all, which is partial too.
+// What tells one listed bundle from another: the digest of its signed bytes.
+// Two bundles in flight can open with the same nullifier, a sigil whose
+// anchor expired and its replacement, so that cannot. A node from before
+// bundles had an id never lists two such bundles.
+export function pendingBundleKey(bundle) {
+  return bundle.id ?? bundle.nullifiers[0];
+}
+
 export function pendingSummary(pending) {
   const queued = pending.queued ?? [];
   const bundles = pending.in_flight ? [pending.in_flight, ...(pending.additional_in_flight ?? [])] : [];

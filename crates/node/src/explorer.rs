@@ -31,7 +31,8 @@
 //!   or `null`. `additional_in_flight` lists the next ones in publication
 //!   order, [`MAX_PENDING_BUNDLES`] bundles in all, and `in_flight_count`
 //!   counts every unconfirmed bundle.
-//!   Each bundle has its own `txids` and `nullifiers`. Under validator
+//!   Each bundle has its own `id` (the digest of its signed bytes), `txids`
+//!   and `nullifiers`. Under validator
 //!   sequencing, posted batches appear under `/blocks`.
 //! - `GET /bundle/{txid}` — the publication a DA transaction carried,
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
@@ -115,6 +116,9 @@ pub struct Pending {
 
 #[derive(Debug, Serialize)]
 struct InFlightView {
+    /// The digest of the bundle's signed bytes, hex: what tells listed
+    /// bundles apart, since two can hold the same nullifier.
+    id: String,
     /// The DA backend's handles, serialised: transaction ids on Mutinynet.
     txids: Vec<serde_json::Value>,
     nullifiers: Vec<String>,
@@ -139,6 +143,7 @@ where
             let (bundles, in_flight_count) = publisher.in_flight_page(MAX_PENDING_BUNDLES);
             drop(publisher);
             let mut views = bundles.into_iter().map(|bundle| InFlightView {
+                id: hex::encode(bundle.id()),
                 txids: bundle
                     .handles
                     .iter()
