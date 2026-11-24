@@ -63,6 +63,13 @@ test("a payment link's QR reads back, and its request parses", async () => {
       assert.equal(GlassWallet.parse_request(network, scanned).address, address);
       assert.deepEqual(GlassWallet.parse_request(network, scanned), GlassWallet.parse_request(network, text));
     }
+    // A contact's card, a bare request, reads back the same way.
+    const card = await wallet.public_card();
+    const cardPlan = qrPlan(card);
+    assert.equal(cardPlan.ecLevel, "M");
+    const cardRead = jsQR(rasterize(cardPlan, 800), 800, 800, { inversionAttempts: "dontInvert" });
+    assert.equal(cardRead.data, card.toUpperCase());
+    assert.equal(GlassWallet.parse_request(network, cardRead.data).address, GlassWallet.parse_request(network, card).address);
     // Anything else stays bytes at level H.
     assert.deepEqual(qrPlan("https://wallet.test/#gift=abc"), { text: "https://wallet.test/#gift=abc", ecLevel: "H" });
   } finally {

@@ -488,6 +488,7 @@ const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 1
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
+const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v80H120Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
@@ -997,7 +998,7 @@ function nameTaken(contacts, name, except) {
 // Add a contact from its public card, scanned or pasted, under a name; or,
 // with `introduction`, accept the one who introduced themselves under a name,
 // or dismiss them.
-function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss }) {
+function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onMessage }) {
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
   const [nameError, setNameError] = useState("");
@@ -1008,6 +1009,9 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     setCard(normalizeScannedPayment(value));
     setCardError("");
   };
+  // In the contacts card the refusals are the card's first row, not hints.
+  const refusal = nameError || cardError;
+  useEffect(() => onMessage?.(refusal ? { key: refusal, text: refusal, error: true, onDismiss: () => { setNameError(""); setCardError(""); } } : null), [refusal]);
   const save = async () => {
     if (!name.trim()) return setNameError("Give the contact a name");
     if (nameTaken(contacts, name)) return setNameError(`Another contact is called ${name.trim()}`);
@@ -1063,7 +1067,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
         }}
         maxLength={40}
         autoComplete="off"
-        hint={nameError}
+        hint={onMessage ? undefined : nameError}
         invalid={!!nameError}
       />
       {!introduction && (
@@ -1075,7 +1079,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
-          hint={cardError}
+          hint={onMessage ? undefined : cardError}
           invalid={!!cardError}
           trailing={
             card ? (
@@ -1185,15 +1189,18 @@ function ContactDetail({ contact, contacts, courier, nameField, actions, onBack 
   );
 }
 
-// This wallet's public card, for anyone to add it as a contact: its QR, and
-// Copy (Share where there is a share sheet). A new card takes over from the
-// one handed out, which then takes no more introductions.
-function MyCard({ actions }) {
+// This wallet's public card, for anyone to add it as a contact, in the
+// contacts card in place of the list: its code, a button (Share where there
+// is a share sheet, Copy elsewhere), with Copy or Share and New card under it.
+// A new card takes over from the one handed out, which then takes no more
+// introductions. `onMessage` puts a line in the card's first row.
+function MyCardView({ actions, onMessage }) {
   const [card, setCard] = useState("");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [area, size] = useQrRoom(HAND_OUT_ROW);
   // Copy and Share hand the card out only while the stored wallet holds its
   // address (`handOut`).
   const offered = useOffered(card);
@@ -1201,6 +1208,7 @@ function MyCard({ actions }) {
   const { status } = copier;
   const copy = (text) => handOut(card, offered, (checked) => copier.copy(text, offered, checked));
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  const hand = () => (canShare ? handOut(card, offered, () => navigator.share({ text: card }).catch(() => {})) : copy(card));
   // Another wallet is stored now: its card is loaded, and this one is not on show.
   useEffect(() => wallet.subscribeEvents((event) => {
     if (event.type === "wallet_changed" || event.type === "wallet_reloaded") {
@@ -1217,6 +1225,15 @@ function MyCard({ actions }) {
     );
     return () => void (live = false);
   }, [attempt]);
+  useEffect(() => {
+    onMessage(
+      error
+        ? { key: "load", text: `${error}. Tap the code to try again.`, error: true }
+        : replacing
+          ? { key: "replace", text: "A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected." }
+          : null,
+    );
+  }, [error, replacing]);
   const replace = async () => {
     if (!replacing) return setReplacing(true);
     setBusy(true);
@@ -1230,48 +1247,31 @@ function MyCard({ actions }) {
     setBusy(false);
   };
   return (
-    <div className="flex flex-col gap-2">
-      {error && (
-        <div role="alert" className="flex flex-col gap-2 text-[12px] leading-snug">
-          <p>{error}</p>
-          <PressDepth onClick={() => setAttempt((value) => value + 1)}>Retry contact card</PressDepth>
-        </div>
-      )}
-      <div className="flex flex-col items-center gap-2.5 pt-1">
-        <QrCanvas text={card} onClick={() => card && copy(card)} label="Copy contact card" size={200} />
-        <div className="flex items-center gap-3 whitespace-nowrap text-[12px]">
-          {canShare ? (
-            <TextAction icon={SHARE_ICON} disabled={!card} onClick={() => handOut(card, offered, () => navigator.share({ text: card }).catch(() => {}))}>
-              Share
-            </TextAction>
-          ) : (
-            <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => card && copy(card)} disabled={!card}>
-              {status === "copied" ? "Copied" : "Copy"}
-            </TextAction>
-          )}
-          <TextAction icon={RESEND_ICON} onClick={replace} disabled={!card || busy}>
-            {replacing ? "Tap again to replace" : "New card"}
-          </TextAction>
-        </div>
-        {replacing && <p className="text-center text-[12px] leading-snug">A new card replaces this one: the old card stops taking new contacts. Your contacts are not affected.</p>}
+    <div ref={area} className="flex min-h-0 flex-1 flex-col items-center justify-center">
+      {size >= 64 && <QrButton text={card} size={size} label={canShare ? "Share contact card" : "Copy contact card"} onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))} />}
+      <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: HAND_OUT_ROW }}>
+        <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
+          {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
+        </TextAction>
+        <TextAction icon={RESEND_ICON} onClick={replace} disabled={!card || busy}>
+          {replacing ? "Tap again to replace" : "New card"}
+        </TextAction>
       </div>
     </div>
   );
 }
 
-// The contact modals: `modal` is `{ card: true }`, `{ add: true, card? }`,
-// `{ contact }` or `{ introduction }`, or null; the last one shown stays
-// through the modal's exit animation, so it fades out whole.
+// The contact modals: `modal` is `{ contact }` or `{ introduction }`, or null;
+// the last one shown stays through the modal's exit animation, so it fades
+// out whole.
 function ContactModal({ modal, book, nameField, actions, onClose }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
-  const title = shown?.card ? "My contact card" : shown?.introduction ? "Someone wants to be your contact" : shown?.contact ? "Contact" : "Add contact";
+  const title = shown?.introduction ? "Someone wants to be your contact" : "Contact";
   return (
     <Modal open={!!modal} onClose={onClose} title={title}>
-      {shown?.card ? (
-        <MyCard actions={actions} />
-      ) : shown?.contact ? (
+      {shown?.contact ? (
         <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
       ) : shown?.introduction ? (
         <AddContact
@@ -1284,16 +1284,6 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
           }}
           onDismiss={async () => {
             await actions.dismissIntroduction(shown.introduction.mailbox);
-            onClose();
-          }}
-        />
-      ) : shown?.add ? (
-        <AddContact
-          contacts={book.contacts}
-          initialCard={shown.card}
-          nameField={nameField}
-          onAdd={async (name, card) => {
-            await actions.addContact(name, card);
             onClose();
           }}
         />
@@ -1684,6 +1674,17 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
     flushSync(() => setModal(next));
     nameField.current?.focus({ preventScroll: true });
   };
+  // What the contacts card shows (`ContactRows`), the form's name field
+  // focused in the tap that opens it; the rows again once Send leaves them.
+  const [panel, setPanel] = useState({ view: "list" });
+  const setContactPanel = (next) => {
+    cancelRead();
+    flushSync(() => setPanel(next));
+    if (next.view === "add") nameField.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (mode !== "to") setPanel({ view: "list" });
+  }, [mode]);
 
   // Focus in the tap so iOS brings up the keyboard and its paste menu.
   const paste = () => {
@@ -2306,8 +2307,11 @@ function SendFlow({ start, draft, balance, price, header, onFoot, book, requeste
                   introductions={book.introductions}
                   verb="Pay"
                   message={(recipientError || sendError) && !reuseChoice ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
-                  onCard={() => edit({ card: true })}
-                  onAdd={() => edit({ add: true })}
+                  allContacts={book.contacts}
+                  panel={panel}
+                  onPanel={setContactPanel}
+                  nameField={nameField}
+                  actions={actions}
                   onPick={(c) => resolve(c.card)}
                   onEdit={(c) => edit({ contact: c })}
                   onIntroduction={(intro) => edit({ introduction: intro })}
@@ -2898,7 +2902,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     const text = normalizeScannedPayment(value);
     if (CONTACT_CARD.test(text)) {
       setFilter("");
-      edit({ add: true, card: text });
+      people.setPanel({ view: "add", card: text });
       return;
     }
     setFilter(value);
@@ -2926,6 +2930,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           settingsOn={settingsOn}
           onContacts={() => {
             setMode(inContacts ? "qr" : "contacts");
+            people.setPanel({ view: "list" });
             back();
           }}
           onSettings={gear}
@@ -3085,8 +3090,11 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 empty={named.length === 0}
                 faucet={faucetRow}
                 message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null}
-                onCard={() => edit({ card: true })}
-                onAdd={() => edit({ add: true })}
+                allContacts={book.contacts}
+                panel={people.panel}
+                onPanel={people.setPanel}
+                nameField={people.nameField}
+                actions={actions}
                 onPick={(c) => openPad(c)}
                 onPickFaucet={() => faucet.onOpen()}
                 onEdit={(c) => edit({ contact: c })}
@@ -3129,6 +3137,13 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
     flushSync(() => setModal(next));
     nameField.current?.focus({ preventScroll: true });
   };
+  // What the contacts card shows (`ContactRows`); the form's name field is
+  // focused in the tap that opens it.
+  const [panel, setPanelState] = useState({ view: "list" });
+  const setPanel = (next) => {
+    flushSync(() => setPanelState(next));
+    if (next.view === "add") nameField.current?.focus({ preventScroll: true });
+  };
   const take = async (url) => {
     await wallet.setCourier(url);
     setCourierState(wallet.courier());
@@ -3161,7 +3176,37 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
       <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
     </>
   );
-  return { edit, settingsSlide, modals };
+  return { edit, settingsSlide, modals, panel, setPanel, nameField };
+}
+
+// The side of a code that fills the room of the box `area` is put on (the
+// card's padding left free), less `reserve` pixels of height for what goes
+// under it, as `[area, size]`.
+function useQrRoom(reserve) {
+  const [size, setSize] = useState(0);
+  const area = useRef(null);
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = area.current;
+      if (!el) return;
+      const room = Math.min(el.clientWidth, el.clientHeight - reserve) - 2 * CARD_PAD;
+      setSize(Math.max(0, Math.floor(room / 4) * 4));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(area.current);
+    return () => watch.disconnect();
+  }, []);
+  return [area, size];
+}
+
+// A code on its white tile that is a button: it leans under the finger.
+function QrButton({ text, size, label, disabled, onClick }) {
+  return (
+    <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! border-0! bg-transparent! p-0! dark:bg-transparent!">
+      <QrImage text={text} size={size} className="bg-white ring-1 ring-black/15 dark:ring-0" />
+    </PressDepth>
+  );
 }
 
 // The card of QR mode, in the pane: Activity's history card, holding the
@@ -3175,37 +3220,12 @@ function usePeople({ book, actions, onCourier, onCourierChanged }) {
 function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandOut, onEdit }) {
   // A card fading out keeps the request it last rendered: no code to scan.
   const uri = useIsPresent() ? current : "";
-  const [size, setSize] = useState(0);
-  const area = useRef(null);
-  // The code fills the room the card's padding leaves.
-  useLayoutEffect(() => {
-    const measure = () => {
-      const el = area.current;
-      if (!el) return;
-      const room = Math.min(el.clientWidth, el.clientHeight - HAND_OUT_ROW) - 2 * CARD_PAD;
-      setSize(Math.max(0, Math.floor(room / 4) * 4));
-    };
-    measure();
-    const watch = new ResizeObserver(measure);
-    watch.observe(area.current);
-    return () => watch.disconnect();
-  }, []);
+  const [area, size] = useQrRoom(HAND_OUT_ROW);
   return (
     <div data-request-card className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {message}
       <div ref={area} className="flex min-h-0 flex-1 flex-col items-center justify-center">
-        {size >= 64 && (
-          <PressDepth
-            depth={0}
-            tilt={4}
-            onClick={onHandOut}
-            disabled={!uri}
-            aria-label={canShare ? "Share the request" : "Copy the request"}
-            className="h-auto! border-0! bg-transparent! p-0! dark:bg-transparent!"
-          >
-            <QrImage text={uri} size={size} className="bg-white ring-1 ring-black/15 dark:ring-0" />
-          </PressDepth>
-        )}
+        {size >= 64 && <QrButton text={uri} size={size} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut} />}
         <div className="flex shrink-0 items-center justify-center" style={{ height: HAND_OUT_ROW }}>
           <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
             {canShare ? "Share" : copied ? "Copied" : "Copy"}
@@ -3322,15 +3342,23 @@ function CardMessage({ message }) {
   );
 }
 
-// The contacts card, one for Request and Send, in Activity's frame: the
-// contacts as rows, and under a line, as Activity's Explorer row has it, My
-// card (left) and Add contact (right). A tap
-// picks one to ask or pay (`verb`; one still pending cannot be, and opens its
-// page instead), its pen opens its page. `introductions` come first, each
-// opening its own page to accept or dismiss. `faucet`: the faucet's row,
-// `{ first, line }`, first while it has something to pay and last otherwise,
-// with no pen.
-function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet, message, onCard, onAdd, onPick, onPickFaucet, onEdit, onIntroduction }) {
+// The contacts card, one for Request, Send and Activity, in Activity's
+// frame: the contacts as rows, and under a line, as Activity's Explorer row
+// has it, My card (left) and Add contact (right). Those two put their own
+// view in the card in place of the rows (`panel`: `{ view: "list" | "card" |
+// "add", card? }`, kept by the host, which `onPanel` changes), and each
+// turns into Contact list while its view shows, to go back. A tap on a
+// contact picks it to ask or pay (`verb`; one still pending cannot be, and
+// opens its page instead), its pen opens its page. `introductions` come
+// first, each opening its own page to accept or dismiss. `faucet`: the
+// faucet's row, `{ first, line }`, first while it has something to pay and
+// last otherwise, with no pen. `message` is the card's first row; a view's
+// own takes its place while it shows. `allContacts`: every contact, which the
+// form checks a new name against.
+function ContactRows({ contacts, allContacts, introductions = [], empty, verb = "Ask", faucet, message, panel, onPanel, nameField, actions, onPick, onPickFaucet, onEdit, onIntroduction }) {
+  const [own, setOwn] = useState(null);
+  useEffect(() => setOwn(null), [panel.view]);
+  const view = panel.view;
   const faucetRow = faucet && (
     <div key="faucet" className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
       <PressDepth
@@ -3347,8 +3375,27 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
   );
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
-      <CardMessage message={message} />
-      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+      <CardMessage message={own ?? message} />
+      <div className="relative min-h-0 flex-1">
+        <AnimatePresence initial={false}>
+          <Fade key={view} className="absolute inset-0 flex flex-col">
+            {view === "card" ? (
+              <MyCardView actions={actions} onMessage={setOwn} />
+            ) : view === "add" ? (
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
+                <AddContact
+                  contacts={allContacts}
+                  initialCard={panel.card}
+                  nameField={nameField}
+                  onMessage={setOwn}
+                  onAdd={async (name, card) => {
+                    await actions.addContact(name, card);
+                    onPanel({ view: "list" });
+                  }}
+                />
+              </div>
+            ) : (
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {introductions.map((intro) => (
         <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
@@ -3390,13 +3437,17 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
       ) : contacts.length === 0 && !introductions.length && !faucet ? (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ) : null}
+              </div>
+            )}
+          </Fade>
+        </AnimatePresence>
       </div>
       <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
-        <TextAction icon={SHARE_ICON} onClick={onCard}>
-          My card
+        <TextAction icon={view === "card" ? LIST_ICON : SHARE_ICON} onClick={() => onPanel({ view: view === "card" ? "list" : "card" })}>
+          {view === "card" ? "Contact list" : "My card"}
         </TextAction>
-        <TextAction icon={ADD_ICON} onClick={onAdd}>
-          Add contact
+        <TextAction icon={view === "add" ? LIST_ICON : ADD_ICON} onClick={() => onPanel({ view: view === "add" ? "list" : "add" })}>
+          {view === "add" ? "Contact list" : "Add contact"}
         </TextAction>
       </div>
     </div>
