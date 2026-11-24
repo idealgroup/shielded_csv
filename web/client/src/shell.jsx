@@ -146,10 +146,13 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
   }, [max]);
 }
 
-export function Balance({ balance, usd }) {
+// `text` takes the figure's place (Request's "Any amount"); `label` names the
+// digits; `gutter` keeps the figure that many pixels in from each side (the
+// buttons in Request's corner).
+export function Balance({ balance, usd, text, label = "Balance in ₿", gutter = 0 }) {
   const figure = useFit(44);
   return (
-    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
+    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4" style={{ paddingInline: gutter }}>
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
@@ -162,10 +165,16 @@ export function Balance({ balance, usd }) {
         ref={figure}
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
-        <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
-          ₿
-        </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        {text ? (
+          <span className="font-semibold tracking-tight">{text}</span>
+        ) : (
+          <>
+            <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
+              ₿
+            </span>
+            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+          </>
+        )}
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
@@ -228,7 +237,7 @@ export function WalletCorners({ backup, right }) {
 export function ExplorerLink() {
   return (
     <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
         <path d={EXPLORE_ICON} />
       </svg>
       Explorer
@@ -240,7 +249,7 @@ export function ExplorerLink() {
 export function WithdrawButton({ onClick }) {
   return (
     <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
         <path d={WITHDRAW_ICON} />
       </svg>
       Withdraw
@@ -265,7 +274,7 @@ export function BackupWordsButton({ onClick }) {
       className="h-7! border-0! bg-transparent! px-1.5! text-[12px]! font-semibold! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
-        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
           <path d={KEY_ICON} />
         </svg>
         Hold for backup
