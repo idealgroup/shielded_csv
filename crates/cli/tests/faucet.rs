@@ -32,7 +32,7 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_node::testing::spawn_router;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::request::Chain;
-use glass_wallet::service::Origin;
+use glass_wallet::service::{Origin, Recipient};
 use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
@@ -535,7 +535,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "request": status["request"]})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -2237,6 +2237,61 @@ async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
         alice.receive(Origin::Courier).await.unwrap().received.len(),
         1
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The faucet's own request takes coins sent back: its loop pulls them from
+/// its courier and they count towards what it can pay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coins_paid_to_the_faucets_own_request_are_received() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-request-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(1_000),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::new(),
+        faucet: url,
+    };
+
+    // `/status` gives a request for any amount on the faucet's courier.
+    let mut alice = wallet(&nodes.network).await;
+    let request = alice
+        .parse_request(browser.status().await["request"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(request.amount, None);
+    assert_eq!(request.courier, nodes.network.courier);
+    alice.mint(Value(10)).await.unwrap();
+    alice
+        .pay(
+            vec![Recipient {
+                to: request,
+                amount: Some(Value(3)),
+                destination: None,
+                tell_sender: false,
+                intent: None,
+            }],
+            std::time::Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(browser.status().await["balance"], 1_003);
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

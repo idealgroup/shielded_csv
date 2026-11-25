@@ -38,6 +38,7 @@ const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
 async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false } = {}) {
+  const faucetOffers = { providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
@@ -242,7 +243,9 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       };
       if (name === "./login.jsx" && (newWallet || unusedStored)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
-        useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
+        // One object, as the real hook's state is: the faucet hook's
+        // effects follow its status and providers.
+        useFaucetOffers: () => faucetOffers,
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
@@ -2347,6 +2350,17 @@ test("real App faucet: Get coins in the history card's foot opens the faucet pag
     assert.equal(app.faucetPages.length, 1);
     assert.match(app.host.textContent, /Faucet opened in a new tab/);
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Send's Faucet row pays the faucet's own request, which reads Faucet", async () => {
+  const app = await harness({ faucet: { status: { request: "faucet-pays" } }, seed({ metadata }) { metadata.activate("wallet-a"); } });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.click("Pay Faucet");
+    assert.ok(app.button("Slide to send"), "the pad opens for the faucet's request");
+    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))["mailbox:mailbox-of-faucet-pays"], "faucet");
   } finally { await app.close(); }
 });
 

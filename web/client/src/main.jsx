@@ -1449,7 +1449,7 @@ function filterSendDraft(saved, keep) {
 // carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameAtMailbox, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameAtMailbox, actions, faucet, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
@@ -2497,6 +2497,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                     sent={book.sent}
                     empty={contacts.length === 0}
                     verb="Pay"
+                    faucet={faucet ? { first: false, line: "Send coins back to the faucet" } : null}
+                    onPickFaucet={() => resolve(faucet.request)}
                     message={(recipientError || sendError) && !reuseChoice ? { key: recipientError || sendError, text: sentence(recipientError || sendError), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } } : null}
                     allContacts={book.contacts}
                     panel={panel}
@@ -3586,7 +3588,7 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
       <PressDepth
         depth={0}
         onClick={onPickFaucet}
-        aria-label="Ask Faucet"
+        aria-label={`${verb} Faucet`}
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
@@ -4739,7 +4741,7 @@ export function App() {
   // address alone, which anyone can pair with a mailbox of their own.
   const nameAtMailbox = (mailbox) => {
     const who = book.mailboxes[mailbox] ?? payees[`mailbox:${mailbox}`];
-    return typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : book.contacts.find((c) => c.id === who)?.name;
+    return who === "faucet" ? "Faucet" : typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : book.contacts.find((c) => c.id === who)?.name;
   };
   // Whom a transfer paid or came to. A received coin pays one of this
   // wallet's addresses, whose card or request says which contact it was
@@ -5318,15 +5320,27 @@ export function App() {
     if (faucetTab.open()) setNotice({ text: "Faucet opened in a new tab", key: Date.now(), plain: true, anywhere: true });
   };
 
+  // The faucet's own request, from its status: Send's Faucet row pays it, so
+  // coins can go back to the faucet.
+  const faucetPayRequest = offers.status?.request ?? null;
+  const [faucetPayMailbox, setFaucetPayMailbox] = useState(null);
+  useEffect(() => {
+    if (!faucetPayRequest) return;
+    let active = true;
+    wallet.parseRequest(faucetPayRequest).then(({ mailbox }) => { if (active) setFaucetPayMailbox(mailbox); }, () => {});
+    return () => { active = false; };
+  }, [faucetPayRequest]);
+
   // The canonical address identifies the welcome and the Faucet's label in
   // Activity. Every address asked for the faucet is labelled, as are the ones
-  // it paid before.
+  // it paid before, and the faucet's own request's mailbox (`mailbox:<hex>`,
+  // which names a payment sent), so a payment to it reads Faucet.
   useEffect(() => {
     if (screen !== "wallet" || !wallet.FAUCET || !faucetContactAddress || !faucetContext.current()) return;
-    const addresses = [faucetContactAddress, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean);
+    const addresses = [faucetContactAddress, faucetPayMailbox && `mailbox:${faucetPayMailbox}`, ...requests.filter((entry) => entry.faucet).map((entry) => entry.address)].filter(Boolean);
     const missing = addresses.filter((address) => payees[address] !== "faucet");
     if (missing.length) rememberPayees(Object.fromEntries(missing.map((address) => [address, "faucet"])));
-  }, [screen, faucetContext, faucetContactAddress, requests, payees, rememberPayees]);
+  }, [screen, faucetContext, faucetContactAddress, faucetPayMailbox, requests, payees, rememberPayees]);
 
   // Remembered by the mailbox paid, under `mailbox:`, so the payment keeps
   // its contact's name in Activity after the request it paid is gone, and a
@@ -6111,6 +6125,7 @@ export function App() {
                         requested={shownRequested}
                         nameAtMailbox={nameAtMailbox}
                         actions={contactActions}
+                        faucet={wallet.FAUCET && faucetPayRequest ? { request: faucetPayRequest } : null}
                         balance={balance}
                         price={price}
                         onSend={send}
