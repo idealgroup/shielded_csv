@@ -45,7 +45,7 @@ pub struct Mailbox {
 
 impl Mailbox {
     pub fn address(&self) -> Address {
-        self.opening.address()
+        self.opening.mailbox()
     }
 }
 
@@ -259,7 +259,7 @@ impl CourierClient {
         let response = self
             .transport
             .post(
-                &self.url(&format!("/{}", hex::encode(to.address().0))),
+                &self.url(&format!("/{}", hex::encode(to.mailbox().0))),
                 "application/octet-stream",
                 [&to.to_bytes()[..], envelope].concat(),
                 MAX_RESPONSE_BYTES,

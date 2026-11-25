@@ -1395,7 +1395,9 @@ impl PreparedGiftSweep {
         } = self;
         service.check_request(to)?;
         match recipient {
-            Some(address) if address != to.address() => return Err(Error::GiftRecipientMismatch),
+            Some(address) if address != to.opening.pays() => {
+                return Err(Error::GiftRecipientMismatch);
+            }
             Some(_) => {}
             None => {
                 let amount = to.amount_to_pay(Some(service.wallet.balance()))?;
@@ -1714,7 +1716,7 @@ impl WalletService {
     /// recipient is no contact, or one that has not accepted the
     /// introduction, whose public card takes anonymous messages only.
     fn sender_card(&self, recipient: &AddressOpening) -> Option<u32> {
-        let address = recipient.address();
+        let address = recipient.mailbox();
         let contacts = self.wallet.contacts();
         let contact = match contacts.holding(address) {
             Some(contact) => contact,
@@ -2343,7 +2345,7 @@ impl WalletService {
         requested: Option<String>,
         tell_sender: bool,
     ) -> Result<CoinCode, Error> {
-        let coin = self.wallet.send(to.address(), amount)?;
+        let coin = self.wallet.send(to.pays(), amount)?;
         let now = self.now();
         let sender_card = tell_sender.then(|| self.sender_card(&to)).flatten();
         self.wallet.stamp_last_transfer(now);
@@ -4797,12 +4799,12 @@ impl WalletService {
     /// Whether a coin paying `recipient` is for this wallet: an address it
     /// issued, and, when it arrived in a mailbox, that mailbox's.
     fn check_payee(&self, recipient: Address, mailbox: Option<Address>) -> Result<(), Error> {
-        if mailbox.is_some_and(|mailbox| mailbox != recipient)
-            || self.wallet.index_of(recipient).is_none()
-        {
-            return Err(WalletError::Balance(BalanceError::WrongRecipient).into());
+        match self.wallet.index_paid(recipient) {
+            Some(index) if mailbox.is_none_or(|m| m == self.wallet.opening_at(index).mailbox()) => {
+                Ok(())
+            }
+            _ => Err(WalletError::Balance(BalanceError::WrongRecipient).into()),
         }
-        Ok(())
     }
 
     /// Check the coin's opening and its prepared proof. Return whether the
@@ -5167,7 +5169,8 @@ impl WalletService {
             CoinHandoff::Pending(pending) => Handoff::Pending(pending),
             CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
-        self.receive_by_hand(handoff, Some(address), sender).await
+        let mailbox = self.wallet.opening_at(index).mailbox();
+        self.receive_by_hand(handoff, Some(mailbox), sender).await
     }
 
     async fn receive_by_hand(

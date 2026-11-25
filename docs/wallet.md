@@ -152,9 +152,9 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests |
-| address binding | `H(0x14 ‖ identity ‖ blind_i)` | binds an address to the account |
-| address | `H(0x04 ‖ Q_i ‖ binding_i)` | a diversified address, `Q_i` the public key of `q_i` |
+| address key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests and mailbox access |
+| address | `H(0x14 ‖ identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
+| mailbox | `H(0x04 ‖ Q_i ‖ address_i)` | the courier mailbox of an address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
@@ -625,19 +625,20 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the account ID and to an address key.** Varying `i`
-gives diversified addresses with independent-looking keys and blinds, all
-valid at once. The key and blind depend only on the seed and index. Distinct
-accounts using the same seed and index therefore share `Q_i` and `blind_i`.
-Their different account IDs give different blinded IDs and address
-commitments. Anyone comparing the public openings can link the addresses
+**Addresses commit to the account ID; the address key is the wallet's.**
+Varying `i` gives diversified addresses with independent-looking keys and
+blinds, all valid at once. The key and blind depend only on the seed and
+index. Distinct accounts using the same seed and index therefore share `Q_i`
+and `blind_i`. Their different account IDs give different addresses.
+`Q_i` is bound to the address only by the signed request or card carrying
+both, and names, with it, the address's courier mailbox. Anyone comparing the public openings can link the addresses
 by the repeated `Q_i`, while the blinded IDs still hide the account IDs.
 
 For address recovery the keyfile stores the issued counter
 (`addresses_issued`). The same seed, counter and ID accumulator restore
-every issued address. An address is `H_addr(Q_i, H_bid(identity, blind_i))`.
-The receive relation uses `Q_i` and the blind as witnesses and checks the
-commitment against `AccountState.identity`. The CLI command
+every issued address. An address is `H_bid(identity, blind_i)`. The receive
+relation uses the blind as a witness and checks the commitment against
+`AccountState.identity`. The CLI command
 `wallet address --new` issues an address through `Wallet::new_address`.
 
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
@@ -1448,9 +1449,10 @@ the identity of the network the account was made on, under consensus version 14,
 identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
 account proof statement. Format 31 added the consensus window to proof
-statements. Format 32 holds state under consensus version 18's hashes. The
-wallet requires format 33, which holds version-19 network state and
-deployment-bound requests. Older formats are refused and a wallet
+statements. Format 32 holds state under consensus version 18's hashes. Format
+33 holds version-19 network state and deployment-bound requests. The wallet
+requires format 34, whose coins pay consensus version 20's addresses. Older
+formats are refused and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -2131,7 +2133,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 33 holds version-19 ledger roots and signed
+Wallet keyfile and backup format 34 holds coins and history that pay
+version-20 addresses, the blinded ID alone. Format 33 holds version-19 ledger
+roots and signed
 requests that bind the deployment. Format 31 recorded the configured
 uniqueness window in account proof and handoff statements, with version-17
 ledger roots. Opening or restoring a wallet through `WalletService` checks the
@@ -2156,7 +2160,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 33.
+record and require format 34.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

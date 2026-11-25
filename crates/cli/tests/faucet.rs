@@ -463,11 +463,7 @@ fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProo
     use glass_wallet::message::{CourierMessage, open_message};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
     let opening = glass_core::resource::id::AddressOpening::from_bytes(opening).ok()?;
-    let key = *MAILBOX_KEYS
-        .get()?
-        .lock()
-        .unwrap()
-        .get(&opening.address().0)?;
+    let key = *MAILBOX_KEYS.get()?.lock().unwrap().get(&opening.pays().0)?;
     match open_message(Chain::Local.hrp(), &opening, &key, None, envelope)? {
         CourierMessage::Handoff {
             handoff: CoinHandoff::Proof(proof),
@@ -1614,7 +1610,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
             .unwrap()
             .opening;
-    let address = opening.address();
+    let address = opening.mailbox();
     // The coin proof a stored envelope holds for the recipient.
     let proof_in =
         |envelope: &[u8]| posted_proof(&[&opening.to_bytes()[..], envelope].concat()).unwrap();

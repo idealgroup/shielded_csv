@@ -45,7 +45,7 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 19: origin-bound replay from version 9,
+This layer reports consensus version 20: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
 from version 12, validator batches that carry each block as a signed bundle
@@ -60,6 +60,8 @@ prepared-sigil and coin proof statements, and every verifier checks it
 against its own configured window. Version 18 hashes with SHA3-256 in the
 MORPS fresh-sponge format; it changes every hash, root and signature.
 Version 19 binds payment requests and detached handoffs to the deployment.
+Version 20 makes an address the blinded ID alone; its key only names the
+courier mailbox.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.

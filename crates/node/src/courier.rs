@@ -538,7 +538,7 @@ impl Courier {
         let (subject, t, signature) = authorization_header(headers, 64).ok_or_else(unauthorized)?;
         let opening = AddressOpening::from_bytes(&subject.try_into().expect("64 bytes"))
             .map_err(|_| unauthorized())?;
-        if opening.address() != *address
+        if opening.mailbox() != *address
             || !self.signed(&opening.key, method.as_str(), uri, t, &signature, now)
         {
             return Err(unauthorized());
@@ -562,7 +562,7 @@ impl Courier {
         seal(
             &opening.key,
             None,
-            &envelope_info(self.hrp, Purpose::List, &opening.address()),
+            &envelope_info(self.hrp, Purpose::List, &opening.mailbox()),
             &json,
             &mut rand::rng(),
         )
@@ -691,7 +691,7 @@ async fn post_message(
     let opening = body
         .first_chunk::<64>()
         .and_then(|opening| AddressOpening::from_bytes(opening).ok())
-        .filter(|opening| opening.address() == address);
+        .filter(|opening| opening.mailbox() == address);
     if opening.is_none() {
         return (
             StatusCode::BAD_REQUEST,
@@ -792,7 +792,7 @@ async fn list_many(
         openings.push(opening);
     }
     let lists = blocking(courier.store.clone(), {
-        let addresses: Vec<_> = openings.iter().map(AddressOpening::address).collect();
+        let addresses: Vec<_> = openings.iter().map(AddressOpening::mailbox).collect();
         move |s| {
             addresses
                 .iter()
@@ -1391,7 +1391,7 @@ mod tests {
                 .send("GET", &target, owner.auth("GET", &target), vec![])
                 .await;
             assert_eq!(status, 200);
-            open_list(key, &owner.opening.address(), &body)
+            open_list(key, &owner.opening.mailbox(), &body)
         }
     }
 
@@ -1432,7 +1432,7 @@ mod tests {
 
     impl Owner {
         fn address(&self) -> String {
-            hex::encode(self.opening.address().0)
+            hex::encode(self.opening.mailbox().0)
         }
 
         /// The header for a request signed at `origin` at time `t`.
@@ -1467,8 +1467,8 @@ mod tests {
         let (_, sealed) = server
             .send("GET", &target, alice.auth("GET", &target), vec![])
             .await;
-        assert!(open_list(&bob.key, &alice.opening.address(), &sealed).is_none());
-        assert!(open_list(&alice.key, &bob.opening.address(), &sealed).is_none());
+        assert!(open_list(&bob.key, &alice.opening.mailbox(), &sealed).is_none());
+        assert!(open_list(&alice.key, &bob.opening.mailbox(), &sealed).is_none());
         assert!(server.list(&bob, &bob.key).await.unwrap().is_empty());
 
         let entry = format!("/{}/{id}", alice.address());
@@ -1613,10 +1613,10 @@ mod tests {
         assert_eq!(lists.len(), 3);
         let counts = [(&bob, 1), (&carol, 0), (&alice, 2)];
         for (list, (owner, count)) in lists.iter().zip(counts) {
-            let entries = open_list(&owner.key, &owner.opening.address(), list).unwrap();
+            let entries = open_list(&owner.key, &owner.opening.mailbox(), list).unwrap();
             assert_eq!(entries.len(), count);
         }
-        let entries = open_list(&alice.key, &alice.opening.address(), &lists[2]).unwrap();
+        let entries = open_list(&alice.key, &alice.opening.mailbox(), &lists[2]).unwrap();
         let mut ordered = entries
             .iter()
             .map(|entry| {
@@ -1637,7 +1637,7 @@ mod tests {
             ordered.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
             ids
         );
-        assert!(open_list(&bob.key, &bob.opening.address(), &lists[2]).is_none());
+        assert!(open_list(&bob.key, &bob.opening.mailbox(), &lists[2]).is_none());
 
         // One bad entry fails the batch: another method, a stale time, or
         // a signature by another key.

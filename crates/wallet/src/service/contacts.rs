@@ -688,7 +688,7 @@ impl WalletService {
         };
         if contact.my_card() != mailbox
             || acknowledgement.is_some_and(|(address, time)| {
-                address != self.wallet.address_at(mailbox) || time != rotation.time
+                address != self.wallet.opening_at(mailbox).mailbox() || time != rotation.time
             })
         {
             return Ok(());

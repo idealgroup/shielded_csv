@@ -1225,11 +1225,11 @@ impl GlassWallet {
                     hash: hex::encode(r.hash()),
                     from: r.from,
                     from_name: service.contact(r.from).ok().map(|c| c.name.clone()),
-                    address: hex::encode(r.request.address().to_bytes()),
+                    address: hex::encode(r.request.opening.pays().to_bytes()),
                     amount: r.request.amount.map(|a| a.0),
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
-                    paid: service.has_paid(&r.request.address()),
+                    paid: service.has_paid(&r.request.opening.pays()),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1317,7 +1317,7 @@ impl GlassWallet {
             memo: Option<String>,
         }
         to_js(&View {
-            address: hex::encode(request.address().to_bytes()),
+            address: hex::encode(request.opening.pays().to_bytes()),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,

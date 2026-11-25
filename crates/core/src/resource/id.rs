@@ -38,9 +38,9 @@ impl ID {
         self.randomness.genesis_privkey(&self.ledger_accumulator)
     }
 
-    /// This ID's diversified address at `index` (see [`Address::derive`]).
+    /// This ID's diversified address at `index` (see [`Address::open`]).
     pub fn address(&self, index: u32) -> Address {
-        self.opening(index).address()
+        self.opening(index).pays()
     }
 
     /// The public opening `(Q, b)` of this ID's address at `index`.
@@ -76,7 +76,7 @@ pub(crate) mod tag {
     pub const SALT: u8 = 0x02;
     /// [`IDSeed::address_blind`] — a per-index address blinding factor.
     pub const ADDRESS_BLIND: u8 = 0x03;
-    /// [`Address::derive`] — a diversified address.
+    /// [`Address::mailbox`] — the courier mailbox of an address.
     pub const ADDRESS: u8 = 0x04;
     /// [`IDSeed::master_xpriv`] — the BIP32 master every ephemeral key
     /// descends from.
@@ -211,7 +211,7 @@ pub(crate) mod tag {
 /// ```
 ///
 /// Every address of the account opens to it; the blind that makes an address
-/// unlinkable enters at [`Address::derive`]. Hashing the genesis key in is
+/// unlinkable enters at [`Address::open`]. Hashing the genesis key in is
 /// what fixes an account's first nullifier: two genesis states of one
 /// identity carry the same key, so at most one of them is ever finalised, and
 /// a coin credited to both is spent at most once. The salt keeps the identity
@@ -469,12 +469,12 @@ impl PublicKey {
     }
 }
 
-/// A payment address: a commitment to a per-address key and, blinded, to an
-/// account ID (the spec's Address).
+/// A payment address: a blinded commitment to an account ID (the spec's
+/// Address), or the courier mailbox named after one.
 ///
 /// ```text
-/// b_i       = H(0x14 ‖ identity ‖ blind_i)     (Address::binding)
-/// address_i = H(0x04 ‖ Q_i ‖ b_i)              (Address::derive)
+/// address_i = b_i = H(0x14 ‖ identity ‖ blind_i)   (Address::open, what a coin pays)
+/// mailbox_i = H(0x04 ‖ Q_i ‖ b_i)                  (Address::mailbox)
 /// ```
 ///
 /// where `identity` is [`IDSeed::identity`], `blind_i` is
@@ -483,12 +483,12 @@ impl PublicKey {
 /// belongs to; varying `i` gives **diversified addresses** — many
 /// simultaneously valid, mutually unlinkable addresses for one ID.
 ///
-/// `Q_i` is what a payer verifies a request's signature under and encrypts
-/// courier messages to. The receive relation takes it as a free witness and
-/// only hashes it: binding the address to the account is `b_i`'s job, which
-/// opens against the credited account's own identity. Parties share an
-/// address as its [`AddressOpening`] `(Q, b)`, which shows nothing of the
-/// account.
+/// `Q_i` is the wallet's: what a payer verifies a request's signature under
+/// and encrypts courier messages to, and, with `b_i`, the name of the
+/// courier mailbox those messages are posted to. It is bound to the address
+/// only by the signed request or card that carries both; no relation reads
+/// it. Parties share an address as its [`AddressOpening`] `(Q, b)`, which
+/// shows nothing of the account.
 ///
 /// **Layout is protocol format**: the receiving side re-derives it to check the
 /// spec's "Address belongs to current account" condition — see
@@ -497,8 +497,9 @@ impl PublicKey {
 pub struct Address(pub Digest);
 
 impl Address {
-    /// The address committing to `key` and `binding`.
-    pub fn derive(key: &PublicKey, binding: &Digest) -> Self {
+    /// The courier mailbox of the address `binding` under the key `key`.
+    /// Never a coin's recipient.
+    pub fn mailbox(key: &PublicKey, binding: &Digest) -> Self {
         let mut preimage = [0u8; 65];
         preimage[0] = tag::ADDRESS;
         preimage[1..33].copy_from_slice(&key.to_bytes());
@@ -515,9 +516,9 @@ impl Address {
         hash_bytes(&preimage)
     }
 
-    /// The address under `key` opening to `identity` with `blind`.
-    pub fn open(key: &PublicKey, identity: &Digest, blind: &Digest) -> Self {
-        Self::derive(key, &Self::binding(identity, blind))
+    /// The address opening to `identity` with `blind`: what a coin pays.
+    pub fn open(identity: &Digest, blind: &Digest) -> Self {
+        Self(Self::binding(identity, blind))
     }
 
     pub fn to_bytes(self) -> Digest {
@@ -535,9 +536,15 @@ pub struct AddressOpening {
 }
 
 impl AddressOpening {
-    /// The address this opens: `H_addr(Q, b)`.
-    pub fn address(&self) -> Address {
-        Address::derive(&self.key, &self.binding)
+    /// The courier mailbox this opening names, `H(0x04 ‖ Q ‖ b)`
+    /// ([`Address::mailbox`]).
+    pub fn mailbox(&self) -> Address {
+        Address::mailbox(&self.key, &self.binding)
+    }
+
+    /// The address a coin to this opening pays, `b` ([`Address::open`]).
+    pub fn pays(&self) -> Address {
+        Address(self.binding)
     }
 
     /// `Q ‖ b`.
@@ -810,10 +817,9 @@ mod tests {
             "9425cb4816704245ea2ed37b81df6f05ae1a56e4ec7a8daa36123b5e35695994"
         );
         assert_eq!(
-            hex(&Address::open(
+            hex(&Address::mailbox(
                 &seed.address_key(0).derive_pubkey(),
-                &identity,
-                &seed.address_blind(0)
+                &Address::binding(&identity, &seed.address_blind(0))
             )
             .0),
             "cad96cdffd814f1c9832d4e424eeb5ab7259ede9d813852102fc102469e6b93a"

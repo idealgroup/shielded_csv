@@ -306,9 +306,10 @@ impl PaymentRequest {
         }
     }
 
-    /// The address this request asks to be paid at.
+    /// The courier mailbox of the address this request asks to be paid at
+    /// ([`AddressOpening::mailbox`]); a coin pays `self.opening.pays()`.
     pub fn address(&self) -> Address {
-        self.opening.address()
+        self.opening.mailbox()
     }
 
     /// This request signed by `key`, which must be the key of its address.

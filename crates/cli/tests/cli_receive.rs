@@ -186,7 +186,7 @@ fn pay(
     glass_core::claim::coin::Coin,
     glass_core::transaction::Transaction,
 ) {
-    let coin = w.send(to.address(), amount).unwrap();
+    let coin = w.send(to.pays(), amount).unwrap();
     w.route_last_transfer(None, None, to, None);
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
@@ -549,7 +549,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
     courier
         .post(
-            &bob.address(),
+            &bob.opening().mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &bob.opening_at(0),

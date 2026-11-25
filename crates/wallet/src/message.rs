@@ -138,7 +138,7 @@ pub fn seal_message(
     message: &CourierMessage,
 ) -> Option<Vec<u8>> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
-    let address = to.address();
+    let address = to.mailbox();
     let info = envelope_info(hrp, Purpose::Message, &address);
     if let (Some(sender), CourierMessage::Handoff { handoff }) = (sender, message) {
         let message = attributed_handoff(
@@ -208,7 +208,7 @@ pub fn open_message(
     sender: Option<&PublicKey>,
     envelope: &[u8],
 ) -> Option<CourierMessage> {
-    let info = envelope_info(hrp, Purpose::Message, &opening.address());
+    let info = envelope_info(hrp, Purpose::Message, &opening.mailbox());
     CourierMessage::decode(&open(key, sender, &info, envelope)?)
 }
 
@@ -240,7 +240,7 @@ impl DetachedHandoff {
         sender: Option<&PrivateKey>,
         handoff: CoinHandoff,
     ) -> Option<Self> {
-        let recipient = to.address();
+        let recipient = to.pays();
         if handoff.coin().recipient != recipient {
             return None;
         }
@@ -408,7 +408,7 @@ mod tests {
     fn handoff() -> CoinHandoff {
         let coin = Coin {
             identifier: [1; 32],
-            recipient: card(1).0.address(),
+            recipient: card(1).0.opening.pays(),
             amount: Value(3),
             anchor: StateRoot::empty(),
         };
@@ -536,16 +536,28 @@ mod tests {
                 .parse::<DetachedHandoff>()
                 .is_err()
         );
-        assert!(parsed.open(network, to.address(), &other_key).is_none());
-        assert!(parsed.open(another_network, to.address(), &key).is_none());
-        assert!(parsed.open(network, other.address(), &other_key).is_none());
+        assert!(
+            parsed
+                .open(network, to.opening.pays(), &other_key)
+                .is_none()
+        );
+        assert!(
+            parsed
+                .open(another_network, to.opening.pays(), &key)
+                .is_none()
+        );
+        assert!(
+            parsed
+                .open(network, other.opening.pays(), &other_key)
+                .is_none()
+        );
 
-        let (opened, attribution) = parsed.open(network, to.address(), &key).unwrap();
+        let (opened, attribution) = parsed.open(network, to.opening.pays(), &key).unwrap();
         assert_eq!(opened, handoff);
         let attribution = attribution.unwrap();
         assert!(parsed.verifies_attribution(
             network,
-            to.address(),
+            to.opening.pays(),
             &key,
             &sender.derive_pubkey(),
             &handoff,
@@ -553,7 +565,7 @@ mod tests {
         ));
         assert!(!again.verifies_attribution(
             network,
-            to.address(),
+            to.opening.pays(),
             &key,
             &sender.derive_pubkey(),
             &handoff,
@@ -562,17 +574,17 @@ mod tests {
 
         let mut corrupted = parsed.clone();
         *corrupted.ciphertext.last_mut().unwrap() ^= 1;
-        assert!(corrupted.open(network, to.address(), &key).is_none());
+        assert!(corrupted.open(network, to.opening.pays(), &key).is_none());
         corrupted = parsed;
         corrupted.selector = direct_hash(
             "scsv/direct-selector/v1",
             another_network,
-            to.address(),
+            to.opening.pays(),
             &corrupted.salt,
         );
         assert!(
             corrupted
-                .open(another_network, to.address(), &key)
+                .open(another_network, to.opening.pays(), &key)
                 .is_none()
         );
     }
