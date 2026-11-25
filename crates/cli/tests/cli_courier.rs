@@ -328,7 +328,26 @@ async fn courier_delivery_and_receive_through_the_binary() {
     );
     let mut forged = load(&alice_key).coin_proof(&code.parse().unwrap()).unwrap();
     forged.anchor = StateRoot([0xab; 32]);
-    let first = nodes.courier.list(&bob.opening().mailbox(), 0).unwrap()[0].posted_at;
+    // The courier lists entries in the order they were posted: the payment's
+    // are taken out and posted again after the forged proof, so that it is
+    // tried before the coin is received.
+    let held = nodes.courier.list(&bob.opening().mailbox(), 0).unwrap();
+    let first = held[0].posted_at;
+    let bodies: Vec<_> = held
+        .iter()
+        .map(|e| {
+            let body = nodes
+                .courier
+                .fetch(&bob.opening().mailbox(), &e.id, first)
+                .unwrap()
+                .unwrap();
+            nodes
+                .courier
+                .delete(&bob.opening().mailbox(), &e.id, first)
+                .unwrap();
+            body
+        })
+        .collect();
     nodes
         .courier
         .post(
@@ -342,9 +361,15 @@ async fn courier_delivery_and_receive_through_the_binary() {
                 },
             )
             .unwrap(),
-            first - 1,
+            first,
         )
         .unwrap();
+    for body in &bodies {
+        nodes
+            .courier
+            .post(&bob.opening().mailbox(), body, first)
+            .unwrap();
+    }
     let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     assert!(err.contains("deferred 1"), "{err}");

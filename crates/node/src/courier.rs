@@ -5,7 +5,7 @@
 //! - `GET /health` — liveness.
 //! - `POST /{mailbox}` — store an envelope behind the mailbox's opening,
 //!   deduplicated by content hash; the reply never says whether it was held.
-//! - `GET /{mailbox}` — list entries oldest first, sealed to its mailbox key.
+//! - `GET /{mailbox}` — list entries in posting order, sealed to its mailbox key.
 //! - `GET /{mailbox}/{id}` — fetch the stored envelope.
 //! - `DELETE /{mailbox}/{id}` — delete it; idempotent.
 //! - `POST /list` — list many mailboxes at once.
@@ -372,6 +372,11 @@ impl CourierStore {
 
     /// Store `body` in the mailbox `mailbox`, durably, unless it is already there.
     ///
+    /// It is posted at `now`, or one second after the mailbox's newest entry
+    /// if `now` is not later: entries are listed by their posting time, which
+    /// is only to the second, so each is later than those before it and the
+    /// list is in the order they were posted.
+    ///
     /// The caps are checked before whether the body is held already, so a
     /// full mailbox or store refuses a copy too: the reply never tells a
     /// poster whether an earlier copy is still there, or was read and deleted.
@@ -389,7 +394,9 @@ impl CourierStore {
         let entry = Entry {
             id,
             size: body.len() as u64,
-            posted_at: now,
+            posted_at: entries
+                .last()
+                .map_or(now, |newest| now.max(newest.posted_at.saturating_add(1))),
         };
         if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
@@ -1105,6 +1112,31 @@ mod tests {
         store.post(&address, b"third", 23).unwrap();
         assert_eq!(store.sweep(33).unwrap(), 1);
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Entries posted in one second, or while the clock steps back, are
+    /// still listed in the order they were posted, not by their ids.
+    #[test]
+    fn courier_lists_entries_in_posting_order() {
+        let dir = scratch();
+        let limits = CourierLimits {
+            mailbox_cap: 8,
+            store_cap_bytes: 8 * ENTRY_FLOOR,
+            ..limits()
+        };
+        let store = CourierStore::open(dir.clone(), limits).unwrap();
+        let address = MailboxId([1; 32]);
+        let posted: Vec<_> = [(b"a", 5), (b"b", 5), (b"c", 5), (b"d", 4), (b"e", 9)]
+            .into_iter()
+            .map(|(body, now)| store.post(&address, body, now).unwrap().id)
+            .collect();
+        let listed = store.list(&address, 9).unwrap();
+        assert_eq!(listed.iter().map(|e| e.id).collect::<Vec<_>>(), posted);
+        assert_eq!(
+            listed.iter().map(|e| e.posted_at).collect::<Vec<_>>(),
+            [5, 6, 7, 8, 9]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2890,6 +2890,23 @@ fn envelopes(
         .collect()
 }
 
+/// Post `bodies` to the mailbox `mailbox` ahead of the entries it holds.
+/// The courier lists entries in the order they were posted, so those are
+/// taken out and posted again after `bodies`.
+fn post_ahead(
+    courier: &CourierStore,
+    mailbox: &glass_core::resource::id::MailboxId,
+    bodies: &[Vec<u8>],
+) {
+    let held = envelopes(courier, mailbox);
+    for entry in courier.list(mailbox, 0).unwrap() {
+        courier.delete(mailbox, &entry.id, 0).unwrap();
+    }
+    for body in bodies.iter().chain(&held) {
+        courier.post(mailbox, body, unix_now()).unwrap();
+    }
+}
+
 /// A recipient of `to` that is told who paid.
 fn tell(to: &PaymentRequest, amount: Option<u64>) -> Recipient {
     Recipient {
@@ -4910,15 +4927,15 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     let code = alice.history()[0].coin_code();
     let mut unknown = alice.coin_proof(code).await.unwrap().proof;
     unknown.anchor = StateRoot([0xab; 32]);
-    let first = courier.list(&to, 0).unwrap()[0].posted_at;
-    courier
-        .post(
-            &to,
-            &sealed(&request.opening, CoinHandoff::Proof(Box::new(unknown))),
-            first - 1,
-        )
-        .unwrap();
-    courier.post(&to, b"not a coin proof", first).unwrap();
+    post_ahead(
+        &courier,
+        &to,
+        &[sealed(
+            &request.opening,
+            CoinHandoff::Proof(Box::new(unknown)),
+        )],
+    );
+    courier.post(&to, b"not a coin proof", unix_now()).unwrap();
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), 1);
     assert_eq!(receipts.deferred, 1);
@@ -5066,33 +5083,23 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
         .deliver(paid.ids[0], Destination::Courier(courier_url))
         .await
         .unwrap();
-    // Mallory's entry is listed first.
-    let first = courier.list(&to, 0).unwrap()[0].posted_at;
     let code = mallory.history()[0].coin_code();
     let proof = mallory.coin_proof(code).await.unwrap().proof;
-    courier
-        .post(
-            &to,
-            &sealed(
-                &request.opening,
-                CoinHandoff::Proof(Box::new(proof.clone())),
-            ),
-            first - 1,
-        )
-        .unwrap();
 
     // An intrinsically invalid sender proof is rejected too, rather than
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
     invalid.coin.amount = Value(1);
     assert!(!MOCK.verify_coin(&invalid));
-    courier
-        .post(
-            &to,
-            &sealed(&request.opening, CoinHandoff::Proof(Box::new(invalid))),
-            first - 2,
-        )
-        .unwrap();
+    // Mallory's entries are listed first.
+    post_ahead(
+        &courier,
+        &to,
+        &[
+            sealed(&request.opening, CoinHandoff::Proof(Box::new(invalid))),
+            sealed(&request.opening, CoinHandoff::Proof(Box::new(proof))),
+        ],
+    );
 
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), 1);

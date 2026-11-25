@@ -1181,7 +1181,8 @@ card. The courier sees only the envelope.
 A pull lists the introductions on the public card (`introductions`, session
 memory like requests; the entries stay at the courier until decided), grouping
 those from one card address: each lists the requests they carried
-(`Introduction::requests`). Before acceptance they are not requests from a
+(`Introduction::requests`), in the order the courier lists their entries, which
+is the order they were posted. Before acceptance they are not requests from a
 contact. `accept_introduction(card, name)` issues a card for the introducer and
 posts a `ContactUpdate` to the card the introduction carried, authenticated under
 the public card's key, with the current time, and lists each carried request as a
