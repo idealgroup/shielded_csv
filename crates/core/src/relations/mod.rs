@@ -52,9 +52,13 @@ use self::{
 /// its own public parameters — the consensus window `B` for [`Mock`] — so no
 /// method takes them. The associated types are the proofs the statements
 /// carry; a relation that consumes a predecessor statement decides it with
-/// the same prover. A refused witness is the first violated constraint. The
-/// prover's own bounds let the generic statements and the wallet derive
-/// theirs.
+/// the same prover. A refused witness is the first violated constraint.
+///
+/// A prover computes no state. The next account state is its caller's to
+/// compute (the [`AccountState`] methods) and to pass in as the claimed
+/// state; a state transition returns that same state, unchanged, with the
+/// proof of it. The prover's own bounds let the generic statements and the
+/// wallet derive theirs.
 pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     /// The proof an [`AccountValidityProof`] carries.
     type AccountProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
