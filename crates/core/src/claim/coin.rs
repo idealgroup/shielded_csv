@@ -247,7 +247,10 @@ impl PendingCoin {
 
     /// The coin proof, once the sigil landed: `publication` proves it under
     /// `published_at`, which `chain` proves an extension of the exclusion
-    /// evidence's root ([`CoinProof::prove`]).
+    /// evidence's root ([`CoinProof::prove`]). The publication must match
+    /// the signed sigil, signature included
+    /// ([`InclusionResponse::matches_sigil`]): the relation reads only the
+    /// published fields, so this public helper makes the match itself.
     pub fn complete(
         self,
         publication: InclusionResponse,
@@ -255,6 +258,11 @@ impl PendingCoin {
         chain: MmrConsistencyProof,
         uniqueness_window: u32,
     ) -> Result<CoinProof, RelationError> {
+        if !publication.matches_sigil(&self.prepared.sigil) {
+            return Err(RelationError::Violated(
+                "publication proof does not match the signed sigil",
+            ));
+        }
         CoinProof::prove(
             CoinWitness {
                 prepared: self.prepared,
@@ -364,7 +372,7 @@ impl std::str::FromStr for PendingCoin {
 mod tests {
     use super::*;
     use crate::relations::coin::tests::{B, coin, landed};
-    use crate::testing::{attested, bundle, sigil, validator_key};
+    use crate::testing::{attested, bundle, sigil, validator_key, with_bad_response};
 
     /// A pending coin is checked on delivery the way its proof will be, and
     /// completes into exactly the proof the sender would have made.
@@ -390,6 +398,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(completed, CoinProof::prove(landed.witness(1), B).unwrap());
+    }
+
+    /// Completion matches the signed sigil, not only its published fields: a
+    /// handoff whose sigil carries an invalid signature does not complete,
+    /// even though the publication proves the same published fields
+    /// (the public nonce included).
+    #[test]
+    fn a_pending_coin_with_an_invalid_signature_does_not_complete() {
+        let landed = landed(&[coin(4)]);
+        let mut forged = landed.pending(0);
+        forged.prepared.sigil = with_bad_response(forged.prepared.sigil);
+        assert!(forged.prepared.verify(B));
+        assert!(
+            landed
+                .publication
+                .inclusion
+                .matches_published(&forged.prepared.sigil.published())
+        );
+
+        assert!(
+            forged
+                .complete(
+                    landed.publication.clone(),
+                    landed.publication.root,
+                    landed.chain.clone(),
+                    B,
+                )
+                .is_err()
+        );
     }
 
     /// The two handoffs share one tagged encoding: each round-trips, and

@@ -4863,11 +4863,8 @@ impl WalletService {
         publication: &LocatedPublication,
         uniqueness_window: u32,
     ) -> Result<CoinProof, Error> {
-        // The relation completing it reads no signature: the signed sigil
-        // is matched to the publication here.
-        if !publication.proof.matches_sigil(&pending.prepared.sigil) {
-            return Err(WalletError::CoinProofRejected.into());
-        }
+        // `PendingCoin::complete` matches the signed sigil to the
+        // publication, signature included.
         pending
             .complete(
                 publication.proof.clone(),

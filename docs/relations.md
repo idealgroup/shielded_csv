@@ -50,8 +50,9 @@ inclusion leaf: key, commitment, anchor and public nonce
 caller that runs a relation over a publication first matches the signed
 sigil to it, BIP340 signature included (`InclusionResponse::matches_sigil`),
 so a different response scalar cannot open the same leaf: `Wallet::ratchet`,
-`Wallet::coin_proof`, the wallet service's pending-coin completion and the
-bridge's settlement.
+`Wallet::coin_proof`, `PendingCoin::complete` (so every pending-coin
+completion, the wallet service's and the bridge's included) and the bridge's
+settlement.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a
