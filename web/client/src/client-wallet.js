@@ -54,9 +54,16 @@ const metadata = createWalletMetadata({
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
-const appData = createAppData({ metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage), addressOf: (secret) => GlassWallet.gift_address(network, secret) });
-// The wallet whose app data this tab has put back (`syncAppData`).
+const appData = createAppData({
+  metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage),
+  addressOf: (secret) => GlassWallet.gift_address(network, secret),
+  courierOf: (request) => GlassWallet.parse_request(network, request).courier,
+});
+// The wallet whose app data this tab has put back (`syncAppData`), and the
+// gift rows of its app data this browser could not store: they go back into
+// what the tab writes, since the wallet's copy may be a gift's only secret.
 let appDataMerged = null;
+let appDataCarried = [];
 const DEMO_STARTING_BALANCE = startingBalance(network);
 // The faucet new users get coins from, if this network has one.
 const FAUCET = network.faucet ?? null;
@@ -256,10 +263,14 @@ const UNUSED = "unused";
 // one that decides (`stillUnused`).
 const UNUSED_HINT_KEY = "glass_wallet_unused";
 
+// Whether the copy was written: a full `localStorage` refuses it.
 function setUnusedHint(on) {
   try {
     localStorage.setItem(UNUSED_HINT_KEY, on ? "1" : "0");
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // Whether this browser holds a wallet the user has taken, known without the
@@ -289,8 +300,10 @@ async function stillUnused() {
 // For a stored wallet with no copy of the mark (made by an earlier build):
 // the mark is read once before the wallet is taken, and the copy written
 // either way, so no later page reads it again. Resolves with whether the
-// mark stands; the page then loads again to show the login, or opens the
-// wallet. Resolves false where the copy is already there.
+// mark stands; the page then loads again to show the login (where the copy
+// could not be written, a page loaded again would find none and load again,
+// so the page shows the login in place: `hasTakenWallet` tells which), or
+// opens the wallet. Resolves false where the copy is already there.
 async function settleUnusedHint() {
   try {
     if (localStorage.getItem(UNUSED_HINT_KEY) !== null) return false;
@@ -849,16 +862,21 @@ function startBackground() {
   // One cycle at a time, the next scheduled only once this one has finished:
   // a slow courier then delays the cycle instead of piling calls up in the
   // queue ahead of the user's own.
+  // The next is scheduled whatever this one met: a full `localStorage`
+  // that refuses the time it ran must not stop backups and retries.
   const tick = async () => {
-    const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
-    if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
-      await cycle().catch(() => {});
-      // Whatever changed since the last cycle, this one's changes included.
-      if (backups) await backUp();
-      localStorage.setItem(CYCLED_KEY, String(Date.now()));
+    try {
+      const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
+      if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
+        await cycle().catch(() => {});
+        // Whatever changed since the last cycle, this one's changes included.
+        if (backups) await backUp();
+        try { localStorage.setItem(CYCLED_KEY, String(Date.now())); } catch {}
+      }
+    } finally {
+      const every = network.sequencing === "validator" ? BACKGROUND_MS_VALIDATOR_SEQUENCED : BACKGROUND_MS;
+      if (run === backgroundRun) backgroundTimer = setTimeout(tick, every);
     }
-    const every = network.sequencing === "validator" ? BACKGROUND_MS_VALIDATOR_SEQUENCED : BACKGROUND_MS;
-    if (run === backgroundRun) backgroundTimer = setTimeout(tick, every);
   };
   tick();
   emitWalletEvent({ type: "stream_connected" });
@@ -866,12 +884,30 @@ function startBackground() {
 
 // Back the wallet up; why it failed is kept (`backupError`) until an upload
 // succeeds.
+// A backup whose app data could not be brought level first is made all the
+// same, and said to be incomplete until a later cycle brings it level, with
+// why (`syncAppDataLocked`): the browser's storage refused a write, which
+// freeing some helps, or the unclaimed gifts here are more than a backup's
+// app data holds (`APP_DATA_BUDGET`), where only fewer of them help:
+// everything else, claimed gifts included, was left out before any of them.
+// An unclaimed gift leaves the count once its link is claimed, by whoever
+// it was sent to or by the giver pasting it into Send. Where carried rows
+// (gift records this browser could not write yet) took the room, freeing
+// storage is what helps: they land here and stop being carried.
+const INCOMPLETE_BACKUP = {
+  carried: "backed up, but gift records this browser could not save yet fill the backup, so some unclaimed gift links are left out: free some browser storage so this wallet's gift records can finish restoring",
+  both: "backed up, but gift records this browser could not save yet, and more unclaimed gift links than a backup holds, leave some links out: free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send to take its coins back",
+  storage: "backed up, but the backup may not hold the newest gift links and labels: free some browser storage",
+  budget: "backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, paste one into Send to take its coins back, or remove from Activity those no longer needed",
+};
 async function backUp() {
   const failure = await serialized(async () => {
-    try { await syncAppDataLocked(); } catch {}
+    let short = "storage";
+    try { short = await syncAppDataLocked(); } catch {}
     await requireWallet().back_up();
+    return short;
   }).then(
-    () => null,
+    (short) => (short ? INCOMPLETE_BACKUP[short] : null),
     (e) => String(e?.message || e),
   );
   if (failure !== backupFailure) {
@@ -891,17 +927,46 @@ async function syncAppData() {
   } catch {}
 }
 
-// The same, for a caller in the wallet's queue.
+// The same, for a caller in the wallet's queue. Resolves with null where the
+// blob written holds every gift here, or "budget" where gifts were left out
+// for its size ("carried" where carried rows, kept whole, took the room and
+// the rest would fit once they are stored here, "both" where it would not);
+// throws where it could not be written (storage refused it,
+// or the gifts only the wallet's blob holds do not fit).
 async function syncAppDataLocked() {
   const w = requireWallet();
   const view = metadata.bind();
-  if (appDataMerged !== view.token) {
-    const changed = view.held((held) => appData.merge(w.app_data(), held));
+  // Once per wallet binding the wallet's app data is put back; after that,
+  // while gift rows are carried (a store or status write that failed), they
+  // are tried again by the same path, each dropped once it lands.
+  if (appDataMerged !== view.token || appDataCarried.length) {
+    const before = JSON.stringify(appDataCarried);
+    const raw = appDataMerged !== view.token ? w.app_data() : appData.carriedBlob(appDataCarried);
+    const { changed, unstored } = view.held((held) => appData.merge(raw, held));
     appDataMerged = view.token;
-    if (changed) metadata.refresh();
+    appDataCarried = unstored;
+    // Activity shows a carried status over the record's (`carriedGifts`).
+    if (changed || JSON.stringify(unstored) !== before) metadata.refresh();
   }
-  const encoded = appData.encode(ownedBy(w));
+  const omitted = { gifts: 0, carried: 0 };
+  const encoded = appData.encode(ownedBy(w), appDataCarried, omitted);
+  // Gifts whose only copy is the wallet's blob do not fit beside what is
+  // here: that blob stays as it is, rather than be replaced without them.
+  if (encoded === null) throw new Error("The wallet's app data does not fit what this browser holds");
   if (encoded !== w.app_data()) await w.set_app_data(encoded);
+  if (!omitted.gifts) return null;
+  if (!omitted.carried) return "budget";
+  // "carried" only where the gifts left out would fit once the carried rows
+  // are stored here; "both" where they still would not.
+  const landed = { gifts: 0, carried: 0 };
+  appData.encode(ownedBy(w), appDataCarried, landed, true);
+  return landed.gifts ? "both" : "carried";
+}
+
+// The gift rows of the wallet's app data this browser has not stored yet,
+// or whose status it has not written yet (`syncAppDataLocked`).
+function carriedGifts() {
+  return appDataCarried;
 }
 
 // Why the wallet is not backed up, or null.
@@ -1148,10 +1213,21 @@ async function restoreKeyfile(file) {
 
 // The wallet as a file to keep somewhere safe: the share sheet where the
 // device has one (Files, a password manager, …), else a download. Anyone
-// with the file can spend the wallet.
+// with the file can spend the wallet. The app data is brought level first,
+// so a gift just funded is in the file with its secret, not only its
+// payment. Where that falls short the file is still given, its keyfile being
+// whole, and `stale` says why it may lack gift links and labels: "storage"
+// (a write was refused), "budget" (more gifts than the app data holds) or
+// "carried" (gift records not yet saved here took the room) or "both";
+// false where it holds them all. Resolves with `{ handed, stale }`.
 async function saveKeyfile() {
-  const bytes = await serialized(() => requireWallet().export_keyfile());
-  return shareKeyfile(bytes, `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`);
+  let stale = false;
+  const bytes = await serialized(async () => {
+    try { stale = (await syncAppDataLocked()) ?? false; } catch { stale = "storage"; }
+    return requireWallet().export_keyfile();
+  });
+  const handed = await shareKeyfile(bytes, `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`);
+  return { handed, stale };
 }
 
 // The stored wallet of another network (`storedIsOtherNetwork`) as a file,
@@ -1903,6 +1979,7 @@ export {
   metadata,
   cleanupMetadata,
   backupError,
+  carriedGifts,
   prepareHandoff,
   createLightningInvoice,
   createRequest,

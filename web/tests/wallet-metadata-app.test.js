@@ -37,7 +37,7 @@ const paymentFailure = (message, outcome = "not-made") => Object.assign(new Erro
 const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[aria-label="Queued payment"]')]
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [] } = {}) {
   const faucetOffers = { providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   const stored = new Map();
   const sessionValues = new Map();
@@ -64,14 +64,14 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let removalsBlocked = blockRemovals;
   let cardReadsBlocked = blockCardReads;
   let registryWritesBlocked = blockRegistryWrites;
-  let queueWritesBlocked = false;
+  let queueWritesBlocked = false, removedGiftWritesBlocked = false;
   const storage = {
     getItem(key) {
       if (readsBlocked || (cardReadsBlocked && key.includes("glass_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
       return stored.get(key) ?? null;
     },
     setItem(key, value) {
-      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued"))) {
+      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (removedGiftWritesBlocked && key.includes("glass_removed_gifts"))) {
         throw new DOMException("Storage write blocked", "QuotaExceededError");
       }
       stored.set(key, value);
@@ -111,7 +111,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
-    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => true, settleUnusedHint: async () => false, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
+    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => !markGone, settleUnusedHint: async () => markStands, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
     createWallet: async () => { await opening; return true; },
     takeWallet: async () => { storedWallet = true; return true; },
@@ -147,7 +147,14 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       faucetRequests.push(value);
       return value;
     },
-    pendingGifts: () => [], isGiftSecret: () => false,
+    // `giftSecret`: the one secret that reads as a gift's.
+    pendingGifts: () => [], isGiftSecret: secret => giftSecret !== null && secret === giftSecret,
+    giftStatus: async () => ({ status: "not_ready" }), givenHere: () => true, giftAddress: secret => `addr-${secret}`,
+    // Gift rows the wallet carries that the browser has not written (`carriedGifts`).
+    carriedGifts: () => carriedGifts,
+    // Every gift claim started, by secret.
+    claimed: [],
+    claimGift: async (secret) => { wallet.claimed.push(secret); return { alreadyReceived: false }; },
     // No bridge on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
@@ -201,6 +208,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       },
       cancelRequest: async (id, hash) => {
         contactCalls.push({ name: "cancelRequest", args: [id, hash] });
+        // `book.cancelFailure`: the wallet refuses, or its courier is out of reach.
+        if (book.cancelFailure) throw book.cancelFailure;
         book.sent = book.sent.map(r => r.hash === hash ? { ...r, state: "cancelled" } : r);
       },
       dismissRequest: async hash => {
@@ -235,13 +244,20 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
-      if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({ list: () => [], handlesStorageEvent: () => false }) };
+      // `givenGifts`: the gift records stored in this browser, as the test changes them.
+      if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({
+        list: () => givenGifts, handlesStorageEvent: () => false,
+        remove: (id) => {
+          if (givenGifts.removeFails) throw new DOMException("Storage write blocked", "QuotaExceededError");
+          const at = givenGifts.findIndex((g) => g.id === id); if (at >= 0) givenGifts.splice(at, 1);
+        },
+      }) };
       if (name.includes("captcha")) return {
         GATED: true, CAPTCHA: faucet ? "/create" : null, askCreate: async () => null,
         welcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
         retryWelcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
       };
-      if (name === "./login.jsx" && (newWallet || unusedStored)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
+      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
         // One object, as the real hook's state is: the faucet hook's
         // effects follow its status and providers.
@@ -373,6 +389,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     },
     recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; },
     blockQueueWrites() { queueWritesBlocked = true; },
+    blockRemovedGiftWrites(blocked = true) { removedGiftWritesBlocked = blocked; },
     block() { readsBlocked = true; removalsBlocked = true; },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
     async close() { finishOpen(); await act(async () => { root.unmount(); await tick(); }); host.remove(); },
@@ -2816,6 +2833,29 @@ test("real App: a request a contact sent shows the contact's name, and is dismis
   } finally { await app.close(); }
 });
 
+test("real App: Activity offers no Cancel for a request to a contact still pending, and says when a cancel fails", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [{ ...alice, pending: true }];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "open-hash", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /You asked Alice/);
+    // With nothing to offer, the row does not open.
+    const expandable = () => [...app.host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes("You asked Alice"));
+    assert.equal(expandable(), false, "the wallet refuses to cancel it while Alice is pending");
+    assert.equal(app.button("Cancel the request for ₿ 5"), undefined);
+    // Alice accepted; the wallet then cannot reach her courier.
+    app.book.contacts = [alice];
+    app.book.cancelFailure = new Error("courier unreachable");
+    await app.emit();
+    await app.expand("You asked Alice");
+    await app.click("Cancel the request for ₿ 5");
+    await tick();
+    assert.match(app.host.textContent, /Could not cancel the request/);
+    assert.doesNotMatch(app.host.textContent, /Cancelled/);
+  } finally { await app.close(); }
+});
+
 test("real App: a request alice declined stays in history, greyed, until it is removed from view", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
@@ -2965,6 +3005,170 @@ test("real App: a stored wallet still marked unused shows the login, and Create 
     await app.activate("unused-wallet");
     assert.equal(taken, 1);
     assert.ok(!app.button("Create new wallet"));
+  } finally { await app.close(); }
+});
+
+test("real App: the gift landing over a wallet still marked unused outlives a reload", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  // The link was read and taken out of the address bar; this tab kept its secret.
+  const app = await harness({ unusedStored: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET) });
+  try {
+    assert.match(app.host.textContent, /You've been sent a gift/, "the landing shows, not the login");
+    assert.equal(app.session.getItem("glass_gift_landing"), SECRET, "and keeps the secret for the next reload");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift a restore puts back in this tab shows at once", async () => {
+  const givenGifts = [];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    assert.doesNotMatch(app.host.textContent, /Gift received/);
+    // The merge stored a claimed gift and refreshed the metadata; no storage event comes in this tab.
+    givenGifts.push({ id: "restored", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" });
+    await app.settle(() => app.metadata.refresh());
+    assert.match(app.host.textContent, /Gift received/);
+  } finally { await app.close(); }
+});
+
+test("real App: a wallet whose mark stands but whose copy cannot be written shows the login in place, unopened", async () => {
+  // An earlier build's wallet, no copy of the mark: the mark stands, and the
+  // copy could not be written, so the adapter still counts it as taken.
+  const app = await harness({ markStands: true, unlockStored: () => assert.fail("the unused wallet is not unlocked") });
+  try {
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "the login shows, with no load again");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift link opened where the login shows in place is claimed once Create opens the wallet", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = await harness({ markStands: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET), unlockStored: () => assert.fail("the unused wallet is not unlocked") });
+  try {
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "the login shows in place");
+    assert.deepEqual(app.wallet.claimed, []);
+    await app.click("Create new wallet");
+    await app.activate("new-wallet");
+    await app.settle(() => {});
+    assert.deepEqual(app.wallet.claimed, [SECRET]);
+    assert.doesNotMatch(app.host.textContent, /Opening your gift/);
+  } finally { await app.close(); }
+});
+
+test("real App: a copy left standing whose mark is gone, and that cannot be set to taken, opens the wallet in place", async () => {
+  let unlocks = 0;
+  const app = await harness({ unusedStored: true, markGone: true, unlockStored: () => { unlocks += 1; return Promise.resolve({ unlocked: true }); } });
+  try {
+    await app.settle(() => {});
+    assert.equal(unlocks, 1);
+    assert.ok(!app.button("Create new wallet"), "the wallet shows");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift is removed only once its removal is saved for the backup", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    app.blockRemovedGiftWrites();
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 1, "the gift stays while its removal cannot be saved");
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    app.blockRemovedGiftWrites(false);
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), '["gift-address"]');
+  } finally { await app.close(); }
+});
+
+test("real App: a gift saved before records carried an address is marked at its secret's address, and a failed local removal says so", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const givenGifts = [{ id: "legacy", secret: SECRET, created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  // `removeFails`: the gift store's own write is refused.
+  givenGifts.removeFails = true;
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 1);
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    // The list is as it was (none), so the backup keeps the gift still shown here.
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), null);
+    assert.doesNotMatch(app.host.textContent, /may leave this gift out/);
+    givenGifts.removeFails = false;
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), JSON.stringify([`addr-${SECRET}`]));
+  } finally { await app.close(); }
+});
+
+test("real App: a failed gift removal at the marker cap puts the whole list back", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  givenGifts.removeFails = true;
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  // As many markers as are kept: the new one pushes the oldest out.
+  const full = JSON.stringify(Array.from({ length: 200 }, (_, i) => `removed-${i}`));
+  try {
+    await app.activate("wallet-a");
+    await app.metadata.bind().transact((view) => view.setItem("glass_removed_gifts", full));
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), full, "the marker pushed out is back");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift not claimed in 7 days stays in Activity with its actions; a claimed one that old goes", async () => {
+  const old = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const givenGifts = [
+    { id: "waiting", secret: "0123456789abcdef0123456789abcdef", address: "waiting-address", created: old, amount: 5, status: "ready" },
+    { id: "done", secret: "fedcba9876543210fedcba9876543210", address: "done-address", created: old, amount: 7, status: "claimed" },
+  ];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Gift link/);
+    assert.match(app.host.textContent, /Not claimed in 7 days: its link may no longer work\./);
+    assert.doesNotMatch(app.host.textContent, /Gift received/);
+    await app.expand("Gift link");
+    assert.ok(app.button("Remove"));
+  } finally { await app.close(); }
+});
+
+test("real App: a gift shows the status the wallet carries for it over the one stored here", async () => {
+  const gift = { id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "ready" };
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts: [gift], carriedGifts: [{ secret: gift.secret, status: "claimed" }] });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Gift received/);
+    await app.expand("Gift received");
+    assert.equal(app.button("Gift link"), undefined, "a claimed gift's link is not offered");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift removed while the wallet is opening is marked for the backup once it opens", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  // No wallet metadata bound yet: the wallet is still opening.
+  const app = await harness({ givenGifts });
+  try {
+    assert.equal(app.metadata.identity, null);
+    await app.expand("Gift received");
+    await app.click("Remove");
+    assert.equal(givenGifts.length, 1, "nothing is removed before there is a wallet to mark it in");
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), '["gift-address"]');
   } finally { await app.close(); }
 });
 

@@ -74,9 +74,19 @@ const QUEUED_KEY = "glass_queued";
 // Each giver gift and its status have independent storage entries, so no
 // tab writes another gift's secret from its cached Activity state.
 const givenGiftStore = createGivenGiftStore(localStorage);
+// How long the courier keeps a gift's proof, and so how long a claimed gift
+// stays listed. One not claimed stays, whatever its age, until it is claimed
+// or removed: its secret is still in the backup, which counts it.
 const GIFT_KEPT_MS = 7 * 24 * 3600 * 1000;
+const giftOld = (g) => Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS;
+// A status the backup knows and this browser could not write yet (the
+// wallet carries it, `carriedGifts`) is shown over the record's own.
+const GIFT_RANK = ["not_ready", "ready", "claimed"];
 function readGifts() {
-  return givenGiftStore.list().filter((g) => Date.now() - Date.parse(g.created) < GIFT_KEPT_MS);
+  const carried = new Map((wallet.carriedGifts?.() ?? []).map((g) => [g.secret, g.status]));
+  return givenGiftStore.list()
+    .map((g) => (GIFT_RANK.indexOf(carried.get(g.secret)) > GIFT_RANK.indexOf(g.status) ? { ...g, status: carried.get(g.secret) } : g))
+    .filter((g) => g.status !== "claimed" || !giftOld(g));
 }
 const GIFT_CHECK_MS = 20000;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
@@ -312,15 +322,18 @@ function payUrl(request) {
 }
 
 // Take a link's payload out of the address bar, and so out of the history,
-// once it has been read: a gift's secret or a request.
-function clearProtocolPayload() {
+// once it has been read: a gift's secret or a request (`keys`: which).
+function clearProtocolPayload(keys = ["pay", "gift"]) {
   const url = new URL(location.href);
-  const keys = ["pay", "gift"];
   const fragment = new URLSearchParams(url.hash.slice(1));
   const inFragment = keys.some((key) => fragment.has(key));
   if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
-  // A gift's or request's fragment is its payload.
-  if (inFragment) url.hash = "";
+  // Only the payloads named go: another one beside them (a gift kept only
+  // here) stays for a reload to read.
+  if (inFragment) {
+    for (const key of keys) fragment.delete(key);
+    url.hash = fragment.toString();
+  }
   for (const key of keys) url.searchParams.delete(key);
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
@@ -480,16 +493,21 @@ function inAppBrowser() {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-// The landing's gift secret outlives a reload in this tab (and only this tab):
+// A gift link's secret outlives a reload in this tab (and only this tab):
 // the link is taken out of the address bar as it is read, so a reload would
-// otherwise lose the gift. Kept only while the landing is open: it is cleared
-// once the gift is claimed or the landing dismissed.
+// otherwise lose the gift. Kept until the claim has saved it for the wallet
+// (`claimGift`'s "saved") or the gift is claimed, or the landing dismissed.
 const GIFT_LANDING_KEY = "glass_gift_landing";
+// Whether it was stored (or cleared): a full or blocked `sessionStorage`
+// refuses it.
 const keepLandingGift = (secret) => {
   try {
     if (secret) sessionStorage.setItem(GIFT_LANDING_KEY, secret);
     else sessionStorage.removeItem(GIFT_LANDING_KEY);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 };
 const keptLandingGift = () => {
   try {
@@ -499,14 +517,24 @@ const keptLandingGift = () => {
     return null;
   }
 };
-const linkedGiftSecret = giftFromLink(location.href) ?? (wallet.hasStoredWallet() ? null : keptLandingGift());
+const linkedGiftSecret = giftFromLink(location.href) ?? keptLandingGift();
 const giftLink = linkedGiftSecret ? { secret: linkedGiftSecret } : null;
-// A wallet takes a gift on its own account from here (pending gifts), so the
-// landing keeps it only for a browser with no wallet.
-keepLandingGift(giftLink && !wallet.hasStoredWallet() ? giftLink.secret : null);
+// A wallet takes a gift on its own account (pending gifts) once its claim
+// has saved it; until then this tab's copy is the only one, and where it
+// cannot be kept the link stays in the address bar instead, for a reload to
+// read, until the claim has saved it.
+const giftKept = !giftLink || keepLandingGift(giftLink.secret);
+// The address the page was opened at, link and all: a load again that the
+// boot asks for itself puts it back first (`loadAgain`), so a link taken
+// out of the address bar below is read again, not lost.
+const openedHref = location.href;
+const loadAgain = () => {
+  try { history.replaceState(null, "", openedHref); } catch {}
+  location.reload();
+};
 let pendingProtocolPayment = protocolPayload();
 // Kept here until a wallet is open to take them.
-clearProtocolPayload();
+clearProtocolPayload(giftKept ? ["pay", "gift"] : ["pay"]);
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
@@ -532,21 +560,59 @@ const cache = freshGift || earlyCreate ? { balance: GATED && freshGift ? 0 : wal
 // The opened wallet; every call into it waits on this.
 let opened = null;
 let gifted = null;
+// Where the boot learns the screen it started on is not the one to show and
+// cannot load again for it (the copy of the mark could not be written, so the
+// page that followed would find the same and load again without end): the
+// App shows `bootScreen` once it is set (`showBootScreen`, set by the App).
+let bootScreen = null;
+let showBootScreen = null;
+const switchBootScreen = (next) => {
+  bootScreen = next;
+  showBootScreen?.(next);
+};
+// The login shown in place leaves `opened` pending, and what waits on it
+// from before (a gift link's claim, among others) waits for the wallet the
+// login then opens: `replaceOpened` settles it with that wallet's opening
+// once it has opened.
+let loginInPlace = null;
+const replaceOpened = (next) => {
+  opened = next;
+  next.then((value) => {
+    loginInPlace?.(value);
+    loginInPlace = null;
+  }, () => {});
+  return next;
+};
 if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasTakenWallet())
   // A wallet an earlier build made has no copy of the mark yet: the mark is
   // read before the wallet is taken, and where it stands the page loads
-  // again, which shows the login. An ordinary taken wallet has its copy and
+  // again, which shows the login; where its copy could not be written, the
+  // login shows in this page instead, and the wallet stays unused (never
+  // unlocked, its mark kept). An ordinary taken wallet has its copy and
   // opens at once.
   opened = wallet.settleUnusedHint().then((unused) => {
     if (!unused) return wallet.unlockStored();
-    location.reload();
+    if (!wallet.hasTakenWallet()) loadAgain();
+    else {
+      prepared = GATED ? null : wallet.createWallet({ ahead: true });
+      prepared?.catch(() => {});
+      switchBootScreen("login");
+      return new Promise((resolve) => (loginInPlace = resolve));
+    }
     return new Promise(() => {});
   });
 // The page went by a mark's copy in localStorage; where the mark is gone, it
-// loads again to open the wallet.
-else if (wallet.hasStoredWallet()) wallet.stillUnused().then((unused) => unused || location.reload());
+// loads again to open the wallet, or, where the copy saying so could not be
+// written, opens it in this page.
+else if (wallet.hasStoredWallet()) wallet.stillUnused().then((unused) => {
+  if (unused) return;
+  if (wallet.hasTakenWallet()) return loadAgain();
+  opened = wallet.unlockStored();
+  opened.catch(() => {});
+  switchBootScreen("wallet");
+});
 
 // `opened`, for a call that can wait and try again: when the stored wallet
 // did not unlock only because the copy shared between tabs could not be read
@@ -3895,7 +3961,7 @@ function useGift() {
     try {
       await opened;
       const { alreadyReceived } = await wallet.claimGift(secret, (stage) =>
-        setNotice(
+        stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
           stage === "waiting"
             ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
             : stage === "receiving"
@@ -3903,6 +3969,7 @@ function useGift() {
               : { title: "Moving your gift into your wallet" },
         ),
       );
+      if (keptLandingGift() === secret) keepLandingGift(null);
       setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
     } catch (e) {
       setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
@@ -4097,6 +4164,21 @@ function PreviousNetworkWallet({ onRemoved }) {
 function BackupWords() {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
+  // Why the file just saved may be behind: its app data could not be
+  // brought level (`saveKeyfile`'s `stale`), or it could not be saved.
+  const [fileNote, setFileNote] = useState(null);
+  const saveFile = async () => {
+    setFileNote(null);
+    try {
+      const { handed, stale } = await wallet.saveKeyfile();
+      if (handed && stale === "both") setFileNote("Gift records this browser could not save yet, and more unclaimed gift links than a file holds, leave some links out of it. Free some browser storage so this wallet's gift records can finish restoring, send unclaimed links or paste one into Send to take its coins back, then save it again.");
+      else if (handed && stale === "carried") setFileNote("Gift records this browser could not save yet fill this file, so some unclaimed gift links are left out of it. Free some browser storage so this wallet's gift records can finish restoring, then save it again.");
+      else if (handed && stale === "budget") setFileNote("This wallet has more unclaimed gift links than a file holds, so some are left out of it. Send them, paste one into Send to take its coins back, or remove from Activity those no longer needed, then save it again.");
+      else if (handed && stale) setFileNote("This file may not hold your newest gift links and labels. Free some browser storage, then save it again.");
+    } catch (e) {
+      setFileNote(uiError(e, "Could not save the wallet file"));
+    }
+  };
   // Focus starts on the words, not on × with a ring around it.
   const shown = useRef(null);
   const show = async () => {
@@ -4115,13 +4197,14 @@ function BackupWords() {
         description="These words restore this wallet from its encrypted backup. Anyone with them can spend it."
         footer={
           <>
-            <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
+            <PressDepth onClick={saveFile}>Save wallet file</PressDepth>
             <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
           </>
         }
       >
         <div ref={shown} tabIndex={-1} className="outline-none">
           {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+          {fileNote && <p role="alert" className="mt-3 text-[12px] leading-snug text-red-600 dark:text-red-400">{fileNote}</p>}
         </div>
       </Modal>
     </>
@@ -4365,7 +4448,8 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
 }
 
 // A request between this wallet and a contact, among the history, with how it
-// ended: a request sent reads "You asked <Name>" (Cancel while open) and a
+// ended: a request sent reads "You asked <Name>" (Cancel while open, once the
+// contact has accepted: no `onCancel` while it is pending) and a
 // request received "<Name> requests" (Pay, or Decline, which tells them, while
 // open). One that ended unpaid is greyed, says so, and is expanded for Remove
 // from history, which hides it here only. A sent request that was paid has no
@@ -4375,7 +4459,7 @@ function contactRequestRow(row, { onPay, onDecline, onCancel, onHide }) {
   const actions = row.muted ? (
     <BarAction icon={DELETE_ICON} label="Remove from history" onClick={onHide} />
   ) : row.state !== "open" ? null : row.kind === "sent" ? (
-    <BarAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
+    onCancel && <BarAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
   ) : (
     <>
       <BarAction icon={CLOSE_ICON} label="Decline" name="Decline this request" onClick={onDecline} />
@@ -4405,7 +4489,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, contactCards, onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, contactCards, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // The unclaimed gift whose Remove was tapped once: its row is the only
@@ -4435,7 +4519,9 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
       amount: g.amount,
       status: "GIFT",
       created: g.created,
-      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : "Not claimed yet. Copy the link to share it.",
+      // Past the courier's 7 days its status may not be told any more: the
+      // row stands as last known, and says the link may not work.
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
       gift: g,
       giftHere: here,
     };
@@ -4478,7 +4564,7 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
             if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { onShow: () => onShowRequest(tx.asked), onRemove: () => onRemoveRequest(tx.asked) })} />;
             if (tx.contactRequest) {
               const entry = tx.contactRequest;
-              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { onPay: () => onPay(entry.request), onDecline: () => onDismissRequested(entry), onCancel: () => onCancelRequested(entry), onHide: () => onHideRequested(entry) })} />;
+              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { onPay: () => onPay(entry.request), onDecline: () => onDismissRequested(entry), onCancel: pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry), onHide: () => onHideRequested(entry) })} />;
             }
             const incoming = tx.direction === "INCOMING";
             const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
@@ -4556,7 +4642,7 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
                 right={right}
                 notes={
                   tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
-                    : confirming === tx.id ? <p role="alert" className="text-[12px] leading-snug">Removing deletes the only copy of the link: the {formatBtc(tx.amount)} can't be claimed after.</p>
+                    : confirming === tx.id ? <p role="alert" className="text-[12px] leading-snug">Removing hides this gift here and in future restores, and this browser stops showing its link. A link already shared still works until the gift is claimed or its coins are taken back.</p>
                     : null
                 }
                 actions={actions}
@@ -4643,14 +4729,48 @@ export function App() {
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
   // A removed gift's address is kept with the wallet's app data, so the
-  // backup that still holds the gift does not bring it back.
-  const forgetGift = (g) => {
-    givenGiftStore.remove(g.id);
-    if (!g.address || !metadata.identity) return;
-    metadata.bind().transact((view) => {
-      const saved = JSON.parse(view.getItem(REMOVED_GIFTS_KEY) ?? "[]");
-      if (!saved.includes(g.address)) view.setItem(REMOVED_GIFTS_KEY, JSON.stringify([...saved, g.address].slice(-PAYEES_KEPT)));
-    }).catch(() => {});
+  // backup that still holds the gift does not bring it back: saved first, and
+  // the gift is removed here only once it is, else kept, and the user told.
+  // A record from before records carried an address is marked at the
+  // address its secret names here, as the app data judges it. The marker,
+  // the gift store's removal and, where that fails, putting the list back as
+  // it was (the marker the cap pushed out included) are one change under the
+  // wallet lock, so no other tab's removal comes between them; where even
+  // putting it back fails, the notice says a restore may leave the gift out.
+  // A removal tapped while the wallet is still opening waits for it: the
+  // marker belongs to the wallet's metadata, bound once it is open, and a
+  // gift removed without it would come back from an older backup. One that
+  // still has no wallet to mark it in is not removed.
+  const forgetGift = async (g) => {
+    let restored = true;
+    try {
+      if (!metadata.identity) await Promise.resolve(opened).catch(() => {});
+      if (!metadata.identity) throw new Error("The wallet is not open yet. Try again once it is.");
+      const address = g.address ?? wallet.giftAddress(g.secret);
+      await metadata.bind().transact((view) => {
+        const before = view.getItem(REMOVED_GIFTS_KEY);
+        const saved = JSON.parse(before ?? "[]");
+        const added = !saved.includes(address);
+        if (added) view.setItem(REMOVED_GIFTS_KEY, JSON.stringify([...saved, address].slice(-PAYEES_KEPT)));
+        try {
+          givenGiftStore.remove(g.id);
+        } catch (e) {
+          if (added) {
+            try {
+              if (before === null) view.removeItem(REMOVED_GIFTS_KEY);
+              else view.setItem(REMOVED_GIFTS_KEY, before);
+            } catch {
+              restored = false;
+            }
+          }
+          throw e;
+        }
+      });
+    } catch (e) {
+      const detail = uiError(e, "Browser storage is unavailable");
+      setFailure({ key: Date.now(), title: "Could not remove the gift", detail: restored ? detail : `${detail}. A restore from the backup may leave this gift out.` });
+    }
+    syncGifts();
   };
   // Which network a gift was made on is known once the wasm has loaded: its
   // row is drawn again then.
@@ -4659,10 +4779,17 @@ export function App() {
     Promise.resolve(opened).catch(() => {}).then(() => live && syncGifts());
     return () => void (live = false);
   }, []);
+  // Another tab's change arrives as a storage event; a restore here writes
+  // the gifts it puts back in this document, and says so by refreshing the
+  // metadata (`syncAppData`).
   useEffect(() => {
     const sync = (event) => givenGiftStore.handlesStorageEvent(event) && syncGifts();
     addEventListener("storage", sync);
-    return () => removeEventListener("storage", sync);
+    const unsubscribe = metadata.subscribe(syncGifts);
+    return () => {
+      removeEventListener("storage", sync);
+      unsubscribe();
+    };
   }, []);
   const [request, setRequest] = useState("");
   // The wallet `request` was issued by, and the wallet verified to be
@@ -4940,13 +5067,23 @@ export function App() {
 
   // Where each gift this wallet made stands, until it is claimed: looked up
   // from the refresh, at most every GIFT_CHECK_MS however often that runs,
-  // and never in its way.
+  // and never in its way. One look at a time: a refresh while one is under
+  // way (slow, with many gifts) skips it, so no gift is asked about twice.
   const giftsChecked = useRef(0);
+  const giftsChecking = useRef(false);
   const checkGifts = async () => {
-    if (Date.now() - giftsChecked.current < GIFT_CHECK_MS) return;
+    if (giftsChecking.current || Date.now() - giftsChecked.current < GIFT_CHECK_MS) return;
     giftsChecked.current = Date.now();
+    giftsChecking.current = true;
+    try {
+      await checkEachGift();
+    } finally {
+      giftsChecking.current = false;
+    }
+  };
+  const checkEachGift = async () => {
     for (const g of readGifts()) {
-      if (g.status === "claimed" || Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS) continue;
+      if (g.status === "claimed") continue;
       // A record saved before records carried the address its gift was made
       // at says nothing of its network: it is offered again once this
       // network shows the gift was made here.
@@ -5745,8 +5882,22 @@ export function App() {
   // A wallet Create takes starts afresh once it is known to be the unused
   // one made here: another tab may have taken this browser's wallet first
   // (or restored one), and then it opens here with all that tab keeps.
+  // The boot's own change of screen (`switchBootScreen`), whether it came
+  // before this mounted or after.
+  useEffect(() => {
+    showBootScreen = (next) => {
+      if (next === "wallet") {
+        setBalance(null);
+        setTransfers([]);
+      }
+      setScreen(next);
+    };
+    if (bootScreen) showBootScreen(bootScreen);
+    return () => void (showBootScreen = null);
+  }, []);
+
   const started = (taking) => {
-    opened = taking;
+    replaceOpened(taking);
     taking.then((fresh) => {
       if (!fresh) return;
       milestone("wallet_created");
@@ -5896,7 +6047,8 @@ export function App() {
     backupFailure && (
       <CollapsibleBanner
         key="backup"
-        title="Not backed up"
+        // A backup made whose app data could not be brought level first.
+        title={/^backed up, but/.test(backupFailure) ? "Backup may be incomplete" : "Not backed up"}
         description={/moved on/.test(backupFailure) ? "Another copy of this wallet has moved on since, so this one was not backed up over it." : backupFailure.charAt(0).toUpperCase() + backupFailure.slice(1)}
         icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
         dismissible={false}
@@ -5921,7 +6073,7 @@ export function App() {
             <GiftLanding
               secret={giftLink.secret}
               onCreate={() => {
-                keepLandingGift(null);
+                // The gift stays kept until its claim has saved it.
                 createGiftWallet().then((fresh) => fresh && askFaucet({ first: true }), () => {});
                 setScreen("wallet");
               }}
@@ -5937,8 +6089,7 @@ export function App() {
               onSolve={solve}
               onRestoreFile={async (file) => {
                 try {
-                  opened = wallet.restoreKeyfile(file);
-                  await opened;
+                  await replaceOpened(wallet.restoreKeyfile(file));
                   restored(true);
                 } catch (e) {
                   throw new Error(uiError(e, "This file is not a wallet"));
@@ -5946,9 +6097,8 @@ export function App() {
               }}
               onRestore={async (words) => {
                 try {
-                  opened = wallet.initialize(words);
                   // The words of the wallet stored here open it as it is.
-                  restored((await opened).restored);
+                  restored((await replaceOpened(wallet.initialize(words))).restored);
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }
@@ -6058,6 +6208,8 @@ export function App() {
                                   onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
                                   contactOf={contactOfTransfer}
                                   contactCards={new Set(book.contacts.map((c) => c.card))}
+                                  // The wallet cancels no request sent to a contact still pending.
+                                  pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
                                   onAddContact={(card) => {
                                     setActivityView("contacts");
                                     people.setPanel({ view: "add", card });
@@ -6065,7 +6217,7 @@ export function App() {
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
-                                  onRemoveGift={(g) => { forgetGift(g); syncGifts(); }}
+                                  onRemoveGift={forgetGift}
                                   onShowRequest={(entry) => {
                                     showRequest(entry.request);
                                     openRequest("qr");
@@ -6078,7 +6230,10 @@ export function App() {
                                   }}
                                   onCancelRequested={(entry) => {
                                     setBook((previous) => ({ ...previous, sent: previous.sent.map((r) => (r.hash === entry.hash ? { ...r, state: "cancelled" } : r)) }));
-                                    contactActions.cancelRequest(entry.contact, entry.hash).catch(() => refreshRef.current?.());
+                                    contactActions.cancelRequest(entry.contact, entry.hash).catch((e) => {
+                                      setFailure({ key: Date.now(), title: "Could not cancel the request", detail: uiError(e, "Could not cancel the request") });
+                                      refreshRef.current?.();
+                                    });
                                   }}
                                   onHideRequested={(entry) => hideRequest(entry.hash)}
                                   faucetBusy={faucetBusy}

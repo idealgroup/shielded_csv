@@ -327,6 +327,49 @@ test("a given gift's link is offered only on the network it was made on", async 
   assert.match(main, /if \(!wallet\.givenHere\(g\)\) continue;/);
 });
 
+test("the boot's own reloads put the opened link back first, and the landing keeps its gift where it shows", () => {
+  // The link is taken out of the address bar at boot; a reload the boot asks
+  // for itself (an unused wallet's mark settled) reads it again.
+  assert.match(main, /const openedHref = location\.href;[\s\S]*let pendingProtocolPayment = protocolPayload\(\);\s*\/\/[^\n]*\n\s*clearProtocolPayload\(/);
+  assert.match(main, /const loadAgain = \(\) => \{\s*try \{ history\.replaceState\(null, "", openedHref\); \} catch \{\}\s*location\.reload\(\);/);
+  assert.match(main, /if \(!unused\) return wallet\.unlockStored\(\);\s*if \(!wallet\.hasTakenWallet\(\)\) loadAgain\(\);/);
+  // Where the copy of the mark cannot be written, the boot does not load
+  // again: it shows the login in place, without unlocking the unused
+  // wallet, or opens a wallet whose mark is gone.
+  assert.match(main, /else \{\s*prepared = GATED \? null : wallet\.createWallet\(\{ ahead: true \}\);\s*prepared\?\.catch\(\(\) => \{\}\);\s*switchBootScreen\("login"\);/);
+  assert.match(main, /if \(wallet\.hasTakenWallet\(\)\) return loadAgain\(\);\s*opened = wallet\.unlockStored\(\);\s*opened\.catch\(\(\) => \{\}\);\s*switchBootScreen\("wallet"\);/);
+  // A gift link's secret is kept in this tab until its claim has saved it.
+  assert.match(main, /const linkedGiftSecret = giftFromLink\(location\.href\) \?\? keptLandingGift\(\);/);
+  assert.match(main, /const giftKept = !giftLink \|\| keepLandingGift\(giftLink\.secret\);/);
+  assert.match(main, /stage === "saved" \? \(keptLandingGift\(\) === secret && keepLandingGift\(null\), giftFromLink\(location\.href\) === secret && clearProtocolPayload\(\["gift"\]\)\)/);
+  assert.match(main, /const freshGift = giftLink && !wallet\.hasTakenWallet\(\);/);
+});
+
+test("a gift link whose secret this tab cannot keep stays in the address bar until its claim has saved it", () => {
+  const start = main.indexOf("const GIFT_LANDING_KEY");
+  const end = main.indexOf("const keptLandingGift", start);
+  const context = vm.createContext({ sessionStorage: { setItem() { throw new Error("storage full"); }, removeItem() {} } });
+  vm.runInContext(`${main.slice(start, end)}; globalThis.keep = keepLandingGift;`, context);
+  assert.equal(context.keep(SECRET_A), false);
+  context.sessionStorage = { setItem() {}, removeItem() {} };
+  assert.equal(context.keep(SECRET_A), true);
+  // The boot takes the gift out of the address bar only where it was kept.
+  assert.match(main, /clearProtocolPayload\(giftKept \? \["pay", "gift"\] : \["pay"\]\);/);
+  // And a request's payload only, where `keys` says so.
+  const clearStart = main.indexOf("function clearProtocolPayload(");
+  const clearEnd = main.indexOf("function registerProtocolHandler", clearStart);
+  const replaced = [];
+  const url = vm.createContext({ URL, URLSearchParams, location: { href: `https://wallet.test/#gift=${SECRET_A}` }, history: { replaceState: (...args) => replaced.push(args[2]) } });
+  vm.runInContext(`${main.slice(clearStart, clearEnd)}; clearProtocolPayload(["pay"]);`, url);
+  assert.deepEqual(replaced, []);
+  vm.runInContext(`clearProtocolPayload(["gift"]);`, url);
+  assert.deepEqual(replaced, ["/"]);
+  // A fragment holding a request and the gift: only the request goes.
+  url.location.href = `https://wallet.test/?ref=1#pay=tscsv1request&gift=${SECRET_A}`;
+  vm.runInContext(`clearProtocolPayload(["pay"]);`, url);
+  assert.equal(replaced.at(-1), `/?ref=1#gift=${SECRET_A}`);
+});
+
 test("a gift's address is derived once, however often its row is drawn", () => {
   const context = giftContext();
   let derived = 0;
@@ -349,14 +392,24 @@ test("a gift's address is derived once, however often its row is drawn", () => {
 
 test("reload starts every pending gift and deduplicates the opened link", async () => {
   const claimed = [];
+  // The tab's copy of the link's secret (`keepLandingGift`), kept until its claim has saved it.
+  let kept = SECRET_A;
+  const keptAtSave = [];
   const context = vm.createContext({
     giftLink: { secret: SECRET_A }, freshGift: false,
     opened: Promise.resolve(),
     useState: () => [null, () => {}], useEffect: (effect) => effect(),
+    keptLandingGift: () => kept, keepLandingGift: (secret) => { kept = secret; },
+    giftFromLink: () => null, clearProtocolPayload() {}, location: { href: "https://wallet.test/" },
     wallet: {
       hasStoredWallet: () => true,
       pendingGifts: () => [SECRET_A, SECRET_B],
-      claimGift: async (secret) => { claimed.push(secret); return { alreadyReceived: false }; },
+      claimGift: async (secret, onProgress) => {
+        claimed.push(secret);
+        keptAtSave.push(kept);
+        onProgress("saved");
+        return { alreadyReceived: false };
+      },
     },
   });
   const start = main.indexOf("function useGift() {");
@@ -364,6 +417,19 @@ test("reload starts every pending gift and deduplicates the opened link", async 
   vm.runInContext(`${main.slice(start, end)}; useGift();`, context);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(claimed, [SECRET_A, SECRET_B]);
+  // Held until the claim saved the secret, and gone after.
+  assert.equal(keptAtSave[0], SECRET_A);
+  assert.equal(kept, null);
+});
+
+test("a sweep says its gift is saved for the wallet once its recovery entry is", async () => {
+  const stages = [];
+  const context = giftContext({ sweep: async () => { throw new Error("stop here"); } });
+  await context.sweepGift(SECRET_A, (stage) => {
+    stages.push(stage);
+    if (stage === "saved") assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
+  }).catch(() => {});
+  assert.equal(stages[0], "saved");
 });
 
 test("a gift sweep never starts if its recovery entry cannot be saved", async () => {

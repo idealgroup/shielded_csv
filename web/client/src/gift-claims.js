@@ -152,6 +152,9 @@ export function createGiftClaims({
     // outcome, even if this attempt times out on another network.
     const legacy = storage.getItem(PENDING_GIFT_KEY) === secret;
     if (!legacy) rememberGift(secret);
+    // The secret is kept for this wallet now: a copy the caller holds
+    // elsewhere (the landing's) can go.
+    onProgress("saved");
     const giftNetwork = { ...network, courier: defaultCourier };
     let issued = (await takeRequest()) ?? (await createInvoice()).encoded_invoice;
     // Tabs sweep one at a time: the account signs its state once, and a second
