@@ -32,6 +32,8 @@ pub struct OwnWallet {
 /// only, so rather than stay down until an operator moves it aside,
 /// `wallet/` is set aside, with the service's records in it, and a wallet
 /// made afresh, as the node does with a data directory it cannot resume.
+/// A keyfile of another network, as after a consensus change starts the
+/// network anew, is set aside the same way.
 /// Only the leading format tells an older keyfile from a corrupt one:
 /// corruption that leaves it intact stops the service, corruption of that
 /// one integer cannot be told apart, and either way nothing is deleted.
@@ -39,28 +41,28 @@ pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::R
     let dir = data_dir.join("wallet");
     let keyfile = dir.join("wallet.bin");
     let dir_lock = lock_data_dir(data_dir, service)?;
-    let opened = if keyfile.exists() {
-        if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
-            let aside = set_aside(&dir)?;
-            println!(
-                "the {service}'s wallet was saved by an older version; moved {} to {} and \
-                 starting afresh",
-                dir.display(),
-                aside.display()
-            );
-            None
-        } else {
-            Some(
-                WalletService::open(
-                    network.clone(),
-                    ReqwestTransport::shared(),
-                    Box::new(FileStorage::open(&keyfile)?),
-                )
-                .await?,
-            )
-        }
-    } else {
+    let opened = if !keyfile.exists() {
         None
+    } else if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
+        set_aside_wallet(&dir, service, "was saved by an older version")?;
+        None
+    } else {
+        match WalletService::open(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(FileStorage::open(&keyfile)?),
+        )
+        .await
+        {
+            Ok(wallet) => Some(wallet),
+            // A network started anew (a consensus change) cannot resume a
+            // wallet made on the one before: set aside like an older one.
+            Err(glass_wallet::service::Error::OtherNetwork { .. }) => {
+                set_aside_wallet(&dir, service, "was made on another network")?;
+                None
+            }
+            Err(e) => return Err(e.into()),
+        }
     };
     let wallet = match opened {
         Some(wallet) => wallet,
@@ -79,6 +81,16 @@ pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::R
         dir,
         dir_lock,
     })
+}
+
+fn set_aside_wallet(dir: &Path, service: &str, why: &str) -> anyhow::Result<()> {
+    let aside = set_aside(dir)?;
+    println!(
+        "the {service}'s wallet {why}; moved {} to {} and starting afresh",
+        dir.display(),
+        aside.display()
+    );
+    Ok(())
 }
 
 /// Rename `dir` to `wallet.bak-<unix seconds>` beside it.
