@@ -752,6 +752,14 @@ impl AppendOnlyAccumulator for MmrAccumulator {
         self.peaks()
     }
 
+    fn frontier_root(frontier: &MmrPeaks) -> Digest {
+        frontier.root()
+    }
+
+    fn frontier_len(frontier: &MmrPeaks) -> u64 {
+        frontier.leaf_count()
+    }
+
     fn root_after_append(
         root: &Digest,
         item: &Digest,

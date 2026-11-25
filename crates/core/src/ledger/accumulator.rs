@@ -102,8 +102,9 @@ pub trait InclusionAccumulator: Accumulator {
 pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// Proof that one root extends another by appended leaves.
     type ExtensionProof;
-    /// What an append needs beside the root.
-    type Frontier;
+    /// What an append needs beside the root; its default is the empty
+    /// tree's.
+    type Frontier: Default;
 
     /// The number of leaves `new_root` extends `prev_root` by, if `proof`
     /// shows it an append-only extension of it; `Some(0)` for equal roots
@@ -142,6 +143,12 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
 
     /// The frontier of this tree.
     fn frontier(&self) -> Self::Frontier;
+
+    /// The root of the tree `frontier` is the frontier of.
+    fn frontier_root(frontier: &Self::Frontier) -> Self::Root;
+
+    /// The number of leaves in the tree `frontier` is the frontier of.
+    fn frontier_len(frontier: &Self::Frontier) -> u64;
 
     /// The root after appending `item` to the tree `root` commits to, and
     /// the frontier after it, given `frontier`, that tree's frontier; `None`
