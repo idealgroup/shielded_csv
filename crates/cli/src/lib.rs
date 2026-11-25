@@ -6,4 +6,5 @@
 //! `glass_coins.toml`.
 
 pub mod faucet;
+mod own_wallet;
 pub mod wallet;

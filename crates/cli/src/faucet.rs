@@ -96,8 +96,7 @@ use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, Transfer, Wallet, WalletError, WalletService};
+use glass_wallet::{Direction, Network, Status, Transfer, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
 use privacypass::Nonce;
@@ -833,47 +832,6 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
         .with_state(faucet)
 }
 
-/// Rename the faucet's `wallet/` directory, which it cannot resume, to a
-/// timestamped sibling inside `data_dir`: `wallet.bak-<unix seconds>`, like
-/// the deploy's `node.bak-<time>`.
-fn set_aside(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let aside = dir.with_file_name(format!("wallet.bak-{secs}"));
-    std::fs::rename(dir, &aside).with_context(|| format!("setting aside {}", dir.display()))?;
-    Ok(aside)
-}
-
-/// An exclusive lock on `<data_dir>/faucet.lock`, held while the faucet
-/// opens or sets aside its `wallet/` directory. Creates `data_dir` if need
-/// be. Fails at once if another faucet holds it.
-fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("creating {}", data_dir.display()))?;
-    let path = data_dir.join("faucet.lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    lock.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => anyhow::anyhow!(
-            "another faucet is starting from {}: it holds {}",
-            data_dir.display(),
-            path.display()
-        ),
-        std::fs::TryLockError::Error(e) => e.into(),
-    })?;
-    Ok(lock)
-}
-
 impl Faucet {
     /// Open the faucet's wallet in `[faucet] data_dir`, or create it and mint
     /// it `total`, and the providers whose client id and secret are set.
@@ -930,60 +888,17 @@ impl Faucet {
             .clone()
             .unwrap_or_else(|| PathBuf::from(".data/faucet"));
         // The wallet and its claims live in a subdirectory, so that setting
-        // them aside and the lock below stay inside `data_dir`: the faucet
-        // needs write access to that directory only, not to its parent.
-        let dir = data_dir.join("wallet");
-        let keyfile = dir.join("wallet.bin");
+        // them aside and the lock stay inside `data_dir`: the faucet needs
+        // write access to that directory only, not to its parent. The lock
+        // is held for the rest of this function, over the token records too.
         let chain = network.chain;
         let network_id = network.id();
-        // Held for the rest of this function, so two starts cannot both
-        // find an older keyfile and one rename the other's fresh directory
-        // away. It sits in `data_dir`, beside `wallet/`, which may be renamed
-        // under it; the running wallet is then guarded by its own keyfile
-        // lock as usual.
-        let _dir_lock = lock_data_dir(&data_dir)?;
-        let mut wallet = if keyfile.exists() {
-            // A keyfile format bump (a protocol change) leaves the faucet's
-            // wallet unreadable, like every other wallet's. It held demo
-            // coins only, so rather than stay down until an operator moves
-            // it aside, set `wallet/` aside — the claims with it —
-            // and start afresh, as the node does with a data directory it
-            // cannot resume. Only the leading format tells an older keyfile
-            // from a corrupt one: corruption that leaves it intact stops the
-            // faucet, corruption of that one integer cannot be told apart,
-            // and either way nothing is deleted.
-            if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
-                let aside = set_aside(&dir)?;
-                println!(
-                    "the faucet's wallet was saved by an older version; moved {} to {} and \
-                     starting afresh",
-                    dir.display(),
-                    aside.display()
-                );
-                WalletService::create(
-                    network,
-                    ReqwestTransport::shared(),
-                    Box::new(FileStorage::open(&keyfile)?),
-                )
-                .await?
-                .0
-            } else {
-                WalletService::open(
-                    network,
-                    ReqwestTransport::shared(),
-                    Box::new(FileStorage::open(&keyfile)?),
-                )
-                .await?
-            }
-        } else {
-            WalletService::create(
-                network,
-                ReqwestTransport::shared(),
-                Box::new(FileStorage::open(&keyfile)?),
-            )
-            .await?
-            .0
-        };
+        let crate::own_wallet::OwnWallet {
+            mut wallet,
+            dir,
+            dir_lock: _dir_lock,
+            ..
+        } = crate::own_wallet::open(network, &data_dir, "faucet").await?;
         // Once, into a wallet that never held coins: a crash between its
         // creation and the mint leaves one.
         if wallet.balance() == Value(0) && wallet.history().is_empty() {
@@ -2226,6 +2141,7 @@ async fn redeem(State(faucet): State<Arc<Faucet>>, Json(body): Json<RedeemBody>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glass_wallet::transport::ReqwestTransport;
 
     /// `day` as `YYYY-MM-DD`.
     fn date(day: u32) -> String {
