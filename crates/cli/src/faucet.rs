@@ -94,7 +94,7 @@ use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
+use glass_wallet::{Direction, Network, Status, Transfer, Wallet, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
 use privacypass::Nonce;
@@ -450,6 +450,7 @@ pub struct WelcomeTargets {
 
 /// The welcome queue and the addresses the faucet's wallet has paid: its
 /// sent history, kept as a set so a welcome checks it without the wallet.
+/// Every map is keyed by an address's mailbox ([`sent_mailbox`]).
 /// One lock covers both, so a payout moves a payee from the queue to `paid`
 /// at once and a retry crossing it sees one or the other.
 #[derive(Default)]
@@ -564,18 +565,28 @@ impl Welcomes {
     /// yet, and older ones change status only through [`undelivered`].
     fn record_paid(&mut self, wallet: &WalletService, from: usize) {
         for t in &wallet.history()[from..] {
-            if t.direction == Direction::Sent {
-                self.paid.insert(t.counterparty.0);
+            if let Some(mailbox) = sent_mailbox(t) {
+                self.paid.insert(mailbox);
                 self.payment_coins
-                    .entry(t.counterparty.0)
+                    .entry(mailbox)
                     .or_default()
                     .insert(t.coin);
                 if t.status != Status::Delivered {
-                    self.undelivered.insert(t.counterparty.0);
+                    self.undelivered.insert(mailbox);
                 }
             }
         }
     }
+}
+
+/// The mailbox a sent transfer paid, which keys the welcomes: a request
+/// names its mailbox under its own key, while the address a coin pays is
+/// open to anyone to name. `None` for a received coin, and for a payment
+/// made to no request, which no welcome or claim makes.
+fn sent_mailbox(t: &Transfer) -> Option<AddressDigest> {
+    t.recipient_opening
+        .filter(|_| t.direction == Direction::Sent)
+        .map(|opening| opening.mailbox().0)
 }
 
 /// The payees of `wallet` still awaiting a first delivery. Built before the
@@ -585,8 +596,8 @@ fn undelivered(wallet: &WalletService) -> HashSet<AddressDigest> {
     wallet
         .history()
         .iter()
-        .filter(|t| t.direction == Direction::Sent && t.status != Status::Delivered)
-        .map(|t| t.counterparty.0)
+        .filter(|t| t.status != Status::Delivered)
+        .filter_map(sent_mailbox)
         .collect()
 }
 
@@ -1030,9 +1041,10 @@ impl Faucet {
         // since a later payment could take the id of one never made.
         let (paid, freed) = redeemer
             .recover(|transfer, to| {
-                wallet.history().iter().any(|t| {
-                    t.id == transfer && t.direction == Direction::Sent && t.counterparty.0 == *to
-                })
+                wallet
+                    .history()
+                    .iter()
+                    .any(|t| t.id == transfer && sent_mailbox(t) == Some(*to))
             })
             .await
             .context("settling the claims a restart cut short")?;
@@ -1477,7 +1489,7 @@ impl Faucet {
         let made = wallet.history().len();
         if let Err(e) = self
             .redeemer
-            .paying(nonce, kind, made as u64, &request.opening.pays().0)
+            .paying(nonce, kind, made as u64, &request.address().0)
             .await
         {
             eprintln!("faucet: could not record a claim being paid; not paid: {e:#}");
@@ -1547,11 +1559,7 @@ impl Faucet {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
-        Ok(self
-            .welcomes
-            .lock()
-            .unwrap()
-            .targets(request.opening.pays().0))
+        Ok(self.welcomes.lock().unwrap().targets(request.address().0))
     }
 
     /// Snapshot recovery targets under the admission lock, without waiting
@@ -1563,27 +1571,27 @@ impl Faucet {
         // Under the queue's lock, which a batch paid holds while it takes
         // its welcomes off the queue into `paid`.
         let mut welcomes = self.welcomes.lock().unwrap();
-        if welcomes.paid.contains(&request.opening.pays().0) {
-            welcomes.request_recovery(request.opening.pays().0)?;
+        if welcomes.paid.contains(&request.address().0) {
+            welcomes.request_recovery(request.address().0)?;
             // Publish while holding the queue lock so concurrent admissions
             // cannot overwrite a newer generation with an older one.
             self.recovery_generation
                 .store(welcomes.recovery_sequence, Ordering::Relaxed);
             // A payment whose first delivery is under way is still pending:
             // recovery only replays proofs already Delivered.
-            let status = if welcomes.undelivered.contains(&request.opening.pays().0) {
+            let status = if welcomes.undelivered.contains(&request.address().0) {
                 WelcomeStatus::Pending
             } else {
                 WelcomeStatus::Redelivering
             };
-            let receipt = welcomes.receipt(request.opening.pays().0, 0, status);
+            let receipt = welcomes.receipt(request.address().0, 0, status);
             drop(welcomes);
             self.delivery_due.notify_one();
             return Ok(receipt);
         }
-        if welcomes.queued.contains(&request.opening.pays().0) {
+        if welcomes.queued.contains(&request.address().0) {
             return Ok(welcomes.receipt(
-                request.opening.pays().0,
+                request.address().0,
                 welcomes.queue.len(),
                 WelcomeStatus::Pending,
             ));
@@ -1601,7 +1609,7 @@ impl Faucet {
         if self.balance.load(Ordering::Relaxed) < reserved {
             return Err(Unwelcome::Empty);
         }
-        welcomes.queued.insert(request.opening.pays().0);
+        welcomes.queued.insert(request.address().0);
         welcomes.queue.push_back(request);
         let queued = welcomes.queue.len();
         let receipt = WelcomeReceipt {
@@ -1636,7 +1644,7 @@ impl Faucet {
                 ..
             } = &mut *guard;
             // A claim may have paid a payee since it was queued.
-            queue.retain(|to| !paid.contains(&to.opening.pays().0));
+            queue.retain(|to| !paid.contains(&to.address().0));
             queued.retain(|address| !paid.contains(address));
             if affordable == 0 && !queue.is_empty() {
                 eprintln!(
@@ -1678,7 +1686,7 @@ impl Faucet {
             let mut welcomes = self.welcomes.lock().unwrap();
             for _ in 0..count {
                 let to = welcomes.queue.pop_front().unwrap();
-                welcomes.queued.remove(&to.opening.pays().0);
+                welcomes.queued.remove(&to.address().0);
             }
             welcomes.record_paid(&wallet, made);
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
@@ -1759,7 +1767,8 @@ impl Faucet {
                 // recipient has requested recovery. Only acknowledged payouts
                 // need this explicit replay path.
                 if transfer.status == Status::Delivered
-                    && let Some(ids) = new_batches.get_mut(&transfer.counterparty.0)
+                    && let Some(ids) =
+                        sent_mailbox(transfer).and_then(|mailbox| new_batches.get_mut(&mailbox))
                 {
                     ids.push(transfer.id);
                 }
@@ -2577,12 +2586,12 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn proof_preparation_failures_are_bounded_without_spending_upload_budget() {
+    /// A faucet in a fresh data directory (`dir`, removed by the caller)
+    /// whose wallet has paid one welcome request, its coin not yet final.
+    async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
         use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
         use glass_wallet::storage::MemoryStorage;
-        let dir = std::env::temp_dir().join(format!("glass-proof-retry-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
             courier: Some("http://127.0.0.1:1".into()),
@@ -2603,7 +2612,7 @@ mod tests {
         let section = FaucetSection {
             url: Some("http://127.0.0.1:1".into()),
             app: Some("https://app.test/".into()),
-            data_dir: Some(dir.clone()),
+            data_dir: Some(dir.to_owned()),
             total: Some(5),
             welcome_addr: Some("127.0.0.1:0".into()),
             ..Default::default()
@@ -2626,6 +2635,44 @@ mod tests {
             assert!(wallet.record_delivery(0, true).await.is_err());
             faucet.welcomes.lock().unwrap().record_paid(&wallet, 0);
         }
+        (faucet, request)
+    }
+
+    #[tokio::test]
+    async fn a_request_under_another_key_does_not_reach_a_paid_welcome() {
+        use glass_core::resource::id::PrivateKey;
+        use rand::SeedableRng;
+        let dir = std::env::temp_dir().join(format!("glass-welcome-key-{}", std::process::id()));
+        let (faucet, paid) = paid_welcome(&dir).await;
+        // Anyone can name the address a coin pays, under a key of their own.
+        let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7));
+        let mut impostor = paid.clone();
+        impostor.opening.key = key.derive_pubkey();
+        let impostor = impostor.signed(&key).unwrap().encode().unwrap();
+        assert_eq!(
+            faucet.welcome_targets(&impostor),
+            Ok(WelcomeTargets {
+                payment_coins: Some(Vec::new())
+            }),
+            "another key's request must not read the paid welcome's coins"
+        );
+        assert_eq!(
+            faucet.queue_welcome_status(&impostor),
+            Ok((1, WelcomeStatus::New)),
+            "another key's request is a welcome of its own, not the paid one"
+        );
+        assert_eq!(
+            faucet.queue_welcome_status(&paid.encode().unwrap()),
+            Ok((0, WelcomeStatus::Pending))
+        );
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proof_preparation_failures_are_bounded_without_spending_upload_budget() {
+        let dir = std::env::temp_dir().join(format!("glass-proof-retry-{}", std::process::id()));
+        let (faucet, request) = paid_welcome(&dir).await;
         // The coin exists but cannot be proven until it is finalized. There
         // is no upload to fail and no DeliveryFailed status to rescue it.
         // Its first delivery is still under way, so the retry is pending.
@@ -2637,7 +2684,7 @@ mod tests {
             .await
             .unwrap();
         faucet.welcomes.lock().unwrap().recovery_progress.insert(
-            request.opening.pays().0,
+            request.address().0,
             RecoveryProgress::new(DeliveryBatch::new([0])),
         );
         faucet.deliver_pending().await;
@@ -2647,7 +2694,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .redeliver
-                .contains_key(&request.opening.pays().0)
+                .contains_key(&request.address().0)
         );
         for n in 0..16 {
             faucet
@@ -2658,7 +2705,7 @@ mod tests {
                 .unwrap();
             faucet.deliver_pending().await;
             assert_eq!(
-                faucet.welcomes.lock().unwrap().recovery_progress[&request.opening.pays().0]
+                faucet.welcomes.lock().unwrap().recovery_progress[&request.address().0]
                     .upload_rounds,
                 0,
                 "unrelated wake-ups must not spend this recovery's attempts"
@@ -2668,7 +2715,7 @@ mod tests {
         {
             let mut welcomes = faucet.welcomes.lock().unwrap();
             assert_eq!(
-                welcomes.recovery_progress[&request.opening.pays().0].preparation_failures,
+                welcomes.recovery_progress[&request.address().0].preparation_failures,
                 1
             );
             assert!(
@@ -2683,7 +2730,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .redeliver
-                .contains_key(&request.opening.pays().0)
+                .contains_key(&request.address().0)
         );
         for _ in 2..12 {
             tokio::time::advance(POLL).await;
@@ -2697,13 +2744,9 @@ mod tests {
         assert!(
             !welcomes
                 .recovery_progress
-                .contains_key(&request.opening.pays().0)
+                .contains_key(&request.address().0)
         );
-        assert!(
-            !welcomes
-                .recovery_started
-                .contains_key(&request.opening.pays().0)
-        );
+        assert!(!welcomes.recovery_started.contains_key(&request.address().0));
         drop(welcomes);
         assert_eq!(
             faucet.queue_welcome_status(&request.encode().unwrap()),

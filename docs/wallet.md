@@ -1867,7 +1867,10 @@ payout holds across its network calls. A batch moves its payees from the queue
 to the set under that lock, and a claim's payout adds its payee before it
 releases the wallet; a batch also skips any queued payee a login has paid
 since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
-the address, not the request text: changing its memo does not bypass it. The existing sent history
+the request's mailbox, not the request text: changing its memo does not bypass it. It is not
+keyed by the address alone, which anyone can name in a request signed under a key of their
+own; such a request is another payee, and neither pre-empts nor reads the welcome of the
+wallet whose address it names. The existing sent history
 preserves the decision across restarts, including pending publication and
 failed delivery. An unpaid queue lost on restart can be requested again. This
 is per address and per faucet wallet lifetime, not per person; resetting the
@@ -1934,7 +1937,7 @@ response always means a new admission, even if the browser remembers an old
 claim or recovery at that address.
 
 The optional `payment_coins` field lists every exact coin identifier the
-faucet has already paid to the requested address. The cache is rebuilt from
+faucet has already paid to the request's mailbox. The cache is rebuilt from
 saved sent history and read under the admission lock without waiting for the
 wallet. The list covers all payout kinds, not proof of welcome/claim
 provenance. An empty list means no payout existed at admission; an absent
