@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingLive, pendingKeys, pendingState, standsOpen, readPublications, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingLive, pendingKeys, pendingState, standsOpen, readPublications, publicationPosition, walletPublication, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
 const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
 const pageFrom = (chain, url, byteLimit = Infinity) => {
@@ -411,6 +411,21 @@ test('a wallet link does not read a publication the reader did not open', () => 
   assert.equal(standsOpen('n', 'n', null, true), false);
   assert.equal(standsOpen('n', 'n', 'n', true), true);
   assert.equal(standsOpen('n', 'm', 'm', true), false);
+});
+
+test('a listed key shows only the carrier of its current replacement', () => {
+  const earlier = {txid: 'earlier', height: 1, number: 1};
+  const replacement = {txid: 'replacement', height: 5, number: 4};
+  const loaded = {n: earlier};
+  const lookup = {position: () => earlier};
+  const expired = {id: 'a', txids: [], nullifiers: ['n'], expired: ['n']};
+  const pending = {in_flight: expired, landed: {n: replacement}};
+  const where = (view) => walletPublication(pendingKeys(view), 'n', loaded, lookup, 'l1');
+  assert.deepEqual(where(pending), replacement);
+  assert.equal(where({...pending, landed: {}}), undefined);
+  assert.equal(where({...pending, queued: ['n']}), undefined);
+  assert.equal(where({...pending, additional_in_flight: [{id: 'b', nullifiers: ['n']}]}), undefined);
+  assert.deepEqual(where({}), earlier);
 });
 
 test('a pending list not read yet is partial', () => {

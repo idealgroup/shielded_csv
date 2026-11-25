@@ -22,7 +22,7 @@ def startup_index(path):
         CREATE INDEX unposted ON blocks(batch,ordinal);
         CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB,
             handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]',
-            ingested INTEGER NOT NULL DEFAULT 0, refused TEXT, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
+            ingested INTEGER NOT NULL DEFAULT 0, refused TEXT, accepted TEXT, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
         CREATE TABLE carriers (handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);
     ''')
     db.commit()

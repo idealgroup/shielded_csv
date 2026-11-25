@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
 use glass_core::claim::sigil::{
-    Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
+    Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -233,16 +233,20 @@ enum Event<H> {
     /// is the evidence, when the ingestion established it, that the ledger
     /// refused every sigil of the bundle for good: the ledger root right
     /// after that block, which the evidence holds for only while the ledger
-    /// has it. A refusal is for good when the ledger had each sigil's anchor
-    /// before the block: a stale anchor stays stale, and a spent key is
-    /// spendable again only `B ≥ A` blocks on, when the anchor is stale. A
-    /// sigil whose anchor the ledger did not have yet, as while it catches
-    /// up, may be accepted from a later copy, so its bundle gets none. Absent
-    /// too for an ingestion logged at startup, and in older logs.
+    /// has it. Every anchor must have expired at that root. A key spent
+    /// before its sigil's anchor can become spendable while the anchor is
+    /// still fresh. Startup reconciliation and older logs omit the evidence.
+    /// `accepted` is the ledger root after a block that accepted a sigil of
+    /// the bundle, when this ingestion, or a later copy's, saw one (an event
+    /// for a later copy carries only `accepted`): that the bundle contributed,
+    /// which holds while the ledger has the root, however much it has
+    /// pruned since. A later ingestion that knows none keeps it.
     Ingested {
         bid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted: Option<String>,
     },
     /// A DA reorganisation forked the chain at this height, dropping every
     /// landing above it: a bundle with none left is disconnected until a copy
@@ -598,13 +602,44 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 // holds. That block will not be scanned again, whatever the
                 // ledger made of each sigil: a bundle with a refused sigil is
                 // ingested all the same, as it is without a restart.
+                //
+                // One put back in flight keeps any acceptance on record: a
+                // reorganisation can rewind the scan cursor below the landing
+                // it was accepted from while the ledger keeps the block, and
+                // a bundle signed again is the same bytes. Its retry then
+                // keeps its priority ([`Self::is_dead_payload`]).
                 if self.index.landed(bid) {
+                    let records = published_records(&sigils, self.publisher_pubkey());
+                    let accepted = self.accepted_now(&ledger, &records);
                     self.record(Event::Ingested {
                         bid: hex::encode(bid),
                         refused: None,
+                        accepted,
                     });
                 } else {
                     self.in_flight.insert(bid, sigils);
+                }
+            }
+            // A crash can also leave the checkpoint ahead of the acceptance
+            // of a later copy of a bundle ingested before
+            // ([`Self::mark_accepted`]): that copy landed in the block at
+            // the cursor, the last the ledger checkpointed.
+            if let Some(height) = through {
+                for bytes in self.index.ingested_landed_at(height) {
+                    // Evidence under a root this ledger lacks is another
+                    // history's, as after a rebuild, and counts for nothing.
+                    let Some(bundle) = decode_bundle(&bytes)
+                        .filter(|_| !self.accepted_known(&ledger, hash_bytes(&bytes)))
+                    else {
+                        continue;
+                    };
+                    if let Some(accepted) = self.accepted_now(&ledger, &bundle_records(&bundle)) {
+                        self.record(Event::Ingested {
+                            bid: hex::encode(hash_bytes(&bytes)),
+                            refused: None,
+                            accepted: Some(accepted),
+                        });
+                    }
                 }
             }
         }
@@ -1032,24 +1067,67 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             }
         }
         let bid = hash_bytes(payload);
-        let refused = self
+        if self.accepted_known(&validator, bid) {
+            return false;
+        }
+        if self
             .index
             .refused_under(bid)
-            .is_some_and(|root| validator.history_leaf_count_of(&root).is_some());
-        if self.in_flight.contains_key(&bid) || refused {
+            .is_some_and(|root| validator.history_leaf_count_of(&root).is_some())
+        {
             return true;
         }
-        let (Some(first), Some(last)) = (anchors.iter().min(), anchors.iter().max()) else {
-            return false;
-        };
         let records: Vec<_> = bundle
             .sigils
             .iter()
             .map(|sigil| SigilRecord::published(sigil, bundle.publisher))
             .collect();
-        // A sigil anchored at leaf count `c` can only be in blocks `c..c + A`.
-        let last = last + u64::from(self.config.max_anchor_age) - 1;
-        validator.accepted_none_between(&records, *first, last)
+        match self.landing_range(&validator, &anchors) {
+            // The ledger's own blocks decide, for a bundle in flight too: a
+            // restart after a reorganisation rewound the scan cursor below
+            // its landing puts an accepted bundle back in flight.
+            Some((first, last)) => validator.accepted_none_between(&records, first, last),
+            // Pruned: only a bundle in flight, never ingested since it was
+            // signed, is known to have given nothing.
+            None => self.in_flight.contains_key(&bid),
+        }
+    }
+
+    /// The blocks in which a sigil anchored at one of the leaf counts
+    /// `anchors` could have landed, `c..c + A` for each, when the ledger
+    /// still retains all of them.
+    fn landing_range(&self, validator: &Ledger<S>, anchors: &[u64]) -> Option<(u64, u64)> {
+        let first = *anchors.iter().min()?;
+        let last = anchors.iter().max()? + u64::from(self.config.max_anchor_age) - 1;
+        (validator.first_retained_ordinal() <= first).then_some((first, last))
+    }
+
+    /// Whether the log records that the ledger accepted a sigil of bundle
+    /// `bid` under a root the ledger still has ([`Event::Ingested`]).
+    fn accepted_known(&self, validator: &Ledger<S>, bid: Digest) -> bool {
+        self.index
+            .accepted_under(bid)
+            .is_some_and(|root| validator.history_leaf_count_of(&root).is_some())
+    }
+
+    /// The current root, if the ledger's retained blocks show that it
+    /// accepted one of `sigils`: the `accepted` evidence for an ingestion
+    /// logged at startup.
+    ///
+    /// Only an acceptance is sought, so the search covers whatever part of
+    /// the landing blocks is still retained: a sigil whose anchor the ledger
+    /// does not know cannot have been accepted, and an older sigil's pruned
+    /// blocks do not hide a newer one's acceptance.
+    fn accepted_now(&self, validator: &Ledger<S>, records: &[SigilRecord]) -> Option<String> {
+        let anchors: Vec<_> = records
+            .chunk_by(|a, b| a.anchor == b.anchor)
+            .filter_map(|group| validator.history_leaf_count_of(&group[0].anchor))
+            .collect();
+        let first = (*anchors.iter().min()?).max(validator.first_retained_ordinal());
+        let last = (anchors.iter().max()? + u64::from(self.config.max_anchor_age) - 1)
+            .min(validator.history_leaf_count().checked_sub(1)?);
+        (first <= last && !validator.accepted_none_between(records, first, last))
+            .then(|| hex::encode(validator.root().digest()))
     }
 
     /// The dead sigils in the bundle in flight `bid`: what it carries that
@@ -1353,7 +1431,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
         let payloads: Vec<_> = payloads.into_iter().collect();
-        let landed = self.note_landings(height, &payloads);
+        let (landed, relanded) = self.note_landings(height, &payloads);
         let before = self.validator.lock().unwrap().history_leaf_count();
         let outcome = self
             .validator
@@ -1361,6 +1439,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .unwrap()
             .ingest_block(height, payloads);
         self.mark_ingested(landed, Some(before));
+        self.mark_accepted(relanded, before);
         self.forget_dead_queued();
         outcome
     }
@@ -1377,7 +1456,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
         let payloads: Vec<_> = payloads.into_iter().collect();
-        let landed = self.note_landings(height, &payloads);
+        let (landed, relanded) = self.note_landings(height, &payloads);
         let before = self.validator.lock().unwrap().history_leaf_count();
         let outcome = self
             .validator
@@ -1385,14 +1464,19 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .unwrap()
             .commit_block(height, block_hash, payloads)?;
         self.mark_ingested(landed, Some(before));
+        self.mark_accepted(relanded, before);
         self.forget_dead_queued();
         Ok(outcome)
     }
 
     /// Log matching carriers by their payload digest. Return the L1 bundles
-    /// whose ingestion can be recorded once the ledger commits the block.
-    fn note_landings(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) -> Vec<Digest> {
+    /// whose ingestion can be recorded once the ledger commits the block,
+    /// and the L1 bundles ingested already with no acceptance on record,
+    /// with their records, whose acceptance by this block is to be logged
+    /// ([`Self::mark_accepted`]).
+    fn note_landings(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) -> Relanded {
         let mut landed = Vec::new();
+        let mut relanded = Vec::new();
         let mut seen = HashSet::new();
         for payload in payloads {
             let bid = hash_bytes(payload.as_ref());
@@ -1403,51 +1487,115 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 bid: hex::encode(bid),
                 height,
             });
-            if !ingested && seen.insert(bid) {
+            if !seen.insert(bid) {
+                continue;
+            }
+            if !ingested {
                 landed.push(bid);
+            } else if self.sequencing() == Sequencing::L1
+                && !self.accepted_known(&self.validator.lock().unwrap(), bid)
+                && let Some(bundle) = decode_bundle(payload.as_ref())
+            {
+                relanded.push((bid, bundle_records(&bundle)));
             }
         }
         // Validator blocks were checkpointed at sequencing. Their publication
         // state can be logged in full before the DA scan checkpoint.
         if self.sequencing() == Sequencing::Validator {
             self.mark_ingested(landed, None);
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        landed
+        (landed, relanded)
+    }
+
+    /// Log the acceptance of each of `relanded` by the block just ingested,
+    /// `before` the ledger's leaf count before it, if it accepted one of its
+    /// records. A bundle's first copy can be refused for a time, its anchor
+    /// not reached yet by a ledger catching up or its key spent until the
+    /// window passes, and a later copy accepted: that bundle contributed.
+    fn mark_accepted(&mut self, relanded: Vec<(Digest, Vec<SigilRecord>)>, before: u64) {
+        for (bid, records) in relanded {
+            let accepted = {
+                let ledger = self.validator.lock().unwrap();
+                let tip = ledger.history_leaf_count();
+                (tip > before && !ledger.accepted_none_between(&records, before, tip - 1))
+                    .then(|| hex::encode(ledger.root().digest()))
+            };
+            if accepted.is_some() {
+                self.record(Event::Ingested {
+                    bid: hex::encode(bid),
+                    refused: None,
+                    accepted,
+                });
+            }
+        }
     }
 
     /// Log the ingestion of each of `landed`. Under L1 sequencing `before`
-    /// is the ledger's leaf count before the block. A bundle every sigil of
-    /// which the ledger had the anchor of before the block, and none of
-    /// which the block accepted (or that added no block at all), was refused
-    /// for good, and is logged so under the root after the block: the
-    /// evidence [`Self::is_dead_payload`] keeps once that block is pruned.
+    /// is the ledger's leaf count before the block. A block that accepted a
+    /// sigil of the bundle is logged as `accepted`, under the root after it.
+    /// Record a permanent refusal only if the bundle has no acceptance on
+    /// record, every anchor has expired at the recorded root, and no block
+    /// in which a sigil of it could have landed accepted one. When the
+    /// ledger has pruned some of those blocks only this one is checked, as
+    /// for a bundle judged at its first ingestion.
     fn mark_ingested(&mut self, landed: Vec<Digest>, before: Option<u64>) {
         for bid in landed {
-            let refused = before.and_then(|before| {
-                let ledger = self.validator.lock().unwrap();
-                let sigils = self.in_flight.get(&bid)?;
-                let anchored = sigils.chunk_by(|a, b| a.anchor == b.anchor).all(|group| {
-                    ledger
-                        .history_leaf_count_of(&group[0].anchor)
-                        .is_some_and(|anchor| anchor <= before)
-                });
-                let records: Vec<_> = sigils
-                    .iter()
-                    .map(|sigil| SigilRecord::published(sigil, self.publisher_pubkey()))
-                    .collect();
-                let tip = ledger.history_leaf_count();
-                (anchored
-                    && (tip == before || ledger.accepted_none_between(&records, before, tip - 1)))
-                .then(|| hex::encode(ledger.root().digest()))
-            });
+            let (refused, accepted) = before
+                .and_then(|before| {
+                    let ledger = self.validator.lock().unwrap();
+                    let sigils = self.in_flight.get(&bid)?;
+                    let records = published_records(sigils, self.publisher_pubkey());
+                    let tip = ledger.history_leaf_count();
+                    let root = hex::encode(ledger.root().digest());
+                    if tip > before && !ledger.accepted_none_between(&records, before, tip - 1) {
+                        return Some((None, Some(root)));
+                    }
+                    if self.accepted_known(&ledger, bid) {
+                        return None;
+                    }
+                    let mut anchors = Vec::new();
+                    for group in sigils.chunk_by(|a, b| a.anchor == b.anchor) {
+                        let anchor = ledger.history_leaf_count_of(&group[0].anchor)?;
+                        if self.fresh_after(&ledger, 0, anchor) {
+                            return None;
+                        }
+                        anchors.push(anchor);
+                    }
+                    if let Some((first, last)) = self.landing_range(&ledger, &anchors)
+                        && !ledger.accepted_none_between(&records, first, last)
+                    {
+                        return None;
+                    }
+                    Some((Some(root), None))
+                })
+                .unwrap_or_default();
             self.record(Event::Ingested {
                 bid: hex::encode(bid),
                 refused,
+                accepted,
             });
             self.in_flight.remove(&bid);
         }
     }
+}
+
+/// What [`Publisher::note_landings`] leaves to log once the ledger has
+/// ingested the block: bundles ingested for the first time, and bundles
+/// ingested before with no acceptance on record, with their records.
+type Relanded = (Vec<Digest>, Vec<(Digest, Vec<SigilRecord>)>);
+
+/// The ledger records `sigils` make once accepted from `publisher`'s bundle.
+fn published_records(sigils: &[PublishedSigil], publisher: PublicKey) -> Vec<SigilRecord> {
+    sigils
+        .iter()
+        .map(|sigil| SigilRecord::published(sigil, publisher))
+        .collect()
+}
+
+/// The ledger records a bundle's sigils make once accepted.
+fn bundle_records(bundle: &Bundle) -> Vec<SigilRecord> {
+    published_records(&bundle.sigils, bundle.publisher)
 }
 
 /// From which history ordinal on a sigil under each of `expired` (as
@@ -2098,10 +2246,295 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A refusal is evidence for good only when the ledger had every
-    /// sigil's anchor before the block: one whose anchor it lacked, as while
-    /// it catches up, may be accepted from a later copy, so its bundle is
-    /// not logged as refused.
+    /// A reorganisation rewinds the scan cursor below the landing of a
+    /// bundle the ledger accepted, and the ledger keeps the block. A retry
+    /// lands, and the process dies before that block is checkpointed: the
+    /// restart drops every landing of the accepted bundle and puts it back
+    /// in flight, but its retry keeps its priority, both then and after the
+    /// retry's block, refused since its sigils are in the ledger already, is
+    /// scanned again.
+    #[tokio::test]
+    async fn a_restart_below_an_accepted_landing_keeps_its_retry_first() {
+        let dir = std::env::temp_dir().join(format!("glass-orphan-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        let bytes = {
+            let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+            let bytes = da.payloads(0).unwrap().remove(0);
+            assert_eq!(
+                publisher
+                    .commit_block(1, [1; 32], [&bytes])
+                    .unwrap()
+                    .accepted,
+                1
+            );
+            advance(&mut publisher, 2, 4);
+            // The node's reorg order: publisher log, then the scan trail.
+            publisher.reorganised(0);
+            publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .rewind_trail(0)
+                .unwrap();
+            assert!(!publisher.is_dead_payload(&bytes));
+            publisher.note_landings(1, std::slice::from_ref(&bytes));
+            bytes
+        };
+        let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+        assert_eq!(publisher.in_flight_bundles().len(), 1, "back in flight");
+        assert!(!publisher.is_dead_payload(&bytes));
+        let again = publisher.commit_block(1, [11; 32], [&bytes]).unwrap();
+        assert_eq!(again.accepted, 0);
+        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert!(!publisher.is_dead_payload(&bytes));
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As above, but the reorganisation is one block deep and ordinary
+    /// growth then prunes the block that accepted the bundle, so the ledger
+    /// can no longer show it. The acceptance logged at its ingestion still
+    /// keeps its retry first across the restart, and the rescan logs no
+    /// refusal.
+    #[tokio::test]
+    async fn an_accepted_bundle_keeps_its_retry_first_after_its_block_is_pruned() {
+        let dir = std::env::temp_dir().join(format!("glass-orphan-pruned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        let bytes = {
+            let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+            let bytes = da.payloads(0).unwrap().remove(0);
+            assert_eq!(
+                publisher
+                    .commit_block(1, [1; 32], [&bytes])
+                    .unwrap()
+                    .accepted,
+                1
+            );
+            publisher.reorganised(0);
+            publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .rewind_trail(0)
+                .unwrap();
+            advance(&mut publisher, 1, 12);
+            {
+                let ledger = publisher.validator().lock().unwrap();
+                assert!(ledger.first_retained_ordinal() > 1, "its block is pruned");
+            }
+            assert!(!publisher.is_dead_payload(&bytes));
+            publisher.note_landings(13, std::slice::from_ref(&bytes));
+            bytes
+        };
+        let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+        assert_eq!(publisher.in_flight_bundles().len(), 1, "back in flight");
+        assert!(!publisher.is_dead_payload(&bytes));
+        publisher.commit_block(13, [13; 32], [&bytes]).unwrap();
+        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert!(!publisher.is_dead_payload(&bytes));
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash after the checkpoint of the block that ingested a bundle with
+    /// sigils under two anchors, the older dead there and the newer
+    /// accepted, and once the older anchor's first landing block is pruned:
+    /// startup still finds the newer sigil's acceptance in the retained
+    /// blocks and logs it.
+    #[tokio::test]
+    async fn startup_finds_a_mixed_anchor_bundles_acceptance_past_pruning() {
+        use glass_core::testing::sigil_anchored;
+        let dir = std::env::temp_dir().join(format!("glass-mixed-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        let config = PublisherConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 4,
+            ..short(8)
+        };
+        let bytes = {
+            let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+            advance(&mut publisher, 1, 2);
+            let anchor = root(&publisher);
+            publisher.submit(sigil(1)).unwrap();
+            publisher.submit(sigil_anchored(2, anchor)).unwrap();
+            publisher.flush().await.unwrap();
+            let bytes = da.payloads(0).unwrap().remove(0);
+            advance(&mut publisher, 3, 2);
+            // Landed and checkpointed; the process dies before the ingestion
+            // is logged.
+            publisher.note_landings(5, std::slice::from_ref(&bytes));
+            let ledger = publisher.validator();
+            let mut ledger = ledger.lock().unwrap();
+            let outcome = ledger.commit_block(5, [5; 32], [&bytes]).unwrap();
+            assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+            assert!(
+                ledger.first_retained_ordinal() > 1,
+                "the older range is cut"
+            );
+            drop(ledger);
+            bytes
+        };
+        let publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
+        assert!(publisher.in_flight_bundles().is_empty());
+        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signing the same bytes again, as a resubmission of a sigil it already
+    /// carries makes the next flush do, keeps the acceptance on record: once
+    /// a reorganisation orphans the accepted carrier and the ledger prunes
+    /// its block, the retry still keeps its priority.
+    #[tokio::test]
+    async fn signing_a_bundle_again_keeps_its_acceptance() {
+        let dir =
+            std::env::temp_dir().join(format!("glass-resigned-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        let bytes = da.payloads(0).unwrap().remove(0);
+        assert_eq!(
+            publisher
+                .commit_block(1, [1; 32], [&bytes])
+                .unwrap()
+                .accepted,
+            1
+        );
+        publisher.record(Event::Published {
+            bytes: hex::encode(&bytes),
+        });
+        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        publisher.reorganised(0);
+        publisher
+            .validator()
+            .lock()
+            .unwrap()
+            .rewind_trail(0)
+            .unwrap();
+        advance(&mut publisher, 1, 12);
+        assert!(
+            publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .first_retained_ordinal()
+                > 1
+        );
+        assert!(!publisher.is_dead_payload(&bytes));
+        drop(publisher);
+        let reopened = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
+        assert!(!reopened.is_dead_payload(&bytes));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spent_refusal_during_rebuild_preserves_an_accepted_bundles_retry() {
+        use glass_core::testing::{sigil_anchored, test_publisher};
+        let dir = std::env::temp_dir().join(format!("glass-spent-refusal-{}", std::process::id()));
+        let config = PublisherConfig {
+            uniqueness_window: 2,
+            max_anchor_age: 2,
+            ..short(8)
+        };
+        let earlier = bundle(&[sigil(1)]);
+        let (bytes, filler) = {
+            let mut publisher = Publisher::new(MemoryDa::default(), config, test_publisher());
+            publisher.persist(&dir).unwrap();
+            let anchor = publisher.ingest_block(1, [&earlier]).root;
+            let filler = bundle(&[sigil_anchored(100, anchor)]);
+            assert_eq!(publisher.ingest_block(2, [&filler]).accepted, 1);
+            publisher.submit(sigil_anchored(1, anchor)).unwrap();
+            (publisher.next_bundle().unwrap().1, filler)
+        };
+
+        // Rebuild from the signed log. This time the bundle arrives before
+        // the filler, while the original spend still blocks the key.
+        let mut publisher = Publisher::new(MemoryDa::default(), config, test_publisher());
+        publisher.persist(&dir).unwrap();
+        publisher.commit_block(1, [1; 32], [&earlier]).unwrap();
+        let first = publisher.commit_block(2, [2; 32], [&bytes]).unwrap();
+        assert_eq!((first.accepted, first.rejected), (0, 1));
+        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+
+        publisher.reorganised(1);
+        publisher
+            .validator()
+            .lock()
+            .unwrap()
+            .rewind_trail(1)
+            .unwrap();
+        publisher.commit_block(2, [22; 32], [&filler]).unwrap();
+        assert_eq!(
+            publisher
+                .commit_block(3, [3; 32], [&bytes])
+                .unwrap()
+                .accepted,
+            1
+        );
+        // The first copy marked it ingested; this one's acceptance is logged
+        // all the same, and outlasts the block's pruning.
+        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        publisher.reorganised(2);
+        publisher
+            .validator()
+            .lock()
+            .unwrap()
+            .rewind_trail(2)
+            .unwrap();
+        assert!(
+            !publisher.is_dead_payload(&bytes),
+            "the accepted carrier must be retried first"
+        );
+        drop(publisher);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A bundle the ledger accepted, whose carrier a reorganisation then
+    /// orphaned while the ledger kept its block, is refused in every later
+    /// block, its sigils being in the ledger already. Refusal is judged only
+    /// at a bundle's first ingestion, so that later refusal leaves no
+    /// evidence and its retry keeps its priority.
+    #[test]
+    fn a_refused_copy_of_an_accepted_bundle_is_not_evidence() {
+        use glass_core::testing::{sigil_anchored, test_publisher};
+        let mut publisher = Publisher::new(MemoryDa::default(), short(8), test_publisher());
+        publisher.submit(sigil(1)).unwrap();
+        let (bid, bytes) = publisher.next_bundle().unwrap();
+        assert_eq!(publisher.ingest_block(1, [&bytes]).accepted, 1);
+        for height in 2..=5 {
+            let root = root(&publisher);
+            let filler = bundle(&[sigil_anchored(1_000 + u128::from(height), root)]);
+            assert_eq!(publisher.ingest_block(height, [&filler]).accepted, 1);
+        }
+        publisher.reorganised(0);
+        assert!(!publisher.is_dead_payload(&bytes));
+
+        // The retry lands after its anchor expired, and is refused.
+        let again = publisher.ingest_block(6, [&bytes]);
+        assert_eq!((again.accepted, again.rejected), (0, 1));
+        assert!(publisher.is_dead(&publisher.validator().lock().unwrap(), &sigil(1).anchor));
+        assert_eq!(publisher.index.refused_under(bid), None);
+
+        publisher.reorganised(5);
+        assert!(!publisher.is_dead_payload(&bytes));
+    }
+
+    /// A ledger still catching up can accept a later copy once it knows
+    /// the anchor.
     #[tokio::test]
     async fn a_refusal_for_an_anchor_not_yet_known_is_not_evidence() {
         let da = MemoryDa::default();
@@ -4138,6 +4571,86 @@ mod tests {
         Ok(publisher)
     }
 
+    /// A ledger rebuilt to another history keeps the log, whose acceptance
+    /// evidence names roots the new ledger lacks. A copy the new ledger
+    /// accepts is logged as accepted all the same, both when the scan
+    /// ingests it and when a crash after its checkpoint leaves that to
+    /// startup.
+    #[tokio::test]
+    async fn acceptance_under_another_history_is_recorded_again() {
+        use glass_core::testing::sigil_anchored;
+        let base = std::env::temp_dir().join(format!("glass-stale-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let log = base.join("log");
+        let mut publisher = l1_publisher(&da, &base.join("ledger"), &log).unwrap();
+        let genesis = root(&publisher);
+        for i in 1..=2 {
+            publisher.submit(sigil(i)).unwrap();
+            assert_eq!(publish_and_commit(&mut publisher).await.accepted, 1);
+        }
+        drop(publisher);
+        let bytes = da.payloads(0).unwrap().remove(0);
+        let bid = hash_bytes(&bytes);
+        let filler = bundle(&[sigil_anchored(100, genesis)]);
+        let copy = |to: &Path| {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(&log).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        let current = |publisher: &Publisher<MemoryDa>| {
+            let root = publisher.index.accepted_under(bid).unwrap();
+            publisher
+                .validator()
+                .lock()
+                .unwrap()
+                .history_leaf_count_of(&root)
+                .is_some()
+        };
+
+        // The scan ingests the copy.
+        let scanned = base.join("log-scanned");
+        copy(&scanned);
+        let mut publisher = l1_publisher(&da, &base.join("rebuilt"), &scanned).unwrap();
+        assert!(
+            publisher.index.accepted_under(bid).is_some(),
+            "the old evidence"
+        );
+        assert!(!current(&publisher));
+        publisher.commit_block(0, [7; 32], [&filler]).unwrap();
+        assert_eq!(
+            publisher
+                .commit_block(1, [8; 32], [&bytes])
+                .unwrap()
+                .accepted,
+            1
+        );
+        assert!(current(&publisher));
+        drop(publisher);
+
+        // The process dies after the checkpoint of the copy's block.
+        let crashed = base.join("log-crashed");
+        copy(&crashed);
+        let rebuilt = base.join("rebuilt-crashed");
+        let mut publisher = l1_publisher(&da, &rebuilt, &crashed).unwrap();
+        publisher.commit_block(0, [7; 32], [&filler]).unwrap();
+        publisher.note_landings(1, std::slice::from_ref(&bytes));
+        let outcome = publisher
+            .validator()
+            .lock()
+            .unwrap()
+            .commit_block(1, [8; 32], [&bytes])
+            .unwrap();
+        assert_eq!(outcome.accepted, 1);
+        drop(publisher);
+        let publisher = l1_publisher(&da, &rebuilt, &crashed).unwrap();
+        assert!(current(&publisher));
+        drop(publisher);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     /// Flush one bundle and commit the block it landed in.
     async fn publish_and_commit(publisher: &mut Publisher<MemoryDa>) -> BlockOutcome {
         let handles = publisher.flush().await.unwrap();
@@ -4295,7 +4808,7 @@ mod tests {
         let landed = publisher.note_landings(0, &da.payloads(0).unwrap());
         // Also cover the older log order, which marked its single bundle
         // ingested before checkpointing, and knew nothing of what it added.
-        publisher.mark_ingested(landed, None);
+        publisher.mark_ingested(landed.0, None);
         assert!(publisher.watched().is_empty());
         drop(publisher);
         let last_event = || {

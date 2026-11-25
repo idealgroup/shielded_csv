@@ -132,7 +132,7 @@ impl Pending {
     /// a nullifier accepted under, the replacement's is the one of the
     /// earliest block at or after its start, by ledger ordinal, whatever
     /// the DA heights; its carrier is the one the index has under that root.
-    /// A handful of map lookups per nullifier, however long the history.
+    /// Only indexed acceptances of the listed keys need ordinal lookups.
     fn locate_expired(&mut self, index: &PublicationIndex) {
         let Some(ordinal) = &self.replacements.ordinal else {
             return;
@@ -1408,7 +1408,9 @@ mod tests {
                 .is_spent(&sigil(1).nullifier())
         );
 
-        let mut pending = pending_from(Arc::new(tokio::sync::Mutex::new(publisher)))().await;
+        let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+        let read_pending = pending_from(publisher.clone());
+        let mut pending = read_pending().await;
         pending.locate_expired(&index);
 
         let hex = |i| sigil(i).nullifier().to_string();
@@ -1425,6 +1427,24 @@ mod tests {
             "tx7"
         );
         assert!(!pending.landed.contains_key(&hex(2)), "an earlier use");
+
+        // Remove the replacement's only carrier. Its ledger block still
+        // exists, even if a later spend under the same key gets a carrier.
+        index.rewind_after(4).unwrap();
+        {
+            let mut publisher = publisher.lock().await;
+            publisher.reorganised(4);
+            let reuse = bundle(&[sigil_anchored(1, root(&publisher))]);
+            assert_eq!(publisher.ingest_block(6, [&reuse]).accepted, 1);
+            record(&publisher, 6, &reuse);
+        }
+        let mut pending = read_pending().await;
+        pending.locate_expired(&index);
+        assert_eq!(
+            index.publication(&sigil(1).nullifier().0).unwrap().txid,
+            "tx6"
+        );
+        assert!(!pending.landed.contains_key(&hex(1)));
     }
 
     /// `/pending` lists the first `MAX_PENDING` queued nullifiers and counts

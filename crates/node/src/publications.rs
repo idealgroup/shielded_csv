@@ -35,6 +35,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use hex::FromHex;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::{parse_nullifier, reading};
@@ -312,8 +313,9 @@ struct Inner {
     /// Nullifier hex → every root under which a sigil under it was
     /// accepted, as the scan verified against the ledger: each use of the
     /// key, which consensus allows again after `B` blocks, kept whatever the
-    /// ledger's retention.
-    accepted_under: HashMap<String, Vec<String>>,
+    /// ledger's retention. DA rewinds remove carriers but preserve these
+    /// acceptance roots. Readers check them against the current ledger.
+    accepted_under: HashMap<String, HashSet<Digest>>,
     /// The blocks that hold a bundle landing there now, in order: block
     /// `landed[i]` is number `i + 1`. Kept as blocks are inserted, so a
     /// listing reads only its page.
@@ -444,11 +446,7 @@ impl PublicationIndex {
             .get(&hex::encode(nullifier))
             .into_iter()
             .flatten()
-            .filter_map(|root| {
-                Some(StateRoot(
-                    <[u8; 32]>::try_from(hex::decode(root).ok()?).ok()?,
-                ))
-            })
+            .map(|&root| StateRoot(root))
             .collect()
     }
 
@@ -635,7 +633,6 @@ impl Inner {
         self.by_ordinal.clear();
         self.by_nullifier.clear();
         self.by_root_nullifier.clear();
-        self.accepted_under.clear();
         self.landed.clear();
         self.seen.clear();
         for block in retained {
@@ -684,15 +681,18 @@ impl Inner {
         // Earlier blocks a bundle here lands again, which may no longer hold
         // one that lands there.
         let mut relanded = Vec::new();
+        let acceptance_root = Digest::from_hex(&block.root).ok();
         for (t, tx) in block.txs.iter().enumerate() {
             // Individual locations follow the latest carrier and move
             // independently of the complete-block evidence in by_root.
             for nullifier in &tx.nullifiers {
                 self.by_root_nullifier
                     .insert((block.root.clone(), nullifier.clone()), (b, t));
-                let roots = self.accepted_under.entry(nullifier.clone()).or_default();
-                if !roots.contains(&block.root) {
-                    roots.push(block.root.clone());
+                if let Some(root) = acceptance_root {
+                    self.accepted_under
+                        .entry(nullifier.clone())
+                        .or_default()
+                        .insert(root);
                 }
                 if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
                     && earlier < b
@@ -1525,6 +1525,10 @@ mod tests {
         let index = PublicationIndex::open(&dir).unwrap();
         assert_eq!(index.landed_blocks(), 0);
         assert!(index.publications_at(&StateRoot([1; 32])).is_none());
+        assert_eq!(
+            index.accepted_under(&sigil(1).nullifier().0),
+            vec![StateRoot([1; 32])]
+        );
         drop(index);
         std::fs::remove_dir_all(dir).unwrap();
         // A rewind event requires its explicit key, even when its value is

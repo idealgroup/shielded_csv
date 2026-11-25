@@ -130,6 +130,16 @@ export function pendingState({ queued, flying, listed }, nullifier, partial) {
   return listed.has(nullifier) ? "Expired" : "Not landed yet";
 }
 
+// A block listing or saved lookup can describe an earlier use of the key.
+// For a listed key, only the publisher identifies its landed replacement.
+export function walletPublication(keys, nullifier, loaded, lookup, sequencing) {
+  if (keys.listed.has(nullifier)) {
+    if (keys.queued.has(nullifier) || keys.flying.has(nullifier)) return undefined;
+    return publicationPosition(keys.landed[nullifier], sequencing);
+  }
+  return loaded[nullifier] ?? lookup.position(nullifier, sequencing);
+}
+
 // Whether a row stands open, so that its publication is read. A row the
 // reader opened does. The row a wallet link opens by itself does too, except
 // when its location is the one `/pending` gave for an expired key's

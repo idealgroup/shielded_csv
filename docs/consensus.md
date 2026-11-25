@@ -398,13 +398,14 @@ replacement is the first sigil under the nullifier that a block at or after
 the newest expired anchor listed for it accepted, by ledger ordinal, and its
 carrier is the one the publication index holds under the root after that
 block. The publication index keeps, by nullifier, every root a sigil under
-it was accepted under, as its scan verified against the ledger, so the
-lookup is a few map reads per expired key, however long the history, and
-finds a replacement that has left the uniqueness window as long as the index
-holds its carrier. A DA height decides nothing: a reorganisation can land
-the replacement at a height no greater than the anchor's block, and a later
-copy of an earlier use of the key, which consensus allows again after `B`
-blocks, is not a replacement.
+it was accepted under, as its scan verified against the ledger. A lookup
+checks the indexed roots for that key against the current ledger history.
+It can find a replacement after it leaves the uniqueness window. If a DA
+reorganisation removes its last carrier, the index retains the acceptance
+root and omits the location until it verifies another carrier of that root
+and key. A replacement can land at a DA height at or below its anchor's
+block after a reorganisation. A later carrier of an earlier use of the key
+still refers to the earlier acceptance.
 
 A bundle that is dead throughout and gave the ledger nothing is watched and
 retried like any other, but a DA backend that cannot say whether it has the
@@ -417,27 +418,39 @@ So does one a block accepted a sigil of, however old its anchors, when a DA
 reorganisation has disconnected it: a node rebuilding the ledger needs it
 back ahead of the bundles that build on it, and the DA height it lands at is
 committed in the block's history leaf. That a bundle gave nothing must be
-certain (`Publisher::is_dead_payload`): a bundle in flight was never
-ingested. For one that landed and was disconnected, the publisher logged at
-its first ingestion that the ledger refused it whole for good, if it did
-(`refused` on the `ingested` event, the ledger root after that block): the
-block accepted none of its sigils, and the ledger had each sigil's anchor
-before it. Such a refusal is final: a stale anchor stays stale, and a spent
-key is spendable again only `B ≥ A` blocks on, when the anchor is stale. A
-sigil whose anchor the ledger did not have yet, as while it catches up after
-a rebuild, may be accepted from a later copy, so a bundle with one gets no
-such record. The record counts only while the ledger's history holds its
-root. Without it, as for a bundle whose ingestion was logged at startup or by
-an older release, it is checked against the ledger's records over every block
-its anchors allowed (`Ledger::accepted_none_between`), and passes only if
-those blocks are all still retained. The publication check that
+certain (`Publisher::is_dead_payload`). When a block accepts a sigil of the
+bundle, the publisher logs so (`accepted` on an `ingested` event, the ledger
+root after that block), at its first ingestion or at a later copy's, since a
+first copy refused for a time, its anchor not reached yet or its key spent
+until the window passed, can be followed by one accepted. A record under a
+root the ledger lacks, another history's, as after a ledger rebuild, counts
+for nothing, and a copy the current ledger accepts is recorded again; and a bundle with that record
+never counts as having given nothing while the ledger has the root, however
+much it has pruned since. Otherwise it may have logged that the ledger
+refused the bundle whole for good (`refused`, the root after that block):
+no acceptance is on record, every anchor had expired at that root, and no
+block in which a sigil of it could have landed accepted one. If an earlier spend leaves the uniqueness window while the
+anchor is still fresh, a later copy can land, and a ledger catching up after
+a rebuild can accept a later copy once it reaches an unknown anchor, so
+neither refusal is recorded. The record counts only while the ledger's
+history holds its root. Without either, the publisher checks every block in
+which a sigil could have landed (`Ledger::accepted_none_between`), for a
+bundle in flight too; when the ledger has pruned some of them, a bundle in
+flight, never ingested since it was signed, has given nothing. A
+reorganisation rewinds the scan cursor, possibly below the landing an
+accepted bundle was ingested from, while the ledger keeps the block, and
+startup then puts the bundle back in flight; signing the same bytes again
+puts it in flight too. Either way it keeps its acceptance on record, so its
+retry keeps its priority.
+The publication check that
 keeps a new bundle from ageing out an outstanding receipt ignores dead
 sigils, which have nothing left to lose, so a dead bundle does not hold back
 the bundle that carries the replacement. At startup the queue keeps a sigil
 that differs from the outstanding one under its nullifier, which can only be
-such a replacement. The queue format is unchanged, and the log's one
-addition, the optional `refused` on `ingested`, is ignored by a release
-that does not know it and absent from older logs. The derived index is
+such a replacement. The queue format is unchanged, and the log's two
+additions, the optional `refused` and `accepted` on `ingested`, are ignored
+by a release that does not know them and absent from older logs, whose
+bundles are judged by the ledger's retained blocks alone. The derived index is
 format 8, which a node rebuilds from the log on startup. A release from
 before replacements reads such a queue differently, however: see the
 downgrade note under
@@ -1076,7 +1089,9 @@ bundle ingested afterwards. In both modes, two transactions carrying the
 same payload in one block produce two landing events and a single ingestion
 event when the payload first lands. Startup first drops every landing above the
 checkpoint’s scan cursor. An outstanding bundle with a landing left was
-scanned and checkpointed, so startup records its ingestion, including a
+scanned and checkpointed, so startup records its ingestion, with any
+acceptance the retained blocks show, as it does for a bundle ingested before
+whose later copy landed in the checkpointed block, including a
 bundle in which the ledger refused a sigil: that block is not scanned again,
 and a bundle left outstanding would be watched and counted against the
 admission bound for good. Startup restores the remaining bundles for resubmission and
