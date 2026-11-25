@@ -34,13 +34,13 @@
 //! [`envelope`]: super::envelope
 
 use super::envelope;
-use super::network::BitcoinNetwork;
+use super::network::{BitcoinNetwork, Spend};
 use super::{NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
     Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
     Transaction, TxIn, TxOut, Txid, Weight, Witness,
     absolute::LockTime,
-    hashes::Hash,
+    hashes::{Hash, sha256},
     key::TapTweak,
     locktime::absolute::Height,
     secp256k1::{self, SECP256K1, SecretKey, XOnlyPublicKey},
@@ -49,7 +49,9 @@ use ::bitcoin::{
     transaction::Version,
 };
 use glass_core::parameters::DA_MARKER_MAX_BYTES;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Annex prefix byte (BIP-341).
@@ -102,6 +104,21 @@ const MAX_STANDARD_TX_WEIGHT: u64 = 400_000;
 // 300 WU for the rest of the transaction, is still a standard weight.
 const _: () =
     assert!(MAX_DATA_LEN as u64 + 300 + INPUT_WEIGHT * MAX_INPUTS as u64 <= MAX_STANDARD_TX_WEIGHT);
+
+/// Most attempts one publication record signs (see [`Record`]): all spend
+/// its anchor, so only one can confirm, and each is kept until it is settled.
+const MAX_ATTEMPTS: usize = 8;
+
+/// How deep the winning attempt of a record must be confirmed before the
+/// record is forgotten. A reorganisation that disconnects a landing less deep
+/// reopens the same record, with its anchor and every attempt it signed.
+const PRUNE_DEPTH: u32 = 100;
+
+/// The file, in the publisher's data directory, that keeps the records.
+const STATE_FILE: &str = "da-publications.json";
+
+/// Its format; another is refused, and the file must be set aside.
+const STATE_VERSION: u32 = 1;
 
 /// How many times a publication picks its inputs again after the backend
 /// reported one of them spent, before it gives up for this attempt.
@@ -215,6 +232,12 @@ pub struct AnnexDa {
     /// Recent successful broadcasts and possibly delivered attempts: only
     /// their unconfirmed outputs at the publisher address may be spent.
     own_txids: std::sync::Mutex<OwnTxids>,
+    /// Every publication this instance made and has not seen land
+    /// [`PRUNE_DEPTH`] blocks deep, oldest first: see [`Record`].
+    records: std::sync::Mutex<Vec<Record>>,
+    /// The file `records` are kept in, written before every broadcast;
+    /// `None` keeps them in memory only (see [`AnnexDa::with_state`]).
+    state: std::sync::OnceLock<PathBuf>,
     /// Outputs the backend listed and reported spent while a publication
     /// picked its inputs, kept until one is built so that a later attempt
     /// does not ask about them again.
@@ -222,6 +245,10 @@ pub struct AnnexDa {
     /// Ingestion checks [`publish`](NullifierDa::publish) makes before it
     /// stops waiting for a broadcast transaction to show.
     ingest_attempts: u32,
+    /// The record file of a state directory an older build published from,
+    /// without records, until [`keep_records`](AnnexDa::keep_records): no
+    /// record is saved to it before then (see [`AnnexDa::with_state`]).
+    deferred: Option<PathBuf>,
 }
 
 impl AnnexDa {
@@ -248,9 +275,75 @@ impl AnnexDa {
             carrier,
             publish_lock: tokio::sync::Mutex::new(()),
             own_txids: std::sync::Mutex::new(OwnTxids::default()),
+            records: std::sync::Mutex::new(Vec::new()),
+            state: std::sync::OnceLock::new(),
             stale: std::sync::Mutex::new(HashSet::new()),
             ingest_attempts: INGEST_MAX_ATTEMPTS,
+            deferred: None,
         })
+    }
+
+    /// Keep the publication records in `dir` (the publisher's data
+    /// directory), reading back those a previous run left: a restart then
+    /// knows every anchor it reserved and every attempt it signed, and sends
+    /// those again rather than building another. A record file of another
+    /// format, or one that cannot be read, is an error.
+    ///
+    /// A directory with a publisher log and no record file is one an older
+    /// build published from, without records ([`from_before`]): a
+    /// publication it broadcast may be pending with its answer lost, and a
+    /// retry here would fund a second. The caller checks that nothing is
+    /// outstanding before it publishes, and then [`keep_records`] creates the
+    /// file; until then nothing is saved, so a refusal leaves the directory
+    /// as found. A directory with neither gets the empty file at once, so a
+    /// fresh publisher that stops before its first record is not taken for
+    /// an older build's.
+    ///
+    /// [`from_before`]: Self::from_before
+    /// [`keep_records`]: Self::keep_records
+    pub fn with_state(mut self, dir: &Path) -> Result<Self, DaError> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| DaError::State(format!("{}: {e}", dir.display())))?;
+        let path = dir.join(STATE_FILE);
+        let records = load_records(&path)?;
+        {
+            let mut own = self.own_txids.lock().unwrap();
+            for record in &records {
+                for tx in record.attempts.iter().flat_map(|attempt| attempt.iter()) {
+                    own.accepted(tx.compute_txid());
+                }
+            }
+        }
+        if path.exists() {
+            self.state.set(path).expect("set once");
+        } else if dir.join(crate::publisher::LOG_FILE).exists() {
+            self.deferred = Some(path);
+        } else {
+            save_records(&path, &[])?;
+            self.state.set(path).expect("set once");
+        }
+        self.records = std::sync::Mutex::new(records);
+        Ok(self)
+    }
+
+    /// Whether [`with_state`](Self::with_state) found a publisher log and no
+    /// record file: the directory of an older build, which kept no records.
+    pub fn from_before(&self) -> bool {
+        self.deferred.is_some() && self.state.get().is_none()
+    }
+
+    /// Start keeping the records of a directory [`from_before`]: write the
+    /// record file, so it is no longer taken for an older build's.
+    ///
+    /// [`from_before`]: Self::from_before
+    pub fn keep_records(&self) -> Result<(), DaError> {
+        let Some(path) = &self.deferred else {
+            return Ok(());
+        };
+        let records = self.records.lock().unwrap();
+        save_records(path, &records)?;
+        let _ = self.state.set(path.clone());
+        Ok(())
     }
 
     /// Derive the publisher's P2TR address from the configured key.
@@ -284,19 +377,163 @@ impl AnnexDa {
         Ok(tx.as_ref().and_then(carried))
     }
 
-    /// Fetch spendable outputs for the publisher address, mempool-aware:
-    /// outputs spent by pending txs are excluded and unconfirmed change of
-    /// this instance's own transactions is kept, so the next publish chains
-    /// off an in-flight tx instead of conflicting with it. An unconfirmed
-    /// output anyone else sent to the address is not spent: its sender could
-    /// replace it and take the publication down with it. See
-    /// [`BitcoinNetwork::spendable_utxos`].
-    async fn fetch_utxo_outpoints(&self) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    /// The outputs a publication may spend at the publisher address, as
+    /// `(outpoint, sats, confirmed)`: the confirmed ones, and the unconfirmed
+    /// change of this instance's own transactions, so the next publish can
+    /// chain off an in-flight one. An unconfirmed output anyone else sent to
+    /// the address is not spent: its sender could replace it and take the
+    /// publication down with it. See [`BitcoinNetwork::spendable_utxos`].
+    ///
+    /// Every output an attempt of a record spends is left out, whatever the
+    /// backend lists, except for attempts of the record anchored on
+    /// `except`: another publication spending one would at best make that
+    /// attempt fail and at worst give it a txid of its own.
+    async fn fetch_utxo_outpoints(
+        &self,
+        except: Option<OutPoint>,
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         let utxos = self
             .backend
             .spendable_utxos(&self.address(), &self.descriptor)
             .await?;
-        Ok(confirmed_or_own(utxos, &self.own_txids.lock().unwrap()))
+        let mut utxos = confirmed_or_own(utxos, &self.own_txids.lock().unwrap());
+        let reserved: HashSet<OutPoint> = (self.records.lock().unwrap().iter())
+            .filter(|record| Some(record.anchor.0) != except)
+            .flat_map(Record::inputs)
+            .collect();
+        utxos.retain(|(outpoint, _, _)| !reserved.contains(outpoint));
+        Ok(utxos)
+    }
+
+    /// Where `record`'s anchor stands (see [`BitcoinNetwork::spender`]).
+    async fn anchor_state(&self, record: &Record) -> Result<AnchorState, DaError> {
+        let spenders = record.spenders();
+        let spend = (self.backend)
+            .spender(
+                record.anchor.0,
+                &spenders,
+                &self.address(),
+                &self.descriptor,
+            )
+            .await?;
+        Ok(match spend {
+            Spend::Ours(txid) => {
+                let attempt = spenders.iter().position(|ours| *ours == txid);
+                AnchorState::Spent(attempt.expect("one of ours"))
+            }
+            Spend::Unspent => AnchorState::Open,
+            Spend::Other => AnchorState::Lost,
+            Spend::Unknown => AnchorState::Waiting,
+        })
+    }
+
+    /// Forget every record that is done with: its winning attempt is
+    /// confirmed [`PRUNE_DEPTH`] blocks deep, and it is the carrier whose
+    /// landing the caller recorded (see [`NullifierDa::recorded`]), so that
+    /// the caller attributes it without this record and no retry of it will
+    /// come. Depth alone is not enough: a caller that lost the broadcast's
+    /// answer may not have scanned the landing yet, and would retry a record
+    /// that was gone. Nor is a recorded landing of another attempt, which a
+    /// reorganisation can have replaced. A record the backend cannot settle
+    /// is kept, and so is every other.
+    ///
+    /// Only a record whose recorded carrier was scanned [`PRUNE_DEPTH`]
+    /// blocks below the tip, read once, is asked about: the others, a
+    /// landing scanned just now among them, cost no request.
+    async fn prune(&self) {
+        let tip = match NullifierDa::tip_height(self).await {
+            Ok(Some(tip)) => tip,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("publication records could not be pruned: {error}");
+                return;
+            }
+        };
+        let records: Vec<Record> = self.records.lock().unwrap().clone();
+        let mut landed = Vec::new();
+        for record in &records {
+            let (Some(recorded), Some(scanned)) = (record.recorded, record.scanned) else {
+                continue;
+            };
+            if u64::from(tip) + 1 < u64::from(scanned) + u64::from(PRUNE_DEPTH) {
+                continue;
+            }
+            let deep = async {
+                let AnchorState::Spent(attempt) = self.anchor_state(record).await? else {
+                    return Ok::<_, DaError>(false);
+                };
+                let id = publication_id(&record.attempts[attempt]);
+                if id.0 != recorded {
+                    return Ok(false);
+                }
+                let depth = (self.backend)
+                    .confirmations(id.0, &self.address(), &self.descriptor)
+                    .await?;
+                Ok(depth >= PRUNE_DEPTH)
+            };
+            match deep.await {
+                Ok(true) => landed.push((record.anchor.0, recorded)),
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "publication record anchored on {} could not be checked: {error}",
+                    record.anchor.0
+                ),
+            }
+        }
+        if !landed.is_empty() {
+            // Only while the word it was judged on stands: a revocation
+            // that came in meanwhile keeps the record.
+            let pruned = self.update(|records| {
+                records.retain(|record| {
+                    !(landed.iter()).any(|(anchor, recorded)| {
+                        record.anchor.0 == *anchor && record.recorded == Some(*recorded)
+                    })
+                });
+            });
+            if let Err(error) = pruned {
+                eprintln!("publication records could not be saved: {error}");
+            }
+        }
+    }
+
+    /// Change the records by `change`, on a copy that is saved to the state
+    /// file, if there is one, before it replaces them: whole, to a temporary
+    /// file synced and then renamed over the old one, so a crash leaves
+    /// either. A save that fails changes nothing, so no attempt is ever held
+    /// here, and broadcast, that a restart would not find.
+    fn update(&self, change: impl FnOnce(&mut Vec<Record>)) -> Result<(), DaError> {
+        let mut records = self.records.lock().unwrap();
+        let mut changed = records.clone();
+        change(&mut changed);
+        if let Some(path) = self.state.get() {
+            save_records(path, &changed)?;
+        }
+        *records = changed;
+        Ok(())
+    }
+
+    /// Add `record`, saved before anything of it is broadcast.
+    fn add_record(&self, record: Record) -> Result<(), DaError> {
+        self.update(|records| records.push(record))
+    }
+
+    /// Add `attempt` to the record anchored on `anchor`, saved before it is
+    /// broadcast.
+    fn add_attempt(&self, anchor: OutPoint, attempt: Arc<Vec<Transaction>>) -> Result<(), DaError> {
+        self.update(|records| {
+            let record = (records.iter_mut())
+                .find(|record| record.anchor.0 == anchor)
+                .expect("the record being advanced");
+            record.attempts.push(attempt);
+        })
+    }
+
+    /// The record of `payload`'s landing `generation`, if there is one.
+    fn record(&self, payload: &sha256::Hash, generation: u64) -> Option<Record> {
+        let records = self.records.lock().unwrap();
+        (records.iter())
+            .find(|record| record.payload == *payload && record.generation == generation)
+            .cloned()
     }
 
     /// The key, address and marker a publication is built with, owned so the
@@ -307,6 +544,7 @@ impl AnnexDa {
             address: self.address(),
             marker_prefix: self.marker_prefix.clone(),
             carrier: self.carrier,
+            lock_time: 0,
         }
     }
 }
@@ -318,6 +556,12 @@ struct TxBuilder {
     address: Address,
     marker_prefix: Vec<u8>,
     carrier: Carrier,
+    /// The block-height lock time of the transaction spending the
+    /// publisher's outputs. It tells one attempt from another when both
+    /// spend the same outputs (see [`Record::lock_base`]); it must not pass
+    /// the chain's height, so it counts attempts and repeats of one payload,
+    /// which stay few.
+    lock_time: u32,
 }
 
 /// The envelope a commit pays to and its reveal opens, for one payload.
@@ -335,6 +579,10 @@ impl TxBuilder {
         self.address.clone()
     }
 
+    fn height_lock(&self) -> LockTime {
+        LockTime::Blocks(Height::from_consensus(self.lock_time).expect("a small block height"))
+    }
+
     /// The outputs among `candidates` that a publication of `data` spends:
     /// [`select_inputs`] for the transaction that spends them, the annex
     /// transaction or the commit.
@@ -342,6 +590,7 @@ impl TxBuilder {
         &self,
         data: &[u8],
         candidates: Vec<(OutPoint, u64)>,
+        required: Option<(OutPoint, u64)>,
     ) -> Result<Vec<(OutPoint, u64)>, DaError> {
         let publisher_spk = self.address.script_pubkey();
         let dust = publisher_spk.minimal_non_dust().to_sat();
@@ -350,14 +599,14 @@ impl TxBuilder {
             script_pubkey: publisher_spk,
         };
         match self.carrier {
-            Carrier::Annex => select_inputs(candidates, dust, |inputs| {
+            Carrier::Annex => select_inputs(candidates, required, dust, |inputs| {
                 let tx = key_spend(Version(1), inputs, vec![change.clone()]);
                 annex_weight(&tx, 2 + data.len())
             }),
             Carrier::Witness => {
                 let envelope = self.envelope(data);
                 let outputs = envelope.out.value.to_sat() + dust;
-                select_inputs(candidates, outputs, |inputs| {
+                select_inputs(candidates, required, outputs, |inputs| {
                     let outputs = vec![envelope.out.clone(), change.clone()];
                     commit_weight(&key_spend(Version::TWO, inputs, outputs))
                 })
@@ -405,6 +654,7 @@ impl TxBuilder {
                 script_pubkey: publisher_address.script_pubkey(),
             }],
         );
+        tx.lock_time = self.height_lock();
 
         // Annex framing on input 0 (see module docs): prefix, tag, data.
         let mut annex_bytes = Vec::with_capacity(2 + data.len());
@@ -524,6 +774,7 @@ impl TxBuilder {
                 },
             ],
         );
+        commit.lock_time = self.height_lock();
         // The change must itself relay, so it is at least the dust limit.
         let spent = commit_min_fee(&commit) + envelope_out.value.to_sat();
         let dust = publisher_spk.minimal_non_dust().to_sat();
@@ -586,6 +837,247 @@ impl AnnexDa {
         Err(DaError::IngestTimeout(txid))
     }
 
+    /// Broadcast one transaction of ours, recording it as ours.
+    async fn broadcast(&self, tx: &Transaction) -> Result<(), DaError> {
+        let txid = tx.compute_txid();
+        // A failed request may still have reached the backend. Keep these
+        // attempts separately so failures cannot evict accepted change.
+        self.own_txids.lock().unwrap().attempt(txid);
+        match self.backend.broadcast(tx).await {
+            Ok(()) => {}
+            // Already in a block: nothing to send.
+            Err(error) if error.already_confirmed() => {}
+            Err(error) => return Err(error),
+        }
+        self.own_txids.lock().unwrap().accepted(txid);
+        Ok(())
+    }
+
+    /// Send an attempt's transactions, byte for byte, in order: the annex
+    /// transaction, or the commit and its reveal. Sent `again`, a commit the
+    /// backend has is passed over, so that only its reveal goes out; a
+    /// freshly signed attempt cannot be anywhere yet.
+    async fn send_attempt(&self, txs: &[Transaction], again: bool) -> Result<(), DaError> {
+        let address = self.address();
+        for (position, tx) in txs.iter().enumerate() {
+            let publication = position + 1 == txs.len();
+            if again
+                && !publication
+                && (self.backend)
+                    .is_ingested(tx.compute_txid(), &address, &self.descriptor)
+                    .await?
+            {
+                continue;
+            }
+            self.broadcast(tx).await?;
+        }
+        Ok(())
+    }
+
+    /// What the backend has under `txid`, read back for `payload`. A txid
+    /// does not commit to the witness, where an annex is: two payloads of
+    /// one length published from the same outputs are transactions with the
+    /// same txid, and the backend keeps whichever reached it first. Seeing
+    /// the txid there is therefore not seeing the payload. Read from the
+    /// backend each time, as its mempool or the block confirming it has it
+    /// (see [`BitcoinNetwork::own_transaction`]): nothing kept here says
+    /// what is on the chain after a reorganisation. Unreadable when the
+    /// backend may have it and cannot show what it carries.
+    ///
+    /// Stale evidence, a spend only in a block off the best chain, is
+    /// [`DaError::StaleSpend`]: it says neither that the transaction is gone
+    /// nor where it is, however long it lasts.
+    async fn shows(&self, txid: Txid, payload: &[u8]) -> Result<Shown, DaError> {
+        let read = (self.backend)
+            .own_transaction(txid, &self.address(), &self.descriptor)
+            .await?;
+        let Some(read) = read else {
+            return Ok(Shown::Absent);
+        };
+        match extract_payload(&read.tx) {
+            Some(carried) if carried == payload => Ok(Shown::Carries),
+            Some(_) => Ok(Shown::Other),
+            // As verified data has it: no publication at all.
+            None if read.complete => Ok(Shown::Other),
+            // Its witness may have been left out, which says nothing about
+            // the payload.
+            None => Err(DaError::Unreadable(txid)),
+        }
+    }
+
+    /// The backend accepted every transaction of `txs`. Wait for the
+    /// publication to show there, as
+    /// [`wait_until_ingested`](Self::wait_until_ingested) explains, and
+    /// return the handle whether or not it does: the transaction is out, and
+    /// a caller left without its handle would take the payload for unsent.
+    async fn accepted(&self, txs: &[Transaction]) -> AnnexId {
+        let id = publication_id(txs);
+        if let Err(error) = self.wait_until_ingested(id.0).await {
+            eprintln!(
+                "publication {id} was broadcast but the backend has not shown it yet: {error}"
+            );
+        }
+        id
+    }
+
+    /// Carry `data` on through `record`, its newest record, for a retry.
+    ///
+    /// An attempt the backend shows carrying the payload answers. Otherwise
+    /// the anchor says which attempt can still land: the one that spends it,
+    /// if one does, is sent again (for a commit that won, its own reveal); if
+    /// none does, or the backend cannot say which does, the newest attempt
+    /// is sent again; and if the backend refuses that one once an input
+    /// beside the anchor is gone, a new attempt is signed on the same anchor
+    /// and sent. Every attempt spends the anchor, so
+    /// however stale the backend's answers, at most one can confirm. An
+    /// anchor another transaction spent on the best chain is lost: the
+    /// record stalls, with an error, and is never moved to other funding,
+    /// which would give up that guarantee.
+    async fn advance(&self, data: &[u8], record: &Record) -> Result<AnnexId, DaError> {
+        let address = self.address();
+        for attempt in record.attempts.iter().rev() {
+            let id = publication_id(attempt);
+            if !(self.backend)
+                .is_ingested(id.0, &address, &self.descriptor)
+                .await?
+            {
+                continue;
+            }
+            match self.shows(id.0, data).await {
+                // A read that fails settles nothing: the handle stands.
+                Ok(Shown::Carries) | Err(_) => return Ok(id),
+                Ok(Shown::Other | Shown::Absent) => {}
+            }
+        }
+        let latest = record.attempts.last().expect("a record has an attempt");
+        match self.anchor_state(record).await? {
+            AnchorState::Spent(attempt) => {
+                // The backend did not show its publication above, so it is
+                // out only once this send is through: for a commit that won,
+                // its reveal.
+                let txs = &record.attempts[attempt];
+                self.send_attempt(txs, true).await?;
+                Ok(self.accepted(txs).await)
+            }
+            AnchorState::Lost => Err(DaError::AnchorLost(record.anchor.0)),
+            // A spender the backend cannot settle, as one of ours it names
+            // from a cached answer after a reorganisation took it out, is
+            // treated as none: another attempt on the anchor is as safe, and
+            // may be what lands once an input beside the anchor is gone.
+            AnchorState::Open | AnchorState::Waiting => match self.send_attempt(latest, true).await
+            {
+                Ok(()) => Ok(self.accepted(latest).await),
+                Err(error) if error.refused() => {
+                    // Another attempt has the same anchor and fee, so it
+                    // helps only once an input beside the anchor is gone;
+                    // a refusal for anything else keeps the slot.
+                    let beside = |attempt: &[Transaction]| -> Vec<OutPoint> {
+                        (attempt[0].input.iter().skip(1))
+                            .map(|input| input.previous_output)
+                            .collect()
+                    };
+                    if self.backend.spent_among(&beside(latest)).await?.is_empty() {
+                        return Err(error);
+                    }
+                    // An anchor the backend cannot settle may be gone with
+                    // the same reorganisation: an attempt on it could not
+                    // relay, and would reserve the inputs beside it.
+                    if !self.backend.confirmed_unspent(record.anchor.0).await? {
+                        return Err(error);
+                    }
+                    // The same reorganisation can have given an older
+                    // attempt its inputs back: one with all of them there
+                    // is sent before another is signed.
+                    let older = record.attempts.iter().rev().skip(1);
+                    for attempt in older {
+                        if !self.backend.spent_among(&beside(attempt)).await?.is_empty() {
+                            continue;
+                        }
+                        match self.send_attempt(attempt, true).await {
+                            Ok(()) => return Ok(self.accepted(attempt).await),
+                            Err(older) => eprintln!(
+                                "publication {} was refused too: {older}",
+                                publication_id(attempt)
+                            ),
+                        }
+                    }
+                    if record.attempts.len() >= MAX_ATTEMPTS {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "publication {} was refused ({error}); signing another on its anchor {}",
+                        publication_id(latest),
+                        record.anchor.0
+                    );
+                    let lock_time = record.lock_base + record.attempts.len() as u32;
+                    let (txs, _) = self
+                        .build_publication_txs(data, lock_time, Some(record.anchor))
+                        .await?;
+                    let txs = Arc::new(txs);
+                    self.add_attempt(record.anchor.0, txs.clone())?;
+                    self.send_attempt(&txs, false).await?;
+                    Ok(self.accepted(&txs).await)
+                }
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    /// Publish `data` for landing `generation`, under the publish lock.
+    ///
+    /// The record of that generation, if there is one, is carried on (see
+    /// [`advance`](Self::advance)). Without one, the generation gets a record
+    /// of its own, on an anchor of its own, with a lock time past every
+    /// attempt any record of the payload signed: a repeated publication must
+    /// land again, and a record of an earlier generation, which may still
+    /// land, is never what answers for it. The record is saved before its
+    /// first broadcast.
+    async fn send(&self, data: &[u8], generation: u64) -> Result<AnnexId, DaError> {
+        // Serialize publishing: hold the lock across the whole publish so two
+        // concurrent calls can't select the same UTXO and double-spend it. Keep
+        // it until esplora has ingested the tx, so the next publish sees the
+        // spend (and our unconfirmed change) and chains off it.
+        let _guard = self.publish_lock.lock().await;
+        // Nothing is sent from a directory an older build published from
+        // until its records are kept: an attempt would have no durable
+        // record, and a restart would fund another (see `with_state`).
+        if let Some(path) = (self.from_before())
+            .then_some(self.deferred.as_ref())
+            .flatten()
+        {
+            return Err(DaError::State(format!(
+                "{}: not kept yet, so nothing is published",
+                path.display()
+            )));
+        }
+        let payload = sha256::Hash::hash(data);
+        if let Some(record) = self.record(&payload, generation) {
+            return self.advance(data, &record).await;
+        }
+        self.prune().await;
+        let lock_base = (self.records.lock().unwrap().iter())
+            .filter(|record| record.payload == payload)
+            .map(|record| record.lock_base + record.attempts.len() as u32)
+            .max()
+            .unwrap_or(0);
+        let (txs, anchor) = self.build_publication_txs(data, lock_base, None).await?;
+        let txs = Arc::new(txs);
+        self.add_record(Record {
+            payload,
+            anchor,
+            generation,
+            lock_base,
+            attempts: vec![txs.clone()],
+            recorded: None,
+            scanned: None,
+        })?;
+        // A reveal is broadcast right after its commit, spending the
+        // unconfirmed envelope output: an ordinary parent and child, which
+        // needs no package relay.
+        self.send_attempt(&txs, false).await?;
+        Ok(self.accepted(&txs).await)
+    }
+
     /// Gather the publisher's UTXOs and build the signed publication
     /// transactions carrying `data`, in broadcast order, without broadcasting:
     /// the annex transaction, or the commit and its reveal, as the carrier
@@ -593,7 +1085,19 @@ impl AnnexDa {
     /// a broadcast of each.
     ///
     /// [`publish`]: NullifierDa::publish
-    async fn build_publication_txs(&self, data: &[u8]) -> Result<Vec<Transaction>, DaError> {
+    ///
+    /// The first input of the transaction spending the publisher's outputs
+    /// is the anchor: `anchor` for another attempt of a record, or else the
+    /// largest confirmed output that may be spent, which is returned with
+    /// the transactions. An anchor is a confirmed output so that nothing a
+    /// later publication does can make it vanish; with none there is no new
+    /// record. The other inputs may be unconfirmed change of our own.
+    async fn build_publication_txs(
+        &self,
+        data: &[u8],
+        lock_time: u32,
+        anchor: Option<(OutPoint, u64)>,
+    ) -> Result<(Vec<Transaction>, (OutPoint, u64)), DaError> {
         if data.len() > MAX_DATA_LEN {
             return Err(DaError::DataTooLarge {
                 len: data.len(),
@@ -601,32 +1105,66 @@ impl AnnexDa {
             });
         }
 
-        // The inputs are a bounded choice among the confirmed outputs and
-        // the unconfirmed ones of our own (see `select_inputs`), all of them
-        // when there are few: each publish then consolidates the publisher
-        // wallet down to its change output, which the next one reuses. A
-        // funding wallet holding UTXOs meant for anything else should not be
-        // used here.
+        // The inputs are the anchor and as few as fund the transaction among
+        // the confirmed outputs and the unconfirmed ones of our own (see
+        // `select_inputs`). A funding wallet holding UTXOs meant for
+        // anything else should not be used here.
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
-        let mut candidates = self.fetch_utxo_outpoints().await?;
-        let builder = self.builder();
+        let mut candidates = self
+            .fetch_utxo_outpoints(anchor.map(|anchor| anchor.0))
+            .await?;
+        let builder = TxBuilder {
+            lock_time,
+            ..self.builder()
+        };
         // The listing can offer an output a pending transaction spends (see
         // `BitcoinNetwork::spent_among`); pick again without any such. What
         // an attempt learned is kept for the next, so a listing that does not
         // change is worked through and not asked about from the start.
         for _ in 0..MAX_RESELECTIONS {
-            candidates.retain(|(outpoint, _)| !self.stale.lock().unwrap().contains(outpoint));
-            let selected = builder.select(data, candidates.clone());
-            let inputs = match selected {
+            candidates.retain(|(outpoint, _, _)| {
+                !self.stale.lock().unwrap().contains(outpoint)
+                    && anchor.is_none_or(|anchor| anchor.0 != *outpoint)
+            });
+            let required = match anchor {
+                Some(anchor) => anchor,
+                None => {
+                    let confirmed = (candidates.iter())
+                        .filter(|(_, sats, confirmed)| *confirmed && *sats > INPUT_SPEND_COST)
+                        .map(|(outpoint, sats, _)| (*outpoint, *sats))
+                        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+                    let Some(confirmed) = confirmed else {
+                        self.stale.lock().unwrap().clear();
+                        return Err(DaError::NoAnchor);
+                    };
+                    // A cached listing can call an output confirmed that a
+                    // reorganisation took out; pinned as an anchor, it would
+                    // stall the record for good.
+                    if !self.backend.confirmed_unspent(confirmed.0).await? {
+                        self.stale.lock().unwrap().insert(confirmed.0);
+                        continue;
+                    }
+                    confirmed
+                }
+            };
+            let others = (candidates.iter())
+                .filter(|(outpoint, _, _)| *outpoint != required.0)
+                .map(|(outpoint, sats, _)| (*outpoint, *sats))
+                .collect();
+            let inputs = match builder.select(data, others, Some(required)) {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     self.stale.lock().unwrap().clear();
                     return Err(error);
                 }
             };
-            let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
+            // A given anchor is the record's own; it is known to be there.
+            let outpoints: Vec<OutPoint> = (inputs.iter())
+                .map(|(outpoint, _)| *outpoint)
+                .filter(|outpoint| anchor.is_none_or(|anchor| anchor.0 != *outpoint))
+                .collect();
             let spent = self.backend.spent_among(&outpoints).await?;
             if spent.is_empty() {
                 self.stale.lock().unwrap().clear();
@@ -634,9 +1172,10 @@ impl AnnexDa {
                 // `MAX_MINING_ATTEMPTS` times: seconds of CPU when it runs
                 // long, which must not hold one of the runtime's threads.
                 let data = data.to_vec();
-                return tokio::task::spawn_blocking(move || builder.build(&data, inputs))
+                let txs = tokio::task::spawn_blocking(move || builder.build(&data, inputs))
                     .await
-                    .expect("building a publication panicked");
+                    .expect("building a publication panicked")?;
+                return Ok((txs, required));
             }
             self.stale.lock().unwrap().extend(spent);
         }
@@ -722,6 +1261,8 @@ async fn scan_block(
     let txids = backend.block_txids(&hash).await?;
 
     let mut publications = Vec::new();
+    // Read once, when the first marker transaction needs it.
+    let mut block = BlockReader::default();
     for (position, txid) in txids.into_iter().enumerate() {
         if !txid_matches_marker(&txid, marker_prefix) {
             continue;
@@ -738,7 +1279,7 @@ async fn scan_block(
         // behind its own listing (esplora answers 404 until its index catches
         // up) or replacing the block. Passing over it would complete the
         // block without a publication it holds, and the cursor never returns.
-        let Some(tx) = backend.transaction(txid, Some(&hash)).await? else {
+        let Some(tx) = block.transaction(backend, txid, &hash).await? else {
             return Err(DaError::MissingBlockTransaction { txid, block: hash });
         };
         if let Some(data) = extract_payload(&tx) {
@@ -766,33 +1307,137 @@ impl NullifierDa for AnnexDa {
     /// behind, or reindex.
     const MAY_LAG: bool = true;
 
-    async fn publish(&self, data: &[u8]) -> Result<AnnexId, DaError> {
-        // Serialize publishing: hold the lock across the whole publish so two
-        // concurrent calls can't select the same UTXO and double-spend it. Keep
-        // it until esplora has ingested the tx, so the next publish sees the
-        // spend (and our unconfirmed change) and chains off it.
-        let _guard = self.publish_lock.lock().await;
-        let txs = self.build_publication_txs(data).await?;
-        // A reveal is broadcast right after its commit, spending the
-        // unconfirmed envelope output: an ordinary parent and child, which
-        // needs no package relay.
-        for tx in &txs {
-            let txid = tx.compute_txid();
-            // A failed request may still have reached the backend. Keep these
-            // attempts separately so failures cannot evict accepted change.
-            self.own_txids.lock().unwrap().attempt(txid);
-            self.backend.broadcast(tx).await?;
-            self.own_txids.lock().unwrap().accepted(txid);
-        }
-        let id = AnnexId(txs.last().expect("at least one transaction").compute_txid());
-        self.wait_until_ingested(id.0).await?;
-        Ok(id)
+    /// Returns the handle once the backend has accepted the transaction,
+    /// whether or not it then showed it, and always that of a transaction of
+    /// the record of `generation`: see [`AnnexDa::send`].
+    async fn publish(&self, data: &[u8], generation: u64) -> Result<AnnexId, DaError> {
+        self.send(data, generation).await
     }
 
-    async fn known(&self, handle: &AnnexId) -> Result<bool, DaError> {
-        self.backend
-            .is_ingested(handle.0, &self.address(), &self.descriptor)
-            .await
+    /// Known while a record of `data` holds the handle (see
+    /// [`AnnexDa::prune`]): a txid does not commit to the witness, so a
+    /// carrier of other bytes under it is not that record's.
+    fn generation(&self, handle: &str, data: &[u8]) -> Option<u64> {
+        let handle = AnnexId(handle.parse().ok()?);
+        let payload = sha256::Hash::hash(data);
+        (self.records.lock().unwrap().iter())
+            .find(|record| record.payload == payload && record.holds(&handle))
+            .map(|record| record.generation)
+    }
+
+    /// Lets the record of `data` holding `handle` be pruned once that
+    /// attempt's landing, scanned at `height`, is deep enough (see
+    /// [`AnnexDa::prune`]); the latest call for a record names its carrier. A record of other bytes under
+    /// the same txid is left alone. A failed save is reported and changes
+    /// nothing: the record is kept, which is the safe side, and the caller
+    /// says it again (see [`unrecorded`](NullifierDa::unrecorded)).
+    fn recorded(&self, handle: &str, data: &[u8], height: u32) {
+        let Ok(txid) = handle.parse() else {
+            return;
+        };
+        let handle = AnnexId(txid);
+        let payload = sha256::Hash::hash(data);
+        let held = |record: &Record| {
+            record.payload == payload
+                && record.holds(&handle)
+                && (record.recorded, record.scanned) != (Some(txid), Some(height))
+        };
+        if !self.records.lock().unwrap().iter().any(held) {
+            return;
+        }
+        let marked = self.update(|records| {
+            for record in records.iter_mut().filter(|record| held(record)) {
+                record.recorded = Some(txid);
+                record.scanned = Some(height);
+            }
+        });
+        if let Err(error) = marked {
+            eprintln!("the landing of {handle} could not be noted: {error}");
+        }
+    }
+
+    /// The record of `data` whose recorded carrier is `handle` is no longer
+    /// prunable on its account. A failed save is reported: the caller's
+    /// retry then finds the carrier among the bundle's own handles instead.
+    fn revoked(&self, handle: &str, data: &[u8]) {
+        let Ok(txid) = handle.parse::<Txid>() else {
+            return;
+        };
+        let payload = sha256::Hash::hash(data);
+        let held = |record: &Record| record.payload == payload && record.recorded == Some(txid);
+        if !self.records.lock().unwrap().iter().any(held) {
+            return;
+        }
+        let revoked = self.update(|records| {
+            for record in records.iter_mut().filter(|record| held(record)) {
+                record.recorded = None;
+                record.scanned = None;
+            }
+        });
+        if let Err(error) = revoked {
+            eprintln!("the scan of {txid} a reorganisation dropped could not be noted: {error}");
+        }
+    }
+
+    /// A scanned block names a carrier by its txid, which is the handle.
+    fn handle_of(&self, scanned: &str) -> Option<AnnexId> {
+        scanned.parse().ok().map(AnnexId)
+    }
+
+    /// Each record's recorded carrier, with the payload its attempts carry.
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+        let records = self.records.lock().unwrap();
+        (records.iter())
+            .filter_map(|record| Some((record.recorded?.to_string(), record.data()?)))
+            .collect()
+    }
+
+    /// Every attempt of a record other than the carrier last recorded for
+    /// it, with the payload it carries.
+    fn unrecorded(&self) -> Vec<(String, Vec<u8>)> {
+        let records = self.records.lock().unwrap();
+        (records.iter())
+            .flat_map(|record| {
+                let data = record.data();
+                (record.attempts.iter())
+                    .map(|attempt| publication_id(attempt).0)
+                    .filter(|id| record.recorded != Some(*id))
+                    .filter_map(move |id| Some((id.to_string(), data.clone()?)))
+            })
+            .collect()
+    }
+
+    /// While a directory an older build published from is still to be
+    /// accepted (see [`AnnexDa::from_before`]).
+    fn migrating(&self) -> bool {
+        self.from_before()
+    }
+
+    /// The transaction is read back from the backend each time and must
+    /// carry `data` (see [`AnnexDa::shows`]): a txid the backend has with
+    /// another payload is not this publication.
+    ///
+    /// Stale evidence (see [`AnnexDa::shows`]) settles nothing. While a
+    /// record of this instance holds the handle for `data`, it is not known,
+    /// so the caller retries and the record carries on, which never builds a
+    /// second independently funded transaction (see [`AnnexDa::advance`]).
+    /// Without one the answer is the error, and the bundle waits for better
+    /// evidence.
+    async fn known(&self, handle: &AnnexId, data: &[u8]) -> Result<bool, DaError> {
+        match self.shows(handle.0, data).await {
+            Ok(shown) => Ok(shown == Shown::Carries),
+            Err(DaError::StaleSpend(txid)) => {
+                let payload = sha256::Hash::hash(data);
+                let held = (self.records.lock().unwrap().iter())
+                    .any(|record| record.payload == payload && record.holds(handle));
+                if held {
+                    Ok(false)
+                } else {
+                    Err(DaError::StaleSpend(txid))
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn tip_height(&self) -> Result<Option<u32>, DaError> {
@@ -833,6 +1478,26 @@ pub enum DaError {
     },
     /// The backend kept listing outputs it also reported as spent.
     StaleUtxos,
+    /// The backend shows this transaction and did not return it.
+    Unreadable(Txid),
+    /// No confirmed output to anchor a new publication on (see
+    /// [`Record::anchor`]): it waits for one, as for a block confirming
+    /// the change of an earlier one.
+    NoAnchor,
+    /// Another transaction spent this record's anchor on the best chain, so
+    /// none of its attempts can land. It is not moved to other funding.
+    AnchorLost(OutPoint),
+    /// The publication records could not be read or written.
+    State(String),
+    /// What the backend has on this transaction is a spend in a block off
+    /// the best chain, which may be cached and settles nothing.
+    StaleSpend(Txid),
+    /// The block the backend returned under this hash does not have it, or
+    /// does not commit to its transactions or their witnesses.
+    BadBlock(BlockHash),
+    /// The transaction the backend has under this txid carries another
+    /// payload than the one published in it.
+    OtherPayload(Txid),
     InvalidMarkerPrefix(hex::FromHexError),
     /// The marker prefix has this many bytes, more than a txid: none could
     /// start with it.
@@ -882,6 +1547,30 @@ impl core::fmt::Display for DaError {
                 f,
                 "the backend kept listing outputs that it reports as spent"
             ),
+            Self::BadBlock(hash) => {
+                write!(f, "the backend's block {hash} does not match its hash")
+            }
+            Self::NoAnchor => write!(
+                f,
+                "no confirmed output at the publisher address to anchor a publication on"
+            ),
+
+            Self::AnchorLost(anchor) => write!(
+                f,
+                "the anchor {anchor} of a publication was spent by another transaction"
+            ),
+            Self::State(error) => write!(f, "publication records: {error}"),
+            Self::StaleSpend(txid) => write!(
+                f,
+                "the backend has {txid} only in a block off the best chain"
+            ),
+            Self::Unreadable(txid) => {
+                write!(f, "the backend shows {txid} but did not return it")
+            }
+            Self::OtherPayload(txid) => write!(
+                f,
+                "transaction {txid} is on the backend carrying another payload"
+            ),
             Self::InvalidMarkerPrefix(e) => write!(f, "invalid marker prefix hex: {e}"),
             Self::MarkerPrefixTooLong(len) => write!(
                 f,
@@ -920,6 +1609,45 @@ impl core::fmt::Display for DaError {
 }
 
 impl std::error::Error for DaError {}
+
+/// `RPC_VERIFY_ALREADY_IN_UTXO_SET`: Bitcoin Core has the transaction in a
+/// block already.
+const RPC_ALREADY_IN_CHAIN: i32 = -27;
+
+impl DaError {
+    /// Whether the backend answered a broadcast and did not take the
+    /// transaction, as opposed to not being reached. Not that the
+    /// transaction is beyond sending: see [`AnnexDa::advance`].
+    fn refused(&self) -> bool {
+        match self {
+            // A rate limit is no answer about the transaction.
+            Self::Esplora(esplora_client::Error::HttpResponse { status, .. }) => {
+                (400..500).contains(status) && *status != 429
+            }
+            Self::Rpc(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(
+                error,
+            ))) => error.code != RPC_ALREADY_IN_CHAIN,
+            _ => false,
+        }
+    }
+}
+
+impl DaError {
+    /// Whether this answer to a broadcast says the transaction is already in
+    /// a block.
+    fn already_confirmed(&self) -> bool {
+        match self {
+            Self::Esplora(esplora_client::Error::HttpResponse {
+                status: 400,
+                message,
+            }) => message.contains("already in block chain"),
+            Self::Rpc(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(
+                error,
+            ))) => error.code == RPC_ALREADY_IN_CHAIN,
+            _ => false,
+        }
+    }
+}
 
 impl From<esplora_client::Error> for DaError {
     fn from(e: esplora_client::Error) -> Self {
@@ -964,12 +1692,322 @@ impl OwnTxids {
     }
 }
 
+/// One requested landing of a payload and every transaction signed for it.
+///
+/// Every attempt's transaction spending the publisher's outputs (the annex
+/// transaction, or the commit) spends `anchor` as its first input, so at
+/// most one attempt can confirm on any chain. That is what lets a retry send
+/// any of them again, or sign another, without risk of paying for a second
+/// landing, whatever the backend says. Each attempt keeps all its
+/// transactions, so a commit that wins is followed by its own reveal.
+#[derive(Clone, Debug)]
+struct Record {
+    /// Hash of the payload.
+    payload: sha256::Hash,
+    /// The confirmed output every attempt spends first, and its value.
+    anchor: (OutPoint, u64),
+    /// Which requested landing of the payload this is (see
+    /// [`NullifierDa::publish`]). A record of an earlier one is not carried
+    /// on, and keeps what it spends reserved, since one of its attempts may
+    /// still land.
+    generation: u64,
+    /// The lock time of the first attempt; attempt `k` has `lock_base + k`,
+    /// so two attempts on the same outputs are two transactions.
+    lock_base: u32,
+    /// Oldest first, each in broadcast order; the last is the publication.
+    attempts: Vec<Arc<Vec<Transaction>>>,
+    /// The attempt whose landing the caller last recorded (see
+    /// [`NullifierDa::recorded`]), which lets it be pruned once that attempt
+    /// is the one that won.
+    recorded: Option<Txid>,
+    /// The DA height the caller scanned `recorded` at: a record is not
+    /// asked about for pruning until that is deep enough.
+    scanned: Option<u32>,
+}
+
+impl Record {
+    /// The txids of the transactions that spend the anchor, by attempt.
+    fn spenders(&self) -> Vec<Txid> {
+        (self.attempts.iter())
+            .map(|attempt| attempt[0].compute_txid())
+            .collect()
+    }
+
+    /// Every output an attempt spends.
+    fn inputs(&self) -> Vec<OutPoint> {
+        (self.attempts.iter())
+            .flat_map(|attempt| attempt.iter())
+            .flat_map(|tx| tx.input.iter().map(|input| input.previous_output))
+            .collect()
+    }
+
+    /// Whether `handle` names one of its attempts.
+    fn holds(&self, handle: &AnnexId) -> bool {
+        (self.attempts.iter()).any(|attempt| publication_id(attempt) == *handle)
+    }
+
+    /// The payload the attempts carry: every attempt carries the same.
+    fn data(&self) -> Option<Vec<u8>> {
+        let attempt = self.attempts.first()?;
+        extract_payload(attempt.last()?)
+    }
+}
+
+/// Where a record's anchor stands (see [`AnnexDa::advance`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorState {
+    /// This attempt spends it, pending or confirmed.
+    Spent(usize),
+    /// Unspent and there: another attempt may be signed on it.
+    Open,
+    /// Another transaction spent it on the best chain: no attempt can land.
+    Lost,
+    /// The backend cannot say: handled as [`AnchorState::Open`].
+    Waiting,
+}
+
+/// The state file's contents.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredRecords {
+    version: u32,
+    records: Vec<StoredRecord>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredRecord {
+    payload: String,
+    anchor: String,
+    anchor_value: u64,
+    generation: u64,
+    lock_base: u32,
+    /// Each attempt's transactions, consensus-encoded in hex.
+    attempts: Vec<Vec<String>>,
+    recorded: Option<String>,
+    scanned: Option<u32>,
+}
+
+fn load_records(path: &Path) -> Result<Vec<Record>, DaError> {
+    let bad = |what: String| DaError::State(format!("{}: {what}", path.display()));
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(bad(error.to_string())),
+    };
+    let stored: StoredRecords = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if stored.version != STATE_VERSION {
+        return Err(bad(format!(
+            "format {} where {STATE_VERSION} is read; set the file aside",
+            stored.version
+        )));
+    }
+    let records = (stored.records.into_iter())
+        .map(|record| {
+            let attempts = (record.attempts.iter())
+                .map(|attempt| {
+                    (attempt.iter())
+                        .map(|hex| ::bitcoin::consensus::encode::deserialize_hex(hex))
+                        .collect::<Result<Vec<Transaction>, _>>()
+                        .map(Arc::new)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| bad(e.to_string()))?;
+            let anchor: OutPoint = record.anchor.parse().map_err(|_| bad("anchor".into()))?;
+            if attempts.is_empty() {
+                return Err(bad(format!(
+                    "the record anchored on {anchor} has no attempts"
+                )));
+            }
+            if let Some(what) = (attempts.iter()).find_map(|attempt| malformed(attempt, anchor)) {
+                return Err(bad(format!("an attempt anchored on {anchor} {what}")));
+            }
+            // The record is found by its payload, and answers for it: every
+            // signed attempt must carry those bytes.
+            let payload: sha256::Hash = record.payload.parse().map_err(|_| bad("payload".into()))?;
+            if !(attempts.iter()).all(|attempt| {
+                (attempt.last().and_then(extract_payload))
+                    .is_some_and(|data| sha256::Hash::hash(&data) == payload)
+            }) {
+                return Err(bad(format!(
+                    "an attempt anchored on {anchor} does not carry the record's payload"
+                )));
+            }
+            if record.recorded.is_some() != record.scanned.is_some() {
+                return Err(bad(format!(
+                    "the record anchored on {anchor} has a recorded carrier without its scan height, or the other way round"
+                )));
+            }
+            let recorded = match record.recorded {
+                Some(txid) => {
+                    let txid: Txid = txid.parse().map_err(|_| bad("recorded".into()))?;
+                    if !(attempts.iter()).any(|attempt| publication_id(attempt).0 == txid) {
+                        return Err(bad(format!(
+                            "the record anchored on {anchor} recorded {txid}, not one of its attempts"
+                        )));
+                    }
+                    Some(txid)
+                }
+                None => None,
+            };
+            Ok(Record {
+                payload,
+                anchor: (anchor, record.anchor_value),
+                generation: record.generation,
+                lock_base: record.lock_base,
+                attempts,
+                recorded,
+                scanned: record.scanned,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Records are found by anchor and by payload and generation: two with
+    // the same would let an attempt be added to the wrong one.
+    let mut anchors = HashSet::new();
+    let mut landings = HashSet::new();
+    for record in &records {
+        if !anchors.insert(record.anchor.0) {
+            return Err(bad(format!(
+                "two records are anchored on {}",
+                record.anchor.0
+            )));
+        }
+        if !landings.insert((record.payload, record.generation)) {
+            return Err(bad(format!(
+                "two records are of payload {} generation {}",
+                record.payload, record.generation
+            )));
+        }
+    }
+    Ok(records)
+}
+
+/// What makes `attempt` other than one [`AnnexDa`] signs on `anchor`, if
+/// anything: an annex transaction, or a commit and the reveal of its output
+/// 0, the first spending `anchor` as its first input.
+fn malformed(attempt: &[Transaction], anchor: OutPoint) -> Option<&'static str> {
+    let Some(first) = attempt.first() else {
+        return Some("has no transactions");
+    };
+    if attempt.len() > 2 {
+        return Some("has more than a commit and its reveal");
+    }
+    if first.input.first().map(|input| input.previous_output) != Some(anchor) {
+        return Some("does not spend its anchor first");
+    }
+    if let [commit, reveal] = attempt
+        && (reveal.input.first()).map(|input| input.previous_output)
+            != Some(OutPoint::new(commit.compute_txid(), 0))
+    {
+        return Some("has a reveal of another commit");
+    }
+    None
+}
+
+fn save_records(path: &Path, records: &[Record]) -> Result<(), DaError> {
+    use std::io::Write;
+    let stored = StoredRecords {
+        version: STATE_VERSION,
+        records: (records.iter())
+            .map(|record| StoredRecord {
+                payload: record.payload.to_string(),
+                anchor: record.anchor.0.to_string(),
+                anchor_value: record.anchor.1,
+                generation: record.generation,
+                lock_base: record.lock_base,
+                attempts: (record.attempts.iter())
+                    .map(|attempt| {
+                        (attempt.iter())
+                            .map(::bitcoin::consensus::encode::serialize_hex)
+                            .collect()
+                    })
+                    .collect(),
+                recorded: record.recorded.map(|txid| txid.to_string()),
+                scanned: record.scanned,
+            })
+            .collect(),
+    };
+    let io = |e: std::io::Error| DaError::State(format!("{}: {e}", path.display()));
+    let temporary = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&temporary).map_err(io)?;
+    file.write_all(&serde_json::to_vec(&stored).expect("records serialise"))
+        .map_err(io)?;
+    file.sync_all().map_err(io)?;
+    std::fs::rename(&temporary, path).map_err(io)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io)?;
+    }
+    Ok(())
+}
+
+/// What the backend has under a publication's txid (see
+/// [`AnnexDa::shows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// A transaction carrying the payload.
+    Carries,
+    /// A transaction carrying another payload, or none.
+    Other,
+    /// Nothing: the backend establishes it has no such transaction.
+    Absent,
+}
+
+/// Reads the transactions of one block for a scan: on esplora the whole
+/// block, once, checked against its hash and commitments (see
+/// [`BitcoinNetwork::verified_block`]); on an RPC backend each transaction
+/// by itself, by the block's hash.
+#[derive(Default)]
+struct BlockReader {
+    /// The block's transactions by txid, once read; `None` until then.
+    transactions: Option<HashMap<Txid, Transaction>>,
+}
+
+impl BlockReader {
+    async fn transaction(
+        &mut self,
+        backend: &BitcoinNetwork,
+        txid: Txid,
+        hash: &BlockHash,
+    ) -> Result<Option<Transaction>, DaError> {
+        if !matches!(backend, BitcoinNetwork::MutinynetEsplora(_)) {
+            return backend.transaction(txid, Some(hash)).await;
+        }
+        if self.transactions.is_none() {
+            // A block the backend does not return yet is read again next
+            // time: nothing is kept.
+            let Some(block) = backend.verified_block(hash).await? else {
+                return Ok(None);
+            };
+            self.transactions = Some(
+                (block.txdata.into_iter())
+                    .map(|tx| (tx.compute_txid(), tx))
+                    .collect(),
+            );
+        }
+        let transactions = self.transactions.as_ref().expect("read above");
+        Ok(transactions.get(&txid).cloned())
+    }
+}
+
+/// The handle of a publication: its last transaction.
+fn publication_id(txs: &[Transaction]) -> AnnexId {
+    AnnexId(txs.last().expect("at least one transaction").compute_txid())
+}
+
 /// Choose the outputs a publication spends from `candidates`, each
-/// `(outpoint, sats)`: the [`MAX_INPUTS`] largest of those worth more than
-/// [`INPUT_SPEND_COST`], fewer if the transaction would pass
-/// [`MAX_STANDARD_TX_WEIGHT`]. `weight` is the signed transaction's weight
-/// with the given inputs, and `outputs` what its outputs other than the fee
-/// must hold.
+/// `(outpoint, sats)`: `required`, if given, first whatever its value, then
+/// the largest of those worth more than [`INPUT_SPEND_COST`], as few as fund
+/// the transaction, at most [`MAX_INPUTS`] and fewer if the transaction
+/// would pass [`MAX_STANDARD_TX_WEIGHT`]. `weight` is the signed
+/// transaction's weight with the given inputs, and `outputs` what its
+/// outputs other than the fee must hold.
+///
+/// Taking only what it needs leaves the other confirmed outputs to the
+/// publications after it: each new record needs a confirmed anchor of its
+/// own (see [`Record`]), so one that swept them all would hold up the rest
+/// of a flush until its change confirmed. Small outputs are therefore left
+/// where they are rather than swept up.
 ///
 /// The publisher address is public, so the choice must hold up against
 /// outputs a stranger sends it. Their number cannot push the transaction
@@ -979,40 +2017,48 @@ impl OwnTxids {
 /// what a publication can spend. Each output taken pays for more than its own
 /// input, so the largest are also the most a publication can raise, and one
 /// they do not fund cannot be funded: the error says so and no oversized
-/// transaction is built. With few outputs at the address all are spent, as
-/// before; with many, each publication sweeps a few of them into its change.
+/// transaction is built.
 ///
 /// The order is a total one, by value and then outpoint, so the same outputs
 /// give the same inputs: a publication built again from an unchanged listing
 /// is the same transaction, not a second one in conflict with the first.
 fn select_inputs(
     mut candidates: Vec<(OutPoint, u64)>,
+    required: Option<(OutPoint, u64)>,
     outputs: u64,
     weight: impl Fn(&[(OutPoint, u64)]) -> u64,
 ) -> Result<Vec<(OutPoint, u64)>, DaError> {
-    let listed = candidates.len();
-    candidates.retain(|(_, sats)| *sats > INPUT_SPEND_COST);
+    let listed = candidates.len() + usize::from(required.is_some());
+    candidates.retain(|(outpoint, sats)| {
+        *sats > INPUT_SPEND_COST && required.is_none_or(|required| required.0 != *outpoint)
+    });
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    candidates.truncate(MAX_INPUTS);
-    while candidates.len() > 1 && weight(&candidates) > MAX_STANDARD_TX_WEIGHT {
-        candidates.pop();
+    // A required input (an anchor) comes first and is never dropped.
+    let mut inputs: Vec<(OutPoint, u64)> = required.into_iter().collect();
+    let mut rest = candidates.into_iter();
+    let needed = |inputs: &[(OutPoint, u64)]| weight(inputs).div_ceil(4) + outputs;
+    loop {
+        if !inputs.is_empty() && total_sats(&inputs) >= needed(&inputs) {
+            return Ok(inputs);
+        }
+        let Some(next) = rest.next() else { break };
+        inputs.push(next);
+        if inputs.len() > MAX_INPUTS || weight(&inputs) > MAX_STANDARD_TX_WEIGHT {
+            inputs.pop();
+            break;
+        }
     }
     // With nothing to spend, report what one input would have to hold.
-    let weight = match candidates.is_empty() {
-        true => weight(&candidates) + INPUT_WEIGHT,
-        false => weight(&candidates),
+    let needed = match inputs.is_empty() {
+        true => (weight(&inputs) + INPUT_WEIGHT).div_ceil(4) + outputs,
+        false => needed(&inputs),
     };
-    let needed = weight.div_ceil(4) + outputs;
-    let available = total_sats(&candidates);
-    if candidates.is_empty() || available < needed {
-        return Err(DaError::InsufficientFunds {
-            needed,
-            available,
-            inputs: candidates.len(),
-            left_out: listed - candidates.len(),
-        });
-    }
-    Ok(candidates)
+    Err(DaError::InsufficientFunds {
+        needed,
+        available: total_sats(&inputs),
+        inputs: inputs.len(),
+        left_out: listed - inputs.len(),
+    })
 }
 
 /// The value of `utxos` together.
@@ -1055,11 +2101,13 @@ fn key_spend(version: Version, utxos: &[(OutPoint, u64)], output: Vec<TxOut>) ->
 /// unconfirmed ones whose transaction is in `own`. Anyone can pay to the
 /// publisher address, and a payment still in the mempool can be replaced by
 /// its sender, which would evict a publication built on it.
-fn confirmed_or_own(utxos: Vec<(OutPoint, u64, bool)>, own: &OwnTxids) -> Vec<(OutPoint, u64)> {
+fn confirmed_or_own(
+    utxos: Vec<(OutPoint, u64, bool)>,
+    own: &OwnTxids,
+) -> Vec<(OutPoint, u64, bool)> {
     utxos
         .into_iter()
         .filter(|(outpoint, _, confirmed)| *confirmed || own.contains(&outpoint.txid))
-        .map(|(outpoint, sats, _)| (outpoint, sats))
         .collect()
 }
 
@@ -1408,30 +2456,30 @@ mod tests {
     }
 
     /// A mock esplora whose chain is one block, at every height, listing
-    /// `listed`. It returns `tx` only once `indexed` is set, and no other
-    /// transaction at all. Returns the backend, the block's hash and the
+    /// `listed`. It returns that block, holding `tx`, only once `indexed` is
+    /// set, and no other transaction at all. Returns the backend, the block's hash and the
     /// server task.
     async fn one_block_esplora(
         listed: Vec<Txid>,
         tx: &Transaction,
         indexed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> (BitcoinNetwork, BlockHash, tokio::task::JoinHandle<()>) {
-        use ::bitcoin::block::{Header, Version as BlockVersion};
-        use ::bitcoin::{CompactTarget, TxMerkleNode};
+    ) -> (
+        BitcoinNetwork,
+        BlockHash,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use axum::{Router, extract::Path, http::StatusCode, routing::get};
         use std::sync::atomic::Ordering;
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
 
-        let txid = tx.compute_txid();
-        let raw = ::bitcoin::consensus::encode::serialize(tx);
-        let header = Header {
-            version: BlockVersion::ONE,
-            prev_blockhash: BlockHash::all_zeros(),
-            merkle_root: TxMerkleNode::all_zeros(),
-            time: 0,
-            bits: CompactTarget::from_consensus(0),
-            nonce: 0,
-        };
-        let hash = header.block_hash();
+        // The block holds `tx` beside a coinbase of its own; `listed` is
+        // what the backend says it holds.
+        let block = block_of(tx);
+        let header = block.header;
+        let hash = block.block_hash();
+        let raw = ::bitcoin::consensus::encode::serialize(&block);
         let listed = serde_json::to_string(&listed).unwrap();
         let app = Router::new()
             .route("/blocks/tip/height", get(|| async { "7" }))
@@ -1451,14 +2499,15 @@ mod tests {
                 }),
             )
             .route(
-                "/tx/{txid}/raw",
-                get(move |Path(asked): Path<Txid>| {
+                "/block/{asked}/raw",
+                get(move |Path(asked): Path<BlockHash>| {
                     let (indexed, raw) = (indexed.clone(), raw.clone());
+                    counted.fetch_add(1, Ordering::SeqCst);
                     async move {
-                        if asked == txid && indexed.load(Ordering::SeqCst) {
+                        if asked == hash && indexed.load(Ordering::SeqCst) {
                             (StatusCode::OK, raw)
                         } else {
-                            (StatusCode::NOT_FOUND, b"Transaction not found".to_vec())
+                            (StatusCode::NOT_FOUND, b"Block not found".to_vec())
                         }
                     }
                 }),
@@ -1467,7 +2516,7 @@ mod tests {
         let backend =
             crate::da::network::test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (backend, hash, server)
+        (backend, hash, server, reads)
     }
 
     /// A block lists a marker transaction that the backend then answers 404
@@ -1485,7 +2534,7 @@ mod tests {
             .unwrap();
         let txid = tx.compute_txid();
         let indexed = Arc::new(AtomicBool::new(false));
-        let (backend, hash, server) = one_block_esplora(vec![txid], &tx, indexed.clone()).await;
+        let (backend, hash, server, _) = one_block_esplora(vec![txid], &tx, indexed.clone()).await;
         let mut scanner = AnnexScanner {
             backend,
             marker_prefix: Vec::new(),
@@ -1537,7 +2586,7 @@ mod tests {
 
         // The genesis block as it is: its coinbase alone, never returned.
         let never = Arc::new(AtomicBool::new(false));
-        let (backend, _, server) = one_block_esplora(vec![coinbase], &tx, never).await;
+        let (backend, _, server, _) = one_block_esplora(vec![coinbase], &tx, never).await;
         let mut genesis = scanner(backend);
         let block = genesis.try_next_block().await.unwrap().unwrap();
         assert_eq!((block.height, block.publications.len()), (0, 0));
@@ -1554,7 +2603,7 @@ mod tests {
         // waited for like any other.
         let indexed = Arc::new(AtomicBool::new(false));
         let listed = vec![coinbase, tx.compute_txid()];
-        let (backend, _, server) = one_block_esplora(listed, &tx, indexed.clone()).await;
+        let (backend, _, server, _) = one_block_esplora(listed, &tx, indexed.clone()).await;
         let mut genesis = scanner(backend);
         assert!(matches!(
             genesis.try_next_block().await,
@@ -1588,7 +2637,7 @@ mod tests {
                 vec![(change, 100_000, false), (ambiguous, 50_000, false)],
                 &own
             ),
-            vec![(change, 100_000), (ambiguous, 50_000)]
+            vec![(change, 100_000, false), (ambiguous, 50_000, false)]
         );
         own.accepted(ambiguous.txid);
         assert!(!own.attempted.contains(&ambiguous.txid));
@@ -1625,8 +2674,8 @@ mod tests {
         assert_eq!(
             spendable,
             vec![
-                (OutPoint::new(txid(1), 0), 1),
-                (OutPoint::new(txid(2), 0), 2)
+                (OutPoint::new(txid(1), 0), 1, true),
+                (OutPoint::new(txid(2), 0), 2, false)
             ]
         );
     }
@@ -1652,8 +2701,9 @@ mod tests {
     /// Anyone can send the publisher address thousands of small confirmed
     /// outputs. Spending them all, as a publication once did, is a
     /// transaction of well over the standard 400 000 WU that no node relays.
-    /// The selection takes a bounded number, the publisher's own funds first,
-    /// and the transaction is standard and pays its fee, on either carrier.
+    /// The selection takes the publisher's own funds first and only as many
+    /// as pay for it, and the transaction is standard and pays its fee, on
+    /// either carrier.
     #[test]
     fn dusting_the_address_leaves_the_publication_standard_and_funded() {
         const DUST: usize = 5_000;
@@ -1668,9 +2718,8 @@ mod tests {
             let builder = da.builder();
             for size in [0, 5_000, MAX_DATA_LEN] {
                 let data = vec![0x42; size];
-                let inputs = builder.select(&data, candidates.clone()).unwrap();
-                assert_eq!(inputs[0], funds, "the largest output is spent first");
-                assert_eq!(inputs.len(), MAX_INPUTS);
+                let inputs = builder.select(&data, candidates.clone(), None).unwrap();
+                assert_eq!(inputs, [funds], "the largest output alone pays");
                 let spent: u64 = inputs.iter().map(|(_, sats)| sats).sum();
 
                 let txs = builder.build(&data, inputs.clone()).unwrap();
@@ -1715,7 +2764,7 @@ mod tests {
         for da in [offline_da(""), witness_da()] {
             let builder = da.builder();
             let dust = outputs_of(1, 5_000, 330);
-            let error = builder.select(&data, dust).unwrap_err();
+            let error = builder.select(&data, dust, None).unwrap_err();
             let DaError::InsufficientFunds {
                 needed,
                 available,
@@ -1734,7 +2783,7 @@ mod tests {
             // Outputs worth what an input costs, or less, fund nothing.
             let worthless = outputs_of(2, 100, INPUT_SPEND_COST);
             assert!(matches!(
-                builder.select(b"x", worthless),
+                builder.select(b"x", worthless, None),
                 Err(DaError::InsufficientFunds {
                     available: 0,
                     inputs: 0,
@@ -1743,7 +2792,7 @@ mod tests {
                 })
             ));
             assert!(matches!(
-                builder.select(b"x", Vec::new()),
+                builder.select(b"x", Vec::new(), None),
                 Err(DaError::InsufficientFunds {
                     inputs: 0,
                     left_out: 0,
@@ -1759,23 +2808,26 @@ mod tests {
     #[test]
     fn selection_is_independent_of_listing_order_and_keeps_relayable_change() {
         let builder = offline_da("").builder();
+        // A payload that takes several of the outputs to pay for.
+        let data = vec![0x42; 4_000];
         let mut candidates = outputs_of(1, 40, 1_000);
-        candidates.extend(outputs_of(2, 3, 50_000));
         candidates.extend(outputs_of(3, 1, 20));
-        let chosen = builder.select(b"payload", candidates.clone()).unwrap();
+        let chosen = builder.select(&data, candidates.clone(), None).unwrap();
         candidates.reverse();
-        assert_eq!(builder.select(b"payload", candidates).unwrap(), chosen);
-        assert_eq!(chosen[..3], outputs_of(2, 3, 50_000)[..]);
-        assert_eq!(chosen[3..], outputs_of(1, 13, 1_000)[..]);
-        let first = builder.build(b"payload", chosen.clone()).unwrap();
-        let again = builder.build(b"payload", chosen).unwrap();
+        assert_eq!(builder.select(&data, candidates, None).unwrap(), chosen);
+        assert!((2..MAX_INPUTS).contains(&chosen.len()), "{chosen:?}");
+        assert_eq!(chosen, outputs_of(1, chosen.len(), 1_000));
+        let first = builder.build(&data, chosen.clone()).unwrap();
+        let again = builder.build(&data, chosen.clone()).unwrap();
         assert_eq!(first[0].compute_txid(), again[0].compute_txid());
+        // One fewer does not pay for it.
+        assert!(builder.build(&data, chosen[1..].to_vec()).is_err());
 
         // One input holding the fee and 329 sats of change, one short of the
         // dust limit: with 330 it is spent.
         let fee = |sats| {
             let one = outputs_of(4, 1, sats);
-            builder.select(b"payload", one.clone())?;
+            builder.select(b"payload", one.clone(), None)?;
             builder.build(b"payload", one)
         };
         let vsize = fee(100_000).unwrap()[0].weight().to_vbytes_ceil();
@@ -1801,15 +2853,121 @@ mod tests {
         confirmed: std::collections::HashSet<Txid>,
         /// A posted transaction shows at once.
         show_posted: bool,
+        /// A posted transaction is confirmed at once.
+        confirm_posted: bool,
+        /// Raw transactions answer 500.
+        raw_down: bool,
+        /// Transactions the backend no longer has: every other one that was
+        /// never posted is a confirmed parent.
+        lost: std::collections::HashSet<Txid>,
+        /// The tip height the backend reports.
+        tip: u32,
+        /// Blocks a reorganisation left behind, which a cached status may
+        /// still name.
+        orphaned: std::collections::HashSet<BlockHash>,
+        /// Transactions whose status lookup fails.
+        failing: std::collections::HashSet<Txid>,
+        /// A posted transaction's status lookup fails from then on.
+        fail_posted: bool,
+        /// The mempool page leaves witnesses out.
+        strip_witness: bool,
+        /// Transactions whose status lookup answers 404.
+        no_status: std::collections::HashSet<Txid>,
+        /// Rows the mempool page lists besides what is pending, as a cached
+        /// page does.
+        page_extra: Vec<Transaction>,
+        /// Rows the mempool page lists under another transaction's txid.
+        page_alias: std::collections::HashMap<Txid, Transaction>,
+        /// What a status names as the confirming block, where it differs
+        /// from the block that holds the transaction.
+        status_block: std::collections::HashMap<Txid, BlockHash>,
+        /// What a lookup by txid answers first, as electrs answers from the
+        /// blocks it stored, orphaned ones included, before its mempool.
+        stored: std::collections::HashMap<Txid, Transaction>,
         /// Outputs reported spent though the listing offers them.
         spent: std::collections::HashSet<OutPoint>,
-        /// The address-mempool page answers 500.
-        page_down: bool,
-        /// A post takes the page down: the poll after a broadcast fails.
-        page_down_after_post: bool,
+        /// Outputs reported spent by this transaction, as a cached answer
+        /// can still say after a reorganisation.
+        spent_by: std::collections::HashMap<OutPoint, Txid>,
     }
 
     type Mock = std::sync::Arc<std::sync::Mutex<MockChain>>;
+
+    impl MockChain {
+        /// The transactions the backend shows: for each visible txid, the
+        /// first posted under it.
+        fn shown(&self) -> impl Iterator<Item = &Transaction> {
+            let mut seen = HashSet::new();
+            self.posted.iter().map(|(tx, _)| tx).filter(move |tx| {
+                let txid = tx.compute_txid();
+                self.visible.contains(&txid) && seen.insert(txid)
+            })
+        }
+    }
+
+    /// `tx` in esplora's JSON, as its address pages list transactions.
+    fn esplora_json(tx: &Transaction) -> serde_json::Value {
+        serde_json::json!({
+            "txid": tx.compute_txid(),
+            "version": tx.version.0,
+            "locktime": tx.lock_time.to_consensus_u32(),
+            "vin": tx.input.iter().map(|input| serde_json::json!({
+                "txid": input.previous_output.txid,
+                "vout": input.previous_output.vout,
+                "prevout": null,
+                "scriptsig": hex::encode(input.script_sig.as_bytes()),
+                "witness": input.witness.iter().map(hex::encode).collect::<Vec<_>>(),
+                "sequence": input.sequence.0,
+                "is_coinbase": false,
+            })).collect::<Vec<_>>(),
+            "vout": tx.output.iter().map(|output| serde_json::json!({
+                "value": output.value.to_sat(),
+                "scriptpubkey": hex::encode(output.script_pubkey.as_bytes()),
+            })).collect::<Vec<_>>(),
+            "size": tx.total_size(),
+            "weight": tx.weight().to_wu(),
+            "status": { "confirmed": false },
+            "fee": 0,
+        })
+    }
+
+    /// A block confirming `tx`, committing to it and its witness.
+    fn block_of(tx: &Transaction) -> ::bitcoin::Block {
+        use ::bitcoin::block::{Header, Version as BlockVersion};
+        use ::bitcoin::{CompactTarget, TxMerkleNode};
+        let coinbase = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(vec![1, 1]),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[[0u8; 32]]),
+            }],
+            output: vec![],
+        };
+        let mut block = ::bitcoin::Block {
+            header: Header {
+                version: BlockVersion::ONE,
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 0,
+                bits: CompactTarget::from_consensus(0),
+                nonce: 0,
+            },
+            txdata: vec![coinbase, tx.clone()],
+        };
+        let root = block.witness_root().expect("transactions");
+        let commitment = ::bitcoin::Block::compute_witness_commitment(&root, &[0; 32]);
+        let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        script.extend_from_slice(commitment.as_byte_array());
+        block.txdata[0].output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(script),
+        });
+        block.header.merkle_root = block.compute_merkle_root().expect("transactions");
+        block
+    }
 
     fn listed(outpoint: OutPoint, sats: u64) -> serde_json::Value {
         serde_json::json!({
@@ -1831,85 +2989,187 @@ mod tests {
         };
 
         let chain = Mock::default();
-        let app = Router::new()
-            .route(
-                "/address/{address}/txs/mempool",
-                get(|State(chain): State<Mock>| async move {
-                    match chain.lock().unwrap().page_down {
-                        true => Err(StatusCode::INTERNAL_SERVER_ERROR),
-                        false => Ok(Json(serde_json::json!([]))),
-                    }
-                }),
-            )
-            .route(
-                "/address/{address}/utxo",
-                get(|State(chain): State<Mock>| async move {
-                    Json(chain.lock().unwrap().utxos.clone())
-                }),
-            )
-            .route(
-                "/tx",
-                post(|State(chain): State<Mock>, body: String| async move {
-                    let tx: Transaction =
-                        ::bitcoin::consensus::encode::deserialize_hex(&body).unwrap();
-                    let mut chain = chain.lock().unwrap();
-                    let status = chain.post_statuses.pop_front().unwrap_or(200);
-                    chain.page_down |= chain.page_down_after_post;
-                    let txid = tx.compute_txid();
-                    if chain.show_posted {
-                        chain.visible.insert(txid);
-                    }
-                    chain.posted.push((tx, status));
-                    (StatusCode::from_u16(status).unwrap(), txid.to_string())
-                }),
-            )
-            .route(
-                "/tx/{txid}/status",
-                get(
-                    |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
-                        let confirmed = chain.lock().unwrap().confirmed.contains(&txid);
-                        Json(serde_json::json!({ "confirmed": confirmed }))
-                    },
-                ),
-            )
-            .route(
-                "/tx/{txid}/raw",
-                get(
-                    |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
+        let app =
+            Router::new()
+                .route(
+                    "/address/{address}/txs/mempool",
+                    get(|State(chain): State<Mock>| async move {
                         let chain = chain.lock().unwrap();
-                        chain
-                            .posted
-                            .iter()
-                            .find(|(tx, _)| {
-                                tx.compute_txid() == txid && chain.visible.contains(&txid)
+                        let page: Vec<serde_json::Value> = (chain.shown())
+                            .filter(|tx| !chain.confirmed.contains(&tx.compute_txid()))
+                            .chain(chain.page_extra.iter())
+                            .map(|tx| {
+                                let mut json = match chain.page_alias.get(&tx.compute_txid()) {
+                                Some(alias) => {
+                                    let mut json = esplora_json(alias);
+                                    json["txid"] = serde_json::json!(tx.compute_txid());
+                                    json
+                                }
+                                None => esplora_json(tx),
+                            };
+                                if chain.strip_witness {
+                                    for input in json["vin"].as_array_mut().unwrap() {
+                                        input.as_object_mut().unwrap().remove("witness");
+                                    }
+                                }
+                                json
                             })
-                            .map(|(tx, _)| ::bitcoin::consensus::encode::serialize(tx))
-                            .ok_or(StatusCode::NOT_FOUND)
-                    },
-                ),
-            )
-            .route(
-                "/tx/{txid}/outspend/{vout}",
-                get(
-                    |State(chain): State<Mock>, Path(outpoint): Path<(Txid, u32)>| async move {
-                        let outpoint = OutPoint::new(outpoint.0, outpoint.1);
-                        let chain = chain.lock().unwrap();
-                        let spender = chain.posted.iter().map(|(tx, _)| tx).find(|tx| {
-                            chain.visible.contains(&tx.compute_txid())
-                                && tx.input.iter().any(|i| i.previous_output == outpoint)
-                        });
-                        Json(match spender {
-                            Some(tx) => {
-                                serde_json::json!({ "spent": true, "txid": tx.compute_txid() })
+                            .collect();
+                        Json(serde_json::Value::Array(page))
+                    }),
+                )
+                .route(
+                    "/address/{address}/utxo",
+                    get(|State(chain): State<Mock>| async move {
+                        Json(chain.lock().unwrap().utxos.clone())
+                    }),
+                )
+                .route(
+                    "/tx",
+                    post(|State(chain): State<Mock>, body: String| async move {
+                        let tx: Transaction =
+                            ::bitcoin::consensus::encode::deserialize_hex(&body).unwrap();
+                        let mut chain = chain.lock().unwrap();
+                        let status = chain.post_statuses.pop_front().unwrap_or(200);
+                        if chain.fail_posted {
+                            chain.failing.insert(tx.compute_txid());
+                        }
+                        let txid = tx.compute_txid();
+                        if chain.show_posted {
+                            chain.visible.insert(txid);
+                        }
+                        if chain.confirm_posted {
+                            chain.confirmed.insert(txid);
+                        }
+                        chain.posted.push((tx, status));
+                        (StatusCode::from_u16(status).unwrap(), txid.to_string())
+                    }),
+                )
+                .route(
+                    "/tx/{txid}/status",
+                    get(
+                        |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
+                            let chain = chain.lock().unwrap();
+                            if chain.failing.contains(&txid) {
+                                return Err(StatusCode::INTERNAL_SERVER_ERROR);
                             }
-                            None => {
-                                serde_json::json!({ "spent": chain.spent.contains(&outpoint) })
+                            if chain.no_status.contains(&txid) {
+                                return Err(StatusCode::NOT_FOUND);
                             }
-                        })
-                    },
-                ),
-            )
-            .with_state(chain.clone());
+                            let posted =
+                                chain.posted.iter().any(|(tx, _)| tx.compute_txid() == txid);
+                            let confirmed = chain.confirmed.contains(&txid)
+                                || !(posted || chain.lost.contains(&txid));
+                            // As a cached status does, it still names the
+                            // block once the transaction has left it.
+                            let block = (chain.posted.iter())
+                                .map(|(tx, _)| tx)
+                                .find(|tx| {
+                                    tx.compute_txid() == txid && chain.confirmed.contains(&txid)
+                                })
+                                .map(|tx| {
+                                    (chain.status_block.get(&txid).copied())
+                                        .unwrap_or_else(|| block_of(tx).block_hash())
+                                })
+                                // A confirmed parent from before the test,
+                                // in a block of its own.
+                                .or(confirmed.then(|| BlockHash::from_byte_array([1; 32])));
+                            Ok(Json(
+                                serde_json::json!({ "confirmed": confirmed, "block_hash": block }),
+                            ))
+                        },
+                    ),
+                )
+                .route(
+                    "/tx/{txid}/raw",
+                    get(
+                        |State(chain): State<Mock>, Path(txid): Path<Txid>| async move {
+                            let chain = chain.lock().unwrap();
+                            if chain.raw_down {
+                                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                            }
+                            if let Some(tx) = chain.stored.get(&txid) {
+                                return Ok(::bitcoin::consensus::encode::serialize(tx));
+                            }
+                            chain
+                                .posted
+                                .iter()
+                                .find(|(tx, _)| {
+                                    tx.compute_txid() == txid && chain.visible.contains(&txid)
+                                })
+                                .map(|(tx, _)| ::bitcoin::consensus::encode::serialize(tx))
+                                .ok_or(StatusCode::NOT_FOUND)
+                        },
+                    ),
+                )
+                .route(
+                    "/block/{hash}/raw",
+                    get(
+                        |State(chain): State<Mock>, Path(hash): Path<BlockHash>| async move {
+                            let chain = chain.lock().unwrap();
+                            if chain.raw_down {
+                                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                            }
+                            (chain.shown())
+                                .map(block_of)
+                                .find(|block| block.block_hash() == hash)
+                                .map(|block| ::bitcoin::consensus::encode::serialize(&block))
+                                .ok_or(StatusCode::NOT_FOUND)
+                        },
+                    ),
+                )
+                .route(
+                    "/block/{hash}/status",
+                    get(
+                        |State(chain): State<Mock>, Path(hash): Path<BlockHash>| async move {
+                            let orphaned = chain.lock().unwrap().orphaned.contains(&hash);
+                            // Every block on the best chain is at height 1.
+                            Json(match orphaned {
+                                true => serde_json::json!({ "in_best_chain": false }),
+                                false => serde_json::json!({ "in_best_chain": true, "height": 1 }),
+                            })
+                        },
+                    ),
+                )
+                .route(
+                    "/blocks/tip/height",
+                    get(|State(chain): State<Mock>| async move {
+                        chain.lock().unwrap().tip.to_string()
+                    }),
+                )
+                .route(
+                    "/tx/{txid}/outspend/{vout}",
+                    get(
+                        |State(chain): State<Mock>, Path(outpoint): Path<(Txid, u32)>| async move {
+                            let outpoint = OutPoint::new(outpoint.0, outpoint.1);
+                            let chain = chain.lock().unwrap();
+                            let spender = chain.posted.iter().map(|(tx, _)| tx).find(|tx| {
+                                chain.visible.contains(&tx.compute_txid())
+                                    && tx.input.iter().any(|i| i.previous_output == outpoint)
+                            });
+                            Json(match spender {
+                                Some(tx) => {
+                                    let txid = tx.compute_txid();
+                                    let status = match chain.confirmed.contains(&txid) {
+                                        true => serde_json::json!({
+                                            "confirmed": true,
+                                            "block_hash": block_of(tx).block_hash(),
+                                        }),
+                                        false => serde_json::json!({ "confirmed": false }),
+                                    };
+                                    serde_json::json!({ "spent": true, "txid": txid, "status": status })
+                                }
+                                None if chain.spent_by.contains_key(&outpoint) => {
+                                    serde_json::json!({ "spent": true, "txid": chain.spent_by[&outpoint] })
+                                }
+                                None => {
+                                    serde_json::json!({ "spent": chain.spent.contains(&outpoint) })
+                                }
+                            })
+                        },
+                    ),
+                )
+                .with_state(chain.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend =
             crate::da::network::test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
@@ -1919,13 +3179,1285 @@ mod tests {
         (da, chain, server)
     }
 
+    /// The poll after a successful broadcast fails. The transaction is out,
+    /// so `publish` still answers with its handle, and a caller that asks for
+    /// the same payload again gets that transaction: answered from the
+    /// backend when it shows it, sent again byte for byte when it does not,
+    /// and never a second transaction beside it. Until the backend shows the
+    /// first, another payload cannot spend what it spent.
+    #[tokio::test]
+    async fn a_failed_poll_after_broadcast_does_not_build_a_second_transaction() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.fail_posted = true;
+        }
+        let posted = || chain.lock().unwrap().posted.clone();
+
+        // Broadcast, then the ingestion check errors: the handle comes back.
+        let id = da
+            .publish(b"payload", 0)
+            .await
+            .expect("the handle of a broadcast");
+        assert_eq!(posted().len(), 1);
+        assert_eq!(posted()[0].0.compute_txid(), id.0);
+
+        // While the backend cannot say whether it has the transaction,
+        // nothing is sent and nothing is built.
+        assert!(matches!(
+            da.publish(b"payload", 0).await,
+            Err(DaError::Esplora(_))
+        ));
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::Esplora(_))
+        ));
+        assert_eq!(posted().len(), 1);
+
+        // The backend answers and does not have it (it never relayed, or the
+        // caller found its handle unknown): the same bytes go out again, and
+        // this time the wait for it runs out. Still the same handle.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.failing.clear();
+            chain.fail_posted = false;
+        }
+        assert!(!da.known(&id, b"payload").await.unwrap());
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(posted().len(), 2);
+        assert_eq!(posted()[1].0, posted()[0].0);
+        assert_eq!(
+            posted()[1].0.input[0].witness,
+            posted()[0].0.input[0].witness
+        );
+
+        // The backend's listing still offers the output that transaction
+        // spends, its anchor. Another payload does not take it.
+        let other = da.publish(b"another payload", 0).await;
+        assert!(matches!(other, Err(DaError::NoAnchor)), "{other:?}");
+        assert_eq!(posted().len(), 2);
+
+        // Once the backend shows it pending, asking again is answered with
+        // its handle and no request to broadcast.
+        chain.lock().unwrap().visible.insert(id.0);
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert!(da.known(&id, b"payload").await.unwrap());
+        assert!(!da.known(&id, b"another payload").await.unwrap());
+        assert_eq!(posted().len(), 2);
+
+        // Confirmed, it still answers a retry: a caller whose check of the
+        // handle fell in a moment the backend did not show it pays for no
+        // second transaction.
+        chain.lock().unwrap().confirmed.insert(id.0);
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(posted().len(), 2);
+
+        // Published anew, the same bytes travel in a new transaction, in a
+        // record of their own, anchored on the first one's change once that
+        // is confirmed.
+        let change = posted()[0].0.output[0].value.to_sat();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.confirmed.insert(id.0);
+            chain.utxos = vec![listed(OutPoint::new(id.0, 0), change)];
+        }
+        let next = da.publish(b"payload", 1).await.unwrap();
+        assert_ne!(next, id);
+        assert_eq!(posted().len(), 3);
+        assert_eq!(
+            posted()[2].0.input[0].previous_output,
+            OutPoint::new(id.0, 0)
+        );
+        server.abort();
+    }
+
+    /// The answer to a broadcast is lost and the transaction confirms before
+    /// the next attempt. The caller never had its handle, so the next attempt
+    /// answers with it and sends nothing. Asked once more, by a caller that
+    /// now has the handle, the same bytes travel in a new transaction.
+    #[tokio::test]
+    async fn a_lost_broadcast_answer_recovers_the_confirmed_transaction() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.post_statuses = VecDeque::from([502]);
+        }
+        assert!(matches!(
+            da.publish(b"payload", 0).await,
+            Err(DaError::Esplora(_))
+        ));
+        let sent = chain.lock().unwrap().posted[0].0.clone();
+        let txid = sent.compute_txid();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.visible.insert(txid);
+            chain.confirmed.insert(txid);
+            let change = sent.output[0].value.to_sat();
+            chain.utxos = vec![listed(OutPoint::new(txid, 0), change)];
+        }
+
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), AnnexId(txid));
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+
+        let listing = std::mem::take(&mut chain.lock().unwrap().utxos);
+        assert!(matches!(
+            da.publish(b"payload", 1).await,
+            Err(DaError::NoAnchor)
+        ));
+        chain.lock().unwrap().utxos = listing;
+        assert_ne!(da.publish(b"payload", 1).await.unwrap(), AnnexId(txid));
+        assert_eq!(chain.lock().unwrap().posted.len(), 2);
+        server.abort();
+    }
+
+    /// The backend accepts a transaction and shows it, and the request that
+    /// reads it back fails. The transaction is out: its handle is returned,
+    /// and what it carries is read back when the handle is asked about.
+    #[tokio::test]
+    async fn a_failed_read_back_does_not_withhold_the_handle() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.raw_down = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        assert_eq!(chain.lock().unwrap().posted[0].0.compute_txid(), id.0);
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::Esplora(_))
+        ));
+
+        chain.lock().unwrap().raw_down = false;
+        assert!(da.known(&id, b"payload").await.unwrap());
+        server.abort();
+    }
+
+    /// Esplora answers a lookup by txid from the blocks it stored, orphaned
+    /// ones included, before its mempool, and a txid does not commit to the
+    /// witness. What a pending publication carries is read from the mempool
+    /// instead, so another payload stored under the same txid is not taken
+    /// for it, nor it for that payload.
+    #[tokio::test]
+    async fn a_witness_stored_under_the_txid_is_not_the_pending_one() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        let orphaned = da
+            .builder()
+            .build(b"PAYLOAD", vec![(funds, 100_000)])
+            .unwrap();
+        assert_eq!(orphaned[0].compute_txid(), id.0);
+        chain
+            .lock()
+            .unwrap()
+            .stored
+            .insert(id.0, orphaned[0].clone());
+
+        assert!(da.known(&id, b"payload").await.unwrap());
+        assert!(!da.known(&id, b"PAYLOAD").await.unwrap());
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+        server.abort();
+    }
+
+    /// A handle the backend cannot answer for does not keep a later one that
+    /// it knows from settling whether the bundle is on its way; with none
+    /// known, the failure is the answer, and the flush defers that bundle.
+    #[tokio::test]
+    async fn an_unreadable_handle_does_not_hide_a_known_one() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let good = da.publish(b"payload", 0).await.unwrap();
+        // Shown as confirmed, in no block the backend returns.
+        let bad = AnnexId(Txid::from_byte_array([9; 32]));
+        assert!(matches!(
+            da.known(&bad, b"payload").await,
+            Err(DaError::Unreadable(_))
+        ));
+        let known = |handles: Vec<AnnexId>| {
+            let da = &da;
+            async move { crate::publisher::known(da, b"payload", &handles).await }
+        };
+        assert!(known(vec![bad.clone(), good]).await.unwrap());
+        assert!(matches!(
+            known(vec![bad]).await,
+            Err(DaError::Unreadable(_))
+        ));
+        server.abort();
+    }
+
+    /// A confirmation status can name a block a reorganisation has left
+    /// behind. What that block holds is not read as the publication.
+    #[tokio::test]
+    async fn a_status_naming_an_orphaned_block_is_not_read_from() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        assert!(da.known(&id, b"payload").await.unwrap());
+        let tx = chain.lock().unwrap().posted[0].0.clone();
+        chain
+            .lock()
+            .unwrap()
+            .orphaned
+            .insert(block_of(&tx).block_hash());
+        // The spend of its first input names the same orphaned block, as a
+        // cached answer would: it may have dropped, or be back in the
+        // mempool past the page. That settles nothing. Holding the signed
+        // transaction, the node reports it not known, so the flush retries,
+        // and the retry sends the same bytes again, which costs nothing if
+        // it is still out. However long that lasts, nothing new is built.
+        for _ in 0..2 {
+            assert!(!da.known(&id, b"payload").await.unwrap());
+            assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+            chain.lock().unwrap().tip += 100;
+        }
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 3);
+        assert!(posted.iter().all(|(tx, _)| *tx == posted[0].0));
+        // Without a record of it, it is not taken for unknown: a retry would
+        // have to build another on evidence that proves nothing.
+        da.records.lock().unwrap().clear();
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::StaleSpend(_))
+        ));
+        server.abort();
+    }
+
+    /// Transactions read without their witnesses say nothing about the
+    /// payload. A block whose coinbase commits to witnesses it then lacks is
+    /// refused, though the commitment check alone accepts it, and a pending
+    /// transaction listed without one is unreadable, not another payload.
+    #[tokio::test]
+    async fn a_read_without_witnesses_is_unreadable() {
+        let tx = offline_da("")
+            .builder()
+            .build(b"payload", fake_utxos(1))
+            .unwrap();
+        let block = block_of(&tx[0]);
+        assert!(crate::da::network::witnesses_committed(&block));
+        let mut stripped = block.clone();
+        for tx in &mut stripped.txdata {
+            for input in &mut tx.input {
+                input.witness = Witness::new();
+            }
+        }
+        assert!(stripped.check_merkle_root() && stripped.check_witness_commitment());
+        assert!(!crate::da::network::witnesses_committed(&stripped));
+
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        chain.lock().unwrap().strip_witness = true;
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::Unreadable(_))
+        ));
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+        server.abort();
+    }
+
+    /// A scan that finds several marker transactions in one block reads the
+    /// block from esplora once.
+    #[tokio::test]
+    async fn a_scanned_block_is_read_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tx = offline_da("")
+            .builder()
+            .build_annex_tx(b"payload", fake_utxos(1))
+            .unwrap();
+        let coinbase = block_of(&tx).txdata[0].compute_txid();
+        let indexed = Arc::new(AtomicBool::new(true));
+        let (backend, _, server, reads) =
+            one_block_esplora(vec![coinbase, tx.compute_txid()], &tx, indexed).await;
+        let mut scanner = AnnexScanner {
+            backend,
+            marker_prefix: Vec::new(),
+            next_height: 7,
+            poll_interval: Duration::from_millis(1),
+        };
+        let block = scanner.try_next_block().await.unwrap().unwrap();
+        assert_eq!(block.publications.len(), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    /// BIP 141's commitment is an output script of at least 38 bytes. A
+    /// witness-free block whose coinbase has a shorter script with the same
+    /// start commits to nothing and is not taken for one stripped of its
+    /// witnesses.
+    #[test]
+    fn a_short_script_like_a_commitment_is_not_one() {
+        let mut block = block_of(&Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![],
+        });
+        block.txdata[0].input[0].witness = Witness::new();
+        block.txdata[0].output = vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]),
+        }];
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        assert!(crate::da::network::witnesses_committed(&block));
+    }
+
+    /// A transaction read from a verified block with no publication in it
+    /// does not carry the payload: a definite no, not an unreadable one.
+    #[tokio::test]
+    async fn a_verified_transaction_without_a_carrier_is_not_the_publication() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let mut plain = da
+            .builder()
+            .build(b"payload", fake_utxos(1))
+            .unwrap()
+            .remove(0);
+        let signature = plain.input[0].witness.nth(0).unwrap().to_vec();
+        plain.input[0].witness = Witness::from_slice(&[signature]);
+        assert_eq!(extract_payload(&plain), None);
+        let txid = plain.compute_txid();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.posted.push((plain, 200));
+            chain.visible.insert(txid);
+            chain.confirmed.insert(txid);
+        }
+        assert!(!da.known(&AnnexId(txid), b"payload").await.unwrap());
+        server.abort();
+    }
+
+    /// A status naming a block on the best chain that the backend then
+    /// cannot return leaves the publication unsettled: its handle stands and
+    /// nothing is sent again, though the transaction is not on the page.
+    #[tokio::test]
+    async fn an_unreadable_confirming_block_is_not_absence() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        // The status names a block on the best chain that the backend does
+        // not return.
+        (chain.lock().unwrap().status_block).insert(id.0, BlockHash::from_byte_array([5; 32]));
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::Unreadable(_))
+        ));
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+        server.abort();
+    }
+
+    /// A mempool page row is taken for the transaction it names only if it
+    /// is that transaction.
+    #[tokio::test]
+    async fn a_page_row_must_be_the_transaction_it_names() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        let other = da
+            .builder()
+            .build(
+                b"payload",
+                vec![(OutPoint::new(Txid::from_byte_array([8; 32]), 0), 100_000)],
+            )
+            .unwrap()
+            .remove(0);
+        chain.lock().unwrap().page_alias.insert(id.0, other);
+        assert!(matches!(
+            da.known(&id, b"payload").await,
+            Err(DaError::TxidMismatch(_))
+        ));
+        // The ingestion check does not go by the page at all.
+        assert!(
+            (da.backend())
+                .is_ingested(id.0, &da.address(), &da.descriptor)
+                .await
+                .unwrap()
+        );
+        server.abort();
+    }
+
+    /// A cached status names an orphaned block, and the spend of the
+    /// transaction's first input names the block that confirms it now: the
+    /// transaction is read from that block.
+    #[tokio::test]
+    async fn a_spender_status_recovers_a_stale_confirmation() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        let stale = BlockHash::from_byte_array([5; 32]);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.status_block.insert(id.0, stale);
+            chain.orphaned.insert(stale);
+        }
+        assert!(da.known(&id, b"payload").await.unwrap());
+        assert!(!da.known(&id, b"another payload").await.unwrap());
+        server.abort();
+    }
+
+    /// A commit whose confirmation the backend reports in an orphaned block
+    /// is not on the chain: a retry sends it again before its reveal, which
+    /// would otherwise be refused for want of its input.
+    #[tokio::test]
+    async fn an_orphaned_commit_is_sent_again_with_its_reveal() {
+        let (da, chain, server) = mock_da(Carrier::Witness).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.post_statuses = VecDeque::from([200, 502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let (commit, reveal) = {
+            let chain = chain.lock().unwrap();
+            (chain.posted[0].0.clone(), chain.posted[1].0.clone())
+        };
+        let orphan = BlockHash::from_byte_array([5; 32]);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.confirmed.insert(commit.compute_txid());
+            chain.status_block.insert(commit.compute_txid(), orphan);
+            chain.orphaned.insert(orphan);
+        }
+        assert_eq!(
+            da.publish(b"payload", 0).await.unwrap().0,
+            reveal.compute_txid()
+        );
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted[2..], [(commit, 200), (reveal, 200)]);
+        server.abort();
+    }
+
+    /// A status lookup that answers 404 does not make a transaction the
+    /// mempool page lists absent.
+    #[tokio::test]
+    async fn a_missing_status_does_not_hide_a_listed_transaction() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        chain.lock().unwrap().no_status.insert(id.0);
+        assert!(da.known(&id, b"payload").await.unwrap());
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), id);
+        assert_eq!(chain.lock().unwrap().posted.len(), 1);
+        server.abort();
+    }
+
+    /// A mempool page may still hold a row for a txid whose transaction has
+    /// since confirmed with another witness: the confirming block on the
+    /// best chain is what the publication is read from.
+    #[tokio::test]
+    async fn a_confirmation_outranks_a_cached_mempool_row() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        let cached = da
+            .builder()
+            .build(b"PAYLOAD", vec![(funds, 100_000)])
+            .unwrap()
+            .remove(0);
+        assert_eq!(cached.compute_txid(), id.0);
+        chain.lock().unwrap().page_extra.push(cached);
+        assert!(da.known(&id, b"payload").await.unwrap());
+        assert!(!da.known(&id, b"PAYLOAD").await.unwrap());
+        server.abort();
+    }
+
+    /// An output a cached outspend answer names as spent, by a transaction
+    /// the backend no longer has anywhere, is spendable: a reorganisation
+    /// gave it back.
+    #[tokio::test]
+    async fn an_output_a_dropped_spender_spent_is_funding() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let gone = Txid::from_byte_array([9; 32]);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.spent_by.insert(funds, gone);
+            chain.lost.insert(gone);
+        }
+        da.publish(b"payload", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted[0].0.input[0].previous_output, funds);
+        server.abort();
+    }
+
+    /// A commit the mempool page still lists after it has left the mempool
+    /// is not taken for there: a retry sends it again before its reveal.
+    #[tokio::test]
+    async fn a_cached_page_row_does_not_stand_for_a_commit() {
+        let (da, chain, server) = mock_da(Carrier::Witness).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.post_statuses = VecDeque::from([200, 502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let (commit, reveal) = {
+            let chain = chain.lock().unwrap();
+            (chain.posted[0].0.clone(), chain.posted[1].0.clone())
+        };
+        chain.lock().unwrap().page_extra.push(commit.clone());
+        assert_eq!(
+            da.publish(b"payload", 0).await.unwrap().0,
+            reveal.compute_txid()
+        );
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted[2..], [(commit, 200), (reveal, 200)]);
+        server.abort();
+    }
+
+    /// A pending transaction on the mempool page is read from there before
+    /// any lookup by txid, which failing would hide it.
+    #[tokio::test]
+    async fn a_failing_raw_lookup_does_not_hide_a_listed_transaction() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        chain.lock().unwrap().raw_down = true;
+        assert!(da.known(&id, b"payload").await.unwrap());
+        server.abort();
+    }
+
+    /// A txid does not commit to the annex, so two payloads of one length
+    /// built on the same outputs would be one txid. A record reserves every
+    /// output its attempts spend, so while the first payload's record is
+    /// open the second cannot be built on them, not even when the answer to
+    /// the first broadcast was lost; on an output of its own it is a
+    /// transaction of its own.
+    #[tokio::test]
+    async fn two_payloads_cannot_share_a_txid() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.post_statuses = VecDeque::from([502]);
+        }
+        assert!(matches!(
+            da.publish(b"payload one", 0).await,
+            Err(DaError::Esplora(_))
+        ));
+        assert!(matches!(
+            da.publish(b"payload two", 0).await,
+            Err(DaError::NoAnchor)
+        ));
+        let fresh = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        chain.lock().unwrap().utxos.push(listed(fresh, 100_000));
+        let two = da.publish(b"payload two", 1).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 2);
+        assert_ne!(posted[0].0.compute_txid(), two.0);
+        assert_eq!(posted[1].0.input[0].previous_output, fresh);
+        assert_eq!(posted[1].0.input.len(), 1);
+        server.abort();
+    }
+
+    /// Every attempt of a record spends its anchor first. When the backend
+    /// refuses the newest attempt, the anchor is there, unspent, and an
+    /// input beside it is gone, another is signed on the same anchor with
+    /// the next lock time: whichever of them lands, only one can.
+    #[tokio::test]
+    async fn every_attempt_spends_the_anchor() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(posted[1], (posted[0].0.clone(), 400));
+        assert_eq!(posted[2].0.compute_txid(), second.0);
+        for (tx, _) in &posted {
+            assert_eq!(tx.input[0].previous_output, funds);
+        }
+        assert_eq!(posted[0].0.input[1].previous_output, extra);
+        assert_eq!(posted[2].0.input[1].previous_output, more);
+        assert_eq!(posted[0].0.lock_time.to_consensus_u32(), 0);
+        assert_eq!(posted[2].0.lock_time.to_consensus_u32(), 1);
+        let records = da.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].attempts.len(), 2);
+        assert_eq!(records[0].anchor, (funds, 400));
+        server.abort();
+    }
+
+    /// Another attempt has the same anchor and fee as the newest, so it is
+    /// signed only when it changes something: a refusal while every input is
+    /// there, or a rate limit, keeps the record's attempt slots.
+    #[tokio::test]
+    async fn a_refusal_that_another_attempt_cannot_answer_keeps_the_slot() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 100_000)];
+        da.publish(b"payload", 0).await.unwrap();
+        for status in [400, 429] {
+            chain.lock().unwrap().post_statuses = VecDeque::from([status]);
+            assert!(da.publish(b"payload", 0).await.is_err());
+        }
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 3);
+        assert!(posted.iter().all(|(tx, _)| *tx == posted[0].0));
+        assert_eq!(da.records.lock().unwrap()[0].attempts.len(), 1);
+        server.abort();
+    }
+
+    /// Two commits of one record spend the same anchor. When the first wins
+    /// and its reveal is missing, a retry sends that commit's own reveal, not
+    /// the newer attempt's, and builds nothing.
+    #[tokio::test]
+    async fn a_commit_that_won_gets_its_own_reveal() {
+        let (da, chain, server) = mock_da(Carrier::Witness).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 600), listed(extra, 500)];
+            chain.post_statuses = VecDeque::from([200, 502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let (commit, reveal) = {
+            let chain = chain.lock().unwrap();
+            (chain.posted[0].0.clone(), chain.posted[1].0.clone())
+        };
+        assert_eq!(commit.input[1].previous_output, extra);
+        // Sent again, the commit is refused, and an input beside the anchor
+        // is gone: a second attempt on the anchor.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400, 200, 502]);
+            chain.spent.insert(extra);
+            chain.utxos.push(listed(more, 500));
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let second = chain.lock().unwrap().posted[3].0.clone();
+        assert_eq!(second.input[0].previous_output, funds);
+        assert_ne!(second.compute_txid(), commit.compute_txid());
+        // The first commit is the one the backend has. Its reveal is the
+        // handle only once it is sent.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.visible.insert(commit.compute_txid());
+            chain.post_statuses = VecDeque::from([502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let id = da.publish(b"payload", 0).await.unwrap();
+        assert_eq!(id.0, reveal.compute_txid());
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 7);
+        assert_eq!(posted[5], (reveal.clone(), 502));
+        assert_eq!(posted[6], (reveal, 200));
+        server.abort();
+    }
+
+    /// An anchor another transaction spent on the best chain leaves the
+    /// record's attempts nothing to land on. The record stalls with an
+    /// error; it is never moved to other funding, which would give up the
+    /// rule that at most one attempt lands.
+    #[tokio::test]
+    async fn a_lost_anchor_stalls_rather_than_moving() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let other = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 100_000)];
+        da.publish(b"payload", 0).await.unwrap();
+        let rival = (da.builder())
+            .build(b"rival", vec![(funds, 100_000)])
+            .unwrap()
+            .remove(0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.visible.insert(rival.compute_txid());
+            chain.confirmed.insert(rival.compute_txid());
+            chain.posted.push((rival, 200));
+            chain.utxos = vec![listed(other, 100_000)];
+        }
+        let posts = chain.lock().unwrap().posted.len();
+        assert!(matches!(
+            da.publish(b"payload", 0).await,
+            Err(DaError::AnchorLost(anchor)) if anchor == funds
+        ));
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), posts, "nothing is sent or built");
+        assert!(
+            posted
+                .iter()
+                .all(|(tx, _)| tx.input[0].previous_output != other)
+        );
+        server.abort();
+    }
+
+    /// A landing the caller recorded lets its record go only while that
+    /// carrier is the winner: after a reorganisation another attempt can
+    /// confirm in its place, whose landing the caller has not seen, and the
+    /// record is kept until the caller records that one.
+    #[tokio::test]
+    async fn a_record_is_pruned_for_the_carrier_that_won() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let others = outputs_of(6, 2, 100_000);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let first = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        assert_ne!(first, second);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = others.iter().map(|(o, sats)| listed(*o, *sats)).collect();
+            chain.visible.insert(second.0);
+            chain.confirmed.insert(second.0);
+            chain.tip = PRUNE_DEPTH;
+        }
+        let holds = |handle: &AnnexId| da.records.lock().unwrap().iter().any(|r| r.holds(handle));
+        da.recorded(&first.to_string(), b"payload", 1);
+        da.publish(b"other", 0).await.unwrap();
+        assert!(
+            holds(&second),
+            "the recorded carrier is not the one that won"
+        );
+        da.recorded(&second.to_string(), b"payload", 1);
+        da.publish(b"third", 0).await.unwrap();
+        assert!(!holds(&second));
+        server.abort();
+    }
+
+    /// A cached outspend answer can name an attempt of ours a
+    /// reorganisation took out, which says nothing about the anchor, and the
+    /// same reorganisation can take out the transaction that made an input
+    /// beside it. The record is not left resending an attempt that cannot
+    /// confirm: another is signed on the anchor, without that input.
+    #[tokio::test]
+    async fn an_orphaned_spender_and_input_do_not_stall_the_record() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let gone = Txid::from_byte_array([4; 32]);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let first = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent_by.insert(funds, first.0);
+            chain.spent_by.insert(extra, gone);
+            chain.lost.extend([gone, extra.txid]);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(posted[2].0.compute_txid(), second.0);
+        assert_eq!(posted[2].0.input[0].previous_output, funds);
+        assert_eq!(posted[2].0.input[1].previous_output, more);
+        server.abort();
+    }
+
+    /// A reorganisation can take out the newest attempt's input beside the
+    /// anchor and give an older attempt its own back: that older attempt is
+    /// sent again before another is signed.
+    #[tokio::test]
+    async fn an_older_attempt_whose_inputs_are_back_is_sent_again() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let first = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        assert_ne!(first, second);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.clear();
+            chain.lost.insert(more.txid);
+        }
+        assert_eq!(da.publish(b"payload", 0).await.unwrap(), first);
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.last().unwrap().0.compute_txid(), first.0);
+        assert_eq!(da.records.lock().unwrap()[0].attempts.len(), 2);
+        server.abort();
+    }
+
+    /// The same reorganisation can take out the anchor too. No attempt is
+    /// signed on an anchor that is gone: it could not relay, and would
+    /// reserve the inputs beside it.
+    #[tokio::test]
+    async fn no_attempt_is_signed_on_an_anchor_that_is_gone() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let first = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent_by.insert(funds, first.0);
+            chain.lost.extend([funds.txid, extra.txid]);
+            chain.utxos = vec![listed(more, 300)];
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        assert_eq!(chain.lock().unwrap().posted.len(), 2);
+        assert_eq!(da.records.lock().unwrap()[0].attempts.len(), 1);
+        server.abort();
+    }
+
+    /// A data directory an older build published from has a publisher log
+    /// and no records: it is told apart, nothing is saved to it until the
+    /// records are kept, and then it is no longer. A fresh directory gets
+    /// the empty record file at once, so a publisher that stops before its
+    /// first record is not taken for an older build's.
+    #[tokio::test]
+    async fn a_directory_from_before_records_is_told_apart() {
+        let (da, _chain, server) = mock_da(Carrier::Annex).await;
+        let dir = std::env::temp_dir().join(format!("glass-da-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            AnnexDa::new(test_key(), da.backend().clone(), "", Carrier::Annex)
+                .unwrap()
+                .with_state(&dir)
+                .unwrap()
+        };
+        assert!(!open().from_before(), "a fresh directory");
+        assert!(dir.join(STATE_FILE).exists());
+        std::fs::write(dir.join(crate::publisher::LOG_FILE), b"").unwrap();
+        assert!(!open().from_before(), "records and a log");
+        std::fs::remove_file(dir.join(STATE_FILE)).unwrap();
+        let before = open();
+        assert!(before.from_before());
+        assert!(before.migrating());
+        before.recorded(&Txid::from_byte_array([3; 32]).to_string(), b"x", 1);
+        before.update(|_| {}).unwrap();
+        assert!(
+            !dir.join(STATE_FILE).exists(),
+            "nothing saved before it is kept"
+        );
+        assert!(
+            matches!(before.publish(b"early", 0).await, Err(DaError::State(_))),
+            "nothing sent before it is kept"
+        );
+        before.keep_records().unwrap();
+        assert!(!before.from_before());
+        assert!(!before.migrating());
+        assert!(!open().from_before());
+        let _ = std::fs::remove_dir_all(&dir);
+        server.abort();
+    }
+
+    /// The records outlive the process: a node started again on the same
+    /// data directory sends the same bytes again, rather than building a
+    /// second transaction for a payload whose broadcast answer was lost.
+    #[tokio::test]
+    async fn records_survive_a_restart() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let dir = std::env::temp_dir().join(format!("glass-da-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let da = da.with_state(&dir).unwrap();
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.post_statuses = VecDeque::from([502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        let restarted = AnnexDa::new(test_key(), da.backend().clone(), "", Carrier::Annex)
+            .unwrap()
+            .with_state(&dir)
+            .unwrap();
+        let mut restarted = restarted;
+        restarted.ingest_attempts = 1;
+        let id = restarted.publish(b"payload", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1].0, posted[0].0);
+        assert_eq!(id.0, posted[0].0.compute_txid());
+        // A damaged file is refused, not taken for none, and so is one with
+        // an attempt that is empty or does not spend its anchor.
+        let saved = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        let mut stored: StoredRecords = serde_json::from_str(&saved).unwrap();
+        let spends_other = {
+            let mut tx = posted[0].0.clone();
+            tx.input[0].previous_output.vout = 1;
+            ::bitcoin::consensus::encode::serialize_hex(&tx)
+        };
+        let reopen = |contents: &[u8]| {
+            std::fs::write(dir.join(STATE_FILE), contents).unwrap();
+            AnnexDa::new(test_key(), da.backend().clone(), "", Carrier::Annex)
+                .unwrap()
+                .with_state(&dir)
+                .map(|_| ())
+        };
+        for attempt in [vec![], vec![spends_other]] {
+            stored.records[0].attempts = vec![attempt];
+            let error = reopen(&serde_json::to_vec(&stored).unwrap()).unwrap_err();
+            assert!(matches!(error, DaError::State(_)), "{error:?}");
+        }
+        assert!(matches!(reopen(b"{"), Err(DaError::State(_))));
+        // Nor are two records found the same way, by anchor or by payload
+        // and generation, or one whose recorded carrier is none of its own.
+        let original = || serde_json::from_str::<StoredRecords>(&saved).unwrap();
+        let elsewhere = |mut stored: StoredRecords| {
+            let mut other: StoredRecord =
+                serde_json::from_value(serde_json::to_value(&stored.records[0]).unwrap()).unwrap();
+            let mut tx: Transaction =
+                ::bitcoin::consensus::encode::deserialize_hex(&other.attempts[0][0]).unwrap();
+            tx.input[0].previous_output.vout = 1;
+            other.anchor = tx.input[0].previous_output.to_string();
+            other.attempts = vec![vec![::bitcoin::consensus::encode::serialize_hex(&tx)]];
+            stored.records.push(other);
+            stored
+        };
+        let mut same_anchor = original();
+        let mut repeat: StoredRecord =
+            serde_json::from_value(serde_json::to_value(&same_anchor.records[0]).unwrap()).unwrap();
+        repeat.generation += 1;
+        same_anchor.records.push(repeat);
+        let mut stray = original();
+        stray.records[0].recorded = Some(Txid::from_byte_array([3; 32]).to_string());
+        stray.records[0].scanned = Some(1);
+        // Nor is a record whose payload is not what its attempts carry, nor
+        // a recorded carrier without its scan height.
+        let mut other_bytes = original();
+        other_bytes.records[0].payload = sha256::Hash::hash(b"other").to_string();
+        let mut unplaced = original();
+        unplaced.records[0].recorded = Some(posted[0].0.compute_txid().to_string());
+        let repeat_generation = elsewhere(original());
+        let mut separate = elsewhere(original());
+        separate.records[1].generation += 1;
+        for bad in [
+            &same_anchor,
+            &repeat_generation,
+            &stray,
+            &other_bytes,
+            &unplaced,
+        ] {
+            let error = reopen(&serde_json::to_vec(bad).unwrap()).unwrap_err();
+            assert!(matches!(error, DaError::State(_)), "{error:?}");
+        }
+        reopen(&serde_json::to_vec(&separate).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        server.abort();
+    }
+
+    /// A payload asked to land again, under a new generation, gets a record
+    /// of its own on another anchor, even when the earlier attempt is the
+    /// one confirmed, and a retry of that generation after a repeat that
+    /// could not be built does not fall back on the earlier record.
+    #[tokio::test]
+    async fn a_repeat_gets_a_record_and_anchor_of_its_own() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let first = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let second = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(first, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        assert!(matches!(
+            da.publish(b"payload", 1).await,
+            Err(DaError::NoAnchor)
+        ));
+        assert!(matches!(
+            da.publish(b"payload", 1).await,
+            Err(DaError::NoAnchor)
+        ));
+        chain.lock().unwrap().utxos.push(listed(second, 100_000));
+        let again = da.publish(b"payload", 1).await.unwrap();
+        assert_ne!(again, id);
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1].0.input[0].previous_output, second);
+        assert_eq!(posted[1].0.lock_time.to_consensus_u32(), 1);
+        let records = da.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].generation, records[1].generation), (0, 1));
+        assert_eq!(da.generation(&id.to_string(), b"payload"), Some(0));
+        assert_eq!(da.generation(&again.to_string(), b"payload"), Some(1));
+        // A carrier of other bytes under the same txid is not the record's.
+        assert_eq!(da.generation(&id.to_string(), b"other"), None);
+        server.abort();
+    }
+
+    /// Another spender of an anchor counts only where it is now: one the
+    /// outspend answer names in a block a reorganisation left behind is no
+    /// evidence the anchor is lost.
+    #[tokio::test]
+    async fn an_orphaned_spender_does_not_lose_an_anchor() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let rival = (da.builder())
+            .build(b"rival", vec![(funds, 100_000)])
+            .unwrap()
+            .remove(0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.visible.insert(rival.compute_txid());
+            chain.confirmed.insert(rival.compute_txid());
+            chain.posted.push((rival.clone(), 200));
+        }
+        let spender = |ours: Vec<Txid>| {
+            let da = &da;
+            async move {
+                (da.backend())
+                    .spender(funds, &ours, &da.address(), &da.descriptor)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(spender(vec![]).await, Spend::Other);
+        assert_eq!(
+            spender(vec![rival.compute_txid()]).await,
+            Spend::Ours(rival.compute_txid())
+        );
+        chain
+            .lock()
+            .unwrap()
+            .orphaned
+            .insert(block_of(&rival).block_hash());
+        assert_eq!(spender(vec![]).await, Spend::Unknown);
+        server.abort();
+    }
+
+    /// A cached outspend answer can name an attempt of ours that a
+    /// reorganisation took out: it is the spender only while the backend has
+    /// it, and otherwise nothing is settled.
+    #[tokio::test]
+    async fn an_attempt_of_ours_spends_the_anchor_only_while_it_is_there() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let ours = Txid::from_byte_array([5; 32]);
+        chain.lock().unwrap().spent_by.insert(funds, ours);
+        let spender = || async {
+            (da.backend())
+                .spender(funds, &[ours], &da.address(), &da.descriptor)
+                .await
+                .unwrap()
+        };
+        chain.lock().unwrap().lost.insert(ours);
+        assert_eq!(spender().await, Spend::Unknown);
+        chain.lock().unwrap().lost.clear();
+        assert_eq!(spender().await, Spend::Ours(ours));
+        server.abort();
+    }
+
+    /// A listing can call an output confirmed that a reorganisation took
+    /// out. It is not pinned as an anchor, which would stall the record:
+    /// the publication is anchored on an output that is there.
+    #[tokio::test]
+    async fn an_anchor_is_confirmed_on_the_best_chain() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let gone = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let there = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(gone, 200_000), listed(there, 100_000)];
+            chain.lost.insert(gone.txid);
+        }
+        da.publish(b"payload", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0.input[0].previous_output, there);
+        assert!(posted[0].0.input.iter().all(|i| i.previous_output != gone));
+        server.abort();
+    }
+
+    /// A record whose save fails is not kept, and nothing of it is sent: a
+    /// later retry cannot broadcast what a restart would not find.
+    #[tokio::test]
+    async fn nothing_is_sent_that_is_not_saved() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let dir = std::env::temp_dir().join(format!("glass-da-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = da.with_state(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 100_000)];
+        for _ in 0..2 {
+            assert!(matches!(
+                da.publish(b"payload", 0).await,
+                Err(DaError::State(_))
+            ));
+        }
+        assert!(da.records.lock().unwrap().is_empty());
+        assert!(chain.lock().unwrap().posted.is_empty());
+        server.abort();
+    }
+
+    /// A landing deep enough is forgotten only once the caller recorded it:
+    /// until then a retry may still come, and must find the record's anchor.
+    #[tokio::test]
+    async fn a_record_is_kept_until_its_landing_is_recorded() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let outputs = outputs_of(7, 4, 100_000);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = outputs.iter().map(|(o, sats)| listed(*o, *sats)).collect();
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH;
+        }
+        let first = da.publish(b"first", 0).await.unwrap();
+        da.publish(b"second", 0).await.unwrap();
+        assert_eq!(da.records.lock().unwrap().len(), 2);
+        // The word is for one payload: a scan of other bytes under the same
+        // txid does not let this record go.
+        da.recorded(&first.to_string(), b"second", 1);
+        assert!(
+            da.records
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.recorded.is_none())
+        );
+        assert_eq!(da.unrecorded()[0], (first.to_string(), b"first".to_vec()));
+        // Scanned at the tip, its landing is not deep enough to be asked
+        // about, however deep the backend would say it is.
+        da.recorded(&first.to_string(), b"first", PRUNE_DEPTH);
+        assert_eq!(
+            da.recorded_handles(),
+            [(first.to_string(), b"first".to_vec())]
+        );
+        da.revoked(&first.to_string(), b"second");
+        assert_eq!(da.recorded_handles().len(), 1, "revoked for other bytes");
+        da.publish(b"third", 0).await.unwrap();
+        assert_eq!(da.records.lock().unwrap().len(), 3, "scanned too recently");
+        da.recorded(&first.to_string(), b"first", 1);
+        da.publish(b"fourth", 0).await.unwrap();
+        let records = da.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 3);
+        assert!(!records.iter().any(|record| record.holds(&first)));
+        assert_eq!(da.generation(&first.to_string(), b"first"), None);
+        server.abort();
+    }
+
+    /// An anchor is a confirmed output. With only unconfirmed change of our
+    /// own to spend, no new record is made: it waits for a block.
+    #[tokio::test]
+    async fn no_anchor_without_a_confirmed_output() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let change = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        da.own_txids.lock().unwrap().accepted(change.txid);
+        chain.lock().unwrap().utxos = vec![serde_json::json!({
+            "txid": change.txid,
+            "vout": change.vout,
+            "value": 100_000,
+            "status": { "confirmed": false },
+        })];
+        assert!(matches!(
+            da.publish(b"payload", 0).await,
+            Err(DaError::NoAnchor)
+        ));
+        assert!(chain.lock().unwrap().posted.is_empty());
+        server.abort();
+    }
+
     /// A listing that keeps offering spent outputs is worked through across
-    /// attempts: each asks about a bounded number, and the next starts from
-    /// what the last one learned.
+    /// attempts: each picks again a bounded number of times, and the next
+    /// starts from what the last one learned.
     #[tokio::test]
     async fn spent_outputs_found_in_one_attempt_are_not_asked_about_in_the_next() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let spent = outputs_of(7, MAX_INPUTS * (MAX_RESELECTIONS + 1), 500_000);
+        // Any one of them pays for the publication, so each pick asks about one.
+        let spent = outputs_of(7, MAX_RESELECTIONS + 1, 500_000);
         let unspent = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
         {
             let mut chain = chain.lock().unwrap();
@@ -1935,10 +4467,10 @@ mod tests {
             chain.show_posted = true;
         }
         assert!(matches!(
-            da.publish(b"payload").await,
+            da.publish(b"payload", 0).await,
             Err(DaError::StaleUtxos)
         ));
-        da.publish(b"payload").await.unwrap();
+        da.publish(b"payload", 1).await.unwrap();
         let posted = chain.lock().unwrap().posted.clone();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].0.input[0].previous_output, unspent);
@@ -1960,7 +4492,7 @@ mod tests {
             chain.spent.insert(spent);
             chain.show_posted = true;
         }
-        da.publish(b"payload").await.unwrap();
+        da.publish(b"payload", 0).await.unwrap();
         let posted = chain.lock().unwrap().posted.clone();
         let inputs: Vec<OutPoint> = posted[0]
             .0
@@ -1974,8 +4506,8 @@ mod tests {
         // double-spend.
         chain.lock().unwrap().utxos = vec![listed(spent, 500_000)];
         assert!(matches!(
-            da.publish(b"more").await,
-            Err(DaError::InsufficientFunds { inputs: 0, .. })
+            da.publish(b"more", 0).await,
+            Err(DaError::NoAnchor)
         ));
         assert_eq!(chain.lock().unwrap().posted.len(), 1);
         server.abort();
@@ -2357,7 +4889,7 @@ mod tests {
             let start_tip = da.backend().tip_height().await.expect("height");
 
             let id = da
-                .publish(payload)
+                .publish(payload, 0)
                 .await
                 .expect("publish (fund the address above if this is InsufficientFunds)");
             println!("published {id}; waiting for confirmation…");
@@ -2441,7 +4973,7 @@ mod tests {
             let start_tip = da.backend().tip_height().await.expect("tip height");
 
             let id = da
-                .publish(payload)
+                .publish(payload, 0)
                 .await
                 .expect("publish (fund the address above if this is InsufficientFunds)");
             println!("published {id}; waiting for confirmation…");
@@ -2513,22 +5045,26 @@ mod tests {
         let address = annex_da.address();
         println!("regtest publisher address: {address}");
 
-        // Fund the publisher: 101 blocks so the first coinbase matures.
+        // Fund the publisher: 120 blocks so that 20 coinbases mature. The
+        // first publication anchors on one of them, and the second on
+        // another: an anchor is a confirmed output, and the first one's
+        // change is not.
         let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
         miner
-            .generate_to_address(101, &address)
+            .generate_to_address(120, &address)
             .expect("mine funding blocks (is bitcoind -regtest running?)");
 
         let start_tip = annex_da.backend().tip_height().await.expect("tip height");
 
         let in_annex = b"regtest round-trip from glass_coins".to_vec();
         let in_witness = vec![0x5c; 1500];
-        let annex_id = annex_da.publish(&in_annex).await.expect("publish annex");
+        let annex_id = annex_da.publish(&in_annex, 0).await.expect("publish annex");
         println!("published {annex_id} in an annex");
-        // Chains off the annex transaction's unconfirmed change.
+        // Anchored on another confirmed output: the annex transaction's
+        // change is not confirmed yet, and its own inputs are reserved.
         annex_da.carrier = Carrier::Witness;
         let reveal_id = annex_da
-            .publish(&in_witness)
+            .publish(&in_witness, 0)
             .await
             .expect("publish commit-reveal");
         println!("published {reveal_id} in a reveal");
@@ -2556,16 +5092,17 @@ mod tests {
         .await
         .expect("publications did not appear within the timeout");
 
-        let scanned: Vec<_> = block
+        // On anchors of their own, neither spends the other's outputs, so
+        // the block may hold them in either order.
+        let mut scanned: Vec<_> = block
             .publications
             .iter()
             .map(|p| (p.handle.0, p.data.clone()))
             .collect();
-        assert_eq!(
-            scanned,
-            [(annex_id.0, in_annex), (reveal_id.0, in_witness)],
-            "one block carries both publications, in transaction order"
-        );
+        scanned.sort();
+        let mut published = vec![(annex_id.0, in_annex), (reveal_id.0, in_witness)];
+        published.sort();
+        assert_eq!(scanned, published, "one block carries both publications");
     }
     /// A dusted publisher address on a local `bitcoind -regtest`: the
     /// publisher's key pays its own address 2 000 outputs of 330 sats, as a
@@ -2599,8 +5136,12 @@ mod tests {
             .expect("mine funding blocks (is bitcoind -regtest running?)");
 
         // Dust the address from its own largest output.
-        let funds = da.fetch_utxo_outpoints().await.expect("utxos");
-        let funding = *funds.iter().max_by_key(|(_, sats)| *sats).expect("funds");
+        let funds = da.fetch_utxo_outpoints(None).await.expect("utxos");
+        let (outpoint, sats, _) = *funds
+            .iter()
+            .max_by_key(|(_, sats, _)| *sats)
+            .expect("funds");
+        let funding = (outpoint, sats);
         let spk = address.script_pubkey();
         let mut outputs = vec![
             TxOut {
@@ -2624,15 +5165,15 @@ mod tests {
         miner
             .generate_to_address(1, &address)
             .expect("confirm dust");
-        let listed = da.fetch_utxo_outpoints().await.expect("utxos");
+        let listed = da.fetch_utxo_outpoints(None).await.expect("utxos");
         assert!(listed.len() > DUST, "{} outputs listed", listed.len());
 
         let start_tip = da.backend().tip_height().await.expect("tip height");
         let in_annex = vec![0xa5; 3_000];
         let in_witness = vec![0x5c; 3_000];
-        let annex_id = da.publish(&in_annex).await.expect("publish annex");
+        let annex_id = da.publish(&in_annex, 0).await.expect("publish annex");
         da.carrier = Carrier::Witness;
-        let reveal_id = da.publish(&in_witness).await.expect("publish reveal");
+        let reveal_id = da.publish(&in_witness, 0).await.expect("publish reveal");
 
         let backend = da.backend();
         let fetch = |txid| async move {
@@ -2641,19 +5182,35 @@ mod tests {
         };
         let annex_tx = fetch(annex_id.0).await;
         let commit = fetch(fetch(reveal_id.0).await.input[0].previous_output.txid).await;
+        // Pending, each is read back from the mempool.
+        assert!(da.known(&annex_id, &in_annex).await.expect("known"));
+        assert!(da.known(&reveal_id, &in_witness).await.expect("known"));
+        // The node names the spender of an anchor in its mempool: the annex
+        // transaction is ours, and taken for nobody else's.
+        let anchor = annex_tx.input[0].previous_output;
+        let annex_txid = annex_tx.compute_txid();
+        let spender = |ours: Vec<Txid>| {
+            let da = &da;
+            async move {
+                (da.backend())
+                    .spender(anchor, &ours, &da.address(), &da.descriptor)
+                    .await
+                    .expect("spender")
+            }
+        };
+        assert_eq!(spender(vec![annex_txid]).await, Spend::Ours(annex_txid));
+        assert_eq!(spender(vec![]).await, Spend::Unknown);
+        // Each anchors on a confirmed output of its own.
+        assert_ne!(commit.input[0].previous_output, anchor);
+        assert!((listed.iter()).any(|(outpoint, _, confirmed)| *outpoint
+            == commit.input[0].previous_output
+            && *confirmed));
         for tx in [&annex_tx, &commit] {
             assert!(tx.input.len() <= MAX_INPUTS, "{} inputs", tx.input.len());
             assert!(tx.weight().to_wu() <= MAX_STANDARD_TX_WEIGHT);
         }
-        // The first spends the largest outputs and the dust beside them; the
-        // second chains on its change.
-        assert_eq!(annex_tx.input.len(), MAX_INPUTS);
-        assert!(
-            commit
-                .input
-                .iter()
-                .any(|input| input.previous_output == OutPoint::new(annex_id.0, 0))
-        );
+        // Each takes only what pays for it: a coinbase output alone does.
+        assert_eq!((annex_tx.input.len(), commit.input.len()), (1, 1));
 
         miner.generate_to_address(1, &address).expect("confirm");
         let mut scanner = da.scanner(start_tip + 1);
@@ -2661,11 +5218,25 @@ mod tests {
             .await
             .expect("the block is scanned")
             .expect("scan");
-        let scanned: Vec<_> = block
+        let mut scanned: Vec<_> = block
             .publications
             .iter()
             .map(|p| (p.handle.0, p.data.clone()))
             .collect();
-        assert_eq!(scanned, [(annex_id.0, in_annex), (reveal_id.0, in_witness)]);
+        // A block orders its transactions by fee and dependency, not by
+        // when they were sent.
+        scanned.sort();
+        let mut published = vec![
+            (annex_id.0, in_annex.clone()),
+            (reveal_id.0, in_witness.clone()),
+        ];
+        published.sort();
+        // Confirmed, each is read back from its block (this node has no
+        // transaction index) and answers a retry of its payload.
+        assert_eq!(da.publish(&in_annex, 0).await.expect("retry"), annex_id);
+        assert_eq!(da.publish(&in_witness, 0).await.expect("retry"), reveal_id);
+        assert!(da.known(&annex_id, &in_annex).await.expect("known"));
+        assert!(!da.known(&annex_id, &in_witness).await.expect("known"));
+        assert_eq!(scanned, published);
     }
 }

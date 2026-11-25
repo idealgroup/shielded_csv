@@ -32,17 +32,93 @@ pub trait NullifierDa {
     const MAY_LAG: bool;
 
     /// Publish `data` and return a handle locating it.
+    ///
+    /// `generation` names the requested landing: the caller keeps it
+    /// durably, gives it again for every retry of that landing, and gives a
+    /// new one when the same bytes must land again. A backend that keeps
+    /// what it published carries a retry on through what it sent for that
+    /// generation, never through what it sent for an earlier one, and
+    /// answers with the handle of a transaction still on its way rather
+    /// than publishing the bytes again; see [`generation`](Self::generation).
     fn publish(
         &self,
         data: &[u8],
+        generation: u64,
     ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send;
 
-    /// Whether the backend still has the publication behind `handle`:
-    /// confirmed on the best chain or pending. `false` once a reorganisation
-    /// disconnected it and it did not return, or if it was never relayed.
+    /// The generation `handle`, as a scanned block names it (see
+    /// [`ScannedBlock::publications`]), carrying `data`, was published for,
+    /// if this backend still knows: a caller attributes a landing of an
+    /// earlier generation to that one, not to a newer generation of the same
+    /// bytes. A handle can name carriers of other bytes too, as a txid does
+    /// across witnesses, so the answer is for `data`. `None` by default.
+    fn generation(&self, handle: &str, data: &[u8]) -> Option<u64> {
+        let _ = (handle, data);
+        None
+    }
+
+    /// The caller has durably recorded which generation the carrier
+    /// `handle` of `data` (as [`generation`](Self::generation) takes them)
+    /// belongs to, as scanned at DA height `height`, and so no longer needs
+    /// this backend to say.
+    /// The word is for `data` alone: a handle can name carriers of other
+    /// bytes, whose landing it says nothing of. A backend
+    /// that keeps what it published may forget that publication from now
+    /// on, once this carrier's landing is deep enough; until then a retry
+    /// still finds it. Nothing by default.
+    fn recorded(&self, handle: &str, data: &[u8], height: u32) {
+        let _ = (handle, data, height);
+    }
+
+    /// The handle a scanned block's name for a carrier (see
+    /// [`ScannedBlock::publications`]) stands for, where the two are the
+    /// same thing: a caller can then ask about a carrier it learned of only
+    /// by scanning it. `None` by default.
+    fn handle_of(&self, scanned: &str) -> Option<Self::Handle> {
+        let _ = scanned;
+        None
+    }
+
+    /// The carriers, as `(handle, data)`, [`recorded`](Self::recorded) holds
+    /// the word of, so a caller can withdraw any whose scan no longer stands
+    /// (see [`revoked`](Self::revoked)). None by default.
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// A reorganisation dropped the caller's scan of `handle` carrying
+    /// `data`, which it had [`recorded`](Self::recorded): the word no longer
+    /// stands. Nothing by default.
+    fn revoked(&self, handle: &str, data: &[u8]) {
+        let _ = (handle, data);
+    }
+
+    /// The carriers, as `(handle, data)`, this backend holds that
+    /// [`recorded`](Self::recorded) has not been told of, so a caller that
+    /// has recorded one of their landings can say so again: as when the
+    /// backend could not keep the last word, or the caller stopped before
+    /// giving it. None by default.
+    fn unrecorded(&self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Whether the caller is to write nothing an older build could not read
+    /// beside this backend's state yet: its directory is one such a build
+    /// used, still to be accepted for this one (see
+    /// [`AnnexDa::keep_records`](crate::da::annex::AnnexDa::keep_records)),
+    /// so that build can still run on it. `false` by default.
+    fn migrating(&self) -> bool {
+        false
+    }
+
+    /// Whether the backend still has the publication of `data` behind
+    /// `handle`: confirmed on the best chain or pending. `false` once a
+    /// reorganisation disconnected it and it did not return, if it was never
+    /// relayed, or if what the handle names carries other bytes.
     fn known(
         &self,
         handle: &Self::Handle,
+        data: &[u8],
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Height of the best chain's tip; `None` while the chain has no block.
@@ -75,15 +151,45 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
     fn publish(
         &self,
         data: &[u8],
+        generation: u64,
     ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send {
-        (**self).publish(data)
+        (**self).publish(data, generation)
+    }
+
+    fn generation(&self, handle: &str, data: &[u8]) -> Option<u64> {
+        (**self).generation(handle, data)
+    }
+
+    fn revoked(&self, handle: &str, data: &[u8]) {
+        (**self).revoked(handle, data)
+    }
+
+    fn handle_of(&self, scanned: &str) -> Option<Self::Handle> {
+        (**self).handle_of(scanned)
+    }
+
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+        (**self).recorded_handles()
+    }
+
+    fn recorded(&self, handle: &str, data: &[u8], height: u32) {
+        (**self).recorded(handle, data, height)
+    }
+
+    fn unrecorded(&self) -> Vec<(String, Vec<u8>)> {
+        (**self).unrecorded()
+    }
+
+    fn migrating(&self) -> bool {
+        (**self).migrating()
     }
 
     fn known(
         &self,
         handle: &Self::Handle,
+        data: &[u8],
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        (**self).known(handle)
+        (**self).known(handle, data)
     }
 
     fn tip_height(&self) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send {

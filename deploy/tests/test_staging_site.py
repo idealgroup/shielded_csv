@@ -210,9 +210,9 @@ class StagingSite(unittest.TestCase):
         for name in ['node', 'faucet']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+        self.assertIn('RestartPreventExitStatus=65 66 75 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
-    def restart(self, base, statuses):
+    def restart(self, base, statuses, *binary):
         """Run the node restart against the stand-in host, the node exiting
         with each of `statuses` in turn before it serves."""
         host = Host(base)
@@ -230,8 +230,26 @@ class StagingSite(unittest.TestCase):
             (data / kept).write_text('kept')
         # The clock jumps so that a node that never serves reaches the
         # deadline in a few rounds.
-        result = host.run(STAGING / 'restart-node.sh', stage, data, EXIT_STATUS=statuses, CLOCK_STEP='600')
+        result = host.run(STAGING / 'restart-node.sh', stage, data, *binary, EXIT_STATUS=statuses, CLOCK_STEP='600')
         return host, data, result
+
+    def test_status_75_puts_the_previous_binary_back_and_fails(self):
+        # An older build's directory whose publications have not settled:
+        # nothing in it changes, and only that build may carry them on.
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'glass'
+            binary.write_text('new build')
+            Path(f'{binary}.previous').write_text('old build')
+            host, data, result = self.restart(Path(temporary), '75', str(binary))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(binary.read_text(), 'old build')
+            archive = data / 'node-v12/archive'
+            self.assertEqual(sorted(p.name for p in archive.iterdir()), ['bundles.jsonl', 'queue.bin', 'state.bin'])
+            self.assertIn('::error title=The staging node needs draining first::', result.stdout)
+            actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
+            self.assertLess(actions.index('stop'), actions.index('start'))
+            step = workflow_step('Install and restart the node', WORKFLOW)
+            self.assertLess(step.index('glass.previous'), step.index('install -m 755 "$stage/glass"'))
 
     def test_the_restart_step_runs_the_script_and_nothing_else_rebuilds(self):
         step = workflow_step('Install and restart the node', WORKFLOW)
@@ -278,10 +296,15 @@ class StagingSite(unittest.TestCase):
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
         for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
                      ROOT / 'deploy/glasscoins-node.service']:
-            self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
+            self.assertIn('RestartPreventExitStatus=65 66 75 78\n', unit.read_text(), unit.name)
         # The L1 demo starts its whole directory over for either status.
         restart = workflow_step('Install and restart the node', 'deploy.yml')
         self.assertIn('[ "$status" = 65 ] || [ "$status" = 66 ] || exit 1\n', restart)
+        # 75 puts back the binary saved before this deploy installed its own.
+        self.assertLess(restart.index('cp -p /usr/local/bin/glass /usr/local/bin/glass.previous'),
+                        restart.index('install -m 755 "$stage/glass" /usr/local/bin/glass'))
+        self.assertLess(restart.index('[ "$status" = 75 ]'), restart.index('[ "$status" = 65 ]'))
+        self.assertIn('install -m 755 /usr/local/bin/glass.previous /usr/local/bin/glass\n', restart)
 
 
 if __name__ == '__main__':

@@ -19,7 +19,9 @@ RestartSec=2
 # 78: the bridge claim log holds a record the node's verifier cannot decode
 # or decide, written under another verifier or corrupted; it records payouts
 # and no rebuild repairs it, so it is left to an operator.
-RestartPreventExitStatus=65 66 78
+# 75: the data directory is an older build's whose publications have not
+# settled; the deploy job puts the previous binary back.
+RestartPreventExitStatus=65 66 75 78
 
 [Install]
 WantedBy=multi-user.target

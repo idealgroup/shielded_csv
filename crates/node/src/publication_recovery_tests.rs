@@ -64,7 +64,7 @@ async fn checkpoint_before_index_is_recovered_on_restart() {
         &services,
         pending.height,
         pending.block_hash,
-        &[pending.publications[0].1.clone()],
+        &pending.publications[..1],
     )
     .await;
     assert_eq!(services.index.publication(&sigil(901).nullifier().0), None);
@@ -129,7 +129,7 @@ async fn crash_after_index_append_retries_without_duplicate_listing() {
         &services,
         pending.height,
         pending.block_hash,
-        &[pending.publications[0].1.clone()],
+        &pending.publications[..1],
     )
     .await;
     index_scanned(&services, &pending).await.unwrap();

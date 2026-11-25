@@ -178,6 +178,9 @@ jobs:
             if [ ! -d /etc/glasscoins/l2-config-pending ]; then
               python3 "$stage/verify-l2-network.py" /etc/glasscoins/glass_coins_l2.toml "$stage/glass_coins_l2.toml"
             fi
+            # Kept so that a node refusing an undrained directory (status 75)
+            # can be put back; see deploy/restart-l2-node.sh.
+            if [ -f /usr/local/bin/glass-l2 ]; then cp -p /usr/local/bin/glass-l2 /usr/local/bin/glass-l2.previous; fi
             install -m 755 "$stage/glass" /usr/local/bin/glass-l2
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node-l2
             install -d /etc/glasscoins

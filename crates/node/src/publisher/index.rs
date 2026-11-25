@@ -19,15 +19,15 @@ use serde::de::DeserializeOwned;
 pub(super) const MAX_WATCHED: usize = 32;
 const WATCHED_RECENT: usize = MAX_WATCHED / 2;
 
+const CURRENT_CARRIERS_QUERY: &str = "SELECT carriers.handle FROM batches JOIN carriers ON carriers.batch=batches.id AND carriers.generation=batches.id WHERE batches.bid=?";
 const WATCHED_RECENT_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE ingested=0 OR on_chain=0 ORDER BY id DESC LIMIT ?";
 const WATCHED_PAGE_QUERY: &str = "SELECT id,bid,body,handles FROM batches WHERE (ingested=0 OR on_chain=0) AND id>? AND id<? ORDER BY id LIMIT ?";
 const CARRIED_QUERY: &str =
     "SELECT body FROM batches JOIN carriers ON carriers.batch=batches.id WHERE carriers.handle=?";
-const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?)";
-const RECONCILE_ANY_QUERY: &str =
-    "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
+const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?1) OR EXISTS(SELECT 1 FROM carriers WHERE scanned>?1)";
+const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL) OR EXISTS(SELECT 1 FROM carriers WHERE scanned IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 8;
+const INDEX_FORMAT: u32 = 9;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -105,7 +105,9 @@ impl Index {
                 CREATE INDEX unconfirmed ON batches(id) WHERE ingested=0;
                 CREATE INDEX watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
                 CREATE INDEX landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;
-                CREATE TABLE carriers(handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);"))?;
+                CREATE TABLE carriers(handle TEXT NOT NULL, batch INTEGER NOT NULL, generation INTEGER, scanned INTEGER, PRIMARY KEY(handle,batch));
+                CREATE INDEX carrier_scans ON carriers(scanned) WHERE scanned IS NOT NULL;
+                CREATE INDEX carrier_batches ON carriers(batch,generation);"))?;
             io(tx.pragma_update(None, "user_version", INDEX_FORMAT))?;
             io(tx.commit())?;
         }
@@ -273,7 +275,9 @@ impl Index {
                     let mut handles: Vec<H> =
                         serde_json::from_str(&held).map_err(io::Error::other)?;
                     let encoded = carrier_key(&handle)?;
-                    io(tx.execute("INSERT OR REPLACE INTO carriers(handle,batch) SELECT ?,id FROM batches WHERE bid=?", params![encoded,bid]))?;
+                    // A carrier belongs to the generation it was sent for,
+                    // which a later one of the same bytes does not change.
+                    io(tx.execute("INSERT INTO carriers(handle,batch,generation) SELECT ?,id,id FROM batches WHERE bid=? ON CONFLICT(handle,batch) DO UPDATE SET generation=excluded.generation", params![encoded,bid]))?;
                     handles.push(handle);
                     io(tx.execute(
                         "UPDATE batches SET handles=? WHERE bid=?",
@@ -304,6 +308,20 @@ impl Index {
                     ))?;
                 }
             }
+            Event::Carried {
+                bid,
+                handle,
+                generation,
+                height,
+            } => {
+                let encoded = carrier_key(&handle)?;
+                io(tx.execute(
+                    // Keyed by the payload too: a txid does not commit to the
+                    // witness, so carriers of two payloads can share it.
+                    "INSERT INTO carriers(handle,batch,generation,scanned) SELECT ?,id,?,? FROM batches WHERE bid=? ON CONFLICT(handle,batch) DO UPDATE SET generation=excluded.generation,scanned=excluded.scanned",
+                    params![encoded, generation as i64, height, bid],
+                ))?;
+            }
             Event::Ingested {
                 bid,
                 refused,
@@ -318,6 +336,7 @@ impl Index {
             | Event::Reconciled {
                 through: Some(fork),
             } => {
+                io(tx.execute("UPDATE carriers SET scanned=NULL WHERE scanned>?", [fork]))?;
                 // Only recent landings can change during a resumable reorg;
                 // the SQL predicate avoids loading historical batch bodies.
                 let rows = {
@@ -344,6 +363,10 @@ impl Index {
                 }
             }
             Event::Reconciled { through: None } => {
+                io(tx.execute(
+                    "UPDATE carriers SET scanned=NULL WHERE scanned IS NOT NULL",
+                    [],
+                ))?;
                 io(tx.execute(
                     "UPDATE batches SET landed='[]',max_landing=NULL,on_chain=0 WHERE max_landing IS NOT NULL",
                     [],
@@ -515,6 +538,93 @@ impl Index {
             })
             .collect()
     }
+    /// Whether `handle` is among those recorded for payload `bid`.
+    pub fn has_handle<H: Serialize>(&self, bid: Digest, handle: &H) -> bool {
+        let handle = serde_json::to_value(handle).expect("DA handles serialize");
+        let held: Option<String> = self
+            .0
+            .query_row(
+                "SELECT handles FROM batches WHERE bid=?",
+                [hex::encode(bid)],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("batch lookup");
+        held.is_some_and(|held| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&held)
+                .expect("handles")
+                .contains(&handle)
+        })
+    }
+    /// Which publication of payload `bid` is the current one: a number that
+    /// grows each time the same bytes are published again, as the log
+    /// replays to the same numbers. See [`NullifierDa::publish`].
+    ///
+    /// [`NullifierDa::publish`]: crate::da::NullifierDa::publish
+    pub fn generation(&self, bid: Digest) -> Option<u64> {
+        self.0
+            .query_row(
+                "SELECT id FROM batches WHERE bid=?",
+                [hex::encode(bid)],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .expect("batch lookup")
+            .map(|id| id as u64)
+    }
+    /// The generation carrier `handle` of payload `bid` was sent or
+    /// scanned for, as the log has it (see [`Self::generation`]). A handle
+    /// logged for another payload is no answer: a txid does not commit to
+    /// the witness.
+    pub fn carrier_generation(&self, handle: &str, bid: Digest) -> Option<u64> {
+        let key = carrier_key(&handle).expect("a string serialises");
+        self.0
+            .query_row(
+                "SELECT carriers.generation FROM carriers JOIN batches ON carriers.batch=batches.id WHERE carriers.handle=? AND batches.bid=?",
+                params![key, hex::encode(bid)],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .expect("carrier lookup")
+            .flatten()
+            .map(|generation| generation as u64)
+    }
+    /// The DA height a still-standing scan of carrier `handle` of payload
+    /// `bid` was logged at: a scan of another payload under the same handle
+    /// is no answer (see [`Self::carrier_generation`]).
+    pub fn carrier_scanned(&self, handle: &str, bid: Digest) -> Option<u32> {
+        let key = carrier_key(&handle).expect("a string serialises");
+        self.0
+            .query_row(
+                "SELECT carriers.scanned FROM carriers JOIN batches ON carriers.batch=batches.id WHERE carriers.handle=? AND batches.bid=?",
+                params![key, hex::encode(bid)],
+                |r| r.get::<_, Option<u32>>(0),
+            )
+            .optional()
+            .expect("carrier lookup")
+            .flatten()
+    }
+    /// The carriers of payload `bid`'s current generation that scanned
+    /// blocks name as strings, whether a broadcast was answered with them
+    /// or only a scan, standing or since dropped, found them: what a retry
+    /// asks about besides the handles its broadcasts were answered with.
+    /// Kept apart from those, which a backend may shape otherwise.
+    pub fn current_carriers(&self, bid: Digest) -> Vec<String> {
+        let mut stmt = self
+            .0
+            .prepare(CURRENT_CARRIERS_QUERY)
+            .expect("carrier query");
+        (stmt.query_map([hex::encode(bid)], |r| r.get::<_, String>(0)))
+            .expect("carriers")
+            .filter_map(|key| serde_json::from_str(&key.expect("carrier")).ok())
+            .collect()
+    }
+    /// The newest logged landing of any payload.
+    pub fn newest_landing(&self) -> Option<u32> {
+        self.0
+            .query_row("SELECT MAX(max_landing) FROM batches", [], |r| r.get(0))
+            .expect("landing lookup")
+    }
     /// Whether a logged landing of this payload still stands.
     pub fn landed(&self, bid: Digest) -> bool {
         self.0
@@ -630,7 +740,10 @@ mod tests {
         ] {
             index
                 .0
-                .execute("INSERT INTO carriers VALUES (?,?)", params![handle, batch])
+                .execute(
+                    "INSERT INTO carriers(handle,batch) VALUES (?,?)",
+                    params![handle, batch],
+                )
                 .unwrap();
         }
         drop(index);
@@ -977,8 +1090,20 @@ mod tests {
                 .any(|p| p.contains("SEARCH batches") && p.contains("landed_height")),
             "{above:?}"
         );
+        assert!(
+            above.iter().any(|p| p.contains("carrier_scans")),
+            "{above:?}"
+        );
+        // A retry's carrier lookup reads one batch's carriers, not them all.
+        let carriers = plan(&index.0, CURRENT_CARRIERS_QUERY, ["00"]);
+        assert!(
+            carriers.iter().any(|p| p.contains("carrier_batches")),
+            "{carriers:?}"
+        );
+        assert!(!carriers.iter().any(|p| p.contains("SCAN")), "{carriers:?}");
         let any = plan(&index.0, RECONCILE_ANY_QUERY, []);
         assert!(any.iter().any(|p| p.contains("landed_height")), "{any:?}");
+        assert!(any.iter().any(|p| p.contains("carrier_scans")), "{any:?}");
         assert!(index.watched::<serde_json::Value>().is_empty());
         index
             .0
@@ -1034,10 +1159,57 @@ mod tests {
             2,
             "only batches losing known landings are watched"
         );
+        // A carrier scanned above the cursor needs reconciling too, which
+        // drops its scan; as the current generation's, it is a handle.
+        index
+            .apply::<String>(
+                Event::Carried {
+                    bid: bid.clone(),
+                    handle: "carrier".into(),
+                    generation: 1,
+                    height: 6,
+                },
+                5,
+            )
+            .unwrap();
+        assert_eq!(index.current_carriers([0; 32]), ["carrier"]);
+        assert!(
+            !index.has_handle([0; 32], &"carrier"),
+            "kept apart from typed handles"
+        );
+        assert!(
+            index.needs_reconcile(Some(5)).unwrap(),
+            "a carrier scan above"
+        );
+        assert_eq!(index.carrier_generation("carrier", [0; 32]), Some(1));
+        assert_eq!(index.carrier_generation("carrier", [1; 32]), None);
+        // A carrier of another payload under the same txid keeps its own.
+        index
+            .apply::<String>(
+                Event::Carried {
+                    bid: hex::encode([1; 32]),
+                    handle: "carrier".into(),
+                    generation: 2,
+                    height: 7,
+                },
+                5,
+            )
+            .unwrap();
+        assert_eq!(index.carrier_generation("carrier", [0; 32]), Some(1));
+        assert_eq!(index.carrier_generation("carrier", [1; 32]), Some(2));
+        assert_eq!(index.carrier_scanned("carrier", [0; 32]), Some(6));
+        assert_eq!(index.carrier_scanned("carrier", [1; 32]), Some(7));
+        assert_eq!(index.carrier_scanned("carrier", [2; 32]), None);
+        index
+            .apply::<String>(Event::Reconciled { through: Some(5) }, 6)
+            .unwrap();
+        assert!(!index.needs_reconcile(Some(5)).unwrap());
+        assert_eq!(index.carrier_scanned("carrier", [0; 32]), None);
+        assert_eq!(index.carrier_scanned("carrier", [1; 32]), None);
         drop(index);
         let reopened = Index::open(Some(&dir), Sequencing::Validator).unwrap();
         assert!(!reopened.needs_reconcile(None).unwrap());
-        assert_eq!(reopened.offset().unwrap(), 4);
+        assert_eq!(reopened.offset().unwrap(), 6);
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }

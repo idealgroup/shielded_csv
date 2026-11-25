@@ -233,6 +233,9 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             stage=${{ env.STAGE }}
+            # Kept so that a node refusing an undrained directory (status 75)
+            # can be put back below.
+            if [ -f /usr/local/bin/glass ]; then cp -p /usr/local/bin/glass /usr/local/bin/glass.previous; fi
             install -m 755 "$stage/glass" /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -d /etc/glasscoins
@@ -262,6 +265,19 @@ jobs:
               # sequencing the ledger is rebuilt from the chain, so the
               # whole directory starts over for either.
               status=$(systemctl show -p ExecMainStatus --value glasscoins-node)
+              # 75: the data directory is an older build without DA
+              # publication records whose publications have not settled.
+              # Nothing in it changed, and only that build can carry them
+              # on: put it back, and fail the deploy.
+              if [ "$status" = 75 ] && [ -f /usr/local/bin/glass.previous ]; then
+                systemctl stop glasscoins-node
+                install -m 755 /usr/local/bin/glass.previous /usr/local/bin/glass
+                systemctl reset-failed glasscoins-node
+                systemctl start glasscoins-node
+                healthy || true
+                echo "::error title=The node needs draining first::The data directory was written by a build without DA publication records, and what it published has not settled. The previous binary is running again: pause submissions until it has published everything and its newest landing is 6 blocks deep, then deploy again."
+                exit 1
+              fi
               [ "$status" = 65 ] || [ "$status" = 66 ] || exit 1
               backup=/var/lib/glasscoins/node.bak-$(date -u +%Y%m%dT%H%M%SZ)
               echo "node cannot resume its data; moving it to $backup and starting fresh"

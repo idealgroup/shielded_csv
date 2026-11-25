@@ -40,7 +40,7 @@ use bitcoincore_rpc::{
     Client, RpcApi,
     json::{ImportDescriptors, Timestamp},
 };
-use esplora_client::{AsyncClient, Builder as EsploraBuilder, r#async::DefaultSleeper};
+use esplora_client::{AsyncClient, Builder as EsploraBuilder, api, r#async::DefaultSleeper};
 use tokio::sync::OnceCell;
 
 use super::annex::DaError;
@@ -193,10 +193,12 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Outputs of `address` as `(outpoint, sats, confirmed)`, mempool-aware:
-    /// outputs spent by a pending tx are excluded and unconfirmed outputs are
-    /// included, marked so the caller can tell its own change from a payment
-    /// a stranger sent to the address. `descriptor` is the address's
+    /// Outputs of `address` as `(outpoint, sats, confirmed)`. Unconfirmed
+    /// outputs are included, marked so the caller can tell its own change
+    /// from a payment a stranger sent to the address. An RPC backend's
+    /// listing leaves out outputs a pending transaction spends; esplora's may
+    /// not, so a caller checks what it spends with
+    /// [`spent_among`](Self::spent_among). `descriptor` is the address's
     /// `tr(...)` descriptor, used by RPC backends to set up their watch-only
     /// wallet.
     pub async fn spendable_utxos(
@@ -257,19 +259,13 @@ impl BitcoinNetwork {
     ) -> Result<bool, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => {
-                let in_mempool = esplora
-                    .client
-                    .get_mempool_address_txs(address)
-                    .await?
-                    .iter()
-                    .any(|tx| tx.txid == txid);
-                if in_mempool {
-                    return Ok(true);
-                }
-                // The page above is capped at 50 transactions, which anyone
-                // can fill by paying the address: absence from it does not
-                // establish that our transaction is not pending.
-                esplora_ingested(&esplora.client, txid).await
+                // Asked of the transaction itself, not the address page: the
+                // page holds at most 50 transactions, which anyone can fill
+                // by paying the address, and a cached page can list one that
+                // has left the mempool. A spend found only in a block off the
+                // best chain proves nothing.
+                let _ = address;
+                esplora_live(&esplora.client, txid).await
             }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
@@ -295,16 +291,179 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Those of `outpoints` that a transaction on the chain or in the mempool
-    /// already spends, asked output by output. This is the check on what
-    /// [`spendable_utxos`](Self::spendable_utxos) listed: esplora filters its
-    /// listing through an address-mempool page capped at 50 transactions,
-    /// which anyone can fill by paying the address, so on an instance whose
-    /// UTXO endpoint is not mempool-aware a listed output may be one a pending
-    /// transaction of ours spends. The per-output answer has no such cap. An
-    /// RPC backend is asked the node's own UTXO set and mempool, which also
-    /// reports an output it does not have at all, where the watch-only
-    /// wallet's listing could be behind.
+    /// Who spends `outpoint`, judged so that a cached or partial answer is
+    /// never taken for another transaction having won it. `ours` are the
+    /// transactions of ours that may spend it. [`Spend::Other`] needs
+    /// evidence: a spender, not one of `ours`, confirmed on the best chain.
+    /// Esplora names the spender and its confirmation is checked; Bitcoin
+    /// Core names only a mempool spender (`gettxspendingprevout`), so an
+    /// output it no longer has is spent on the chain by another only when
+    /// none of `ours` is confirmed in its wallet and the output's own
+    /// transaction is. A pending spender that is not ours, or anything the
+    /// backend cannot settle, is [`Spend::Unknown`].
+    pub async fn spender(
+        &self,
+        outpoint: OutPoint,
+        ours: &[Txid],
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<Spend, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                let status = esplora
+                    .client
+                    .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                    .await?;
+                let Some(status) = status else {
+                    return Ok(Spend::Unknown);
+                };
+                if !status.spent {
+                    // Esplora also answers so for an output of a transaction
+                    // it does not have: the output is there only if that is.
+                    return Ok(match esplora_live(&esplora.client, outpoint.txid).await? {
+                        true => Spend::Unspent,
+                        false => Spend::Unknown,
+                    });
+                }
+                let Some(spender) = status.txid else {
+                    return Ok(Spend::Unknown);
+                };
+                if ours.contains(&spender) {
+                    // A cached answer can name an attempt a reorganisation
+                    // took out, whose other inputs may be gone: it is the
+                    // spender only while it is there.
+                    return Ok(match esplora_live(&esplora.client, spender).await? {
+                        true => Spend::Ours(spender),
+                        false => Spend::Unknown,
+                    });
+                }
+                match esplora_presence(&esplora.client, spender).await? {
+                    Presence::Confirmed(_) => Ok(Spend::Other),
+                    _ => Ok(Spend::Unknown),
+                }
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let wallet = rpc.wallet(descriptor, address).await?;
+                let ours = ours.to_vec();
+                blocking(move || {
+                    let spending: Result<serde_json::Value, _> = node.call(
+                        "gettxspendingprevout",
+                        &[serde_json::json!([{ "txid": outpoint.txid, "vout": outpoint.vout }])],
+                    );
+                    // A node without the call cannot name a mempool spender,
+                    // but its wallet still finds an attempt of ours that
+                    // confirmed, as a commit that won with its reveal never
+                    // relayed: only a spender it cannot name is unknown.
+                    let named = spending.is_ok();
+                    if let Ok(spending) = spending
+                        && let Some(spender) = spending[0]["spendingtxid"].as_str()
+                    {
+                        let spender: Txid = spender.parse().map_err(|_| {
+                            DaError::WalletSetup(format!("bad spendingtxid {spender}"))
+                        })?;
+                        return Ok(match ours.contains(&spender) {
+                            true => Spend::Ours(spender),
+                            false => Spend::Unknown,
+                        });
+                    }
+                    if (node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?).is_some() {
+                        return Ok(Spend::Unspent);
+                    }
+                    let confirmed = |txid: &Txid| match wallet.get_transaction(txid, Some(true)) {
+                        Ok(held) => Ok(held.info.confirmations > 0),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                            Ok(false)
+                        }
+                        Err(e) => Err(DaError::from(e)),
+                    };
+                    for txid in &ours {
+                        if confirmed(txid)? {
+                            return Ok(Spend::Ours(*txid));
+                        }
+                    }
+                    if !named {
+                        return Ok(Spend::Unknown);
+                    }
+                    Ok(match confirmed(&outpoint.txid)? {
+                        true => Spend::Other,
+                        false => Spend::Unknown,
+                    })
+                })
+                .await
+            }
+        }
+    }
+
+    /// Whether `outpoint` is there to be an anchor: the transaction making
+    /// it is confirmed on the best chain, which a cached listing does not
+    /// show, and no transaction pending or on the best chain spends it (see
+    /// [`spent_among`](Self::spent_among)). An RPC backend answers both at
+    /// once.
+    pub async fn confirmed_unspent(&self, outpoint: OutPoint) -> Result<bool, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                Ok(matches!(
+                    esplora_confirmation(&esplora.client, outpoint.txid).await?,
+                    Confirmation::Active(_)
+                ) && self.spent_among(&[outpoint]).await?.is_empty())
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                // With the mempool included, Core has no output a pending
+                // transaction spends; a pending output has no confirmations.
+                blocking(move || {
+                    let out = node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?;
+                    Ok(out.is_some_and(|out| out.confirmations > 0))
+                })
+                .await
+            }
+        }
+    }
+
+    /// How many blocks confirm `txid` on the best chain: 0 if none do.
+    pub async fn confirmations(
+        &self,
+        txid: Txid,
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<u32, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                let Presence::Confirmed(hash) = esplora_presence(&esplora.client, txid).await?
+                else {
+                    return Ok(0);
+                };
+                let Some(height) = esplora.client.get_block_status(&hash).await?.height else {
+                    return Ok(0);
+                };
+                let tip = esplora.client.get_height().await?;
+                Ok(tip.saturating_sub(height) + 1)
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let wallet = rpc.wallet(descriptor, address).await?;
+                blocking(move || match wallet.get_transaction(&txid, Some(true)) {
+                    Ok(held) => Ok(held.info.confirmations.max(0) as u32),
+                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => Ok(0),
+                    Err(e) => Err(e.into()),
+                })
+                .await
+            }
+        }
+    }
+
+    /// Those of `outpoints` that cannot be spent now: a transaction on the
+    /// chain or in the mempool already spends them, or the transaction that
+    /// made them is in neither. Asked output by output, this is the check on
+    /// what [`spendable_utxos`](Self::spendable_utxos) listed: esplora
+    /// filters its listing through an address-mempool page capped at 50
+    /// transactions, which anyone can fill by paying the address, so on an
+    /// instance whose UTXO endpoint is not mempool-aware a listed output may
+    /// be one a pending transaction of ours spends, and a cached listing can
+    /// hold an output a reorganisation took out. The per-output answers have
+    /// no such cap. An RPC backend is asked the node's own UTXO set and
+    /// mempool, which also reports an output it does not have at all, where
+    /// the watch-only wallet's listing could be behind.
     pub async fn spent_among(&self, outpoints: &[OutPoint]) -> Result<Vec<OutPoint>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => {
@@ -314,7 +473,24 @@ impl BitcoinNetwork {
                         .client
                         .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
                         .await?;
-                    if status.is_some_and(|status| status.spent) {
+                    let Some(status) = status.filter(|status| status.spent) else {
+                        // Esplora answers unspent for an output of a
+                        // transaction it does not have, too.
+                        if !esplora_live(&esplora.client, outpoint.txid).await? {
+                            spent.push(*outpoint);
+                        }
+                        continue;
+                    };
+                    // A spender counts only where it is now: the answer can
+                    // be a cached one, from before a reorganisation that
+                    // gave the output back. One that is gone leaves the
+                    // output there only if its own transaction is: the same
+                    // reorganisation can have taken out both.
+                    let live = match status.txid {
+                        Some(spender) => esplora_live(&esplora.client, spender).await?,
+                        None => true,
+                    };
+                    if live || !esplora_live(&esplora.client, outpoint.txid).await? {
                         spent.push(*outpoint);
                     }
                 }
@@ -367,22 +543,41 @@ impl BitcoinNetwork {
         descriptor: &str,
         mempool: Option<&PayoutMempool>,
     ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
-        match (self, mempool) {
-            (Self::MutinynetEsplora(esplora), Some(pool)) => Ok(esplora
-                .client
-                .get_address_utxos(address)
-                .await?
-                .into_iter()
-                .map(|u| {
-                    (
-                        OutPoint::new(u.txid, u.vout),
-                        u.value.to_sat(),
-                        u.status.confirmed,
-                    )
-                })
-                .filter(|(outpoint, _, _)| !pool.spent.contains(outpoint))
-                .collect()),
-            _ => self.spendable_utxos(address, descriptor).await,
+        match self {
+            // The listing is filtered through the pass's snapshot, or a page
+            // of its own when the pass has none (its tip lookup failed): the
+            // bridge spends what it lists, and an output a pending payout
+            // spends would sign a payout that can never confirm.
+            Self::MutinynetEsplora(esplora) => {
+                let fetched;
+                let pool = match mempool {
+                    Some(pool) => pool,
+                    None => {
+                        fetched = self
+                            .payout_mempool(address)
+                            .await?
+                            .expect("esplora snapshots its address mempool");
+                        &fetched
+                    }
+                };
+                Ok(esplora
+                    .client
+                    .get_address_utxos(address)
+                    .await?
+                    .into_iter()
+                    .map(|u| {
+                        (
+                            OutPoint::new(u.txid, u.vout),
+                            u.value.to_sat(),
+                            u.status.confirmed,
+                        )
+                    })
+                    .filter(|(outpoint, _, _)| !pool.spent.contains(outpoint))
+                    .collect())
+            }
+            Self::MutinynetRpc(_) | Self::Regtest(_) => {
+                self.spendable_utxos(address, descriptor).await
+            }
         }
     }
 
@@ -481,15 +676,21 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Fetch a transaction. `block_hash` (when known) lets RPC backends
-    /// answer without `txindex=1`.
+    /// Fetch a transaction. With `block_hash`, from that block: RPC backends
+    /// then answer without `txindex=1`, and esplora reads it from the block
+    /// itself, checked against its hash, merkle root and witness commitment,
+    /// since its lookup by txid can answer with the witness of another block
+    /// that held the same txid.
     pub async fn transaction(
         &self,
         txid: Txid,
         block_hash: Option<&BlockHash>,
     ) -> Result<Option<Transaction>, DaError> {
         let tx = match self {
-            Self::MutinynetEsplora(esplora) => esplora.client.get_tx(&txid).await?,
+            Self::MutinynetEsplora(esplora) => match block_hash {
+                Some(hash) => esplora.block_transaction(txid, hash).await?,
+                None => esplora.client.get_tx(&txid).await?,
+            },
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
                 let block_hash = block_hash.copied();
@@ -507,6 +708,152 @@ impl BitcoinNetwork {
         };
         checked(txid, tx)
     }
+
+    /// A transaction of the address's own, by txid, as the active chain or
+    /// the mempool has it: pending, from the mempool; confirmed, from the
+    /// block confirming it on the best chain. Neither esplora's nor Bitcoin
+    /// Core's plain lookup by txid says which: electrs answers from the
+    /// blocks it stored, orphaned ones included, before its mempool, and a
+    /// wallet keeps the witness it first saw. A txid does not commit to the
+    /// witness, so either can be another transaction's.
+    ///
+    /// `None` when the backend establishes that it has no such transaction:
+    /// esplora knows of none, or names another spender of (or no spender
+    /// for) its first input; Bitcoin Core has it neither in its mempool nor
+    /// confirmed in its wallet. A confirmation esplora reports in a block
+    /// that is not on the best chain is not taken for one: such a status
+    /// can be a cached answer from before a reorganisation. Unreadable
+    /// when it may have the transaction and cannot show it, as when it is
+    /// pending past the address-mempool page, which holds 50 transactions.
+    pub async fn own_transaction(
+        &self,
+        txid: Txid,
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<Option<Read>, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                // A confirmation on the best chain first: the mempool page
+                // can be a cached one, holding another witness for the txid.
+                let stale = match esplora_confirmation(&esplora.client, txid).await? {
+                    Confirmation::Active(hash) => {
+                        // The block it is in cannot be read: unsettled.
+                        let tx = esplora.block_transaction(txid, &hash).await?;
+                        let tx = tx.ok_or(DaError::Unreadable(txid))?;
+                        return Ok(Some(Read { tx, complete: true }));
+                    }
+                    Confirmation::Unsettled { stale } => stale,
+                };
+                // Then the page, before any lookup by txid can fail.
+                if let Some(tx) = esplora.page_row(address, txid).await? {
+                    return Ok(Some(Read {
+                        tx,
+                        complete: false,
+                    }));
+                }
+                match esplora_spend(&esplora.client, txid, stale).await? {
+                    // Pending past the page.
+                    Presence::Pending => Err(DaError::Unreadable(txid)),
+                    Presence::Stale => Err(DaError::StaleSpend(txid)),
+                    Presence::Absent => Ok(None),
+                    // Confirmed in a block the status did not name: read it
+                    // from there.
+                    Presence::Confirmed(hash) => {
+                        let tx = esplora.block_transaction(txid, &hash).await?;
+                        let tx = tx.ok_or(DaError::Unreadable(txid))?;
+                        Ok(Some(Read { tx, complete: true }))
+                    }
+                }
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let pending = blocking(move || match node.get_mempool_entry(&txid) {
+                    Ok(_) => Ok(true),
+                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => Ok(false),
+                    Err(e) => Err(e.into()),
+                })
+                .await?;
+                // Bitcoin Core looks in its mempool before any block.
+                let block = if pending {
+                    None
+                } else {
+                    let wallet = rpc.wallet(descriptor, address).await?;
+                    let block = blocking(move || match wallet.get_transaction(&txid, Some(true)) {
+                        Ok(held) if held.info.confirmations > 0 => Ok(held.info.blockhash),
+                        Ok(_) => Ok(None),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.into()),
+                    })
+                    .await?;
+                    let Some(block) = block else {
+                        return Ok(None);
+                    };
+                    Some(block)
+                };
+                let tx = self.transaction(txid, block.as_ref()).await?;
+                Ok(tx.map(|tx| Read { tx, complete: true }))
+            }
+        }
+    }
+
+    /// Block `hash`, checked against its hash and committing to its
+    /// transactions and their witnesses; `None` if the backend does not
+    /// return it. Esplora only: an RPC backend is asked transaction by
+    /// transaction.
+    pub async fn verified_block(
+        &self,
+        hash: &BlockHash,
+    ) -> Result<Option<::bitcoin::Block>, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => esplora.verified_block(hash).await,
+            Self::MutinynetRpc(_) | Self::Regtest(_) => Ok(None),
+        }
+    }
+}
+
+/// A transaction as the backend has it, and whether its witnesses are
+/// there as mined: a block checked against its witness commitment, or a
+/// node's full serialization, has them; an esplora address page, which may
+/// leave them out, does not establish it.
+pub struct Read {
+    pub tx: Transaction,
+    pub complete: bool,
+}
+
+/// Who spends an output: see [`BitcoinNetwork::spender`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spend {
+    /// Nothing the backend has, and the output is there.
+    Unspent,
+    /// This one of ours, pending or confirmed.
+    Ours(Txid),
+    /// Another transaction, confirmed on the best chain.
+    Other,
+    /// The backend cannot settle it.
+    Unknown,
+}
+
+/// Whether `block` commits to its transactions' witnesses as it came. A
+/// block with no witness data needs no commitment, so
+/// [`Block::check_witness_commitment`] accepts any block stripped of all its
+/// witnesses; a coinbase committing to witnesses the block then lacks is
+/// such a block, and is refused here.
+///
+/// [`Block::check_witness_commitment`]: ::bitcoin::Block::check_witness_commitment
+pub(crate) fn witnesses_committed(block: &::bitcoin::Block) -> bool {
+    const MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    // BIP 141: an output script of at least 38 bytes starting so.
+    let commits = block.txdata.first().is_some_and(|coinbase| {
+        (coinbase.output.iter()).any(|output| {
+            let script = output.script_pubkey.as_bytes();
+            script.len() >= 38 && script.starts_with(&MAGIC)
+        })
+    });
+    let stripped =
+        (block.txdata.iter()).all(|tx| tx.input.iter().all(|input| input.witness.is_empty()));
+    block.check_witness_commitment() && !(commits && stripped)
 }
 
 /// `tx` if it is the transaction `txid` names. The txid does not commit to
@@ -533,30 +880,60 @@ impl std::fmt::Debug for EsploraBackend {
 }
 
 impl EsploraBackend {
-    /// Esplora's UTXO endpoint is not reliably mempool-aware on every
-    /// instance: it can still list outputs that an unconfirmed tx already
-    /// spends. Spending one would double-spend our own in-flight publication
-    /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
-    /// consumed by a pending tx on this address; unconfirmed outputs are kept
-    /// and marked. The address-mempool page holds at most 50 transactions, so
-    /// this filter can miss a spend: a publication checks the outputs it
-    /// picked with [`BitcoinNetwork::spent_among`] before it signs.
+    /// The row for `txid` on the address-mempool page, once its contents are
+    /// checked to be that transaction.
+    async fn page_row(
+        &self,
+        address: &Address,
+        txid: Txid,
+    ) -> Result<Option<Transaction>, DaError> {
+        let page = self.client.get_mempool_address_txs(address).await?;
+        match page.iter().find(|tx| tx.txid == txid) {
+            Some(row) => checked(txid, Some(row.to_tx())),
+            None => Ok(None),
+        }
+    }
+
+    /// Block `hash`, `None` if the backend does not return it. It must
+    /// match its hash and commit to its transactions and their witnesses.
+    async fn verified_block(&self, hash: &BlockHash) -> Result<Option<::bitcoin::Block>, DaError> {
+        let Some(block) = self.client.get_block_by_hash(hash).await? else {
+            return Ok(None);
+        };
+        if block.block_hash() != *hash || !block.check_merkle_root() || !witnesses_committed(&block)
+        {
+            return Err(DaError::BadBlock(*hash));
+        }
+        Ok(Some(block))
+    }
+
+    /// Transaction `txid` as block `hash` holds it (see
+    /// [`verified_block`](Self::verified_block)), `None` if the backend has
+    /// no such block or the block no such transaction.
+    async fn block_transaction(
+        &self,
+        txid: Txid,
+        hash: &BlockHash,
+    ) -> Result<Option<Transaction>, DaError> {
+        let Some(block) = self.verified_block(hash).await? else {
+            return Ok(None);
+        };
+        Ok(block
+            .txdata
+            .into_iter()
+            .find(|tx| tx.compute_txid() == txid))
+    }
+
+    /// The address's outputs as esplora's UTXO endpoint lists them. That
+    /// endpoint is not reliably mempool-aware on every instance, and the
+    /// address-mempool page that could correct it holds 50 transactions and
+    /// can be a cached one: neither is trusted to drop an output. The inputs
+    /// a publication picks are each checked instead, with the spender's own
+    /// presence (see [`BitcoinNetwork::spent_among`]).
     async fn spendable_utxos(
         &self,
         address: &Address,
     ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
-        let spent_in_mempool: HashSet<OutPoint> = self
-            .client
-            .get_mempool_address_txs(address)
-            .await?
-            .into_iter()
-            .flat_map(|tx| {
-                tx.vin
-                    .into_iter()
-                    .map(|vin| OutPoint::new(vin.txid, vin.vout))
-            })
-            .collect();
-
         let utxos = self.client.get_address_utxos(address).await?;
 
         Ok(utxos
@@ -568,7 +945,6 @@ impl EsploraBackend {
                     u.status.confirmed,
                 )
             })
-            .filter(|(outpoint, _, _)| !spent_in_mempool.contains(outpoint))
             .collect())
     }
 }
@@ -691,38 +1067,121 @@ fn setup_watch_wallet(
     Ok(wallet)
 }
 
-/// Whether esplora has `txid` on the chain or in the mempool, asked by txid
-/// and not through an address page. An unknown transaction is absent; other
-/// HTTP failures are errors.
-///
-/// Neither the status nor the transaction itself settles an unconfirmed one.
-/// Status reports `confirmed: false` for unknown txids too, and esplora keeps
-/// returning a transaction whose block was reorganised out, whether or not it
-/// went back to the mempool. What tells a pending transaction from such a
-/// leftover is the output it spends: esplora names the spender of an output
-/// from the chain and the mempool only, so the transaction is pending iff its
-/// first input's output is spent by it.
-async fn esplora_ingested(
+/// Where esplora has a transaction, asked by txid and not through an
+/// address page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    /// In this block, which is on the best chain.
+    Confirmed(BlockHash),
+    /// In the mempool.
+    Pending,
+    /// Neither.
+    Absent,
+    /// Its first input is spent by it only in a block off the best chain:
+    /// an answer esplora may have cached from before a reorganisation, which
+    /// says neither that it is gone nor where it is.
+    Stale,
+}
+
+/// Where esplora has `txid`, judged on the active chain. Every answer
+/// electrs gives about one transaction can be stale: a status, cached,
+/// can name a block a reorganisation has left behind, a lookup by txid
+/// keeps returning a transaction whose block was reorganised out, and a
+/// status reports `confirmed: false` for an unknown txid. So a confirmation
+/// counts only in a block the backend reports on the best chain. Otherwise
+/// what settles it is the output it spends first: a transaction that spends
+/// it is pending or confirmed by the block the spend names, if that block is
+/// on the best chain and not the one the status named. A spend in a block
+/// off the best chain settles nothing, and is [`Presence::Stale`]; a spend
+/// by another transaction or none leaves it absent.
+/// A status of 404 is no answer either way: the spend is asked about too.
+/// Other HTTP failures are errors.
+async fn esplora_presence(
     client: &AsyncClient<DefaultSleeper>,
     txid: Txid,
-) -> Result<bool, DaError> {
-    match client.get_tx_status(&txid).await {
-        Ok(status) if status.confirmed => return Ok(true),
-        Ok(_) => {}
-        Err(esplora_client::Error::HttpResponse { status: 404, .. }) => return Ok(false),
-        Err(error) => return Err(error.into()),
+) -> Result<Presence, DaError> {
+    match esplora_confirmation(client, txid).await? {
+        Confirmation::Active(hash) => Ok(Presence::Confirmed(hash)),
+        Confirmation::Unsettled { stale } => esplora_spend(client, txid, stale).await,
     }
+}
+
+/// What esplora's status says of a confirmation: one in a block on the best
+/// chain, or none that counts, naming the block off it that a cached status
+/// named, if any. See [`esplora_presence`].
+enum Confirmation {
+    Active(BlockHash),
+    Unsettled { stale: Option<BlockHash> },
+}
+
+async fn esplora_confirmation(
+    client: &AsyncClient<DefaultSleeper>,
+    txid: Txid,
+) -> Result<Confirmation, DaError> {
+    let status = match client.get_tx_status(&txid).await {
+        Ok(status) => Some(status),
+        Err(esplora_client::Error::HttpResponse { status: 404, .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(api::TxStatus {
+        confirmed: true,
+        block_hash: Some(hash),
+        ..
+    }) = status
+    {
+        if client.get_block_status(&hash).await?.in_best_chain {
+            return Ok(Confirmation::Active(hash));
+        }
+        return Ok(Confirmation::Unsettled { stale: Some(hash) });
+    }
+    Ok(Confirmation::Unsettled { stale: None })
+}
+
+/// Where `txid` is by the spend of its first input, once its status has not
+/// shown an active confirmation (`stale` names the off-chain block it named
+/// instead). See [`esplora_presence`].
+async fn esplora_spend(
+    client: &AsyncClient<DefaultSleeper>,
+    txid: Txid,
+    stale: Option<BlockHash>,
+) -> Result<Presence, DaError> {
     let Some(tx) = checked(txid, client.get_tx(&txid).await?)? else {
-        return Ok(false);
+        return Ok(Presence::Absent);
     };
     // A transaction without inputs cannot be in a mempool.
     let Some(spent) = tx.input.first().map(|input| input.previous_output) else {
-        return Ok(false);
+        return Ok(Presence::Absent);
     };
     let spender = client
         .get_output_status(&spent.txid, u64::from(spent.vout))
         .await?;
-    Ok(spender.is_some_and(|spender| spender.spent && spender.txid == Some(txid)))
+    let Some(spender) = spender.filter(|spender| spender.spent && spender.txid == Some(txid))
+    else {
+        return Ok(Presence::Absent);
+    };
+    match spender.status {
+        Some(api::TxStatus {
+            confirmed: true,
+            block_hash: Some(hash),
+            ..
+        }) => {
+            if Some(hash) != stale && client.get_block_status(&hash).await?.in_best_chain {
+                Ok(Presence::Confirmed(hash))
+            } else {
+                Ok(Presence::Stale)
+            }
+        }
+        _ => Ok(Presence::Pending),
+    }
+}
+
+/// Whether esplora has `txid` now: pending, or confirmed on the best chain.
+async fn esplora_live(client: &AsyncClient<DefaultSleeper>, txid: Txid) -> Result<bool, DaError> {
+    let presence = esplora_presence(client, txid).await?;
+    Ok(matches!(
+        presence,
+        Presence::Confirmed(_) | Presence::Pending
+    ))
 }
 
 #[cfg(test)]
@@ -768,6 +1227,71 @@ mod tests {
             input: vec![],
             output: vec![],
         }
+    }
+
+    /// A payout pass whose tip lookup failed has no mempool snapshot; its
+    /// listing still leaves out an output a pending payout spends, which a
+    /// payout signed against could never confirm.
+    #[tokio::test]
+    async fn a_payout_listing_without_a_snapshot_leaves_out_pending_spends() {
+        use ::bitcoin::hashes::Hash;
+        use axum::{Router, routing::get};
+        let spent = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let kept = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let utxo = |outpoint: OutPoint| {
+            serde_json::json!({
+                "txid": outpoint.txid,
+                "vout": outpoint.vout,
+                "value": 1_000,
+                "status": { "confirmed": true, "block_height": 1 },
+            })
+        };
+        let listing = serde_json::json!([utxo(spent), utxo(kept)]).to_string();
+        let page = serde_json::json!([{
+            "txid": Txid::from_byte_array([3; 32]),
+            "version": 2,
+            "locktime": 0,
+            "vin": [{
+                "txid": spent.txid,
+                "vout": spent.vout,
+                "prevout": null,
+                "scriptsig": "",
+                "witness": [],
+                "sequence": 0,
+                "is_coinbase": false,
+            }],
+            "vout": [],
+            "size": 0,
+            "weight": 0,
+            "status": { "confirmed": false },
+            "fee": 0,
+        }])
+        .to_string();
+        let app = Router::new()
+            .route(
+                "/address/{address}/utxo",
+                get(move || async move { listing }),
+            )
+            .route(
+                "/address/{address}/txs/mempool",
+                get(move || async move { page }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = ::bitcoin::secp256k1::Keypair::from_secret_key(
+            ::bitcoin::secp256k1::SECP256K1,
+            &::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+        );
+        let address = Address::p2tr(
+            ::bitcoin::secp256k1::SECP256K1,
+            key.x_only_public_key().0,
+            None,
+            Network::Signet,
+        );
+        let listed = backend.payout_utxos(&address, "", None).await.unwrap();
+        assert_eq!(listed, [(kept, 1_000, true)]);
+        server.abort();
     }
 
     #[tokio::test]

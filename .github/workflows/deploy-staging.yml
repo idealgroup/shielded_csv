@@ -173,6 +173,9 @@ jobs:
             done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
             install -d /opt/glass-faucet-test
+            # Kept so that a node refusing an undrained directory (status 75)
+            # can be put back; see deploy/staging/restart-node.sh.
+            if [ -f /opt/glass-faucet-test/glass ]; then cp -p /opt/glass-faucet-test/glass /opt/glass-faucet-test/glass.previous; fi
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
             install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
             for name in node faucet app xstandin; do

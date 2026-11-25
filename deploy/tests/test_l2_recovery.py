@@ -32,7 +32,7 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(result.returncode,1,result.stderr)
                 self.assertLess(host.read()['clock'],10)
 
-    def recovery(self, base, status, script=None):
+    def recovery(self, base, status, script=None, binary=()):
         host=Host(base); stage=base/'stage'; stage.mkdir(); node=base/'node-l2'; archive=node/'archive'; archive.mkdir(parents=True)
         for name in ['restart-l2-node.sh','wait-l2-ready.sh','rebuild-l2-ledger.sh']:
             shutil.copy2(ROOT/'deploy'/name,stage/name)
@@ -40,8 +40,23 @@ class Recovery(unittest.TestCase):
         (archive/'state.bin').write_text('old ledger')
         (archive/'bundles.jsonl').write_text('signed unposted blocks')
         (archive/'queue.bin').write_text('signed pending sigil')
-        result=host.run(stage/'restart-l2-node.sh',stage,node,EXIT_STATUS=str(status))
+        result=host.run(stage/'restart-l2-node.sh',stage,node,*binary,EXIT_STATUS=str(status))
         return host,node,result
+
+    def test_status75_puts_the_previous_binary_back_and_fails(self):
+        # An older build's directory whose publications have not settled:
+        # nothing in it changes, and only that build may carry them on.
+        with tempfile.TemporaryDirectory() as tmp:
+            binary=Path(tmp)/'glass-l2'; binary.write_text('new build')
+            Path(f'{binary}.previous').write_text('old build')
+            host,node,result=self.recovery(Path(tmp),75,binary=(str(binary),))
+            self.assertEqual(result.returncode,1,result.stderr)
+            self.assertEqual(binary.read_text(),'old build')
+            self.assertEqual((node/'archive/state.bin').read_text(),'old ledger')
+            self.assertEqual(list(node.parent.glob('node-l2.bak-*')),[])
+            self.assertIn('::error title=The L2 node needs draining first::',result.stdout)
+            actions=[call[1] for call in host.read()['calls'] if call[0]=='systemctl']
+            self.assertLess(actions.index('stop'),actions.index('start'))
 
     def test_only65_rebuilds_and_node_is_stopped_before_reset(self):
         for status in [1,65]:

@@ -13,7 +13,9 @@ first line, naming its consensus version, when it first opens the directory:
 a log that is exactly that line records nothing signed and is admissible.
 The publisher SQLite cache is rebuildable and is created before origin
 validation: only the known empty schema is admissible, its log offset zero
-or the length of that one line.
+or the length of that one line. On a Bitcoin DA a start that finds that log
+and no DA publication records writes the empty record file: only that exact
+content, or none, is admissible for it and its temporary file.
 Ledger files may already hold genesis and a scan checkpoint before catch-up
 starts, of the current format 23 or of format 21 or 22, which a first install
 interrupted before this format left behind. Bound their histories to one genesis entry and sigils to zero;
@@ -56,6 +58,9 @@ INDEX_FILES = {
 }
 TABLES = {'progress', 'blocks', 'batches', 'carriers'}
 LOG = 'archive/bundles.jsonl'
+# The DA publication records with no record, as the node writes them.
+RECORDS = {'archive/da-publications.json', 'archive/da-publications.json.tmp'}
+EMPTY_RECORDS = {b'', b'{"version":1,"records":[]}'}
 # The whole of a log no event has been written to.
 VERSION_LINE = re.compile(rb'\{"event":"version","consensus":[0-9]{1,10}\}\n')
 
@@ -77,7 +82,7 @@ def empty_index(path, log_size):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,), (7,), (8,)):
+            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,), (7,), (8,), (9,)):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False
@@ -155,6 +160,10 @@ def replaceable(config_dir, node_dir):
             if not VERSION_LINE.fullmatch(contents):
                 return False
             log_size = len(contents)
+        elif relative in RECORDS:
+            with path.open('rb') as records:
+                if records.read(64) not in EMPTY_RECORDS:
+                    return False
         elif relative not in INDEX_FILES:
             return False
     index = node_dir / 'archive/publisher-index.sqlite'
