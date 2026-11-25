@@ -179,12 +179,12 @@ impl AccountState {
     /// The root of the sent-coins accumulator: the peaks bagged. The empty
     /// root when nothing has been sent.
     pub fn sent_root(&self) -> SentCoinsRoot {
-        SentCoinsRoot(self.sent.root())
+        SentCoinsRoot(SentCoins::frontier_root(&self.sent))
     }
 
     /// How many coins this account has sent — the index the next one takes.
     pub fn sent_count(&self) -> u64 {
-        self.sent.leaf_count()
+        SentCoins::frontier_len(&self.sent)
     }
 
     /// Commitment to this account state, hidden by `blind`. It binds the
