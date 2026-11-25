@@ -530,6 +530,11 @@ async fn contacts_and_requests_through_the_binary() {
         run(&bob_key, &["request", "list"]).await,
         "no requests waiting"
     );
+    // A payment to the contact's card names the contact it went to.
+    run(&alice_key, &["mint", "--amount", "4"]).await;
+    run(&alice_key, &["pay", "--timeout", "0", "--to", &card, "1"]).await;
+    let history = run(&alice_key, &["history"]).await;
+    assert!(history.contains("to contact bob (0)"), "{history}");
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
 }

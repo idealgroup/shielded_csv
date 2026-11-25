@@ -41,13 +41,32 @@ const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_b
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
 
 const alice = { id: 1, name: "Alice", card: "alice", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
-const defaultBook = { contacts: [alice], introductions: [], mailboxes: { "mailbox-of-alice": alice.id } };
-const nameAtMailbox = (mailbox) => defaultBook.contacts.find((c) => c.id === defaultBook.mailboxes[mailbox])?.name;
+const defaultBook = { contacts: [alice], introductions: [] };
+// No mailbox is given a name here.
+const nameAtMailbox = () => undefined;
+
+// Stands in for the wallet's decisions for a payment (`recipient`): whom it
+// goes to, the contact whose card names its mailbox, else the one contact
+// that sent a request to that mailbox, and whom it can tell, that contact
+// once it has accepted.
+const decide = (book, requested, parse) => async text => {
+  const mailboxOf = async value => (await Promise.resolve(parse(value)).catch(() => null))?.mailbox;
+  const mailbox = await mailboxOf(text);
+  let payee = null;
+  for (const c of book.contacts) if (!payee && await mailboxOf(c.card) === mailbox) payee = c;
+  if (!payee) {
+    const askers = new Set();
+    for (const r of requested) if (r.from != null && await mailboxOf(r.request) === mailbox) askers.add(r.from);
+    if (askers.size === 1) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
+  }
+  const named = payee && { contact: payee.id, name: payee.name };
+  return { payee: named, attribution: payee && !payee.pending ? named : null };
+};
 
 async function harness({ book = defaultBook, requested = [], start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
-} } = {}) {
+}, recipient = decide(book, requested, parseRequest) } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map();
@@ -116,7 +135,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
   await act(async () => {
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
-      book, requested, nameAtMailbox, actions: { shareCard: async () => false, setShareCard: async on => { shares.push(on); } },
+      book, nameAtMailbox, actions: { shareCard: async () => false, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
@@ -1088,11 +1107,10 @@ test("Send: paying a contact tells them nothing unless the payer opts in", async
     try {
       await app.click("Pay Alice"); await app.click("5");
       assert.ok(app.button("Tell Alice it was me"), "a contact's card offers the opt-in");
+      assert.ok(app.button("Change the payment to Alice"));
       if (tell) await app.click("Tell Alice it was me");
       await app.click("Slide to send");
       assert.equal(app.sent[0].address, "alice");
-
-      assert.equal(app.sent[0].contact.id, 1);
       assert.equal(app.sent[0].tell, tell, tell ? "the opt-in is passed on" : "anonymous by default");
     } finally { await app.close(); }
   }
@@ -1103,17 +1121,132 @@ test("Send: a request a contact sent offers the opt-in, and one nobody vouches f
   try {
     await app.type("alice-request"); await app.click("5");
     assert.ok(app.button("Tell Alice it was me"));
+    assert.ok(app.button("Change the payment to Alice"));
     await app.click("Slide to send");
-    assert.equal(app.sent[0].contact.id, 1);
+    assert.equal(app.sent[0].tell, false);
   } finally { await app.close(); }
   const stranger = await harness({ requested: [{ request: "alice-request", from: 1, fromName: "Alice", address: "a1" }], parseRequest: async value => invoice(value) });
   try {
     await stranger.type("someone-else"); await stranger.click("5");
     assert.equal(stranger.button("Tell Alice it was me"), undefined);
+    assert.equal(stranger.button("Change the payment to Alice"), undefined);
     await stranger.click("Slide to send");
-    assert.equal(stranger.sent[0].contact, null);
     assert.equal(stranger.sent[0].tell, false);
   } finally { await stranger.close(); }
+});
+
+test("Send: the opt-in names the contact the wallet attributes the payment to, and only when there is one", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol" };
+  const book = { contacts: [alice, carol], introductions: [] };
+  // Carol passed on Alice's request, listed first; the wallet decides Alice.
+  const requested = [{ request: "shared-request", from: 2, fromName: "Carol", address: "a1" }, { request: "shared-request", from: 1, fromName: "Alice", address: "a1" }];
+  const asked = [];
+  const app = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async text => { asked.push(text); return { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" } }; } });
+  try {
+    await app.type("shared-request"); await app.click("5");
+    assert.deepEqual(asked, ["shared-request"], "the wallet is asked about the request read");
+    assert.ok(app.button("Tell Alice it was me"));
+    assert.equal(app.button("Tell Carol it was me"), undefined);
+    assert.ok(app.button("Change the payment to Alice"));
+    await app.click("Tell Alice it was me");
+    await app.click("Slide to send");
+    assert.equal(app.sent[0].tell, true);
+  } finally { await app.close(); }
+  // The wallet attributes it to nobody: no opt-in, though contacts sent it.
+  const nobody = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async () => ({ payee: null, attribution: null }) });
+  try {
+    await nobody.type("shared-request"); await nobody.click("5");
+    assert.equal(nobody.button("Tell Alice it was me"), undefined);
+    assert.equal(nobody.button("Tell Carol it was me"), undefined);
+    assert.equal(nobody.button("Change the payment to Carol"), undefined, "the last contact listed names nobody the wallet does not");
+    await nobody.click("Slide to send");
+    assert.equal(nobody.sent[0].tell, false);
+  } finally { await nobody.close(); }
+});
+
+test("Send: a contact's card another contact passed on is named for its holder, on the payment and on the switch", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol" };
+  const book = { contacts: [alice, carol], introductions: [] };
+  // Carol passed on a copy of Alice's card: another text, Alice's mailbox.
+  const requested = [{ request: "alice-copy", from: 2, fromName: "Carol", address: "alice" }];
+  const app = await harness({ book, requested, parseRequest: async value => invoice(value === "alice-copy" ? "alice" : value) });
+  try {
+    await app.type("alice-copy"); await app.click("5");
+    assert.ok(app.button("Change the payment to Alice"), "the card's holder");
+    assert.equal(app.button("Change the payment to Carol"), undefined, "not the contact that passed it on");
+    assert.ok(app.button("Tell Alice it was me"));
+  } finally { await app.close(); }
+});
+
+test("Send: pasted payments are named as the wallet decides, and offer no switch", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol" };
+  const book = { contacts: [alice, carol], introductions: [] };
+  const requested = [{ request: "alice-copy", from: 2, fromName: "Carol", address: "alice" }];
+  const app = await harness({ book, requested, clipboard: async () => "alice-copy\nbob", parseRequest: async value => invoice(value === "alice-copy" ? "alice" : value) });
+  try {
+    await app.pasteFromClipboard();
+    assert.ok(app.button("Change the payment to Alice"));
+    assert.ok(app.button("Change the payment to bob…bob"));
+    await app.click("Change the payment to Alice");
+    assert.equal(app.button("Tell Alice it was me"), undefined, "a pasted payment is told nobody, as before");
+  } finally { await app.close(); }
+});
+
+// Anyone can pair Alice's address with a mailbox of their own: a shop's
+// invoice that does pays her address and is not her request. The wallet's
+// answers for Alice's pasted request and for the shop's come late, hers
+// first.
+const replaced = ({ clipboard }) => {
+  const late = { alice: deferred(), shop: deferred() };
+  return {
+    late,
+    aliceAnswer: { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" } },
+    shopAnswer: { payee: { contact: 3, name: "Shop" }, attribution: { contact: 3, name: "Shop" } },
+    options: {
+      clipboard,
+      parseRequest: async value => value === "shop" ? { ...invoice("alice"), mailbox: "mailbox-of-shop" } : invoice(value),
+      recipient: async text => late[text]?.promise ?? { payee: null, attribution: null },
+    },
+  };
+};
+
+test("Send: an answer for a request replaced since names nothing on the pad", async () => {
+  const { late, aliceAnswer, shopAnswer, options } = replaced({ clipboard: async () => "alice\nbob" });
+  const app = await harness(options);
+  try {
+    await app.pasteFromClipboard();
+    // Alice's pasted payment is on the pad, the wallet not yet answered.
+    await app.click("Remove the payment to alice…alice");
+    await app.click("5");
+    await app.click("Add another payment");
+    await app.type("shop");
+    await app.settle(() => late.alice.resolve(aliceAnswer));
+    await app.settle(() => late.shop.resolve(shopAnswer));
+    // Asserted as booleans: a failing comparison would print the element.
+    assert.ok(!app.button("Change the payment to Alice"), "Alice's answer is for her request alone");
+    assert.ok(!app.button("Tell Alice it was me"));
+    assert.ok(app.button("Change the payment to Shop"), "the shop's answer names its payment");
+    assert.ok(app.button("Tell Shop it was me"));
+  } finally { await app.close(); }
+});
+
+test("Send: an answer for a request replaced since names no pasted payment", async () => {
+  const lists = ["alice\nbob", "shop\ncara"];
+  const { late, aliceAnswer, shopAnswer, options } = replaced({ clipboard: async () => lists.shift() });
+  const app = await harness(options);
+  try {
+    await app.pasteFromClipboard();
+    await app.click("5");
+    await app.click("Add another payment");
+    await app.click("Remove the payment to alice…alice");
+    // The shop's pasted payment comes onto the pad in its place.
+    await app.pasteFromClipboard();
+    await app.settle(() => late.alice.resolve(aliceAnswer));
+    await app.settle(() => late.shop.resolve(shopAnswer));
+    await app.click("Change the payment to cara…cara");
+    assert.ok(!app.button("Change the payment to Alice"), "Alice's answer is for her request alone");
+    assert.ok(app.button("Change the payment to Shop"), "the shop's answer names its payment");
+  } finally { await app.close(); }
 });
 
 test("Send: Settings, in the foot of the contacts, hold the share-my-card switch, a wallet setting", async () => {

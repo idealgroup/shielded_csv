@@ -56,7 +56,7 @@ test("the shared mapper preserves confirmation progress and payment requests", (
       { id: 7, coin: "sent-coin", direction: "sent", amount: "3", status: "delivered", confirmation: "published", timestamp: Number.NaN },
       { id: 8, direction: "received", amount: "2", status: "confirmed", confirmation: "confirmed", timestamp: 1 },
     ],
-    requests: [{ request: "request", address: "payee", amount: "5", timestamp: 2, paid: false }],
+    requests: [{ id: "hash-1", request: "request", address: "payee", amount: "5", timestamp: 2, paid: false, contested: true }],
   });
   assert.equal(result.transfers[0].status, "PENDING");
   assert.equal(result.transfers[0].memo, "Preconfirmed");
@@ -65,8 +65,17 @@ test("the shared mapper preserves confirmation progress and payment requests", (
   assert.equal(result.transfers[1].direction, "INCOMING");
   assert.equal(result.transfers[1].status, "COMPLETED");
   assert.equal(result.requested[0].amount, 5);
+  assert.equal(result.requested[0].id, "hash-1", "keyed by the wallet's id for who asked");
   assert.equal(result.requested[0].created, new Date(2000).toISOString());
   assert.equal(result.requested[0].paid, false);
+  assert.equal(result.requested[0].contested, true, "another contact sent one to its mailbox");
+});
+
+test("payments to each mailbox are counted over the whole history, before the limit", () => {
+  const sent = (id, mailbox) => ({ id, coin: `coin-${id}`, direction: "sent", amount: "1", status: "confirmed", confirmation: "confirmed", timestamp: id, recipient_mailbox: mailbox });
+  const result = activityHistory({ incoming: [], receipt: false, requests: [], history: [sent(3, "mailbox-h"), sent(2, "mailbox-g"), sent(1, "mailbox-h"), sent(0, null)] }, 1);
+  assert.deepEqual(result.transfers.map((t) => t.id), ["3"]);
+  assert.deepEqual(result.mailboxPayments, { "mailbox-h": 2, "mailbox-g": 1 });
 });
 
 test("the wallet's request outcomes pass through to the app", () => {
@@ -83,4 +92,13 @@ test("a received payment carries the card its payer attached", () => {
   ];
   const { transfers } = activityHistory({ history, receipt: false, incoming: [], requests: [] });
   assert.deepEqual(transfers.map((t) => t.payerCard), ["rscsv1payer", null]);
+});
+
+test("a sent payment carries the contact the wallet names it for", () => {
+  const history = [
+    { id: 2, coin: "b", direction: "sent", amount: 5, counterparty: "you", status: "confirmed", confirmation: "confirmed", timestamp: 3, recipient_mailbox: "m", payee: 0 },
+    { id: 1, coin: "a", direction: "sent", amount: 5, counterparty: "you", status: "confirmed", confirmation: "confirmed", timestamp: 2, recipient_mailbox: "m" },
+  ];
+  const { transfers } = activityHistory({ history, receipt: false, incoming: [], requests: [] });
+  assert.deepEqual(transfers.map((t) => t.payee), [0, null]);
 });

@@ -2028,31 +2028,78 @@ impl<P: AccountProver> WalletService<P> {
             .collect()
     }
 
-    /// The contact a payment to `recipient` tells who paid when the payer
-    /// asks ([`Recipient::tell_sender`]): the one that can recognise this
-    /// wallet's card for it. That is the contact whose card `recipient` is,
-    /// or the one contact that sent a request to its mailbox. None when that
-    /// contact has not accepted, since its public card takes anonymous
-    /// payments only, or has not confirmed this wallet's acceptance yet
-    /// ([`Contact::acceptance_unconfirmed`]), since it may not hold the
-    /// card, whether or not a courier took the acceptance; and
-    /// none when several contacts sent requests to that mailbox, as the
+    /// The contact a payment to `recipient` goes to, as far as this wallet
+    /// can tell: the contact whose card `recipient` is, current or earlier,
+    /// or the one contact that sent a request to its mailbox, pending or
+    /// not; none when several contacts sent requests to that mailbox, as the
     /// records kept say, also after one of those records was dropped
     /// ([`crate::contacts::ReceivedRequest::contested`]): a request says
-    /// where the money goes and who asked, not whose mailbox it is, and only
-    /// that mailbox's holder could recognise the card, which cannot be told
-    /// apart from a contact passing its request on. Front ends name this
-    /// contact when offering to tell.
-    pub fn attribution(&self, recipient: &MailboxOpening) -> Option<&Contact> {
+    /// where the money goes and who asked, not whose mailbox it is, and a
+    /// contact passing another's request on cannot be told apart from its
+    /// holder. What a payment records as its payee ([`Transfer::payee`]),
+    /// and the name front ends give a payee before paying it.
+    pub fn payee_at(&self, recipient: &MailboxOpening) -> Option<&Contact> {
         let contacts = self.wallet.contacts();
         let mailbox = recipient.mailbox();
+        if let Some(holder) = contacts.holding(mailbox) {
+            return Some(holder);
+        }
         let [contact] = self.payee_contacts(recipient)[..] else {
             return None;
         };
-        if contacts.holding(mailbox).is_none() && contacts.contested(mailbox) {
+        (!contacts.contested(mailbox)).then_some(contact)
+    }
+
+    /// The contact the sent payment `transfer` went to: the one it recorded
+    /// when it was made ([`Transfer::payee`]), else the contact holding the
+    /// mailbox it paid as a card, current or earlier (one added since). Never
+    /// by the requests the wallet holds to that mailbox now: anyone can send
+    /// one naming a mailbox paid before. What a payment is named for; who
+    /// asked for it, which does not make the mailbox theirs, so it is not
+    /// whom to pay again ([`Self::pay_again_to`]). None for a received coin.
+    pub fn payee(&self, transfer: &Transfer) -> Option<&Contact> {
+        if transfer.direction != Direction::Sent {
             return None;
         }
-        (!contact.pending && !contact.acceptance_unconfirmed()).then_some(contact)
+        let contacts = self.wallet.contacts();
+        transfer.payee.and_then(|id| contacts.get(id)).or_else(|| {
+            transfer
+                .recipient_opening
+                .and_then(|opening| contacts.holding(opening.mailbox()))
+        })
+    }
+
+    /// The contact the sent payment `transfer` can be paid again to: the one
+    /// holding the mailbox it paid as a card, current or earlier, whose
+    /// current card a front end then pays. Only a contact's own card links a
+    /// mailbox to that contact; a request says who asked, not whose mailbox
+    /// it is, so a payment of a contact's request, or of an invoice a contact
+    /// passed on, is paid again to nobody, whomever it is named for
+    /// ([`Self::payee`]). None for a received coin or a payment to no
+    /// request.
+    pub fn pay_again_to(&self, transfer: &Transfer) -> Option<&Contact> {
+        if transfer.direction != Direction::Sent {
+            return None;
+        }
+        let opening = transfer.recipient_opening?;
+        self.wallet.contacts().holding(opening.mailbox())
+    }
+
+    /// The contact a payment to `recipient` tells who paid when the payer
+    /// asks ([`Recipient::tell_sender`]): the one that can recognise this
+    /// wallet's card for it, the contact the payment goes to
+    /// ([`Self::payee_at`]: the contact whose card `recipient` is, or the one
+    /// contact that sent a request to its mailbox, which the records do not
+    /// mark contested). None when that contact has not accepted, since its
+    /// public card takes anonymous payments only, or has not confirmed this
+    /// wallet's acceptance yet ([`Contact::acceptance_unconfirmed`]), since
+    /// it may not hold the card, whether or not a courier took the
+    /// acceptance; and none when there is no such contact: only a mailbox's
+    /// holder could recognise the card. Front ends name this contact when
+    /// offering to tell.
+    pub fn attribution(&self, recipient: &MailboxOpening) -> Option<&Contact> {
+        self.payee_at(recipient)
+            .filter(|contact| !contact.pending && !contact.acceptance_unconfirmed())
     }
 
     /// Whether payments to payees that are no contact carry a card of this
@@ -2821,7 +2868,8 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// The coin, in memory only, its proof routed to `courier`; `requested`
-    /// is the courier its payment request named.
+    /// is the courier its payment request named. The payment records the
+    /// contact it goes to ([`Self::payee_at`]).
     fn create_coin(
         &mut self,
         to: MailboxOpening,
@@ -2836,9 +2884,10 @@ impl<P: AccountProver> WalletService<P> {
         let told = tell_sender.then(|| self.sender_card(&to)).flatten();
         let card_shared = told.is_none() && shared_card.is_some();
         let sender_card = told.or(shared_card);
+        let payee = self.payee_at(&to).map(|contact| contact.id);
         self.wallet.stamp_last_transfer(now);
         self.wallet
-            .route_last_transfer(courier, requested, to, sender_card, card_shared);
+            .route_last_transfer(courier, requested, to, sender_card, card_shared, payee);
         Ok(CoinCode::new(&coin))
     }
 

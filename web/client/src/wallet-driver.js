@@ -193,7 +193,7 @@ export function createWalletDriver({
       // decline or a cancellation changes.
       const mail = () => step(() => JSON.stringify([
         w.incoming().length, w.requests().at(-1)?.request, w.introductions(), w.contacts(),
-        w.sent_requests().map((r) => [r.hash, r.state]), w.received_requests().map((r) => [r.hash, r.state]),
+        w.sent_requests().map((r) => [r.hash, r.state]), w.received_requests().map((r) => [r.id, r.state]),
       ]));
       const before = await mail();
       // The wallet's own courier stays, so no card or request names another.

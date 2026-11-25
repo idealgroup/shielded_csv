@@ -938,6 +938,11 @@ fn history(wallet: &WalletService) {
         if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
             println!("{:>3}  courier {courier}", "");
         }
+        // Whom the wallet recorded the payment went to, not whom a later
+        // request to its mailbox names.
+        if let Some(contact) = wallet.payee(t) {
+            println!("{:>3}  to contact {} ({})", "", contact.name, contact.id);
+        }
         if let Some(Ok(card)) = t.payer_card.as_ref().map(|c| c.0.encode()) {
             println!("{:>3}  payer's card {card}", "");
         }

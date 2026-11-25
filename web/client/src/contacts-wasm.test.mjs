@@ -80,6 +80,11 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     // no contact sent.
     assert.equal(wallet.attribution(othersCard), null);
     assert.equal(wallet.attribution(request), null);
+    // Whom a payment goes to is the wallet's decision too: the pending
+    // contact whose card it pays, though it tells that contact nothing, and
+    // nobody for a request no contact sent.
+    assert.deepEqual(wallet.payee(othersCard), { contact: id, name: "Bob" });
+    assert.equal(wallet.payee(request), null);
     assert.deepEqual(wallet.requests(), []);
     assert.deepEqual(wallet.received_requests(), []);
     await wallet.rename_contact(id, "Robert");

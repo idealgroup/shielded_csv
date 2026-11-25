@@ -177,6 +177,25 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     contactBook: {
       shareCard: async () => false,
       setShareCard: async () => {},
+      // Stands in for the wallet's decisions for a payment (`recipient`):
+      // whom it goes to, the contact whose card names its mailbox, else the
+      // one contact that sent a request to that mailbox, unless the wallet
+      // marks it contested, and whom it can tell, that contact once it has
+      // accepted.
+      recipient: async request => {
+        const mailboxOf = async text => (await Promise.resolve(wallet.parseRequest(text)).catch(() => null))?.mailbox;
+        const mailbox = await mailboxOf(request);
+        let payee = null;
+        for (const c of book.contacts) if (!payee && await mailboxOf(c.card) === mailbox) payee = c;
+        if (!payee) {
+          const asking = [];
+          for (const r of book.requested) if (r.from != null && await mailboxOf(r.request) === mailbox) asking.push(r);
+          const askers = new Set(asking.map(r => r.from));
+          if (askers.size === 1 && !asking.some(r => r.contested)) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
+        }
+        const named = payee && { contact: payee.id, name: payee.name };
+        return { payee: named, attribution: payee && !payee.pending ? named : null };
+      },
       publicCard: async () => { contactCalls.push({ name: "publicCard", args: [] }); return "tscsv1publiccard"; },
       rotatePublicCard: async () => { contactCalls.push({ name: "rotatePublicCard", args: [] }); return "tscsv1rotatedcard"; },
       add: async (name, card) => {
@@ -2618,7 +2637,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
 
 const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
 const sentToAlice = { request: "sent-to-alice", hash: "sent-hash", amount: 5, memo: "dinner" };
-const fromAlice = { request: "alice-asks", hash: "asked-hash", from: 1, fromName: "Alice", address: "alice-asks", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false };
+const fromAlice = { id: "asked-hash-1", request: "alice-asks", hash: "asked-hash", from: 1, fromName: "Alice", address: "alice-asks", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false };
 
 async function contactsMode(app) {
   await app.activate("wallet-a");
@@ -2872,6 +2891,286 @@ test("real App: a request alice declined stays in history, greyed, until it is r
   } finally { await app.close(); }
 });
 
+test("real App: one request two contacts sent is removed per contact, and its payment names neither", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  app.book.contacts = [alice, carol];
+  const record = (contact, contact_name, state) => ({ id: `shared-hash-${contact}`, contact, contact_name, hash: "shared-hash", mailbox: "mailbox-of-shared-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state, changed_at: 1_800_000_100 });
+  app.book.received = [record(1, "Alice", "dismissed"), record(2, "Carol", "dismissed")];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Carol requests/);
+    await app.expand("Alice requests");
+    await app.click("Remove from history");
+    assert.doesNotMatch(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Carol requests/, "Carol's row of the same request stays");
+    assert.equal(app.metadata.getItem("glass_hidden_requests"), '["shared-hash-1"]');
+    // Paid, both records answer one payment, which names neither.
+    app.book.received = [record(1, "Alice", "paid"), record(2, "Carol", "paid")];
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "shared-asks", recipientMailbox: "mailbox-of-shared-asks", status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+      requested: [], sentRequests: [], receivedRequests: app.book.received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    assert.match(app.host.textContent, /Paid a request/);
+    assert.doesNotMatch(app.host.textContent, /Paid (Alice|Carol)'s request/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request's payment that has left Activity's page does not label a later payment to its mailbox", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const rent = { id: "rent-hash-1", contact: 1, contact_name: "Alice", hash: "rent-hash", mailbox: "mailbox-of-alice-asks", amount: 5, memo: "Rent", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100 };
+  const later = { id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", status: "COMPLETED", amount: 3, courier: "https://courier.test", created: "2026-11-16T00:00:00.000Z" };
+  let shown;
+  try {
+    await app.activate("wallet-a");
+    // The payment of Rent is the older of two to the mailbox, past the page.
+    app.wallet.getHistory = async () => ({ transfers: [later], mailboxPayments: { "mailbox-of-alice-asks": 2 },
+      requested: [], sentRequests: [], receivedRequests: [rent], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await app.click("Activity");
+    shown = app.host.textContent;
+  } finally { await app.close(); }
+  assert.doesNotMatch(shown, /Paid Alice's request/, "the later payment is not Rent's");
+  assert.match(shown, /Alice requests/, "Rent keeps its own row");
+});
+
+test("real App: a payment of a request names the contact the wallet recorded it went to, is not paid again, and remembers nobody", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const listing = (request, from, fromName, contested) => ({ id: `${request}-hash-${from}`, request, hash: `${request}-hash`, from, fromName, address: request, amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false, contested });
+  const record = (request, contact, contact_name, contested) => ({ id: `${request}-hash-${contact}`, contact, contact_name, hash: `${request}-hash`, mailbox: `mailbox-of-${request}`, amount: 5, memo: "lunch", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const payment = (request, payee) => ({ id: "1", coin: "c", direction: "OUTGOING", counterparty: request, recipientMailbox: `mailbox-of-${request}`, payee, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" });
+  // Alice's own request, which the wallet records went to her, then one
+  // Alice and Carol both sent, which it records went to nobody, each paid
+  // from Carol's row, as the wallet lists them, and settled. Neither paid a
+  // contact's card, so the wallet pays neither again.
+  for (const [requested, received, payee, title] of [
+    [[listing("alice-asks-again", 1, "Alice", false)], [record("alice-asks-again", 1, "Alice", false)], 1, "Paid Alice's request"],
+    [[listing("forwarded-asks", 1, "Alice", true), listing("forwarded-asks", 2, "Carol", true)], [record("forwarded-asks", 1, "Alice", true), record("forwarded-asks", 2, "Carol", true)], null, "Paid a request"],
+  ]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.contacts = [alice, carol]; app.book.requested = requested;
+    const paid = [];
+    app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+    try {
+      await app.activate("wallet-a");
+      await app.expand(`${requested.at(-1).fromName} requests`);
+      await app.click("Pay this request");
+      await app.click("5");
+      await app.click("Slide to send");
+      const { address } = requested[0];
+      assert.equal(JSON.stringify(paid), JSON.stringify([{ to: address, amount: 5 }]));
+      app.wallet.getHistory = async () => ({ transfers: [payment(address, payee)], requested: [], sentRequests: [], receivedRequests: received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+      await app.emit();
+      await app.click("Activity");
+      await app.expand(title);
+      assert.equal(app.button("Pay again"), undefined, title);
+      assert.equal(app.metadata.getItem("glass_payees"), null, "this browser keeps no contact for a mailbox");
+    } finally { await app.close(); }
+  }
+});
+
+test("real App: a contact's new request to a mailbox paid before leaves the payment's name, and no Pay again opens its card", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, carol]; app.book.requested = [fromAlice];
+  // Carol's invoice names the mailbox of the request of Alice's paid before.
+  const parse = app.wallet.parseRequest;
+  app.wallet.parseRequest = async value => value === "carol-forwards" ? { address: "carol-forwards", mailbox: "mailbox-of-alice-asks", courier: "https://courier.test" } : parse(value);
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet recorded that the payment went to Alice, and pays it again
+  // to nobody: it paid her request, not her card.
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", payee: 1, payAgainTo: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const alices = (contested) => ({ id: "asked-hash-1", contact: 1, contact_name: "Alice", hash: "asked-hash", mailbox: "mailbox-of-alice-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const carols = (contested) => ({ id: "forwarded-hash-2", contact: 2, contact_name: "Carol", hash: "forwarded-hash", mailbox: "mailbox-of-alice-asks", amount: 7, memo: "more", received: 1_800_000_200, state: "open", changed_at: 1_800_000_200, contested });
+  const forwarded = (contested) => ({ id: "forwarded-hash-2", request: "carol-forwards", hash: "forwarded-hash", from: 2, fromName: "Carol", address: "carol-forwards", amount: 7, memo: "more", timestamp: 1_800_000_200, paid: false, contested });
+  const history = (requested, receivedRequests) => async () => ({ transfers: [payment], requested, sentRequests: [], receivedRequests, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const shown = [], again = [];
+  const look = async (title) => {
+    shown.push(app.host.textContent);
+    await app.expand(title);
+    again.push(Boolean(app.button("Pay again")));
+    await app.expand(title);
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Alice requests");
+    await app.click("Pay this request");
+    await app.click("5");
+    await app.click("Slide to send");
+    app.book.requested = [];
+    app.wallet.getHistory = history([], [alices(false)]);
+    await app.emit();
+    await app.click("Activity");
+    await look("Paid Alice's request");
+    // Carol sends a new invoice to that mailbox: the records there are
+    // contested now.
+    app.wallet.getHistory = history([forwarded(true)], [alices(true), carols(true)]);
+    await app.emit();
+    await look("Paid Alice's request");
+    // Alice's record has left the wallet's history, and Carol's request is
+    // the only one at that mailbox.
+    app.wallet.getHistory = history([forwarded(false)], [carols(false)]);
+    await app.emit();
+    await look("Paid Alice");
+  } finally { await app.close(); }
+  assert.match(shown[0], /Paid Alice's request/);
+  assert.match(shown[1], /Paid Alice's request/, "the payment keeps its name");
+  assert.match(shown[2], /Paid Alice/);
+  for (const text of shown) assert.doesNotMatch(text, /Paid Carol|Paid a request/);
+  assert.deepEqual(again, [false, false, false], "a payment of a request is paid again to nobody");
+  assert.deepEqual(paid.map(({ to }) => to), ["alice-asks"]);
+});
+
+test("real App: a stranger's invoice one contact passed on is named for that contact, and never pays again to its card, also once contested", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, carol];
+  // Carol alone passes on a stranger's invoice.
+  const passedOn = { id: "invoice-hash-2", request: "strangers-invoice", hash: "invoice-hash", from: 2, fromName: "Carol", address: "strangers-invoice", amount: 5, memo: "shop", timestamp: 1_800_000_000, paid: false, contested: false };
+  app.book.requested = [passedOn];
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet recorded that the payment went to Carol, who asked, and pays
+  // it again to nobody: the mailbox is no contact's card.
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "strangers-invoice", recipientMailbox: "mailbox-of-strangers-invoice", payee: 2, payAgainTo: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const carols = (contested) => ({ id: "invoice-hash-2", contact: 2, contact_name: "Carol", hash: "invoice-hash", mailbox: "mailbox-of-strangers-invoice", amount: 5, memo: "shop", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const alices = { id: "more-hash-1", contact: 1, contact_name: "Alice", hash: "more-hash", mailbox: "mailbox-of-strangers-invoice", amount: 3, memo: "more", received: 1_800_000_200, state: "open", changed_at: 1_800_000_200, contested: true };
+  const history = (requested, receivedRequests) => async () => ({ transfers: [payment], requested, sentRequests: [], receivedRequests, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const shown = [], again = [];
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Carol requests");
+    await app.click("Pay this request");
+    await app.click("5");
+    await app.click("Slide to send");
+    app.book.requested = [];
+    app.wallet.getHistory = history([], [carols(false)]);
+    await app.emit();
+    await app.click("Activity");
+    shown.push(app.host.textContent);
+    await app.expand("Paid Carol's request");
+    again.push(Boolean(app.button("Pay again")));
+    await app.expand("Paid Carol's request");
+    // Alice sends a request to that mailbox too: it is contested now.
+    app.wallet.getHistory = history([], [carols(true), alices]);
+    await app.emit();
+    shown.push(app.host.textContent);
+    await app.expand("Paid Carol's request");
+    again.push(Boolean(app.button("Pay again")));
+  } finally { await app.close(); }
+  for (const text of shown) assert.match(text, /Paid Carol's request/, "Carol asked for it");
+  assert.deepEqual(again, [false, false], "no Pay again opens Carol's card");
+  assert.deepEqual(paid.map(({ to }) => to), ["strangers-invoice"]);
+});
+
+test("real App: a payment to a contact's card is paid again at the card the contact holds now", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet pays it again to Alice: it paid her card.
+  const payment = { id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", payee: 1, payAgainTo: 1, status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const payAgain = async () => {
+    await app.click("Activity");
+    await app.expand("Paid Alice");
+    await app.click("Pay again");
+    await app.click("2");
+    await app.click("Slide to send");
+  };
+  try {
+    await app.activate("wallet-a");
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await payAgain();
+    // Alice moves to a new card; the payment paid her earlier one.
+    app.book.contacts = [{ ...alice, card: "alice-new-card" }];
+    await app.emit();
+    await payAgain();
+  } finally { await app.close(); }
+  assert.deepEqual(paid.map(({ to }) => to), ["alice-card", "alice-new-card"]);
+});
+
+test("real App: a contact id an earlier version remembered at a mailbox names nobody", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-settled-forwarded": 2 }));
+  } });
+  app.book.contacts = [alice, carol];
+  let again, shown;
+  try {
+    await app.activate("wallet-a");
+    // The wallet recorded that the payment went to nobody.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "settled-forwarded", recipientMailbox: "mailbox-of-settled-forwarded", payee: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+      requested: [], sentRequests: [], receivedRequests: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await app.click("Activity");
+    shown = app.host.textContent;
+    await app.expand("Sent");
+    again = Boolean(app.button("Pay again"));
+  } finally { await app.close(); }
+  assert.doesNotMatch(shown, /Carol/);
+  assert.equal(again, false, "no Pay again opens Carol's card");
+});
+
+test("real App: a name another tab gives a mailbox survives a refresh where the wallet names nobody there", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const record = (contact, contact_name) => ({ id: `forwarded-hash-${contact}`, contact, contact_name, hash: "forwarded-hash", mailbox: "mailbox-of-forwarded", amount: 5, memo: "lunch", received: 1_800_000_000, state: "dismissed", changed_at: 1_800_000_100, contested: true });
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "forwarded", recipientMailbox: "mailbox-of-forwarded", payee: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  // An earlier version remembered Carol at the mailbox.
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": 2 }));
+  } });
+  app.book.contacts = [alice, carol];
+  let stored, shown;
+  try {
+    await app.activate("wallet-a");
+    // Another tab names the mailbox; this one has not heard of it yet when
+    // the wallet, whose records there are contested, names nobody there.
+    const other = createWalletMetadata({ scope: ["app-test"], storage: {
+      getItem: key => app.stored.get(key) ?? null,
+      setItem: (key, value) => app.stored.set(key, value),
+      removeItem: key => app.stored.delete(key),
+    } });
+    other.activate("wallet-a");
+    other.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": "name:Shop" }));
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], sentRequests: [], receivedRequests: [record(1, "Alice"), record(2, "Carol")], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    const key = [...app.stored.keys()].find(key => key.includes('"glass_payees"'));
+    await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key })));
+    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+    await app.click("Activity");
+    shown = app.host.textContent;
+  } finally { await app.close(); }
+  assert.deepEqual(stored, { "mailbox:mailbox-of-forwarded": "name:Shop" }, "the name stays");
+  assert.match(shown, /Paid Shop/);
+});
+
+test("real App: switching wallets leaves the next wallet's payees as they are", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const record = (contact, contact_name) => ({ id: `forwarded-hash-${contact}`, contact, contact_name, hash: "forwarded-hash", mailbox: "mailbox-of-forwarded", amount: 5, memo: "lunch", received: 1_800_000_000, state: "dismissed", changed_at: 1_800_000_100, contested: true });
+  const kept = { "mailbox:mailbox-of-forwarded": 2, "mailbox:mailbox-of-labelled": "name:Shop" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-b");
+    metadata.setItem("glass_payees", JSON.stringify(kept));
+  } });
+  app.book.contacts = [alice, carol];
+  // Wallet A's records at a mailbox are contested; wallet B's book has not
+  // been read yet when B's payees load.
+  app.book.received = [record(1, "Alice"), record(2, "Carol")];
+  let stored;
+  try {
+    await app.activate("wallet-a");
+    app.book.received = [];
+    await app.activate("wallet-b");
+    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+  } finally { await app.close(); }
+  assert.deepEqual(stored, kept);
+});
+
 test("real App: paying a contact's request offers to tell them, and keeps their name on the payment", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice]; app.book.requested = [fromAlice];
@@ -2887,7 +3186,8 @@ test("real App: paying a contact's request offers to tell them, and keeps their 
     await app.click("Slide to send");
     assert.equal(JSON.stringify(paid), '[{"to":"alice-asks","amount":5,"tell":true}]');
     app.book.requested = [];
-    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    // The wallet recorded that the payment went to Alice.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", payee: 1, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
       requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
     await app.emit();
     await app.click("Activity");
@@ -2904,7 +3204,8 @@ test("real App: paying a contact's card names them in Activity, and anonymously 
     await app.activate("wallet-a"); await app.click("Send");
     await app.click("Pay Alice"); await app.click("2"); await app.click("Slide to send");
     assert.equal(JSON.stringify(paid), '[{"to":"alice-card","amount":2,"tell":false}]');
-    app.wallet.getHistory = async () => ({ transfers: [{ id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    // The wallet names the holder of the card paid.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", payee: 1, status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
       requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
     await app.emit();
     await app.click("Activity");

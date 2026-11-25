@@ -17,7 +17,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
-import { contactAddresses, contactMailboxes, contactOfRequest } from "./contact-book.js";
+import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
 import { useKeypadKeyboard } from "./use-keypad-keyboard.js";
@@ -158,9 +158,11 @@ function isCrypticPaymentString(value) {
 }
 
 // The payees remembered (`PAYEES_KEY`), and `remember` to add some (a payee
-// given `null` is forgotten). A payee is a contact's id, "faucet", or
-// `LABEL_PREFIX` and a name the user gave a payee that is no contact, kept
-// by the mailbox it was paid at (`mailbox:<hex>`).
+// given `null` is forgotten): "faucet", or `LABEL_PREFIX` and a name the user
+// gave a payee that is no contact, kept by an address or by the mailbox it
+// was paid at (`mailbox:<hex>`). Whom a payment to a contact went to is the
+// wallet's (`payee` on a transfer), not this browser's: a contact id an
+// earlier version kept under `mailbox:` names nobody.
 const LABEL_PREFIX = "name:";
 function usePayees() {
   const [payees, setPayees] = useState(() => readJson(PAYEES_KEY, {}));
@@ -177,17 +179,18 @@ function usePayees() {
   return [payees, remember];
 }
 
-// The request hashes hidden from Activity (`HIDDEN_REQUESTS_KEY`), and `hide`
-// to add one.
+// The markers of the request rows hidden from Activity
+// (`HIDDEN_REQUESTS_KEY`: a sent request's hash, a received one's id), and
+// `hide` to add one.
 function useHiddenRequests() {
   const [hidden, setHidden] = useState(() => readJson(HIDDEN_REQUESTS_KEY, []));
-  const hide = useCallback((hash) => {
+  const hide = useCallback((marker) => {
     if (!metadata.identity) return;
-    setHidden((list) => (list.includes(hash) ? list : [...list, hash]));
+    setHidden((list) => (list.includes(marker) ? list : [...list, marker]));
     metadata.bind().transact((view) => {
       const saved = JSON.parse(view.getItem(HIDDEN_REQUESTS_KEY) ?? "[]");
-      if (saved.includes(hash)) return;
-      view.setItem(HIDDEN_REQUESTS_KEY, JSON.stringify([...saved, hash].slice(-PAYEES_KEPT)));
+      if (saved.includes(marker)) return;
+      view.setItem(HIDDEN_REQUESTS_KEY, JSON.stringify([...saved, marker].slice(-PAYEES_KEPT)));
     }).catch(() => {});
   }, []);
   useStoredBy(HIDDEN_REQUESTS_KEY, setHidden, []);
@@ -376,7 +379,9 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   const recipient = nameOf?.(tx);
-  if (tx.paidRequest) return tx.paidRequest.kind === "sent" ? `${tx.paidRequest.name} paid your request` : `Paid ${tx.paidRequest.name}'s request`;
+  // A payment the wallet recorded went to nobody (one request several
+  // contacts sent, say) names none of them.
+  if (tx.paidRequest) return tx.paidRequest.kind === "sent" ? `${tx.paidRequest.name} paid your request` : tx.paidRequest.name ? `Paid ${tx.paidRequest.name}'s request` : "Paid a request";
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (tx.ownRequest) return "Request paid";
@@ -1522,7 +1527,7 @@ function filterSendDraft(saved, keep) {
 // carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameAtMailbox, actions, faucet, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
@@ -1561,9 +1566,17 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
   const [giftAmount, setGiftAmount] = useState(0);
-  const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
-  // The payee read, with its contact when it is one; `tell` opts in to
-  // telling that contact the payment was this wallet's.
+  const [address, setPadText] = useState(start.address || restored?.list[restored.at].address || "");
+  // The request on the pad as last put there, which an answer the wallet
+  // gives later must be for (`decide`): kept as it is set, not as rendered.
+  const padText = useRef(address);
+  const setAddress = (text) => {
+    padText.current = text;
+    setPadText(text);
+  };
+  // The payee read, with the wallet's decisions of whom it goes to and can
+  // tell (`payee`, `attribution`) once it answers; `tell` opts in to telling
+  // that contact the payment was this wallet's.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
   // The Bitcoin address Send warned was withdrawn to before, while the
@@ -1674,6 +1687,32 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     setRecipientError(message);
     move("to");
     return false;
+  };
+
+  // Whom a payment of the request `text` (parsed as `parsed`) goes to and
+  // can tell, as the wallet decides (`actions.recipient`: `{ payee,
+  // attribution }`, read in one wallet turn), put on its recipient once the
+  // wallet answers, which may be after the pad shows it: the payment is
+  // named for `payee` (`label`), and the Tell switch names `attribution`, so
+  // the two never name different contacts. An answer is for the exact
+  // request asked about: the pad takes it while `read` is still its read and
+  // it still holds that request, a listed payment (`id`) while it still
+  // holds that request, and never one at the same address alone, which
+  // anyone can pair with a mailbox of their own. The answer for the request
+  // held replaces any earlier one. `tell` false leaves the switch off, as
+  // for a pasted payment.
+  const decide = (text, parsed, { read, id, tell = false }) => {
+    Promise.resolve(actions.recipient?.(text)).then((decided) => {
+      if (!decided) return;
+      const named = (shown, shownText) => (shown && shownText === text && shown.address === parsed.address && shown.mailbox === parsed.mailbox
+        ? { ...shown, payee: decided.payee ?? null, ...(tell ? { attribution: decided.attribution ?? null } : {}) }
+        : shown);
+      if (read !== undefined && read === reads.current) {
+        const onPad = padText.current;
+        setRecipient((shown) => named(shown, onPad));
+      }
+      if (id !== undefined) setPayments((list) => list.map((p) => (p.id === id ? { ...p, recipient: named(p.recipient, p.address) } : p)));
+    }, () => {});
   };
 
   // Read what was typed, pasted or scanned: a payment request, a contact's
@@ -1802,12 +1841,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         amount.set(fixed);
       }
       setRecipientError("");
-      // A contact's card, or a request one sent: the payment can say who paid.
-      const contact = contactOfRequest(contacts, incoming, normalized);
-      setRecipient(contact ? { ...request, contact } : request);
+      setRecipient(request);
       if (!preserve) setTell(false);
       setReading(false);
       move("pad");
+      decide(normalized, request, { read, tell: true });
       return true;
     } catch (e) {
       if (read !== reads.current) return;
@@ -1984,6 +2022,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
       setRecipient(payment.recipient);
       setRequested(payment.recipient.amount == null ? null : Number(payment.recipient.amount));
       setReading(false);
+      if (!("payee" in payment.recipient)) decide(payment.address, payment.recipient, { read: reads.current, id: payment.id });
     } else if (payment.address) {
       resolve(payment.address, { preserve: true });
     } else {
@@ -2099,6 +2138,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const first = imported.findIndex((p) => !p.amount);
     setTyping(false);
     show(existing.length + Math.max(0, first), [...existing, ...imported]);
+    for (const p of imported) decide(p.address, p.recipient, { id: p.id });
   };
 
   // The request editor: each entry finished by a comma or a line break is
@@ -2311,7 +2351,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         }
         return dispatch(withdrawal());
       }
-      return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, contact: recipient.contact ?? null, tell: !!recipient.contact && tell });
+      return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, tell: !!recipient.attribution && tell });
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.withdraw)) {
@@ -2330,12 +2370,14 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     return dispatch({ batch });
   };
 
-  // A listed payment's name: its contact's, or the address it pays.
+  // A listed payment's name: the contact the wallet decides it goes to
+  // (`payee`), else a name given its mailbox (the Faucet's too), else the
+  // address it pays.
   const label = (p) => {
     if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${p.recipient.lightning?.address ?? shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
     const mailbox = p.recipient?.mailbox;
-    return p.recipient?.contact?.name || (mailbox && nameAtMailbox(mailbox)) || shortAddress(to || p.address);
+    return p.recipient?.payee?.name || (mailbox && nameAtMailbox(mailbox)) || shortAddress(to || p.address);
   };
 
   // What its request is: the address it pays (its start and end), then the
@@ -2624,10 +2666,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div ref={room} className="min-h-0 flex-1">{reading && <p role="status">Reading request…</p>}</div>
             <div inert={submitting || undefined}>
-              {mode === "pad" && recipient?.contact && !recipient.contact.pending && (
+              {mode === "pad" && recipient?.attribution && (
                 <div className="flex pb-2">
-                  <Switch on={tell} onClick={() => setTell(!tell)} label={`Tell ${recipient.contact.name} it was me`}>
-                    Tell {recipient.contact.name} it was me
+                  <Switch on={tell} onClick={() => setTell(!tell)} label={`Tell ${recipient.attribution.name} it was me`}>
+                    Tell {recipient.attribution.name} it was me
                   </Switch>
                 </div>
               )}
@@ -4489,7 +4531,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, contactCards, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, contactRows, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // The unclaimed gift whose Remove was tapped once: its row is the only
@@ -4568,7 +4610,9 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
             }
             const incoming = tx.direction === "INCOMING";
             const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
-            const again = !incoming && contact;
+            // Only a payment to a contact's card is paid again, at the card
+            // that contact holds now.
+            const again = !incoming && !tx.withdrawal ? payAgainOf(tx) : undefined;
             const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
             let actions = null;
             if (tx.queued) {
@@ -4609,7 +4653,7 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, paid
               } else {
                 const list = [
                   explorer,
-                  again && <BarAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(contact.card)} />,
+                  again && <BarAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
                   // Only the payer hands a proof on.
                   !tx.withdrawal && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
                   nameable && <BarAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => setNaming(tx.id)} />,
@@ -4868,22 +4912,32 @@ export function App() {
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
-  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, mailboxes: {} });
+  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {} });
   const payeeOf = (address) => book.addresses[address] ?? payees[address];
-  // The contact a new request reaches, by its mailbox: one of the contact's
-  // cards or requests, or a request this browser paid them at. Never by its
-  // address alone, which anyone can pair with a mailbox of their own.
+  // What this browser keeps for `mailbox` (`payees`): a name given to it,
+  // or the Faucet's marker. Anything else there is a contact id an earlier
+  // version remembered, which names nobody.
+  const keptAtMailbox = (mailbox) => {
+    const kept = payees[`mailbox:${mailbox}`];
+    return typeof kept === "string" ? kept : undefined;
+  };
+  // A name given to `mailbox`, or the Faucet's: what Send names a new
+  // payment for where the wallet names no contact it goes to (`payee`,
+  // `contactActions.recipient`). The app names no contact by a mailbox
+  // itself: a request says who asked, not whose mailbox it is.
   const nameAtMailbox = (mailbox) => {
-    const who = book.mailboxes[mailbox] ?? payees[`mailbox:${mailbox}`];
-    return who === "faucet" ? "Faucet" : typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : book.contacts.find((c) => c.id === who)?.name;
+    const who = keptAtMailbox(mailbox);
+    return who === "faucet" ? "Faucet" : who?.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : undefined;
   };
   // Whom a transfer paid or came to. A received coin pays one of this
   // wallet's addresses, whose card or request says which contact it was
-  // given to. A sent payment is named by the mailbox its handoff went to,
-  // never by its address, which anyone can pair with a mailbox of their
-  // own; one made to no request names nobody.
+  // given to. A sent payment names the contact the wallet recorded it went
+  // to when it paid (`payee`; or the contact whose card its mailbox is),
+  // never one a later request to its mailbox names, else a name given to
+  // the mailbox its handoff went to; never by its address, which anyone can
+  // pair with a mailbox of their own.
   const payeeOfTransfer = (tx) => tx.direction === "OUTGOING"
-    ? tx.recipientMailbox && (book.mailboxes[tx.recipientMailbox] ?? payees[`mailbox:${tx.recipientMailbox}`])
+    ? tx.payee ?? (tx.recipientMailbox ? keptAtMailbox(tx.recipientMailbox) : undefined)
     : payeeOf(tx.counterparty);
   const nameOfTransfer = (tx) => {
     const who = payeeOfTransfer(tx);
@@ -4893,7 +4947,12 @@ export function App() {
     const who = payeeOfTransfer(tx);
     return typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : undefined;
   };
+  // The contact a transfer is named for.
   const contactOfTransfer = (tx) => book.contacts.find((c) => c.id === payeeOfTransfer(tx));
+  // The contact Pay again pays, at its card as it is now: the one whose card
+  // a sent payment paid (`payAgainTo`, the wallet's), never one it is named
+  // for by a request, which says who asked, not whose mailbox it is.
+  const payAgainOf = (tx) => (tx.direction === "OUTGOING" && tx.payAgainTo != null ? book.contacts.find((c) => c.id === tx.payAgainTo) : undefined);
   const shownRequested = book.requested;
   const [hiddenRequests, hideRequest] = useHiddenRequests();
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
@@ -4976,6 +5035,7 @@ export function App() {
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
       dismissRequest: act(contactBook.dismissRequest),
+      recipient: async (request) => { await opened; return contactBook.recipient(request); },
       shareCard: contactBook.shareCard,
       setShareCard: act(contactBook.setShareCard),
       setContactCourier: act(contactBook.setCourier),
@@ -5113,19 +5173,18 @@ export function App() {
       const owner = metadata.identity;
       const generation = walletGeneration.current;
       const { available } = await wallet.getBalance();
-      const { transfers: history, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication } = await wallet.getHistory(20);
+      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication } = await wallet.getHistory(20);
       const known = await contactAddresses(listed, wallet.parseRequest);
-      const mailboxes = await contactMailboxes(listed, asking, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxes };
+      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments };
       // A contact's request or an introduction not seen before: a notice,
       // which leaves the tab as it is.
-      const mail = new Set([...asking.map((q) => `request:${q.hash}`), ...introductions.map((i) => `introduction:${i.mailbox}`)]);
+      const mail = new Set([...asking.map((q) => `request:${q.id}`), ...introductions.map((i) => `introduction:${i.mailbox}`)]);
       if (seenMail.current?.owner === owner) {
         const fresh = [...mail].filter((id) => !seenMail.current.ids.has(id));
-        const requests = asking.filter((q) => fresh.includes(`request:${q.hash}`));
+        const requests = asking.filter((q) => fresh.includes(`request:${q.id}`));
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
           : requests.length ? `${requests.length} new payment requests` : fresh.length ? "Someone wants to be your contact" : null;
@@ -5176,8 +5235,8 @@ export function App() {
     [transfers, needingToken],
   );
   const contactRequests = useMemo(
-    () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, hidden: hiddenRequests }),
-    [book.sent, book.received, shownRequested, shownTransfers, hiddenRequests],
+    () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, mailboxPayments: book.mailboxPayments, hidden: hiddenRequests }),
+    [book.sent, book.received, shownRequested, shownTransfers, book.mailboxPayments, hiddenRequests],
   );
   // After a post is claimed for a waiting withdrawal: claim it now.
   const claimAfterUnlock = () => {
@@ -5486,17 +5545,6 @@ export function App() {
     if (missing.length) rememberPayees(Object.fromEntries(missing.map((address) => [address, "faucet"])));
   }, [screen, faucetContext, faucetContactAddress, faucetPayMailbox, requests, payees, rememberPayees]);
 
-  // Remembered by the mailbox paid, under `mailbox:`, so the payment keeps
-  // its contact's name in Activity after the request it paid is gone, and a
-  // later request to the same mailbox keeps it in Send. Not by the address
-  // paid, which names nobody: a request can name any address, this
-  // wallet's own included.
-  const remember = (payment) => {
-    const contact = payment.contact ?? payment.recipient?.contact;
-    if (!contact) return;
-    wallet.parseRequest(payment.address).then((parsed) => parsed.mailbox && rememberPayees({ [`mailbox:${parsed.mailbox}`]: contact.id }), () => {});
-  };
-
   // A synchronous acknowledgement accepts only the handoff. App owns the
   // background operation; one report path supplies both the banner and pad.
   const send = (payment, onRejected) => {
@@ -5631,10 +5679,7 @@ export function App() {
     let attempted = false;
     const total = items.reduce((sum, p) => sum + p.amount, 0);
     const title = batch ? `Sending ${formatBtc(total)} to ${items.length} payees` : `Sending ${formatBtc(total)}`;
-    const complete = () => items.forEach((p) => {
-      completeQueued(p.queued);
-      remember(p);
-    });
+    const complete = () => items.forEach((p) => completeQueued(p.queued));
     try {
       await opened;
       if (!current()) return;
@@ -5644,7 +5689,7 @@ export function App() {
       // with its payment, so one this tab paid and could not mark done (it
       // closed first, or the queue's write failed) is not paid again.
       // Only a contact can be told who paid (the opt-in on the pad).
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.attribution && p.tell ? { tellSender: true } : {}) })), { beforePay });
       else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, ...(items[0].queued ? { intent: items[0].queued } : {}) });
       if (!current()) return;
       complete();
@@ -5667,7 +5712,7 @@ export function App() {
         }
         // Named by payee alone: the draft's amount may have been changed
         // since the row was paid, and Activity shows what was paid.
-        const named = done.map((p) => `the payment to ${p.recipient?.contact?.name || (p.recipient?.mailbox && nameAtMailbox(p.recipient.mailbox)) || shortAddress(p.recipient?.address || p.address)}`).join(", ");
+        const named = done.map((p) => `the payment to ${p.recipient?.payee?.name || (p.recipient?.mailbox && nameAtMailbox(p.recipient.mailbox)) || shortAddress(p.recipient?.address || p.address)}`).join(", ");
         return report({
           key: Date.now(),
           title: "Some payments already sent",
@@ -6207,6 +6252,7 @@ export function App() {
                                   labelOf={labelOfTransfer}
                                   onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
                                   contactOf={contactOfTransfer}
+                                  payAgainOf={payAgainOf}
                                   contactCards={new Set(book.contacts.map((c) => c.card))}
                                   // The wallet cancels no request sent to a contact still pending.
                                   pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
@@ -6225,7 +6271,8 @@ export function App() {
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={removeRequest}
                                   onDismissRequested={(entry) => {
-                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash ? { ...r, state: "dismissed" } : r)) }));
+                                    // Every contact's open request of that hash is dismissed.
+                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash && r.state === "open" ? { ...r, state: "dismissed" } : r)) }));
                                     contactActions.dismissRequest(entry.hash).catch(() => refreshRef.current?.());
                                   }}
                                   onCancelRequested={(entry) => {
@@ -6235,7 +6282,7 @@ export function App() {
                                       refreshRef.current?.();
                                     });
                                   }}
-                                  onHideRequested={(entry) => hideRequest(entry.hash)}
+                                  onHideRequested={(entry) => hideRequest(entry.marker)}
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}
@@ -6284,7 +6331,6 @@ export function App() {
                         foot={sendHasFoot ? sendFoot : null}
                         onFoot={setSendHasFoot}
                         book={book}
-                        requested={shownRequested}
                         nameAtMailbox={nameAtMailbox}
                         actions={contactActions}
                         faucet={wallet.FAUCET && faucetPayRequest ? { request: faucetPayRequest } : null}

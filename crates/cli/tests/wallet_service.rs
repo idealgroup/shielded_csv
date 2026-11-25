@@ -4719,6 +4719,217 @@ async fn attribution_stays_withheld_once_two_contacts_asked_for_an_address() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A payment records the contact it went to, as the wallet decides when it
+/// pays: the holder of the card it pays, a pending contact's too, or the one
+/// contact that sent the request it pays, and nobody where two contacts
+/// sent requests to its mailbox. What it recorded names the payment when
+/// another contact later passes a request to that mailbox on, which leaves
+/// nobody named there now, and in a later session.
+#[tokio::test]
+async fn a_payment_records_the_contact_it_went_to() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let mut dave = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, alices) = befriend(&mut alice, &mut bob).await;
+    let (carols_id, _) = befriend(&mut carol, &mut bob).await;
+    // Each sends the update accepting owes Bob, which confirms his
+    // acceptance once his next pull applies it.
+    alice.receive(Origin::Courier).await.unwrap();
+    carol.receive(Origin::Courier).await.unwrap();
+    let daves = bob
+        .add_contact("dave".into(), &dave.public_card().await.unwrap())
+        .await
+        .unwrap();
+    // Carol passes `request` on to Bob as her own.
+    let forward = |carol: &WalletService, request: &PaymentRequest| {
+        let bobs_card = carol.contact_card(carols_id).unwrap();
+        let mine = carol.contact(carols_id).unwrap().my_card();
+        let envelope = glass_wallet::message::seal_message(
+            Chain::Local.hrp(),
+            &bobs_card.opening,
+            Some(&carol.wallet().mailbox_key(mine)),
+            &CourierMessage::Request {
+                request: request.clone(),
+            },
+        )
+        .unwrap();
+        courier
+            .post(&bobs_card.mailbox(), &envelope, unix_now())
+            .unwrap();
+    };
+    let alone = alice
+        .send_contact_request(alices_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let shared = alice
+        .send_contact_request(alices_id, Some(Value(3)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    forward(&carol, &shared);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.requests().len(), 3);
+    let paid = bob
+        .pay(
+            vec![
+                recipient(&bob.contact_card(alices).unwrap(), Some(1), None),
+                recipient(&bob.contact_card(daves).unwrap(), Some(1), None),
+                recipient(&alone, None, None),
+                recipient(&shared, None, None),
+            ],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let sent = |bob: &WalletService| -> Vec<glass_wallet::history::Transfer> {
+        paid.ids
+            .iter()
+            .map(|id| bob.history().iter().find(|t| t.id == *id).unwrap().clone())
+            .collect()
+    };
+    let recorded = |bob: &WalletService| sent(bob).iter().map(|t| t.payee).collect::<Vec<_>>();
+    let named = |bob: &WalletService| {
+        sent(bob)
+            .iter()
+            .map(|t| bob.payee(t).map(|c| c.id))
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![Some(alices), Some(daves), Some(alices), None];
+    assert_eq!(recorded(&bob), expected);
+    assert_eq!(named(&bob), expected);
+    // Carol passes on a new request of Alice's to the mailbox of the one
+    // Alice alone sent: nobody is named at that mailbox now, and its
+    // payment still names Alice.
+    assert_eq!(bob.attribution(&alone.opening).map(|c| c.id), Some(alices));
+    let index = alice.wallet().index_of_mailbox(alone.mailbox()).unwrap();
+    let again = alice
+        .request_at(index, Some(Value(4)), None)
+        .unwrap()
+        .signed(&alice.wallet().mailbox_key(index))
+        .unwrap();
+    forward(&carol, &again);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.requests().iter().any(|r| r.request == again));
+    assert_eq!(bob.attribution(&alone.opening).map(|c| c.id), None);
+    assert_eq!(named(&bob), expected);
+    // The keyfile keeps what each payment recorded.
+    let bob = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert_eq!(recorded(&bob), expected);
+    assert_eq!(named(&bob), expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sent payment is paid again only to a contact whose card, current or
+/// earlier, it paid: a contact's card links its mailbox to the contact, a
+/// request only says who asked. A payment of a contact's request, or of a
+/// stranger's invoice the one contact passing it on is recorded for, is
+/// paid again to nobody, also once another contact passes that invoice on
+/// too; a payment of a contact's card is paid again to that contact after
+/// it moved to a new card, and in a later session.
+#[tokio::test]
+async fn a_payment_is_paid_again_only_to_the_contact_whose_card_it_paid() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    let mut eve = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, alices) = befriend(&mut alice, &mut bob).await;
+    let (carols_id, carols) = befriend(&mut carol, &mut bob).await;
+    alice.receive(Origin::Courier).await.unwrap();
+    carol.receive(Origin::Courier).await.unwrap();
+    // A contact passes `request` on to Bob as its own.
+    let forward = |from: &WalletService, id: u32, request: &PaymentRequest| {
+        let bobs_card = from.contact_card(id).unwrap();
+        let mine = from.contact(id).unwrap().my_card();
+        let envelope = glass_wallet::message::seal_message(
+            Chain::Local.hrp(),
+            &bobs_card.opening,
+            Some(&from.wallet().mailbox_key(mine)),
+            &CourierMessage::Request {
+                request: request.clone(),
+            },
+        )
+        .unwrap();
+        courier
+            .post(&bobs_card.mailbox(), &envelope, unix_now())
+            .unwrap();
+    };
+    // Carol alone passes on Eve's invoice, a stranger's; Alice asks for
+    // herself.
+    let eves = eve.new_request(Some(Value(1)), None).await.unwrap();
+    forward(&carol, carols_id, &eves);
+    let alone = alice
+        .send_contact_request(alices_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.requests().len(), 2);
+    let card = bob.contact_card(alices).unwrap();
+    let paid = bob
+        .pay(
+            vec![
+                recipient(&card, Some(1), None),
+                recipient(&alone, None, None),
+                recipient(&eves, None, None),
+            ],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let sent = |bob: &WalletService| -> Vec<glass_wallet::history::Transfer> {
+        paid.ids
+            .iter()
+            .map(|id| bob.history().iter().find(|t| t.id == *id).unwrap().clone())
+            .collect()
+    };
+    let named = |bob: &WalletService| {
+        sent(bob)
+            .iter()
+            .map(|t| bob.payee(t).map(|c| c.id))
+            .collect::<Vec<_>>()
+    };
+    let again = |bob: &WalletService| {
+        sent(bob)
+            .iter()
+            .map(|t| bob.pay_again_to(t).map(|c| c.id))
+            .collect::<Vec<_>>()
+    };
+    // Each payment is named for whom it recorded; only the card's is paid
+    // again.
+    let expected = vec![Some(alices), Some(alices), Some(carols)];
+    assert_eq!(named(&bob), expected);
+    assert_eq!(again(&bob), vec![Some(alices), None, None]);
+    // Alice passes on a new invoice of Eve's to that mailbox: it is
+    // contested now, and names nobody.
+    let index = eve.wallet().index_of_mailbox(eves.mailbox()).unwrap();
+    let more = eve
+        .request_at(index, Some(Value(4)), None)
+        .unwrap()
+        .signed(&eve.wallet().mailbox_key(index))
+        .unwrap();
+    forward(&alice, alices_id, &more);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.requests().iter().any(|r| r.request == more));
+    assert_eq!(bob.payee_at(&eves.opening).map(|c| c.id), None);
+    assert_eq!(named(&bob), expected);
+    assert_eq!(again(&bob), vec![Some(alices), None, None]);
+    // Alice moves to a new card: her payment is paid again to her, at it.
+    alice.new_contact_card(alices_id).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_ne!(bob.contact_card(alices).unwrap(), card);
+    assert_eq!(again(&bob), vec![Some(alices), None, None]);
+    let bob = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert_eq!(named(&bob), expected);
+    assert_eq!(again(&bob), vec![Some(alices), None, None]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Accepting a contact whose save fails sends nothing: the introducer is
 /// not told of an acceptance a reopen would not have. Undone in memory, the
 /// introduction is still listed and accepting it again works; kept in

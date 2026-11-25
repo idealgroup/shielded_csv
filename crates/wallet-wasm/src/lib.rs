@@ -635,6 +635,18 @@ struct TransferView {
     /// `null`. In `history`, also `null` once a contact holds that card,
     /// current or earlier: the payer is a contact already.
     payer_card: Option<String>,
+    /// For a sent payment, the id of the contact it went to, as the wallet
+    /// recorded it when it paid (`Transfer::payee`), or `null`. In
+    /// `history`, the contact the wallet names it for (`payee`): that one
+    /// while it is a contact, else the contact holding the mailbox it paid
+    /// as a card; never one only a later request to that mailbox names.
+    payee: Option<u32>,
+    /// In `history`, for a sent payment to a contact's card, current or
+    /// earlier (its `recipient_mailbox` is one), that contact's id: Pay
+    /// again pays its current card (`pay_again_to`). `null` for a payment of
+    /// a request, a contact's or one a contact passed on, whomever `payee`
+    /// names, and outside `history`.
+    pay_again_to: Option<u32>,
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
     withdrawal: Option<WithdrawalView>,
@@ -717,6 +729,8 @@ impl From<&Transfer> for TransferView {
             request_courier: t.request_courier.clone(),
             recipient_mailbox: t.recipient_opening.map(|o| hex::encode(o.mailbox().0)),
             payer_card: t.payer_card.as_ref().and_then(|c| c.0.encode().ok()),
+            payee: t.payee,
+            pay_again_to: None,
             withdrawal: None,
         }
     }
@@ -1276,6 +1290,8 @@ impl GlassWallet {
                             .is_none()
                     })
                     .and_then(|card| card.0.encode().ok()),
+                payee: service.payee(t).map(|contact| contact.id),
+                pay_again_to: service.pay_again_to(t).map(|contact| contact.id),
                 withdrawal: service.wallet().withdrawal(t.id).map(|w| WithdrawalView {
                     address: w
                         .opening
@@ -1462,6 +1478,28 @@ impl GlassWallet {
             })
             .collect();
         to_js(&views)
+    }
+
+    /// The contact a payment to `request` (text) goes to, as the wallet
+    /// decides (`payee_at`): `{ contact, name }`, or `null` for nobody. The
+    /// contact whose card it is, current or earlier, else the one contact
+    /// that sent a request to its mailbox, pending or not; nobody when
+    /// several did, as the records kept say. What a payment to it records as
+    /// its payee; name it on the payment before paying, falling back to a
+    /// name the user gave the mailbox. `attribution` names this contact or
+    /// nobody.
+    pub fn payee(&self, request: String) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            contact: u32,
+            name: String,
+        }
+        let service = self.service()?;
+        let request = service.parse_request(&request).map_err(error)?;
+        to_js(&service.payee_at(&request.opening).map(|c| View {
+            contact: c.id,
+            name: c.name.clone(),
+        }))
     }
 
     /// The contact a payment to `request` (text) tells who paid, when the

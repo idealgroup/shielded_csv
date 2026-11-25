@@ -1685,9 +1685,25 @@ one is kept, so dropping one contact's record from the history (above) does not
 make another look like the only one that asked, and a backup copy cannot drop
 the flag either (see **Backups**). Once every record to a
 mailbox is dropped, nothing of it is kept, as if none had arrived. A front end
-names that contact when offering to tell, and offers nothing when there is none;
-one labelling a payment of a request with the contact that sent it does so only
-for a record that is not contested (`contested` in `received_requests`). A card is shared with the payment (above) unless an accepted
+names that contact when offering to tell, and offers nothing when there is none.
+Each payment records the contact it went to (`Transfer::payee`), decided when
+it is made by the same rule without the acceptance conditions: the contact whose
+card it pays, current or earlier, else the one contact that sent a request to
+its mailbox, a pending contact too, and nobody where several did (`contested`).
+It is kept, not decided again: anyone can later send a request naming a mailbox
+paid before (a contact passing on another's invoice), which makes its records
+contested or names the forwarder there, and the payment still names whom it
+paid. `payee(transfer)` gives that contact, else the contact holding the paid
+mailbox as a card (one added since); front ends name a past payment and label
+it with the requests it paid by it, never by the requests to its mailbox now;
+`glass wallet history` prints it (`to contact <name> (<id>)`). Before a payment
+is made, `payee_at(recipient)` names its payee by the same rule, which a front
+end shows on the payment, and `attribution` names that contact or nobody. A
+payee says who asked, not whose mailbox it is, so it is not whom to pay again:
+`pay_again_to(transfer)` is the contact holding the paid mailbox as a card,
+current or earlier, whose current card a front end pays again, and nobody for a
+payment of a request, a contact's own or a stranger's invoice a contact passed
+on, whomever it is named for. A card is shared with the payment (above) unless an accepted
 contact is among those the recipient belongs to.
 A handoff credited at once reports the contact (`Received::from`); one kept pending
 and credited later does not yet. A signed request can still be posted again by
@@ -1709,8 +1725,11 @@ contacts sent is two entries with one `hash`; `contested` is the record's flag,
 see **Names**), `dismiss_request(hash)`, `sent_requests` and
 `received_requests` (the outcomes above, each received one with its `id` and
 `contested`),
-`attribution(request)` (the contact a payment to it tells who paid,
-`{ contact, name }`, or `null`; see **Names**),
+`payee(request)` (the contact a payment to it goes to, `payee_at`,
+`{ contact, name }`, or `null`) and `attribution(request)` (the contact a
+payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
+`history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
+`pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
 `tell_sender`.
 
@@ -2204,11 +2223,12 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 40, which records the courier each card given with a payment names and
-keeps one record of each request a contact sent (see Contacts), on format 39's
-share-card setting and format 38; format 36 adds the record of a payment a `pay`
-is making and the intent each sent payment was made under. Format 35 is for
-consensus version 21. Older formats are refused and a wallet is created anew.
+format 40, which records the courier each card given with a payment names,
+keeps one record of each request a contact sent (see Contacts) and records
+the contact each payment went to, on format 39's share-card setting and format
+38; format 36 adds the record of a payment a `pay` is making and the intent each
+sent payment was made under. Format 35 is for consensus version 21. Older
+formats are refused and a wallet is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -2906,7 +2926,8 @@ refusal, and the earlier payment may still arrive.
 Wallet keyfile and backup format 40 records the courier each card given with a
 payment names, and keeps one record of each request a contact sent, with where its
 messages were found, in place of the bounded received history, the decline queue
-and the separate tombstone list; a dropped settled record leaves a tombstone.
+and the separate tombstone list; a dropped settled record leaves a tombstone;
+and it records with each payment the contact it went to (`Transfer::payee`).
 Format 39 adds the share-card setting, the cards
 given with payments, and a transfer's attached or received card. Format 38
 adds the application data a front end keeps

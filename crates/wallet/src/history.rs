@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
-use crate::contacts::Card;
+use crate::contacts::{Card, ContactId};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::resource::{
@@ -127,6 +127,14 @@ pub struct Transfer {
     /// authentication under that card's key checked: where to add the payer
     /// as a contact.
     pub payer_card: Option<Card>,
+    /// For a sent payment, the contact it went to, as the wallet decided when
+    /// it paid: the contact holding the mailbox it paid as a card, current or
+    /// earlier, else the one contact that had sent a request to that mailbox
+    /// (pending or not), and none when several had
+    /// ([`ReceivedRequest::contested`](crate::contacts::ReceivedRequest::contested))
+    /// or nobody had. Kept, not looked up again, since anyone can later send
+    /// a request naming a mailbox paid before. `None` for a received coin.
+    pub payee: Option<ContactId>,
 }
 
 impl Transfer {

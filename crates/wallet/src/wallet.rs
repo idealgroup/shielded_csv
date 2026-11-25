@@ -119,7 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, Contacts, ReceivedRequest};
+use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -1324,6 +1324,7 @@ impl<P: AccountProver> Wallet<P> {
             intent: None,
             card_shared: false,
             payer_card: None,
+            payee: None,
         });
         Ok(())
     }
@@ -1438,7 +1439,8 @@ impl<P: AccountProver> Wallet<P> {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination), and the mailbox opening of the address it pays.
+    /// chose another destination), the mailbox opening of the address it
+    /// pays, and the contact it went to ([`Transfer::payee`]).
     pub fn route_last_transfer(
         &mut self,
         courier: Option<String>,
@@ -1446,6 +1448,7 @@ impl<P: AccountProver> Wallet<P> {
         recipient: MailboxOpening,
         sender_card: Option<u32>,
         card_shared: bool,
+        payee: Option<ContactId>,
     ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
@@ -1453,6 +1456,7 @@ impl<P: AccountProver> Wallet<P> {
             last.recipient_opening = Some(recipient);
             last.sender_card = sender_card;
             last.card_shared = card_shared;
+            last.payee = payee;
         }
     }
 
@@ -1984,6 +1988,7 @@ impl<P: AccountProver> Wallet<P> {
             intent: None,
             card_shared: false,
             payer_card: None,
+            payee: None,
         });
         Ok(coin)
     }
@@ -4900,8 +4905,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1794,
-                "ab91457997d8443d154f3f6f8c875474b8849b5f13e96937cd277039fd666524".to_string()
+                1796,
+                "56d75d79b9eb9f098bc2a8092004f78ef7c3c541fbad157ce99d33b9c333bfbb".to_string()
             )
         );
     }

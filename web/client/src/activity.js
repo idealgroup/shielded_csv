@@ -58,11 +58,23 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       withdrawal: t.withdrawal ?? null,
       // A received payment's card from its payer, to add them as a contact.
       payerCard: t.payer_card ?? null,
+      // A sent payment's contact as the wallet names it: the one it
+      // recorded the payment went to, or the contact whose card it paid.
+      payee: t.payee ?? null,
+      // The contact a sent payment can be paid again to: the one whose card
+      // it paid, current or earlier. None for a payment of a request, whoever
+      // `payee` names: a request says who asked, not whose mailbox it is.
+      payAgainTo: t.pay_again_to ?? null,
     };
   });
-  // Requests contacts sent this wallet, not yet paid or dismissed, found in
-  // its mailboxes this session; `from` is the contact whose key authenticated one.
+  // Requests contacts sent this wallet, not yet paid or dismissed, as the
+  // wallet records them; `from` is the contact whose key authenticated one,
+  // and `id` the wallet's name for who asked for what (the request hash and
+  // that contact): one request sent by two contacts is two entries.
+  // `contested` whether another contact sent one to the same mailbox, which
+  // a new payment to it then names nobody of.
   const requested = requests.map((r) => ({
+    id: r.id,
     request: r.request,
     hash: r.hash,
     address: r.address,
@@ -72,6 +84,16 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
     memo: r.memo ?? "",
     created: isoTime(r.timestamp) ?? new Date().toISOString(),
     paid: r.paid,
+    contested: Boolean(r.contested),
   }));
-  return { transfers: [...announced, ...transfers].slice(0, limit), requested, contacts, introductions, sentRequests, receivedRequests };
+  // How many payments went to each mailbox in the whole history, before
+  // the limit: a request's payment is told apart among all of them
+  // (`contactRequestRows`), not only the ones Activity shows.
+  const mailboxPayments = {};
+  for (const t of transfers) {
+    if (t.direction === "OUTGOING" && t.status !== "PRECONFIRMED" && t.recipientMailbox) {
+      mailboxPayments[t.recipientMailbox] = (mailboxPayments[t.recipientMailbox] ?? 0) + 1;
+    }
+  }
+  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, sentRequests, receivedRequests };
 }
