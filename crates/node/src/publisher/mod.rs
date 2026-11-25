@@ -229,6 +229,17 @@ enum Event<H> {
     Broadcast { bid: String, handle: H },
     /// The validator scanned a copy of it at this DA height.
     Landed { bid: String, height: u32 },
+    /// The validator scanned carrier `handle` of it at this DA height, which
+    /// the DA backend or an earlier broadcast says was sent for
+    /// `generation` (see [`index::Index::generation`]): logged whether or not
+    /// it is the current one, so the attribution outlives the backend's
+    /// record of it.
+    Carried {
+        bid: String,
+        handle: String,
+        generation: u64,
+        height: u32,
+    },
     /// A block carrying it was ingested. Under L1 sequencing, `refused`
     /// is the evidence, when the ingestion established it, that the ledger
     /// refused every sigil of the bundle for good: the ledger root right
@@ -501,7 +512,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
         self.index = index;
         self.directory = Some(dir.to_path_buf());
-        self.recover()
+        self.recover()?;
+        // Only scans the reconciliation above left standing.
+        self.acknowledge_scanned();
+        Ok(())
     }
 
     /// A log of another consensus version ends its network once a deploy
@@ -692,6 +706,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Append the event to the log and sync it, so the audit log stays ahead
     /// of the index derived from it.
     fn record(&mut self, event: Event<D::Handle>) {
+        // The event can drop carrier scans, whose word to the DA backend
+        // (see `NullifierDa::recorded`) is withdrawn once it is logged.
+        let drops = matches!(event, Event::Reorg { .. } | Event::Reconciled { .. });
         let mut offset = 0;
         if let Some(directory) = &self.directory {
             let path = directory.join(LOG_FILE);
@@ -726,6 +743,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
         if let Err(error) = self.index.apply(event, offset) {
             fatal("applying the publication log", error);
+        }
+        if drops {
+            self.withdraw_unscanned();
         }
     }
 
@@ -1291,11 +1311,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// [`Self::watched`], [`known`], [`Self::broadcast`] and
     /// [`Self::next_bundle`] itself, releasing the publisher between them.
     pub async fn flush(&mut self) -> Result<Vec<D::Handle>, D::Error> {
+        self.acknowledge_scanned();
         let mut sent = Vec::new();
         for (bid, bytes, handles) in self.watched() {
-            let republished = match known(&self.da, &handles).await {
+            let republished = match known(&self.da, &bytes, &handles).await {
                 Ok(true) => continue,
-                Ok(false) => self.da.publish(&bytes).await,
+                Ok(false) => self.da.publish(&bytes, self.generation(bid)).await,
                 Err(error) => Err(error),
             };
             match republished {
@@ -1308,7 +1329,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             }
         }
         while let Some((bid, bytes)) = self.next_bundle() {
-            let handle = self.da.publish(&bytes).await?;
+            let handle = self.da.publish(&bytes, self.generation(bid)).await?;
             self.broadcast(bid, handle.clone());
             sent.push(handle);
         }
@@ -1322,8 +1343,32 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Each call lists at most [`index::MAX_WATCHED`]: the newest
     /// and the next page of the older ones, which
     /// successive calls work through.
+    ///
+    /// A bundle's handles include the carriers of its current generation the
+    /// scan found, which the DA backend can name (see
+    /// [`NullifierDa::handle_of`]): a carrier whose broadcast was never
+    /// answered, scanned and then dropped by a reorganisation, is asked
+    /// about before the bundle is sent again.
     pub fn watched(&self) -> Vec<(Digest, Vec<u8>, Vec<D::Handle>)> {
-        self.index.watched()
+        let mut watched = self.index.watched();
+        for (bid, _, handles) in &mut watched {
+            for scanned in self.index.current_carriers(*bid) {
+                if let Some(handle) = self.da.handle_of(&scanned)
+                    && !handles.contains(&handle)
+                {
+                    handles.push(handle);
+                }
+            }
+        }
+        watched
+    }
+
+    /// Which publication of payload `bid` is the current one, as
+    /// [`NullifierDa::publish`] takes it: the same for every retry of it,
+    /// across restarts, and a new one each time the log records the bytes
+    /// published again.
+    pub fn generation(&self, bid: Digest) -> u64 {
+        self.index.generation(bid).expect("a logged payload")
     }
 
     /// A DA reorganisation forked the chain at `fork`: every bundle with no
@@ -1334,8 +1379,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.record(Event::Reorg { fork });
     }
 
-    /// Record that a transaction carrying bundle `bid` was sent.
+    /// Record that a transaction carrying bundle `bid` was sent. A handle
+    /// the bundle already has is not recorded again: a backend that still
+    /// holds the signed transaction sends that one again and answers with
+    /// the same handle, round after round while it does not show.
     pub fn broadcast(&mut self, bid: Digest, handle: D::Handle) {
+        if self.index.has_handle(bid, &handle) {
+            return;
+        }
         self.record(Event::Broadcast {
             bid: hex::encode(bid),
             handle,
@@ -1431,24 +1482,23 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
         let payloads: Vec<_> = payloads.into_iter().collect();
-        let (landed, relanded) = self.note_landings(height, &payloads);
+        let noted = self.note_landings(height, payloads.iter().map(|p| (None, p.as_ref())));
         let before = self.validator.lock().unwrap().history_leaf_count();
         let outcome = self
             .validator
             .lock()
             .unwrap()
             .ingest_block(height, payloads);
-        self.mark_ingested(landed, Some(before));
-        self.mark_accepted(relanded, before);
+        self.after_block(height, noted, before);
         self.forget_dead_queued();
         outcome
     }
 
     /// Like [`Publisher::ingest_block`], but records the block hash and
     /// checkpoints the validator to disk (a no-op for an in-memory validator).
-    /// Services driving a scan loop should use this. The publication log
-    /// notes the block's copies of this publisher's bundles first: a crash
-    /// before the checkpoint re-ingests the block, which changes nothing.
+    /// The publication log notes the block's copies of this publisher's
+    /// bundles first: a crash before the checkpoint re-ingests the block,
+    /// which changes nothing.
     pub fn commit_block(
         &mut self,
         height: u32,
@@ -1456,33 +1506,101 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
         let payloads: Vec<_> = payloads.into_iter().collect();
-        let (landed, relanded) = self.note_landings(height, &payloads);
+        let noted = self.note_landings(height, payloads.iter().map(|p| (None, p.as_ref())));
         let before = self.validator.lock().unwrap().history_leaf_count();
         let outcome = self
             .validator
             .lock()
             .unwrap()
             .commit_block(height, block_hash, payloads)?;
-        self.mark_ingested(landed, Some(before));
-        self.mark_accepted(relanded, before);
+        self.after_block(height, noted, before);
         self.forget_dead_queued();
         Ok(outcome)
     }
 
-    /// Log matching carriers by their payload digest. Return the L1 bundles
-    /// whose ingestion can be recorded once the ledger commits the block,
-    /// and the L1 bundles ingested already with no acceptance on record,
-    /// with their records, whose acceptance by this block is to be logged
-    /// ([`Self::mark_accepted`]).
-    fn note_landings(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) -> Relanded {
-        let mut landed = Vec::new();
-        let mut relanded = Vec::new();
+    /// [`Publisher::commit_block`] for a scanned block's publications, as
+    /// `(handle, payload)` (see [`ScannedBlock::publications`]): what
+    /// services driving a scan loop use. A carrier the DA backend knows was
+    /// published for an earlier generation of its bytes (see
+    /// [`NullifierDa::generation`]) is not logged as a landing of the
+    /// current one, which still has to land itself.
+    ///
+    /// [`ScannedBlock::publications`]: crate::da::ScannedBlock::publications
+    pub fn commit_scanned(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        publications: &[(String, Vec<u8>)],
+    ) -> io::Result<BlockOutcome> {
+        let noted = self.note_landings(
+            height,
+            (publications.iter()).map(|(handle, payload)| (Some(handle.as_str()), &payload[..])),
+        );
+        let before = self.validator.lock().unwrap().history_leaf_count();
+        let outcome = self.validator.lock().unwrap().commit_block(
+            height,
+            block_hash,
+            publications.iter().map(|(_, payload)| payload),
+        )?;
+        self.after_block(height, noted, before);
+        self.forget_dead_queued();
+        Ok(outcome)
+    }
+
+    /// Log matching carriers by their payload digest, each `(handle,
+    /// payload)` with the handle when the block names it. Return the L1
+    /// bundles whose ingestion can be recorded once the ledger commits the
+    /// block, and the L1 bundles ingested already with no acceptance on
+    /// record, with their records, whose acceptance by this block is to be
+    /// logged ([`Self::mark_accepted`]). A named carrier whose generation is
+    /// known is logged with it ([`Event::Carried`]) and counts only for that
+    /// generation; once it is logged, the DA backend is told (see
+    /// [`NullifierDa::recorded`]). One of an earlier generation of an L1
+    /// bundle with no acceptance on record is still the bundle's bytes,
+    /// which the ledger ingests like any copy: it is left to
+    /// [`Self::after_block`], which logs it as the bundle's landing if the
+    /// ledger accepted a sigil from it. One whose generation neither the log
+    /// nor the backend knows counts by its digest.
+    fn note_landings<'a>(
+        &mut self,
+        height: u32,
+        carriers: impl IntoIterator<Item = (Option<&'a str>, &'a [u8])>,
+    ) -> Noted {
+        let mut noted = Noted::default();
         let mut seen = HashSet::new();
-        for payload in payloads {
-            let bid = hash_bytes(payload.as_ref());
+        let mut earlier = HashSet::new();
+        for (handle, payload) in carriers {
+            let bid = hash_bytes(payload);
             let Some(ingested) = self.index.ingested(bid) else {
                 continue;
             };
+            // As the log has it, from a broadcast or an earlier scan, or
+            // else as the DA backend does; logged, so that it no longer
+            // depends on the backend keeping its record.
+            let generation = handle.and_then(|handle| {
+                (self.index.carrier_generation(handle, bid))
+                    .or_else(|| self.da.generation(handle, payload))
+            });
+            if let (Some(handle), Some(generation)) = (handle, generation) {
+                self.record(Event::Carried {
+                    bid: hex::encode(bid),
+                    handle: handle.to_string(),
+                    generation,
+                    height,
+                });
+                self.da.recorded(handle, payload, height);
+            }
+            if generation.is_some_and(|generation| Some(generation) != self.index.generation(bid)) {
+                if self.sequencing() == Sequencing::L1
+                    && !seen.contains(&bid)
+                    && earlier.insert(bid)
+                    && !self.accepted_known(&self.validator.lock().unwrap(), bid)
+                    && let Some(bundle) = decode_bundle(payload)
+                {
+                    noted.earlier.push((bid, bundle_records(&bundle)));
+                }
+                continue;
+            }
             self.record(Event::Landed {
                 bid: hex::encode(bid),
                 height,
@@ -1490,22 +1608,98 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             if !seen.insert(bid) {
                 continue;
             }
+            // A copy of the current generation stands for the bundle.
+            noted.earlier.retain(|(earlier, _)| *earlier != bid);
             if !ingested {
-                landed.push(bid);
+                noted.landed.push(bid);
             } else if self.sequencing() == Sequencing::L1
                 && !self.accepted_known(&self.validator.lock().unwrap(), bid)
-                && let Some(bundle) = decode_bundle(payload.as_ref())
+                && let Some(bundle) = decode_bundle(payload)
             {
-                relanded.push((bid, bundle_records(&bundle)));
+                noted.relanded.push((bid, bundle_records(&bundle)));
             }
         }
         // Validator blocks were checkpointed at sequencing. Their publication
         // state can be logged in full before the DA scan checkpoint.
         if self.sequencing() == Sequencing::Validator {
-            self.mark_ingested(landed, None);
-            return (Vec::new(), Vec::new());
+            self.mark_ingested(std::mem::take(&mut noted.landed), None);
+            return Noted::default();
         }
-        (landed, relanded)
+        noted
+    }
+
+    /// Log what [`Self::note_landings`] left once the ledger has ingested
+    /// the block at `height`, `before` its leaf count before it. A copy of an
+    /// earlier generation the ledger accepted a sigil from is logged as the
+    /// bundle's landing first, and then ingested or accepted as a copy of
+    /// the current generation would be: an acceptance is the bundle's
+    /// whichever copy brought it, and a bundle whose acceptance is not on
+    /// record could later be judged refused for good once the accepting
+    /// block is pruned. A copy it refused stays unlogged, and the current
+    /// generation still has to land.
+    fn after_block(&mut self, height: u32, mut noted: Noted, before: u64) {
+        for (bid, records) in std::mem::take(&mut noted.earlier) {
+            let accepted = {
+                let ledger = self.validator.lock().unwrap();
+                let tip = ledger.history_leaf_count();
+                tip > before && !ledger.accepted_none_between(&records, before, tip - 1)
+            };
+            if !accepted {
+                continue;
+            }
+            self.record(Event::Landed {
+                bid: hex::encode(bid),
+                height,
+            });
+            match self.index.ingested(bid) {
+                Some(false) => noted.landed.push(bid),
+                Some(true) => noted.relanded.push((bid, records)),
+                None => {}
+            }
+        }
+        self.mark_ingested(noted.landed, Some(before));
+        self.mark_accepted(noted.relanded, before);
+    }
+
+    /// [`Self::note_landings`] for payloads whose carriers are not named.
+    #[cfg(test)]
+    fn note_payloads(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) -> Noted {
+        self.note_landings(height, payloads.iter().map(|p| (None, p.as_ref())))
+    }
+
+    /// Withdraw the DA backend's word for each carrier whose scan the log no
+    /// longer has standing, and tell it again of each carrier it holds that
+    /// the log records a standing scan of (see [`NullifierDa::unrecorded`]),
+    /// in scan order, so the latest scan of a publication is the one it
+    /// keeps: on startup, and before each flush, so a word the backend
+    /// could not keep is given again. A carrier is its handle and payload
+    /// together: a scan of one payload's carrier says nothing of another's
+    /// under the same handle.
+    pub fn acknowledge_scanned(&self) {
+        let scanned =
+            |handle: &str, data: &[u8]| self.index.carrier_scanned(handle, hash_bytes(data));
+        // First withdraw any word whose scan no longer stands, as when the
+        // node stopped after logging the reorganisation that dropped it.
+        self.withdraw_unscanned();
+        let mut standing: Vec<(u32, String, Vec<u8>)> = (self.da.unrecorded().into_iter())
+            .filter_map(|(handle, data)| Some((scanned(&handle, &data)?, handle, data)))
+            .collect();
+        standing.sort();
+        for (height, handle, data) in standing {
+            self.da.recorded(&handle, &data, height);
+        }
+    }
+
+    /// Withdraw the DA backend's word for each carrier it holds one for
+    /// whose scan the log no longer has standing. Only what the backend
+    /// still holds is looked at, so a reconciliation that drops every scan
+    /// of a long history costs what the backend keeps, not that history.
+    fn withdraw_unscanned(&self) {
+        for (handle, data) in self.da.recorded_handles() {
+            if (self.index.carrier_scanned(&handle, hash_bytes(&data))).is_none() {
+                self.da.revoked(&handle, &data);
+            }
+        }
     }
 
     /// Log the acceptance of each of `relanded` by the block just ingested,
@@ -1581,9 +1775,18 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
 }
 
 /// What [`Publisher::note_landings`] leaves to log once the ledger has
-/// ingested the block: bundles ingested for the first time, and bundles
-/// ingested before with no acceptance on record, with their records.
-type Relanded = (Vec<Digest>, Vec<(Digest, Vec<SigilRecord>)>);
+/// ingested the block (see [`Publisher::after_block`]).
+#[derive(Default)]
+struct Noted {
+    /// Bundles ingested for the first time.
+    landed: Vec<Digest>,
+    /// Bundles ingested before with no acceptance on record, with their
+    /// records.
+    relanded: Vec<(Digest, Vec<SigilRecord>)>,
+    /// Bundles with no acceptance on record of which the block carries
+    /// only a copy of an earlier generation, with their records.
+    earlier: Vec<(Digest, Vec<SigilRecord>)>,
+}
 
 /// The ledger records `sigils` make once accepted from `publisher`'s bundle.
 fn published_records(sigils: &[PublishedSigil], publisher: PublicKey) -> Vec<SigilRecord> {
@@ -1814,14 +2017,25 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the DA backend still knows any of `handles`.
-pub async fn known<D: NullifierDa>(da: &D, handles: &[D::Handle]) -> Result<bool, D::Error> {
+/// Whether the DA backend still knows any of `handles` as carrying `bytes`.
+/// Every handle is asked: one the backend cannot answer for does not keep a
+/// later one that it knows from settling the question. If none is known
+/// and one could not be answered for, that is the error: the bundle may
+/// well be on its way.
+pub async fn known<D: NullifierDa>(
+    da: &D,
+    bytes: &[u8],
+    handles: &[D::Handle],
+) -> Result<bool, D::Error> {
+    let mut failed = None;
     for handle in handles {
-        if da.known(handle).await? {
-            return Ok(true);
+        match da.known(handle, bytes).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => failed = Some(error),
         }
     }
-    Ok(false)
+    failed.map_or(Ok(false), Err)
 }
 
 #[cfg(test)]
@@ -2281,7 +2495,7 @@ mod tests {
                 .rewind_trail(0)
                 .unwrap();
             assert!(!publisher.is_dead_payload(&bytes));
-            publisher.note_landings(1, std::slice::from_ref(&bytes));
+            publisher.note_payloads(1, std::slice::from_ref(&bytes));
             bytes
         };
         let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
@@ -2331,7 +2545,7 @@ mod tests {
                 assert!(ledger.first_retained_ordinal() > 1, "its block is pruned");
             }
             assert!(!publisher.is_dead_payload(&bytes));
-            publisher.note_landings(13, std::slice::from_ref(&bytes));
+            publisher.note_payloads(13, std::slice::from_ref(&bytes));
             bytes
         };
         let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
@@ -2372,7 +2586,7 @@ mod tests {
             advance(&mut publisher, 3, 2);
             // Landed and checkpointed; the process dies before the ingestion
             // is logged.
-            publisher.note_landings(5, std::slice::from_ref(&bytes));
+            publisher.note_payloads(5, std::slice::from_ref(&bytes));
             let ledger = publisher.validator();
             let mut ledger = ledger.lock().unwrap();
             let outcome = ledger.commit_block(5, [5; 32], [&bytes]).unwrap();
@@ -2946,6 +3160,194 @@ mod tests {
         assert_eq!(outcome.accepted, 1);
     }
 
+    /// A [`MemoryDa`] that says which generation chosen handles were
+    /// published for, and notes the landings it is told were recorded.
+    #[derive(Default)]
+    struct GenerationDa {
+        inner: MemoryDa,
+        of: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+        recorded: std::sync::Mutex<Vec<String>>,
+        unrecorded: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        revoked: std::sync::Mutex<Vec<String>>,
+        held: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl NullifierDa for GenerationDa {
+        type Handle = crate::da::memory::MemoryHandle;
+        type Error = std::convert::Infallible;
+        type Scanner = <MemoryDa as NullifierDa>::Scanner;
+        const MAY_LAG: bool = false;
+
+        async fn publish(&self, data: &[u8], generation: u64) -> Result<Self::Handle, Self::Error> {
+            self.inner.publish(data, generation).await
+        }
+        async fn known(&self, handle: &Self::Handle, data: &[u8]) -> Result<bool, Self::Error> {
+            self.inner.known(handle, data).await
+        }
+        fn generation(&self, handle: &str, _data: &[u8]) -> Option<u64> {
+            self.of.lock().unwrap().get(handle).copied()
+        }
+        fn revoked(&self, handle: &str, _data: &[u8]) {
+            self.revoked.lock().unwrap().push(handle.to_string());
+        }
+        fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+            self.held.lock().unwrap().clone()
+        }
+        fn recorded(&self, handle: &str, _data: &[u8], _height: u32) {
+            self.recorded.lock().unwrap().push(handle.to_string());
+        }
+        fn unrecorded(&self) -> Vec<(String, Vec<u8>)> {
+            self.unrecorded.lock().unwrap().clone()
+        }
+        async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+            self.inner.tip_height().await
+        }
+        async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+            self.inner.block_hash(height).await
+        }
+        fn scanner(&self, from_height: u32) -> Self::Scanner {
+            self.inner.scanner(from_height)
+        }
+    }
+
+    /// The same bytes published again are a new generation, which must land
+    /// itself: a carrier the DA backend knows was sent for the earlier one
+    /// is not logged as its landing unless the ledger accepted a sigil from
+    /// it, since an acceptance is the bundle's whichever copy brought it.
+    /// One of the current generation is, and the backend is told of each
+    /// once the log has it. The log keeps the attribution, so a rescan after
+    /// the backend forgot the carrier does not count it either. A carrier
+    /// neither knows counts by its payload, as before.
+    #[tokio::test]
+    async fn a_landing_counts_for_the_generation_it_was_published_for() {
+        let mut repeated = Publisher::new(
+            GenerationDa::default(),
+            config(8),
+            glass_core::testing::test_publisher(),
+        );
+        repeated.submit(sigil(1)).unwrap();
+        let (bid, bytes) = repeated.next_bundle().unwrap();
+        let earlier = repeated.generation(bid);
+        repeated.record(Event::Published {
+            bytes: hex::encode(&bytes),
+        });
+        let current = repeated.generation(bid);
+        assert!(current > earlier);
+        let of = |handle: &str, generation| {
+            (repeated.da.of.lock().unwrap()).insert(handle.into(), generation)
+        };
+        of("old", earlier);
+        of("new", current);
+        let landings = |repeated: &Publisher<GenerationDa>| repeated.index.landed(bid);
+        repeated.commit_scanned(0, [9; 32], &[]).unwrap();
+        repeated
+            .commit_scanned(1, [1; 32], &[("old".into(), bytes.clone())])
+            .unwrap();
+        assert!(landings(&repeated), "an earlier generation's accepted copy");
+        assert!(
+            (repeated.accepted_known(&repeated.validator.lock().unwrap(), bid)),
+            "and its acceptance is on record"
+        );
+        assert_eq!(*repeated.da.recorded.lock().unwrap(), ["old"]);
+        repeated.record(Event::Reorg { fork: 0 });
+        assert!(!landings(&repeated));
+        repeated.da.of.lock().unwrap().remove("old");
+        // The ledger keeps what it accepted, so this copy gives nothing.
+        repeated
+            .commit_scanned(2, [2; 32], &[("old".into(), bytes.clone())])
+            .unwrap();
+        assert!(!landings(&repeated), "attributed by the log");
+        repeated
+            .commit_scanned(3, [3; 32], &[("new".into(), bytes.clone())])
+            .unwrap();
+        assert!(landings(&repeated));
+        assert_eq!(*repeated.da.recorded.lock().unwrap(), ["old", "old", "new"]);
+        // Its scanned carrier is a handle of the current generation, which a
+        // retry asks about even if its broadcast was never answered; the
+        // earlier generation's is not.
+        assert_eq!(repeated.index.current_carriers(bid), ["new"]);
+
+        let mut fallback = publisher(8);
+        fallback.submit(sigil(2)).unwrap();
+        let (bid, bytes) = fallback.next_bundle().unwrap();
+        fallback
+            .commit_scanned(0, [1; 32], &[("unknown".into(), bytes)])
+            .unwrap();
+        assert!(fallback.index.landed(bid));
+    }
+
+    /// A word the DA backend did not keep is given again: before each
+    /// flush, for every carrier it still holds unrecorded that the log has a
+    /// standing scan of, latest scan last. A scan a reorganisation dropped
+    /// is not one, and a word it holds for such a scan, which its
+    /// revocation did not reach, is withdrawn.
+    #[tokio::test]
+    async fn scanned_carriers_are_acknowledged_again() {
+        let mut publisher = Publisher::new(
+            GenerationDa::default(),
+            config(8),
+            glass_core::testing::test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        let (bid, bytes) = publisher.next_bundle().unwrap();
+        let generation = publisher.generation(bid);
+        for handle in ["late", "early", "dropped"] {
+            (publisher.da.of.lock().unwrap()).insert(handle.into(), generation);
+        }
+        for (height, handle) in [(0, "early"), (1, "late"), (2, "dropped")] {
+            publisher
+                .commit_scanned(
+                    height,
+                    [height as u8 + 1; 32],
+                    &[(handle.into(), bytes.clone())],
+                )
+                .unwrap();
+        }
+        let carrier = |handle: &str, data: &[u8]| (handle.to_string(), data.to_vec());
+        // What the backend holds a word for is what a reorganisation looks
+        // at, not every scan the log has.
+        *publisher.da.held.lock().unwrap() = vec![carrier("dropped", &bytes)];
+        publisher.record(Event::Reorg { fork: 1 });
+        publisher.da.recorded.lock().unwrap().clear();
+        // A carrier is its handle and payload: a standing scan of "late"
+        // says nothing of another payload's carrier under that handle.
+        *publisher.da.unrecorded.lock().unwrap() = vec![
+            carrier("dropped", &bytes),
+            carrier("late", b"other"),
+            carrier("late", &bytes),
+            carrier("never", &bytes),
+            carrier("early", &bytes),
+        ];
+        assert_eq!(*publisher.da.revoked.lock().unwrap(), ["dropped"]);
+        publisher.da.revoked.lock().unwrap().clear();
+        *publisher.da.held.lock().unwrap() = vec![
+            carrier("dropped", &bytes),
+            carrier("early", b"other"),
+            carrier("late", &bytes),
+        ];
+        publisher.flush().await.unwrap();
+        assert_eq!(*publisher.da.revoked.lock().unwrap(), ["dropped", "early"]);
+        assert_eq!(*publisher.da.recorded.lock().unwrap(), ["early", "late"]);
+    }
+
+    /// A handle recorded for a bundle is not recorded a second time, as when
+    /// a backend sends the same transaction again and answers with it.
+    #[tokio::test]
+    async fn a_handle_the_bundle_already_has_is_not_recorded_again() {
+        let mut publisher = publisher(8);
+        publisher.da.mine(vec![]);
+        publisher.submit(sigil(1)).unwrap();
+        let sent = publisher.flush().await.unwrap();
+        let (bid, _, handles) = publisher.watched().remove(0);
+        assert_eq!(handles, sent);
+
+        publisher.broadcast(bid, sent[0]);
+        assert_eq!(publisher.watched()[0].2, sent);
+        let other = publisher.da.publish(b"elsewhere", 0).await.unwrap();
+        publisher.broadcast(bid, other);
+        assert_eq!(publisher.watched()[0].2, [sent[0], other]);
+    }
+
     /// After a reorganisation, a bundle that had landed above the fork point
     /// and is gone from the chain is published again; ingesting it a second
     /// time changes nothing.
@@ -3344,7 +3746,7 @@ mod tests {
             publisher.flush().await.unwrap();
             // Crash after logging the landing, with the queue file from
             // before either bundle was signed.
-            publisher.note_landings(0, &da.payloads(0).unwrap());
+            publisher.note_payloads(0, &da.payloads(0).unwrap());
             std::fs::write(dir.join(QUEUE_FILE), queue).unwrap();
         }
         let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
@@ -3367,7 +3769,7 @@ mod tests {
         // Crash on the other side of the checkpoint, before the second
         // bundle's Ingested record reaches the log.
         let second = da.payloads(1).unwrap();
-        publisher.note_landings(1, &second);
+        publisher.note_payloads(1, &second);
         publisher
             .validator()
             .lock()
@@ -3417,7 +3819,7 @@ mod tests {
             // The landing is logged and the block checkpointed; the process
             // dies before the ingestion event.
             let second = da.payloads(1).unwrap();
-            publisher.note_landings(1, &second);
+            publisher.note_payloads(1, &second);
             let outcome = publisher
                 .validator()
                 .lock()
@@ -4636,7 +5038,7 @@ mod tests {
         let rebuilt = base.join("rebuilt-crashed");
         let mut publisher = l1_publisher(&da, &rebuilt, &crashed).unwrap();
         publisher.commit_block(0, [7; 32], [&filler]).unwrap();
-        publisher.note_landings(1, std::slice::from_ref(&bytes));
+        publisher.note_payloads(1, std::slice::from_ref(&bytes));
         let outcome = publisher
             .validator()
             .lock()
@@ -4805,10 +5207,10 @@ mod tests {
         publisher.submit(sigil(1)).unwrap();
         publisher.flush().await.unwrap();
         // The landing is logged, and the process dies before the checkpoint.
-        let landed = publisher.note_landings(0, &da.payloads(0).unwrap());
+        let landed = publisher.note_payloads(0, &da.payloads(0).unwrap());
         // Also cover the older log order, which marked its single bundle
         // ingested before checkpointing, and knew nothing of what it added.
-        publisher.mark_ingested(landed.0, None);
+        publisher.mark_ingested(landed.landed, None);
         assert!(publisher.watched().is_empty());
         drop(publisher);
         let last_event = || {

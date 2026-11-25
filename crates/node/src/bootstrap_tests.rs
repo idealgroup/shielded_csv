@@ -80,11 +80,11 @@ impl NullifierDa for HighTipDa {
     type Scanner = NoHistoricalFetch;
     const MAY_LAG: bool = false;
 
-    async fn publish(&self, _: &[u8]) -> Result<Self::Handle, Self::Error> {
+    async fn publish(&self, _: &[u8], _: u64) -> Result<Self::Handle, Self::Error> {
         panic!("startup must not publish");
     }
 
-    async fn known(&self, _: &Self::Handle) -> Result<bool, Self::Error> {
+    async fn known(&self, _: &Self::Handle, _: &[u8]) -> Result<bool, Self::Error> {
         Ok(false)
     }
 
@@ -407,12 +407,12 @@ impl NullifierDa for PausedDa {
     type Scanner = PausedScanner;
     const MAY_LAG: bool = true;
 
-    async fn publish(&self, data: &[u8]) -> Result<Self::Handle, Self::Error> {
-        self.inner.publish(data).await
+    async fn publish(&self, data: &[u8], generation: u64) -> Result<Self::Handle, Self::Error> {
+        self.inner.publish(data, generation).await
     }
 
-    async fn known(&self, handle: &Self::Handle) -> Result<bool, Self::Error> {
-        self.inner.known(handle).await
+    async fn known(&self, handle: &Self::Handle, data: &[u8]) -> Result<bool, Self::Error> {
+        self.inner.known(handle, data).await
     }
 
     async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
@@ -861,7 +861,7 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
         let block = scanner.next_block().await.unwrap();
         services
             .committer
-            .commit(block.height, block.hash(), &block.payloads)
+            .commit(block.height, block.hash(), &block.publications())
             .await
             .unwrap();
     }
@@ -911,11 +911,11 @@ impl NullifierDa for FailOnceDa {
     type Scanner = FallibleScanner;
     // Pin this fixture to the production network backend's shorter-tip policy.
     const MAY_LAG: bool = <crate::da::annex::AnnexDa as NullifierDa>::MAY_LAG;
-    async fn publish(&self, bytes: &[u8]) -> Result<MemoryHandle, Self::Error> {
-        Ok(self.inner.publish(bytes).await.unwrap())
+    async fn publish(&self, bytes: &[u8], generation: u64) -> Result<MemoryHandle, Self::Error> {
+        Ok(self.inner.publish(bytes, generation).await.unwrap())
     }
-    async fn known(&self, handle: &MemoryHandle) -> Result<bool, Self::Error> {
-        Ok(self.inner.known(handle).await.unwrap())
+    async fn known(&self, handle: &MemoryHandle, data: &[u8]) -> Result<bool, Self::Error> {
+        Ok(self.inner.known(handle, data).await.unwrap())
     }
     async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
         let visible = *self.visible_tip.lock().unwrap();

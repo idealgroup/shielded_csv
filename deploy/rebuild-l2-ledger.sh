@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Run only while the node is stopped. Keep the publisher queue and
-# signed-block log IN PLACE: even an interrupted reset must never hide them
-# from the next startup. The shared ledger and publisher use archive/.
+# Run only while the node is stopped. Keep the publisher queue, the
+# signed-block log and the DA publication records IN PLACE: even an
+# interrupted reset must never hide them from the next startup. The records
+# name the output each outstanding publication is anchored on; without them
+# a retry would fund a second landing while the first may still confirm.
+# The shared ledger and publisher use archive/.
 #
-# With `new-network` as a third argument the log and the queue go to the
-# backup as well. That is for one case only: the node exited with status 66,
+# With `new-network` as a third argument the log, the queue and the records
+# go to the backup as well. That is for one case only: the node exited with status 66,
 # its own word that the log is of another consensus version, whose network
 # this binary cannot continue. Nothing else justifies it.
 set -euo pipefail
@@ -17,7 +20,7 @@ shopt -s dotglob nullglob
 for entry in "$ledger_dir"/*; do
   if [ -z "$mode" ]; then
     case "${entry##*/}" in
-      queue.bin|bundles.jsonl) continue ;;
+      queue.bin|bundles.jsonl|da-publications.json) continue ;;
     esac
   fi
   mv "$entry" "$backup_dir/"

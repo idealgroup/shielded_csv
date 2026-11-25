@@ -123,6 +123,20 @@ class UncommittedState(unittest.TestCase):
                     db.execute('UPDATE progress SET offset=?', (offset,))
                 self.check(config, node, expected)
 
+    def test_only_empty_da_publication_records_are_reconstructible(self):
+        # A start that found the version line and no records writes the
+        # empty record file; one holding a record pins the identity.
+        empty = b'{"version":1,"records":[]}'
+        held = b'{"version":1,"records":[{"payload":"00"}]}'
+        for name in ['archive/da-publications.json', 'archive/da-publications.json.tmp']:
+            for contents, expected in [(empty, True), (b'', True), (held, False),
+                                       (empty + b' ', False)]:
+                with self.subTest(name=name, contents=contents), tempfile.TemporaryDirectory() as tmp:
+                    config, node = self.fixture(Path(tmp))
+                    initialize_startup(node)
+                    (node / name).write_bytes(contents)
+                    self.check(config, node, expected)
+
     def test_signed_queued_external_or_unknown_files_always_preserve_identity(self):
         for name in ['archive/bundles.jsonl', 'archive/queue.bin', 'archive/queue.bin.tmp',
                      'archive/publication-scan.json', 'courier/store', 'archive/unknown',
