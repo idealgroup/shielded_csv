@@ -1802,10 +1802,11 @@ it lets be made: `POST /welcome` with the wallet's payment request, on a
 listener of its own that binds only a loopback address (the faucet refuses to
 start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
-queues it. A retry of an address already queued is accepted without another
-entry; a retry of an address in persisted sent history is accepted without
+queues it. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
+for a mailbox already queued is accepted without another entry; a retry for
+a mailbox in persisted sent history is accepted without
 another payment (a previous claim's payout also counts), and schedules re-delivery
-of that address’s existing transfer proofs. Settlement includes previously
+of that mailbox’s existing transfer proofs. Settlement includes previously
 Delivered transfers on this explicit request: a courier acknowledgement does
 not establish that the recipient received the coin, and its proof may have
 expired while the recipient was offline. Recovery reuses the transfer and coin
@@ -1815,13 +1816,14 @@ bytes after a later payout. Within one recovery request, each prepared proof is
 retained across failures, and each successful transfer is removed independently.
 Retries during an active recovery coalesce without restarting completed transfers
 or resetting its budget. The batch keeps only the transfers selected when that
-recovery starts; later payouts to the same address follow normal delivery.
-Requests coalesce by address (at most 1,000). A request ends after twelve upload rounds
+recovery starts; later payouts to the same mailbox follow normal delivery.
+Requests coalesce by the signed request's mailbox `H_addr(Q, b)`, not its
+address `b` (at most 1,000). A request ends after twelve upload rounds
 or two minutes from its first HTTP upload, whichever comes first, releasing
 capacity even when the courier keeps rejecting uploads. A queued request does
 not spend attempts or expire while waiting for its first turn. Each active
 recovery schedules its next attempt at least five seconds after the preceding
-attempt finishes; another address's request cannot advance that schedule.
+attempt finishes; another mailbox's request cannot advance that schedule.
 Ready recoveries run before the normal backlog, ordered by their own due times.
 Recovery gets a turn that starts uploads for up to five seconds per pass,
 allowing an in-flight upload to finish. Normal delivery yields after five
@@ -1873,7 +1875,9 @@ own; such a request is another payee, and neither pre-empts nor reads the welcom
 wallet whose address it names. The existing sent history
 preserves the decision across restarts, including pending publication and
 failed delivery. An unpaid queue lost on restart can be requested again. This
-is per address and per faucet wallet lifetime, not per person; resetting the
+is per request mailbox `H_addr(Q, b)` and per faucet wallet lifetime, not per
+person; any earlier payout to the mailbox, a claim included, suppresses a
+welcome, but claim tokens are each paid regardless; resetting the
 faucet wallet resets its history. It cannot tell
 the app from a script: the server's limit (three wallets a day per client
 address, then a proof-of-work captcha) is the only one for creation;
@@ -2056,8 +2060,10 @@ and a separate HMAC domain prevents welcome-admission proofs from authorizing
 lookups. Invalid, expired and replayed proofs disclose no targets; the proxy
 does not contact the private listener until verification succeeds. Bounded
 replay tracking refuses lookups when full instead of evicting live proofs.
-This adds work per lookup and does not verify wallet ownership: knowing an
-address still permits reading its targets after solving the challenge.
+This adds work per lookup and does not verify wallet ownership: a lookup needs
+a valid signed request, which carries its mailbox opening, and a solved
+challenge, and anyone holding such a request can then read the targets for
+its mailbox. Knowing the address `b` alone is not enough.
 Inspection admits no payment, requests no redelivery, and spends no free
 creation. It is deduplicated by observed coin
 identities; reconnect or focus can retry a failed read. Dismissing a lookup
@@ -2074,10 +2080,15 @@ Unknown, malformed
 or oversized targets retain the row with a visible error. A failed target save
 reuses the read identities when storage recovers. An older faucet without the
 read-only endpoint remains safe: an explicit welcome retry can still obtain
-exact recovery targets. Targets establish receipt at this address, not payout
-purpose; a legacy claim can have suppressed the separate welcome payout.
-The faucet deduplicates every payout kind to an address, including historical claims,
-so recovery of an older shared address does not promise another welcome.
+exact recovery targets. Targets are the payouts the faucet's sent history
+records to this request's mailbox. They identify payouts, not their purpose,
+and do not establish receipt: recovery settles only once this wallet has
+verified and credited every listed coin; a legacy claim can have
+suppressed the separate welcome payout. Welcomes are deduplicated against
+every earlier payout to the mailbox, claims included, so recovery of an older
+shared request does not promise another welcome. Claims are not deduplicated
+that way: each valid claim token is paid on its own, and several can pay the
+same mailbox.
 Request acceptance or a duplicate proof creates no additional received entry.
 
 Welcome provenance is saved separately from contact labels as
