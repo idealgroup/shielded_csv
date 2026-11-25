@@ -74,6 +74,7 @@ use glass_core::parameters::{
     Consensus, ConsensusMismatch, InvalidWindowBounds, NetworkId, Sequencing, check_da_marker,
 };
 use glass_core::relations::prepare_sigil::PreparedSigil;
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::{
     id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
     value::Value,
@@ -4849,7 +4850,7 @@ impl WalletService {
         {
             return Err(WalletError::CoinProofRejected.into());
         }
-        if !prepared.verify(uniqueness_window) {
+        if !(Mock { uniqueness_window }).verify_prepared(prepared) {
             self.proofs_seen.verify_failed(proof);
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -4870,7 +4871,7 @@ impl WalletService {
                 publication.proof.clone(),
                 publication.attested.root(),
                 publication.consistency.clone(),
-                uniqueness_window,
+                &Mock { uniqueness_window },
             )
             .map_err(|_| WalletError::CoinProofRejected.into())
     }
@@ -5278,7 +5279,7 @@ impl WalletService {
             return Err(WalletError::CoinProofRejected.into());
         }
         let (ledger_state, tie) = self.attest_anchor(&proof, attested).await?;
-        if !proof.verify(uniqueness_window) {
+        if !(Mock { uniqueness_window }).verify_coin(&proof) {
             self.proofs_seen.verify_failed(hash);
             return Err(WalletError::CoinProofRejected.into());
         }

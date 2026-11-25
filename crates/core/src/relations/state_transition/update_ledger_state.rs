@@ -1,9 +1,17 @@
 //! Update ledgerState: advance the account's local copy of the ledger's MMR
 //! accumulator. Can run at any time, including while a coin proof is being
 //! assembled.
+//!
+//! [`AccountProver::update_ledger`](crate::relations::AccountProver::update_ledger)
+//! checks that `claimed` is `prior` with only `ledgerState` advanced to the
+//! root `claimed` itself names — see `check_ledger_state_advance` for the
+//! advance itself. With the identity proof and an unchanged root this is the
+//! identity transition, accepted as such: the account is re-attested where
+//! it stands. Every other field is constrained equal to `prior.state`'s by
+//! comparing the whole claimed state against an expected one built by
+//! mutating a clone of it.
 
 use crate::{
-    account::AccountState,
     ledger::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
@@ -43,7 +51,7 @@ impl UpdateLedgerStateProof {
 /// without checking a signature over it: it is pinned to history the account
 /// already holds, back to the genesis root every account starts from. That
 /// the account's anchor lies within `to` follows, since it lay within `from`.
-pub(super) fn check_ledger_state_advance(
+pub(crate) fn check_ledger_state_advance(
     from: StateRoot,
     to: StateRoot,
     consistency: &MmrConsistencyProof,
@@ -62,51 +70,17 @@ pub(super) fn check_ledger_state_advance(
     Ok(to)
 }
 
-/// Check that `claimed` is `prior` with only `ledgerState` advanced to the
-/// root `claimed` itself names — see `check_ledger_state_advance`
-/// for the advance itself. With the identity proof and an unchanged root
-/// this is the identity transition, accepted as such: the account is
-/// re-attested where it stands. Every other field is constrained equal to
-/// `prior.state`'s by comparing the whole claimed state against an expected
-/// one built by mutating a clone of it.
-pub fn update_ledger_state(
-    prior: super::Account,
-    claimed: AccountState,
-    consistency: impl Into<MmrConsistencyProof>,
-    uniqueness_window: u32,
-) -> Result<super::Account, RelationError> {
-    ensure(
-        prior.verify(uniqueness_window),
-        "prior account validity proof does not verify",
-    )?;
-    let advanced = check_ledger_state_advance(
-        prior.state.ledger_state,
-        claimed.ledger_state,
-        &consistency.into(),
-    )?;
-
-    let mut expected = prior.state;
-    expected.update_ledger_state(advanced);
-    ensure(
-        claimed == expected,
-        "claimed state changes a field other than ledgerState",
-    )?;
-
-    Ok(super::Account::from_transition(
-        claimed,
-        prior.blind,
-        super::RelationProof::UpdateLedgerState(UpdateLedgerStateProof),
-        uniqueness_window,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
+    use crate::relations::{AccountProver, Mock};
     use crate::{resource::id::IDSeed, vrpc::FullVrpc};
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     /// A [`FullVrpc`] one nullifier-bearing block in, and an account anchored
     /// at that root, so its next advance proves a real gap.
@@ -132,9 +106,11 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = to;
 
-        let account = update_ledger_state(prior, claimed.clone(), consistency, B).unwrap();
+        let account = MOCK
+            .update_ledger(prior, claimed.clone(), consistency)
+            .unwrap();
 
-        assert!(account.proof.verify(B));
+        assert!(MOCK.verify_account(&account.proof));
         assert_eq!(account.state, claimed);
     }
 
@@ -155,9 +131,11 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = root;
 
-        let account = update_ledger_state(prior, claimed.clone(), consistency, B).unwrap();
+        let account = MOCK
+            .update_ledger(prior, claimed.clone(), consistency)
+            .unwrap();
 
-        assert!(account.proof.verify(B));
+        assert!(MOCK.verify_account(&account.proof));
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, root);
         assert_eq!(account.proof.ledger_state, root);
@@ -180,7 +158,7 @@ mod tests {
         claimed.ledger_state = to;
         claimed.balance = crate::resource::value::Value(1);
 
-        update_ledger_state(prior, claimed, consistency, B).unwrap();
+        MOCK.update_ledger(prior, claimed, consistency).unwrap();
     }
 
     /// A target root the proof does not chain to the account's own is
@@ -201,6 +179,6 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = to;
 
-        update_ledger_state(prior, claimed, consistency, B).unwrap();
+        MOCK.update_ledger(prior, claimed, consistency).unwrap();
     }
 }

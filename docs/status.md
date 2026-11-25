@@ -92,13 +92,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Missing security and functionality
 
-- **Recursive PCD remains a stub.** `Account::verify` calls the stub and checks
+- **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
+  checks each relation in the clear and returns stub proofs. `Account::verify`
+  decides the stub with the prover and checks
   the account's ledger root, anchor, sent root and finalised index. It does
   not open the statement's commitment. A real verifier must authenticate the
   account and prepared-sigil proof statements. Its circuits must bind the
   complete predecessor state and enforce the transition constraints.
-  Account, prepared-sigil and coin proof wrappers check their declared
-  window against the verifier's configuration. A serialized stub proof can
+  `Mock`'s decide methods check the account, prepared-sigil and coin proof
+  statements' declared window against its own, built from the verifier's
+  configuration. A serialized stub proof can
   claim any window, so a real proof backend still needs to bind the configured
   window to every recursive verification and to the exclusion coverage checks.
   See the [proof boundary](relations.md#proof-boundary).

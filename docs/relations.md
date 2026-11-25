@@ -20,6 +20,17 @@ the wallet and its services: the handoffs and the pending coin a payee completes
 (`claim::coin`), signatures, receipts, validator attestations, vRPC responses and
 the mailbox key.
 
+The relations are the proof system's seam, the trait `AccountProver`: one prove
+method per relation (`genesis`, `update_ledger`, `send`, `receive`, `ratchet`,
+`prepare_sigil`, `coin_proof`) and one decide method per statement
+(`verify_account`, `verify_prepared`, `verify_coin`). Its associated types are
+the proofs `AccountValidityProof`, `PreparedSigil` and `CoinProof` carry, and
+those statements, with `Account`, `PendingCoin`, `CoinHandoff`,
+`WithdrawalClaim` and the wallet, are generic over the prover with `Mock` as
+the default. `Mock` checks each relation in the clear and returns stub proofs;
+a real prover implements the trait instead. A relation that consumes a
+predecessor statement decides it with the same prover.
+
 Publication-gap arithmetic uses checked subtraction throughout: an exclusion
 endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
 `prepare_sigil` derives that endpoint from an authenticated, bounded history
@@ -27,13 +38,14 @@ ordinal and carries it in its statement; the arithmetic check also protects
 standalone helper callers.
 
 **The consensus window `B` is a public input to the relations.**
-Account, prepared-sigil and coin proof verification takes the verifier's
-configured `uniqueness_window` and checks it against the statement. Each
-transition passes that same window to its predecessor verifiers. Preparation
+The prover holds it (`Mock { uniqueness_window }`), so no relation takes it as
+an argument. Account, prepared-sigil and coin proof decisions check the
+statement's `uniqueness_window` against the prover's. Each transition decides
+its predecessors with that same prover. Preparation
 uses it to check that the authenticated exclusion snapshots cover the range
 continuously. Finalisation uses it to check the distance from the exclusion
 endpoint to publication. Wallet and bridge verification use their own ledger
-configuration. The statement equality is executable in Rust. The proof markers
+configuration, building a `Mock` from it. The statement equality is executable in Rust. The proof markers
 are stubs, so cryptographically enforcing the window inside a recursive proof
 still requires the proof backend.
 
@@ -80,10 +92,10 @@ Each account transition produces an `AccountValidityProof` whose statement
 carries the complete output commitment and the output's latest `ledger_state`.
 The commitment uses the transition's output state and private blind. The
 backend proof representation is internal. The recursive verifier is currently
-a stub. The Rust `Account::verify` check compares the statement's
-`ledger_state` and the existing `anchor`, `sent_root`, and `finalised_index`
-metadata with the input state, and the statement's `uniqueness_window` with
-the verifier's configured window. It does not open the commitment, because the
+a stub. The Rust `Account::verify` check decides the proof with the prover
+(`verify_account`, which compares the statement's `uniqueness_window` with the
+prover's window) and compares the statement's `ledger_state` and the existing
+`anchor`, `sent_root`, and `finalised_index` metadata with the input state. It does not open the commitment, because the
 demo `mint` changes the balance without a transition.
 
 In real PCD, an account transition must prove that both public statement

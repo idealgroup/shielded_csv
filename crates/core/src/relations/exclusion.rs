@@ -14,7 +14,7 @@
 //! are checked under.
 //!
 //! The root the tiles are checked under, `ℓ_t`, is the prover's choice: the
-//! tip when the sigil was signed. [`super::prepare_sigil::prepare_sigil`]
+//! tip when the sigil was signed. [`super::AccountProver::prepare_sigil`]
 //! checks the range here before the sigil is published and exposes `ℓ_t` in
 //! its statement; [`super::prepare_sigil::verify_sigil`] later ties `ℓ_t` to
 //! the root the sigil's publication verifies under by a consistency proof,

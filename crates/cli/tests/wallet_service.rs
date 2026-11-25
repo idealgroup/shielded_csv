@@ -15,6 +15,7 @@ use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -41,6 +42,9 @@ use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 /// The consensus window every node runs: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const MOCK: Mock = Mock {
+    uniqueness_window: B,
+};
 
 /// The consensus every node and wallet runs.
 const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B);
@@ -372,7 +376,7 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(older.proof.index, 0);
     assert_eq!(older.proof.sent_count, 2);
     assert_eq!(older.proof.anchor, ratcheted.anchored_at);
-    assert!(older.proof.verify(B));
+    assert!(MOCK.verify_coin(&older.proof));
 }
 
 #[tokio::test]
@@ -2338,7 +2342,7 @@ async fn a_junk_handoff_with_a_genuine_receipt_does_not_block_the_genuine_one() 
     // statement whose endpoint is not the sigil's: it fails verification.
     let mut junk = genuine.clone();
     junk.prepared.end = StateRoot([9; 32]);
-    assert!(!junk.prepared.verify(B));
+    assert!(!MOCK.verify_prepared(&junk.prepared));
     assert!(junk.opens_under(&junk.prepared.sent_root, junk.prepared.sent_count));
     // Listed before the genuine handoff, which the payer's pay posted.
     let now = unix_now();
@@ -4207,7 +4211,7 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
     invalid.coin.amount = Value(1);
-    assert!(!invalid.verify(B));
+    assert!(!MOCK.verify_coin(&invalid));
     courier
         .post(
             &to,

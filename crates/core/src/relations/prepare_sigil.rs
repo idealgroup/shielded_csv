@@ -8,8 +8,8 @@
 //! the sigil landed within `B` blocks of `ℓ_t`. Only the last needs the sigil
 //! on the ledger. The spec therefore splits it:
 //!
-//! - [`prepare_sigil`], the spec's `PrepareSigil`, is proved by the sender as
-//!   soon as the sigil is signed. It recursively verifies the account's
+//! - [`AccountProver::prepare_sigil`], the spec's `PrepareSigil`, is proved
+//!   by the sender as soon as the sigil is signed. It recursively verifies the account's
 //!   validity proof, ties the sigil to the state and checks the exclusion
 //!   range, and its statement, a [`PreparedSigil`], exposes the sigil, `ℓ_t`
 //!   and the state's sent-coin accumulator. It is not a transition: it
@@ -20,43 +20,72 @@
 //!   account state, so anyone holding the prepared sigil can run it once the
 //!   sigil is published.
 //!
-//! Two relations build on the pair: the sender's [`ratchet`], whose
-//! predecessor proof is the prepared sigil rather than the account proof, and
-//! the coin proof ([`CoinProof::prove`]), which anyone the sender handed the
+//! Two relations build on the pair: the sender's
+//! [`AccountProver::ratchet`], whose predecessor proof is the prepared sigil
+//! rather than the account proof, and the coin proof
+//! ([`AccountProver::coin_proof`]), which anyone the sender handed the
 //! prepared sigil to — the payee, say — completes once the sigil lands,
 //! without the sender's ratchet. A sender can thus pay and go offline.
 //!
-//! [`ratchet`]: super::state_transition::ratchet::ratchet
-//! [`CoinProof::prove`]: super::coin::CoinProof::prove
+//! [`AccountProver::prepare_sigil`] proves, before publication, that `sigil`
+//! (ξ) finalises the account `account` (Σ) once it lands, with `blind`
+//! opening ξ's commitment and `range` the exclusion evidence for Σ's key,
+//! checked under `end`.
+//!
+//! - The current Rust checks validate Σ's ledger root against the account
+//!   proof statement, and the legacy account proof metadata.
+//!   PCD must recursively verify the predecessor statement and check that Σ
+//!   opens its commitment and matches its ledger root.
+//! - `ξ.pubkey == Σ.pubkey` — ξ nullifies exactly this state. The two are
+//!   independently suppliable witnesses, so the equality needs checking.
+//! - `ξ.msg == cm(Σ, blind)` — ξ's commitment opens to Σ's plaintext fields,
+//!   which is what ties every field of Σ, not just its pubkey, to what is
+//!   published on-chain. PCD must use the same Σ for both openings. The
+//!   account and sigil commitments may use different blinds.
+//! - `ξ.anchor == end` — consensus freshness and exclusion freshness
+//!   refer to the same root.
+//! - `range` proves Σ's key absent from Σ's own anchor through the newest
+//!   block of `end` ([`super::exclusion::check_exclusion`]); that root
+//!   is `ℓ_t`.
+//! - `ledger_consistency` proves `ℓ_t` extends Σ's `ledgerState`. Together
+//!   with `verify_sigil`'s link to the publication root, this binds every
+//!   received coin in Σ to the publication history even without a ratchet.
+//!   The witness stays private; the prepared statement exposes no new root.
+//!
+//! The prover's window is the consensus uniqueness window `B` the tiles were
+//! cut to: the ledger's rule, held by the verifier, never read off a witness.
+//! It returns the statement a verifier reads, or the first violated
+//! constraint.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
     ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot,
+        SigilInclusion, StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
-    relations::{RelationError, ensure, state_transition::Account},
+    relations::{AccountProver, Mock, RelationError, ensure},
 };
 
-/// The recursive proof of [`prepare_sigil`] — the PCD stub.
+/// [`Mock`]'s proof of [`AccountProver::prepare_sigil`] — the PCD stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepareSigilProof;
 
 impl PrepareSigilProof {
-    fn verify(&self, _statement: &PreparedSigil, uniqueness_window: u32) -> bool {
+    pub(crate) fn verify(&self, _statement: &PreparedSigil, uniqueness_window: u32) -> bool {
         uniqueness_window != 0
     }
 }
 
-/// The spec's `π_prep`: the statement of a [`prepare_sigil`] proof, which is
-/// all that a verifier reads. Everything else about the state the sigil
-/// commits to stays private — its anchor included, which is the publication
+/// The spec's `π_prep`: the statement of an
+/// [`AccountProver::prepare_sigil`] proof, which is all that a verifier
+/// reads. Everything else about the state the sigil commits to stays private — its anchor included, which is the publication
 /// root of the account's previous sigil and would link this finalisation's
 /// payees to the previous one's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreparedSigil {
+#[serde(bound = "")]
+pub struct PreparedSigil<P: AccountProver = Mock> {
     /// The sigil `ξ`, signed over the state's commitment.
     pub sigil: Sigil,
     /// `ℓ_t`: the root the exclusion evidence was checked under, which the
@@ -73,102 +102,7 @@ pub struct PreparedSigil {
     pub sent_count: u64,
     /// Consensus uniqueness window claimed for exclusion coverage.
     pub uniqueness_window: u32,
-    pub proof: PrepareSigilProof,
-}
-
-impl PreparedSigil {
-    /// Check the public anchor/endpoint equality, the statement's consensus
-    /// window against the verifier's `uniqueness_window`, and the recursive
-    /// proof (still the PCD stub). [`verify_sigil`] makes this check first,
-    /// so every relation taking a prepared predecessor runs it.
-    pub fn verify(&self, uniqueness_window: u32) -> bool {
-        self.uniqueness_window == uniqueness_window
-            && self.sigil.anchor == self.end.digest()
-            && self.proof.verify(self, uniqueness_window)
-    }
-}
-
-/// The spec's `PrepareSigil`: prove, before publication, that `sigil` (ξ)
-/// finalises the account `account` (Σ) once it lands, with `blind` opening
-/// ξ's commitment and `range` the exclusion evidence for Σ's key, checked
-/// under `end`.
-///
-/// - The current Rust checks validate Σ's ledger root against the account
-///   proof statement, and the legacy account proof metadata.
-///   PCD must recursively verify the predecessor statement and check that Σ
-///   opens its commitment and matches its ledger root.
-/// - `ξ.pubkey == Σ.pubkey` — ξ nullifies exactly this state. The two are
-///   independently suppliable witnesses, so the equality needs checking.
-/// - `ξ.msg == cm(Σ, blind)` — ξ's commitment opens to Σ's plaintext fields,
-///   which is what ties every field of Σ, not just its pubkey, to what is
-///   published on-chain. PCD must use the same Σ for both openings. The
-///   account and sigil commitments may use different blinds.
-/// - `ξ.anchor == end` — consensus freshness and exclusion freshness
-///   refer to the same root.
-/// - `range` proves Σ's key absent from Σ's own anchor through the newest
-///   block of `end` ([`super::exclusion::check_exclusion`]); that root
-///   is `ℓ_t`.
-/// - `ledger_consistency` proves `ℓ_t` extends Σ's `ledgerState`. Together
-///   with `verify_sigil`'s link to the publication root, this binds every
-///   received coin in Σ to the publication history even without a ratchet.
-///   The witness stays private; the prepared statement exposes no new root.
-///
-/// `uniqueness_window` is the consensus uniqueness window `B` the tiles were
-/// cut to: the ledger's rule, held by the verifier, never read off a witness.
-///
-/// Returns the statement a verifier reads, or the first violated constraint.
-pub fn prepare_sigil(
-    account: &Account,
-    blind: u128,
-    sigil: Sigil,
-    end: StateRoot,
-    range: &RangeNonInclusion,
-    ledger_consistency: &MmrConsistencyProof,
-    uniqueness_window: u32,
-) -> Result<PreparedSigil, RelationError> {
-    ensure(
-        account.verify(uniqueness_window),
-        "account validity proof does not verify",
-    )?;
-    let state = &account.state;
-    // Established first, so the evidence below is about this state's own key
-    // rather than whatever key the sigil happens to name.
-    ensure(
-        sigil.pubkey == state.pubkey,
-        "sigil does not nullify this state",
-    )?;
-    ensure(
-        sigil.msg == state.commit(blind),
-        "sigil's commitment does not open to the finalised state",
-    )?;
-    ensure(
-        sigil.anchor == end.digest(),
-        "sigil anchor is not the exclusion endpoint",
-    )?;
-    let end_ordinal = super::exclusion::check_exclusion(
-        state.pubkey,
-        state.anchor,
-        end,
-        range,
-        uniqueness_window,
-    )?;
-    ensure(
-        MmrAccumulator::verify_consistency(
-            &end.digest(),
-            &state.ledger_state.digest(),
-            ledger_consistency,
-        ),
-        "exclusion root does not extend the account's ledger state",
-    )?;
-    Ok(PreparedSigil {
-        sigil,
-        end,
-        end_ordinal,
-        sent_root: state.sent_root(),
-        sent_count: state.sent_count(),
-        uniqueness_window,
-        proof: PrepareSigilProof,
-    })
+    pub proof: P::SigilProof,
 }
 
 /// The spec's `verifySigil`: check that `prepared`'s sigil landed, as
@@ -185,19 +119,20 @@ pub fn prepare_sigil(
 ///   `prepared.end` (`ℓ_t`) and authenticates the number of blocks appended.
 ///   The verified gap and publication ordinal determine the exclusion ordinal.
 /// - The sigil landed at most `B` blocks after `ℓ_t`'s newest block, `B`
-///   being `uniqueness_window`, the consensus rule the verifier holds.
+///   being `prover`'s window, the consensus rule the verifier holds.
 ///
-/// Verify the prepared predecessor under the same window before checking
-/// publication. Nothing here reads account state.
+/// `prover` decides the prepared predecessor
+/// ([`AccountProver::verify_prepared`]) before publication is checked.
+/// Nothing here reads account state.
 pub fn verify_sigil(
     prepared: &PreparedSigil,
     publication: &SigilInclusion,
     published_at: &StateRoot,
     chain: &MmrConsistencyProof,
-    uniqueness_window: u32,
+    prover: &Mock,
 ) -> Result<(), RelationError> {
     ensure(
-        prepared.verify(uniqueness_window),
+        prover.verify_prepared(prepared),
         "prepared sigil proof does not verify",
     )?;
     super::publication::check_publication(
@@ -205,7 +140,7 @@ pub fn verify_sigil(
         prepared.end_ordinal,
         publication,
         published_at,
-        uniqueness_window,
+        prover.uniqueness_window,
     )?;
     let gap =
         MmrAccumulator::verified_extension(&published_at.digest(), &prepared.end.digest(), chain)
@@ -221,6 +156,7 @@ pub fn verify_sigil(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relations::state_transition::Account;
     use crate::{
         claim::sigil::Nullifier,
         resource::id::IDSeed,
@@ -228,6 +164,9 @@ mod tests {
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     /// A genesis account at the genesis root, a vRPC one filler block in,
     /// the account's exclusion range from birth to that block, and its sigil
@@ -254,19 +193,19 @@ mod tests {
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&account.state.commit(7), range.root.digest());
-        let prepared = prepare_sigil(
-            &account,
-            7,
-            sigil,
-            range.root,
-            &range.range,
-            &vrpc
-                .root_consistency_between(&account.state.ledger_state, &range.root)
-                .unwrap()
-                .proof,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
+        let prepared = MOCK
+            .prepare_sigil(
+                &account,
+                7,
+                sigil,
+                range.root,
+                &range.range,
+                &vrpc
+                    .root_consistency_between(&account.state.ledger_state, &range.root)
+                    .unwrap()
+                    .proof,
+            )
+            .unwrap();
         (vrpc, id, account, sigil, range, prepared)
     }
 
@@ -302,7 +241,7 @@ mod tests {
         assert_eq!(prepared.end_ordinal, 1);
         assert_eq!(prepared.sent_root, account.state.sent_root());
         assert_eq!(prepared.sent_count, 0);
-        assert!(prepared.verify(B));
+        assert!(MOCK.verify_prepared(&prepared));
         assert_eq!(
             crate::wire::encode(&prepared),
             crate::wire::encode(&(
@@ -323,16 +262,18 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        assert!(prepared.verify(B));
+        assert!(MOCK.verify_prepared(&prepared));
         assert!(matches!(
-            prepare_sigil(
+            Mock {
+                uniqueness_window: B + 1
+            }
+            .prepare_sigil(
                 &account,
                 7,
                 sigil,
                 range.root,
                 &range.range,
-                &ancestry.proof,
-                B + 1
+                &ancestry.proof
             ),
             Err(RelationError::Violated(
                 "account validity proof does not verify"
@@ -348,26 +289,22 @@ mod tests {
             .unwrap();
         let mut claimed = account.state.clone();
         claimed.ledger_state = range.root;
-        let account = super::super::state_transition::update_ledger_state::update_ledger_state(
-            account,
-            claimed,
-            ancestry.proof,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .update_ledger(account, claimed, ancestry.proof)
+            .unwrap();
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&account.state.commit(7), range.root.digest());
-        let prepared = prepare_sigil(
-            &account,
-            7,
-            sigil,
-            range.root,
-            &range.range,
-            &MmrConsistencyProof::identity(),
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
+        let prepared = MOCK
+            .prepare_sigil(
+                &account,
+                7,
+                sigil,
+                range.root,
+                &range.range,
+                &MmrConsistencyProof::identity(),
+            )
+            .unwrap();
         assert_eq!(prepared.end, range.root);
     }
 
@@ -405,15 +342,10 @@ mod tests {
         ] {
             let mut claimed = account.state.clone();
             claimed.ledger_state = root;
-            let divergent =
-                super::super::state_transition::update_ledger_state::update_ledger_state(
-                    account.clone(),
-                    claimed,
-                    ancestry,
-                    B,
-                )
+            let divergent = MOCK
+                .update_ledger(account.clone(), claimed, ancestry)
                 .unwrap();
-            assert!(divergent.verify(B));
+            assert!(divergent.verify(&MOCK));
             let sigil = id
                 .genesis_privkey()
                 .sign_account_state(&divergent.state.commit(7), range.root.digest());
@@ -421,15 +353,7 @@ mod tests {
             // account-history binding should reject this preparation.
             for witness in [&honest_ancestry.proof, &MmrConsistencyProof::identity()] {
                 assert_eq!(
-                    prepare_sigil(
-                        &divergent,
-                        7,
-                        sigil,
-                        range.root,
-                        &range.range,
-                        witness,
-                        crate::parameters::UNIQUENESS_WINDOW
-                    ),
+                    MOCK.prepare_sigil(&divergent, 7, sigil, range.root, &range.range, witness),
                     Err(RelationError::Violated(
                         "exclusion root does not extend the account's ledger state"
                     ))
@@ -442,14 +366,13 @@ mod tests {
     fn rejects_a_missing_history_proof_for_a_newer_exclusion_root() {
         let (_vrpc, _id, account, sigil, range, _) = prepared_from_birth();
         assert_eq!(
-            prepare_sigil(
+            MOCK.prepare_sigil(
                 &account,
                 7,
                 sigil,
                 range.root,
                 &range.range,
-                &MmrConsistencyProof::identity(),
-                crate::parameters::UNIQUENESS_WINDOW
+                &MmrConsistencyProof::identity()
             ),
             Err(RelationError::Violated(
                 "exclusion root does not extend the account's ledger state"
@@ -464,7 +387,7 @@ mod tests {
         let other =
             crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[2u8; 32]).unwrap());
         let sigil = other.sign_account_state(&account.state.commit(7), range.root.digest());
-        prepare_sigil(
+        MOCK.prepare_sigil(
             &account,
             7,
             sigil,
@@ -474,7 +397,6 @@ mod tests {
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
                 .proof,
-            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -484,7 +406,7 @@ mod tests {
     fn rejects_a_sigil_whose_commitment_does_not_open_to_the_state() {
         let (vrpc, _id, account, sigil, range, _) = prepared_from_birth();
         // Checked against a different blind than the one signed over.
-        prepare_sigil(
+        MOCK.prepare_sigil(
             &account,
             99,
             sigil,
@@ -494,7 +416,6 @@ mod tests {
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
                 .proof,
-            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -516,7 +437,7 @@ mod tests {
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&account.state.commit(7), range.root.digest());
-        prepare_sigil(
+        MOCK.prepare_sigil(
             &account,
             7,
             sigil,
@@ -526,7 +447,6 @@ mod tests {
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
                 .proof,
-            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -542,7 +462,7 @@ mod tests {
             &publication.inclusion,
             &publication.root,
             &chain.proof,
-            crate::parameters::UNIQUENESS_WINDOW,
+            &MOCK,
         )
         .unwrap();
     }
@@ -558,7 +478,7 @@ mod tests {
                 &publication.inclusion,
                 &publication.root,
                 &chain.proof,
-                crate::parameters::UNIQUENESS_WINDOW,
+                &MOCK
             ),
             Err(RelationError::Violated(
                 "exclusion ordinal does not match the authenticated history"
@@ -581,7 +501,7 @@ mod tests {
             &publication.inclusion,
             &publication.root,
             &chain.proof,
-            crate::parameters::UNIQUENESS_WINDOW,
+            &MOCK,
         )
         .unwrap();
     }
@@ -599,7 +519,7 @@ mod tests {
                 &publication.inclusion,
                 &publication.root,
                 &MmrConsistencyProof::identity(),
-                crate::parameters::UNIQUENESS_WINDOW,
+                &MOCK
             ),
             Err(RelationError::Violated(
                 "publication root does not extend the exclusion proof's root"
@@ -634,14 +554,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(
+        let prepared = Mock {
+            uniqueness_window: b,
+        }
+        .prepare_sigil(
             &account,
             7,
             sigil,
             range.root,
             &range.range,
             &ancestry.proof,
-            b,
         )
         .unwrap();
         for k in 0..b - 1 {
@@ -659,7 +581,9 @@ mod tests {
             &publication.inclusion,
             &publication.root,
             &chain.proof,
-            b,
+            &Mock {
+                uniqueness_window: b,
+            },
         )
         .unwrap();
     }
@@ -681,14 +605,13 @@ mod tests {
                 .genesis_privkey()
                 .sign_account_state(&account.state.commit(7), anchor.digest());
             assert_eq!(
-                prepare_sigil(
+                MOCK.prepare_sigil(
                     &account,
                     7,
                     sigil,
                     range.root,
                     &range.range,
-                    &ancestry.proof,
-                    crate::parameters::UNIQUENESS_WINDOW
+                    &ancestry.proof
                 ),
                 Err(RelationError::Violated(
                     "sigil anchor is not the exclusion endpoint"
@@ -697,7 +620,7 @@ mod tests {
             let mut altered = prepared.clone();
             altered.sigil = sigil;
             assert!(
-                !altered.verify(B),
+                !MOCK.verify_prepared(&altered),
                 "handoff verification also enforces the public equality"
             );
         }

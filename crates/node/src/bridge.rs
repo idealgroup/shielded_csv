@@ -100,6 +100,7 @@ use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{SigilStore, StateRoot};
 use glass_core::relations::coin::CoinProof;
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
 use std::collections::HashSet;
@@ -1150,17 +1151,19 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(settled);
         }
         let ledger = self.ledger.lock().await;
-        let uniqueness_window = ledger
-            .ledger()
-            .lock()
-            .unwrap()
-            .config()
-            .consensus
-            .uniqueness_window;
+        let prover = Mock {
+            uniqueness_window: ledger
+                .ledger()
+                .lock()
+                .unwrap()
+                .config()
+                .consensus
+                .uniqueness_window,
+        };
         let scanned = ledger.tip_height();
         for record in pending {
             let outcome = match &record.claim.handoff {
-                CoinHandoff::Proof(proof) if proof.verify(uniqueness_window) => {
+                CoinHandoff::Proof(proof) if prover.verify_coin(proof) => {
                     Outcome::Proven(proof.clone())
                 }
                 CoinHandoff::Proof(_) => {
@@ -1756,13 +1759,14 @@ fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &Pending
     else {
         return Outcome::Waiting;
     };
-    match pending.clone().complete(
-        publication,
-        published_at,
-        chain,
-        consensus.uniqueness_window,
-    ) {
-        Ok(proof) if proof.verify(consensus.uniqueness_window) => Outcome::Proven(Box::new(proof)),
+    let prover = Mock {
+        uniqueness_window: consensus.uniqueness_window,
+    };
+    match pending
+        .clone()
+        .complete(publication, published_at, chain, &prover)
+    {
+        Ok(proof) if prover.verify_coin(&proof) => Outcome::Proven(Box::new(proof)),
         Ok(_) => Outcome::Rejected("completed proof does not verify".into()),
         Err(e) => Outcome::Rejected(format!("{e:?}")),
     }
@@ -2373,8 +2377,7 @@ mod tests {
     use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
     use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
-    use glass_core::relations::prepare_sigil::prepare_sigil;
-    use glass_core::relations::state_transition::genesis::genesis;
+    use glass_core::relations::{AccountProver, Mock};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::state::account::account_state::sent_coin_opening;
@@ -2386,6 +2389,9 @@ mod tests {
     use secp256k1::SecretKey;
 
     const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     async fn mock_lightning() -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
         mock_lightning_paying(Some("5000")).await
@@ -2835,7 +2841,11 @@ mod tests {
     ) -> (VrpcService<S>, PendingCoin, Vec<u8>) {
         let seed = IDSeed([5; 32]);
         let (id, state) = genesis_account_state_at(seed, StateRoot::genesis());
-        let mut account = genesis(seed.salt(), state, 0, vrpc.uniqueness_window()).unwrap();
+        let mut account = Mock {
+            uniqueness_window: vrpc.uniqueness_window(),
+        }
+        .genesis(seed.salt(), state, 0)
+        .unwrap();
         for coin in coins {
             account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
         }
@@ -2850,14 +2860,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(
+        let prepared = Mock {
+            uniqueness_window: vrpc.uniqueness_window(),
+        }
+        .prepare_sigil(
             &account,
             7,
             signed,
             range.root,
             &range.range,
             &ancestry.proof,
-            vrpc.uniqueness_window(),
         )
         .unwrap();
         let pending = PendingCoin {
@@ -3778,8 +3790,6 @@ mod tests {
 
     #[tokio::test]
     async fn equal_terms_from_independent_withdrawals_settle_once_each() {
-        use glass_core::relations::state_transition::outgoing_coin::update_outgoing_coin_accumulator;
-
         let opening = WithdrawalOpening::Onchain {
             script: p2wpkh(1),
             salt: [1; 32],
@@ -3796,7 +3806,7 @@ mod tests {
             account.state.mint(amount).unwrap();
             let mut debited = account.state.clone();
             let coin = debited.send(opening.commitment(), amount).unwrap();
-            let account = update_outgoing_coin_accumulator(account, debited, coin, B).unwrap();
+            let account = MOCK.send(account, debited, coin).unwrap();
             let range = vrpc
                 .range_non_inclusion(Nullifier::from(account.state.pubkey), &genesis)
                 .unwrap();
@@ -3807,16 +3817,9 @@ mod tests {
                 .root_consistency_between(&genesis, &range.root)
                 .unwrap();
             let pending = PendingCoin {
-                prepared: prepare_sigil(
-                    &account,
-                    7,
-                    signed,
-                    range.root,
-                    &range.range,
-                    &chain.proof,
-                    B,
-                )
-                .unwrap(),
+                prepared: MOCK
+                    .prepare_sigil(&account, 7, signed, range.root, &range.range, &chain.proof)
+                    .unwrap(),
                 coin,
                 index: 0,
                 opening: sent_coin_opening(&[coin], 0).unwrap(),
@@ -3996,7 +3999,7 @@ mod tests {
                     .proof;
                 (**pending)
                     .clone()
-                    .complete(publication, root, chain, B)
+                    .complete(publication, root, chain, &MOCK)
                     .unwrap()
             }
             _ => unreachable!(),
@@ -4065,7 +4068,14 @@ mod tests {
             .proof;
         let completed = pending
             .clone()
-            .complete(publication, original_root, chain, window.uniqueness_window)
+            .complete(
+                publication,
+                original_root,
+                chain,
+                &Mock {
+                    uniqueness_window: window.uniqueness_window,
+                },
+            )
             .unwrap();
 
         let recurrence_height = 2 + window.uniqueness_window;
@@ -4208,7 +4218,7 @@ mod tests {
             .proof;
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(
-                pending.complete(publication, root, chain, B).unwrap(),
+                pending.complete(publication, root, chain, &MOCK).unwrap(),
             )),
             opening: claim.opening.clone(),
         };
@@ -4300,7 +4310,7 @@ mod tests {
             .proof;
         let proof = pending
             .clone()
-            .complete(publication, root, chain, B)
+            .complete(publication, root, chain, &MOCK)
             .unwrap();
         let index = PublicationIndex::default();
         land(&index, 2, root, nullifier);
@@ -4880,16 +4890,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(
-                        &account,
-                        7,
-                        signed,
-                        range.root,
-                        &range.range,
-                        &ancestry.proof,
-                        B,
-                    )
-                    .unwrap(),
+                    prepared: MOCK
+                        .prepare_sigil(
+                            &account,
+                            7,
+                            signed,
+                            range.root,
+                            &range.range,
+                            &ancestry.proof,
+                        )
+                        .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -4947,7 +4957,9 @@ mod tests {
                         .unwrap()
                         .proof;
                     replacement.handoff = CoinHandoff::Proof(Box::new(
-                        new.clone().complete(publication, root, chain, B).unwrap(),
+                        new.clone()
+                            .complete(publication, root, chain, &MOCK)
+                            .unwrap(),
                     ));
                     land(&index, replacement_height, root, new.nullifier());
                 }
@@ -5045,16 +5057,16 @@ mod tests {
                 .root_consistency_between(&StateRoot::genesis(), &range.root)
                 .unwrap();
             let new = PendingCoin {
-                prepared: prepare_sigil(
-                    &account,
-                    7,
-                    signed,
-                    range.root,
-                    &range.range,
-                    &ancestry.proof,
-                    B,
-                )
-                .unwrap(),
+                prepared: MOCK
+                    .prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                    )
+                    .unwrap(),
                 coin,
                 index: 0,
                 opening: old.opening.clone(),
@@ -5085,8 +5097,11 @@ mod tests {
             .root_consistency_between(&new.prepared.end, &root)
             .unwrap()
             .proof;
-        let proof = new.clone().complete(publication, root, chain, B).unwrap();
-        assert!(proof.verify(B));
+        let proof = new
+            .clone()
+            .complete(publication, root, chain, &MOCK)
+            .unwrap();
+        assert!(MOCK.verify_coin(&proof));
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(proof)),
             opening,
@@ -5174,16 +5189,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(
-                        &account,
-                        7,
-                        signed,
-                        range.root,
-                        &range.range,
-                        &ancestry.proof,
-                        B,
-                    )
-                    .unwrap(),
+                    prepared: MOCK
+                        .prepare_sigil(
+                            &account,
+                            7,
+                            signed,
+                            range.root,
+                            &range.range,
+                            &ancestry.proof,
+                        )
+                        .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -5226,7 +5241,9 @@ mod tests {
                         .unwrap()
                         .proof;
                     replacement.handoff = CoinHandoff::Proof(Box::new(
-                        new.clone().complete(publication, root, chain, B).unwrap(),
+                        new.clone()
+                            .complete(publication, root, chain, &MOCK)
+                            .unwrap(),
                     ));
                 }
 

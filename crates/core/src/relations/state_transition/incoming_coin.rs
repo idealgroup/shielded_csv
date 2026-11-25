@@ -1,16 +1,58 @@
 //! Update incoming coin accumulator: credit a coin to the receiving
 //! account.
+//!
+//! [`AccountProver::receive`] checks that `claimed` is `state` correctly
+//! credited with the coin `coin_proof` proves.
+//!
+//! The coin is read off the proof: as the sender addressed it, opened
+//! against the sent root the proof states and shown finalised by its index
+//! ([`AccountProver::verify_coin`]), and timed at the root the finalising sigil's
+//! publication verified under ([`CoinProof::credited`]).
+//!
+//! The constraints are checked directly rather than through
+//! [`AccountState::receive`], which would fold them into one opaque
+//! check-and-mutate call:
+//!
+//! - `coin_proof` recursively verifies: the stub, plus the hash-only
+//!   opening of the coin below the sent count its statement carries.
+//! - `c.recipient == H_bid(σ.identity, blind)` ([`Address::open`]).
+//!   `blind` is supplied by the caller; `identity` is read from `state`, the
+//!   account being credited — so knowing another account's identity and
+//!   blinds proves nothing here.
+//! - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
+//!   `key_of(c.identifier)` unset in the received-coins accumulator under
+//!   the root `σ` commits to
+//!   ([`SmtAccumulator::verify_compiled_non_inclusion`]) — the recipient is
+//!   not double-receiving, whatever time or address the coin is presented
+//!   with.
+//! - `c.anchor` sits in the receiver's own ledger history, in whichever
+//!   direction — see `check_coin_anchor`. This is the relation's only tie
+//!   to the ledger, and it is hash-only: no validator signature is verified
+//!   here, or anywhere else in this module. Whether the anchor is a root the
+//!   validator signed is the recipient's own check, made outside this
+//!   relation ([`CoinProof::anchor_is_attested`]).
+//!
+//! then `claimed` must equal `state` with `σ.receivedCoins.push(c)` — the
+//! coin as proven, time included — and `σ.balance += c.value`, and nothing
+//! else changed.
+//!
+//! A ledger-state update can happen at any time, including on receipt, so a
+//! receiver behind the coin's anchor advances onto it in the same step.
+//!
+//! [`AccountProver::receive`]: crate::relations::AccountProver::receive
+//! [`AccountProver::verify_coin`]: crate::relations::AccountProver::verify_coin
+//! [`CoinProof::credited`]: crate::relations::coin::CoinProof::credited
+//! [`CoinProof::anchor_is_attested`]: crate::relations::coin::CoinProof::anchor_is_attested
+//! [`AccountState::receive`]: crate::account::AccountState::receive
+//! [`Address::open`]: crate::resource::id::Address::open
+//! [`SmtAccumulator::verify_compiled_non_inclusion`]: crate::ledger::smt::SmtAccumulator::verify_compiled_non_inclusion
 
 use crate::{
-    account::AccountState,
-    hash::Digest,
-    ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of},
     ledger::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
-    relations::{RelationError, coin::CoinProof, ensure},
-    resource::id::Address,
+    relations::RelationError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -48,7 +90,7 @@ impl IncomingCoinProof {
 /// coin proof's statement, and what places it in real history is the
 /// receiver's own ledger state, whose provenance is the receiving account's
 /// affair rather than this coin's.
-fn check_coin_anchor(
+pub(crate) fn check_coin_anchor(
     ledger_state: StateRoot,
     coin_anchor: StateRoot,
     consistency: &MmrConsistencyProof,
@@ -65,116 +107,12 @@ fn check_coin_anchor(
     super::update_ledger_state::check_ledger_state_advance(ledger_state, coin_anchor, consistency)
 }
 
-/// Check that `claimed` is `state` correctly credited with the coin
-/// `coin_proof` proves.
-///
-/// The coin is read off the proof: as the sender addressed it, opened
-/// against the sent root the proof states and shown finalised by its index
-/// ([`CoinProof::verify`]), and timed at the root the finalising sigil's
-/// publication verified under ([`CoinProof::credited`]).
-///
-/// The constraints are checked directly rather than through
-/// [`AccountState::receive`], which would fold them into one opaque
-/// check-and-mutate call:
-///
-/// - `coin_proof` recursively verifies: the stub, plus the hash-only
-///   opening of the coin below the sent count its statement carries.
-/// - `c.recipient == H_bid(σ.identity, blind)` ([`Address::open`]).
-///   `blind` is supplied by the caller; `identity` is read from `state`, the
-///   account being credited — so knowing another account's identity and
-///   blinds proves nothing here.
-/// - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
-///   `key_of(c.identifier)` unset in the received-coins accumulator under
-///   the root `σ` commits to
-///   ([`SmtAccumulator::verify_compiled_non_inclusion`]) — the recipient is
-///   not double-receiving, whatever time or address the coin is presented
-///   with.
-/// - `c.anchor` sits in the receiver's own ledger history, in whichever
-///   direction — see `check_coin_anchor`. This is the relation's only tie
-///   to the ledger, and it is hash-only: no validator signature is verified
-///   here, or anywhere else in this module. Whether the anchor is a root the
-///   validator signed is the recipient's own check, made outside this
-///   relation ([`CoinProof::anchor_is_attested`]).
-///
-/// then `claimed` must equal `state` with `σ.receivedCoins.push(c)` — the
-/// coin as proven, time included — and `σ.balance += c.value`, and nothing
-/// else changed.
-///
-/// A ledger-state update can happen at any time, including on receipt, so a
-/// receiver behind the coin's anchor advances onto it in the same step.
-#[allow(clippy::too_many_arguments)]
-pub fn update_incoming_coin_accumulator(
-    state: super::Account,
-    claimed: AccountState,
-    coin_proof: CoinProof,
-    blind: Digest,
-    absence: CompiledNonInclusionProof,
-    ledger_consistency: impl Into<MmrConsistencyProof>,
-    uniqueness_window: u32,
-) -> Result<super::Account, RelationError> {
-    ensure(
-        state.verify(uniqueness_window),
-        "account validity proof does not verify",
-    )?;
-    ensure(
-        coin_proof.verify(uniqueness_window),
-        "coin proof does not verify",
-    )?;
-    let coin = coin_proof.credited();
-
-    ensure(
-        coin.recipient == Address::open(&state.state.identity, &blind),
-        "coin is not addressed to this account",
-    )?;
-    ensure(
-        SmtAccumulator::verify_compiled_non_inclusion(
-            &state.state.received_root().digest(),
-            &key_of(&coin.identifier),
-            &absence,
-        ),
-        "coin is not proven unreceived",
-    )?;
-
-    let mut expected = state.state;
-    expected.update_ledger_state(check_coin_anchor(
-        expected.ledger_state,
-        coin.anchor,
-        &ledger_consistency.into(),
-    )?);
-    // The same proof that showed the identifier absent yields the root with
-    // the coin's leaf inserted: the one way the received root moves.
-    expected.received = crate::claim::coin::CoinAccumulatorRoot(
-        SmtAccumulator::root_after_insert(
-            &expected.received.digest(),
-            &key_of(&coin.identifier),
-            &coin.received_leaf(),
-            &absence,
-        )
-        .expect("verified above"),
-    );
-    ensure(coin.amount.in_range(), "coin value out of range")?;
-    expected.balance = expected
-        .balance
-        .checked_add(coin.amount)
-        .ok_or(RelationError::Violated("balance out of range"))?;
-    ensure(
-        claimed == expected,
-        "claimed state does not match the incoming-coin update",
-    )?;
-
-    Ok(super::Account::from_transition(
-        claimed,
-        state.blind,
-        super::RelationProof::IncomingCoin(IncomingCoinProof),
-        uniqueness_window,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
     use crate::ledger::accumulator::Accumulator;
+    use crate::relations::{AccountProver, Mock, RelationError, coin::CoinProof};
     use crate::state::account::account_state::{received_coin_absence, received_coins_smt};
     use crate::{
         claim::coin::Coin,
@@ -182,8 +120,12 @@ mod tests {
         resource::{id::IDSeed, value::Value},
         vrpc::FullVrpc,
     };
+    use crate::{ledger::smt::CompiledNonInclusionProof, resource::id::Address};
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     /// A vRPC two nullifier-bearing blocks in, so there are two real roots to
     /// place a coin's anchor against and a real consistency proof between
@@ -265,30 +207,29 @@ mod tests {
         let mut other_window = proof.clone();
         other_window.uniqueness_window = B + 1;
         assert!(matches!(
-            update_incoming_coin_accumulator(
+            MOCK.receive(
                 state.clone(),
                 claimed.clone(),
                 other_window,
                 blind,
                 absence.clone(),
-                crate::ledger::mmr::MmrConsistencyProof::identity(),
-                B,
+                crate::ledger::mmr::MmrConsistencyProof::identity()
             ),
             Err(RelationError::Violated("coin proof does not verify"))
         ));
 
-        let account = update_incoming_coin_accumulator(
-            state,
-            claimed.clone(),
-            proof,
-            blind,
-            absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .receive(
+                state,
+                claimed.clone(),
+                proof,
+                blind,
+                absence,
+                crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
 
-        assert!(account.proof.verify(B));
+        assert!(MOCK.verify_account(&account.proof));
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.balance, Value(5));
         // What is credited is the finalised coin — time set — not the bare
@@ -325,16 +266,9 @@ mod tests {
         claimed.ledger_state = second;
 
         let absence = absence(&[], &proof);
-        let account = update_incoming_coin_accumulator(
-            state,
-            claimed.clone(),
-            proof,
-            blind,
-            absence,
-            consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .receive(state, claimed.clone(), proof, blind, absence, consistency)
+            .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -361,16 +295,9 @@ mod tests {
             .unwrap();
 
         let absence = absence(&[], &proof);
-        let account = update_incoming_coin_accumulator(
-            state,
-            claimed.clone(),
-            proof,
-            blind,
-            absence,
-            consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .receive(state, claimed.clone(), proof, blind, absence, consistency)
+            .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -389,14 +316,13 @@ mod tests {
         let claimed = state.state.clone();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -421,16 +347,9 @@ mod tests {
         claimed.ledger_state = first;
 
         let absence = absence(&[], &proof);
-        let account = update_incoming_coin_accumulator(
-            state,
-            claimed.clone(),
-            proof,
-            blind,
-            absence,
-            consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .receive(state, claimed.clone(), proof, blind, absence, consistency)
+            .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, first);
@@ -459,7 +378,7 @@ mod tests {
             .unwrap();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(state, claimed, proof, blind, absence, consistency, B)
+        MOCK.receive(state, claimed, proof, blind, absence, consistency)
             .unwrap();
     }
 
@@ -480,14 +399,13 @@ mod tests {
         claimed.ledger_state = second;
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -513,14 +431,13 @@ mod tests {
             .unwrap();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -534,14 +451,13 @@ mod tests {
         let claimed = state.state.clone();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             [9u8; 32],
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -566,14 +482,13 @@ mod tests {
         );
         let claimed = state.state.clone();
 
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -593,14 +508,13 @@ mod tests {
         claimed.balance = Value(999); // should be 5
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(
+        MOCK.receive(
             state,
             claimed,
             proof,
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }

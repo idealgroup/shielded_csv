@@ -71,7 +71,7 @@ pub fn sigil_anchored(i: u128, anchor: StateRoot) -> Sigil {
 /// A well-formed genesis `(ID, AccountState)` pair for `seed` at
 /// `ledger_state`, built via the wallet's own (canonical, un-inlined)
 /// derivations — the witness a real prover would present to
-/// [`crate::relations::state_transition::genesis::genesis`].
+/// [`crate::relations::AccountProver::genesis`].
 pub fn genesis_account_state_at(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountState) {
     let id = ID {
         randomness: seed,
@@ -99,11 +99,13 @@ pub fn genesis_account_at(
     ledger_state: StateRoot,
 ) -> (ID, crate::relations::state_transition::Account) {
     let (id, state) = genesis_account_state_at(seed, ledger_state);
-    let account = crate::relations::state_transition::genesis::genesis(
+    let account = crate::relations::AccountProver::genesis(
+        &crate::relations::Mock {
+            uniqueness_window: crate::parameters::UNIQUENESS_WINDOW,
+        },
         seed.salt(),
         state,
         0,
-        crate::parameters::UNIQUENESS_WINDOW,
     )
     .expect("fixture satisfies Genesis");
     (id, account)
@@ -120,7 +122,7 @@ pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Ac
     account.proof.finalised_index = account.state.finalised_index;
 }
 
-/// The state [`crate::relations::state_transition::ratchet::ratchet`] should
+/// The state [`crate::relations::AccountProver::ratchet`] should
 /// accept as the claimed successor of `finalised`, once the finalising sigil
 /// actually landed under `publication_root` and `new_nullifier` was freshly
 /// drawn for the next slot — the witness a real prover would present to it.

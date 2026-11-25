@@ -8,7 +8,7 @@
 //! publishing, that the sigil commits to a valid state and that its key was
 //! unpublished from the account anchor through the root `ℓ_t`; the statement
 //! exposes the sigil, `ℓ_t` and the state's sent-coin accumulator `(R, N)`.
-//! [`CoinProof::prove`] then checks the sigil landed under `ℓ_pub`
+//! [`AccountProver::coin_proof`] then checks the sigil landed under `ℓ_pub`
 //! ([`verify_sigil`]) and opens the coin's leaf under `R` at an index below
 //! `N`. Nothing in it needs the sender's account: whoever holds the prepared
 //! sigil and a publication proof can run it — the payee, from the
@@ -30,8 +30,8 @@
 //!
 //! The proof also carries the coin's index and opening, which the spec's
 //! wrapper would keep inside the circuit: with the recursive proof a stub,
-//! [`CoinProof::verify`] redoes the opening, hash-only, so a receiver checks
-//! something real.
+//! [`Mock`]'s [`AccountProver::verify_coin`] redoes the opening, hash-only,
+//! so a receiver checks something real.
 //!
 //! What a receiver checks beyond the proof is the anchor: that it is a root
 //! the ledger's validator stands behind (`CoinProof::anchor_is_attested`,
@@ -39,6 +39,22 @@
 //! that it sits in the receiving account's own history
 //! ([`super::state_transition::incoming_coin`] in the relation, the wallet's
 //! `receive_proof` outside it, both hash-only).
+//!
+//! The spec's account coin case ([`AccountProver::coin_proof`]): prove
+//! `witness.coin` finalised by the prepared sigil's publication.
+//!
+//! - The prepared sigil verifies: the predecessor, recursively.
+//! - [`verify_sigil`]: the sigil itself landed under `published_at`,
+//!   which extends the exclusion evidence's root, within `B` blocks of it
+//!   — so it is the first publication of its key since the account
+//!   anchor, and the state it commits to is finalised.
+//! - The coin's leaf opens at `index` under the sent root that state
+//!   committed to, below its count: the coin is in the finalised state.
+//!
+//! The public input is the prover's consensus window `B`. The statement
+//! carries the coin, `(R, N)`, `published_at`, and this window.
+//!
+//! [`verify_sigil`]: super::prepare_sigil::verify_sigil
 
 use serde::{Deserialize, Serialize};
 
@@ -48,13 +64,10 @@ use crate::{
         SigilInclusion, StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
     },
-    relations::{
-        RelationError, ensure,
-        prepare_sigil::{PreparedSigil, verify_sigil},
-    },
+    relations::{AccountProver, Mock, prepare_sigil::PreparedSigil},
 };
 
-/// The recursive proof of the coin relation — the PCD stub.
+/// [`Mock`]'s proof of the coin relation — the PCD stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoinRelationProof;
 
@@ -69,7 +82,8 @@ impl CoinRelationProof {
 /// Serialises to a hex string (like a coin code, just larger) for the
 /// handoff; see the `Display`/`FromStr` impls below.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoinProof {
+#[serde(bound = "")]
+pub struct CoinProof<P: AccountProver = Mock> {
     /// The coin as its sender addressed it and appended it to its sent
     /// coins: untimed, the leaf the opening proves.
     pub coin: Coin,
@@ -87,15 +101,15 @@ pub struct CoinProof {
     pub anchor: StateRoot,
     /// Consensus uniqueness window claimed in the proof statement.
     pub uniqueness_window: u32,
-    pub proof: CoinRelationProof,
+    pub proof: P::CoinProof,
 }
 
-/// The private inputs of [`CoinProof::prove`]: a prepared sigil, the
-/// evidence that it landed, and the coin's place in the sent coins it
+/// The private inputs of [`AccountProver::coin_proof`]: a prepared sigil,
+/// the evidence that it landed, and the coin's place in the sent coins it
 /// exposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoinWitness {
-    pub prepared: PreparedSigil,
+pub struct CoinWitness<P: AccountProver = Mock> {
+    pub prepared: PreparedSigil<P>,
     /// The publication proof of `prepared.sigil`.
     pub publication: SigilInclusion,
     /// `ℓ_pub`: the root `publication` verifies under, which the prover has
@@ -110,57 +124,10 @@ pub struct CoinWitness {
     pub opening: MmrInclusionProof,
 }
 
-impl CoinProof {
-    /// The spec's account coin case: prove `witness.coin` finalised by the
-    /// prepared sigil's publication.
-    ///
-    /// - The prepared sigil verifies: the predecessor, recursively.
-    /// - [`verify_sigil`]: the sigil itself landed under `published_at`,
-    ///   which extends the exclusion evidence's root, within `B` blocks of it
-    ///   — so it is the first publication of its key since the account
-    ///   anchor, and the state it commits to is finalised.
-    /// - The coin's leaf opens at `index` under the sent root that state
-    ///   committed to, below its count: the coin is in the finalised state.
-    ///
-    /// `uniqueness_window` is the consensus window `B`, a public input. The
-    /// statement carries the coin, `(R, N)`, `published_at`, and this window.
-    pub fn prove(witness: CoinWitness, uniqueness_window: u32) -> Result<Self, RelationError> {
-        let CoinWitness {
-            prepared,
-            publication,
-            published_at,
-            chain,
-            coin,
-            index,
-            opening,
-        } = witness;
-        verify_sigil(
-            &prepared,
-            &publication,
-            &published_at,
-            &chain,
-            uniqueness_window,
-        )?;
-        let proof = Self {
-            coin,
-            index,
-            opening,
-            sent_root: prepared.sent_root,
-            sent_count: prepared.sent_count,
-            anchor: published_at,
-            uniqueness_window,
-            proof: CoinRelationProof,
-        };
-        ensure(
-            proof.opens(),
-            "coin does not open below the prepared sigil's sent count",
-        )?;
-        Ok(proof)
-    }
-
+impl<P: AccountProver> CoinProof<P> {
     /// The hash-only half of the statement: the coin, untimed as its sender
     /// holds it, opens at `index` under `sent_root`, below `sent_count`.
-    fn opens(&self) -> bool {
+    pub(crate) fn opens(&self) -> bool {
         !self.coin.is_finalised()
             && self.index < self.sent_count
             && MmrAccumulator::verify_inclusion_at(
@@ -189,19 +156,6 @@ impl CoinProof {
     pub fn credited(&self) -> Coin {
         self.coin.anchored(self.time())
     }
-
-    /// The spec's "recursively verify incoming coin proof π_c": the proof
-    /// holds (the PCD stub), the statement uses the verifier's consensus
-    /// window, and the coin's leaf opens at `index` against the
-    /// sent root below the count the statement carries
-    /// ([`MmrAccumulator::verify_inclusion_at`]). All hash-only, so a
-    /// relation can make them; whether the anchor is real is the receiver's
-    /// check, out of circuit.
-    pub fn verify(&self, uniqueness_window: u32) -> bool {
-        self.uniqueness_window == uniqueness_window
-            && self.proof.verify(uniqueness_window)
-            && self.opens()
-    }
 }
 
 #[cfg(test)]
@@ -209,9 +163,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::claim::coin::{CoinHandoff, PendingCoin};
     use crate::claim::sigil::Nullifier;
+    use crate::relations::RelationError;
     use crate::{
         ledger::StateRoot,
-        relations::prepare_sigil::prepare_sigil,
         resource::{
             id::{Address, IDSeed},
             value::Value,
@@ -222,6 +176,9 @@ pub(crate) mod tests {
     };
 
     pub(crate) const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    pub(crate) const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     pub(crate) fn coin(i: u8) -> Coin {
         Coin {
@@ -261,16 +218,16 @@ pub(crate) mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .expect("the exclusion root extends the account's ledger state");
-        let prepared = prepare_sigil(
-            &account,
-            7,
-            signed,
-            range.root,
-            &range.range,
-            &ledger_consistency.proof,
-            B,
-        )
-        .unwrap();
+        let prepared = MOCK
+            .prepare_sigil(
+                &account,
+                7,
+                signed,
+                range.root,
+                &range.range,
+                &ledger_consistency.proof,
+            )
+            .unwrap();
         vrpc.ingest_block(2, [bundle(&[signed])]);
         let publication = vrpc
             .inclusion(signed.nullifier())
@@ -317,8 +274,8 @@ pub(crate) mod tests {
     #[test]
     fn the_statement_is_the_coin_the_sent_coins_and_the_publication_root() {
         let landed = landed(&[coin(5), coin(4), coin(6)]);
-        let proof = CoinProof::prove(landed.witness(1), B).unwrap();
-        assert!(proof.verify(B));
+        let proof = MOCK.coin_proof(landed.witness(1)).unwrap();
+        assert!(MOCK.verify_coin(&proof));
         assert_eq!(proof.coin, coin(4));
         assert_eq!(proof.index, 1);
         assert_eq!(proof.sent_root, landed.prepared.sent_root);
@@ -345,12 +302,22 @@ pub(crate) mod tests {
     #[test]
     fn rejects_a_prepared_or_completed_coin_for_another_window() {
         let landed = landed(&[coin(4)]);
-        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
-        assert!(proof.verify(B));
-        assert!(!proof.verify(B + 1));
-        assert!(!landed.pending(0).verify(B + 1));
+        let proof = MOCK.coin_proof(landed.witness(0)).unwrap();
+        assert!(MOCK.verify_coin(&proof));
+        assert!(
+            !Mock {
+                uniqueness_window: B + 1
+            }
+            .verify_coin(&proof)
+        );
+        assert!(!landed.pending(0).verify(&Mock {
+            uniqueness_window: B + 1
+        }));
         assert!(matches!(
-            CoinProof::prove(landed.witness(0), B + 1),
+            Mock {
+                uniqueness_window: B + 1
+            }
+            .coin_proof(landed.witness(0)),
             Err(RelationError::Violated(
                 "prepared sigil proof does not verify"
             ))
@@ -358,10 +325,17 @@ pub(crate) mod tests {
 
         let mut no_window = proof;
         no_window.uniqueness_window = 0;
-        assert!(!no_window.verify(0));
+        assert!(
+            !Mock {
+                uniqueness_window: 0
+            }
+            .verify_coin(&no_window)
+        );
         let mut pending = landed.pending(0);
         pending.prepared.uniqueness_window = 0;
-        assert!(!pending.verify(0));
+        assert!(!pending.verify(&Mock {
+            uniqueness_window: 0
+        }));
     }
 
     /// Every coin of one finalisation proves under the same prepared sigil
@@ -370,7 +344,7 @@ pub(crate) mod tests {
     fn one_landed_sigil_proves_every_coin_it_finalised() {
         let landed = landed(&[coin(5), coin(4), coin(6)]);
         let proofs: Vec<CoinProof> = (0..3)
-            .map(|i| CoinProof::prove(landed.witness(i), B).unwrap())
+            .map(|i| MOCK.coin_proof(landed.witness(i)).unwrap())
             .collect();
         for (i, proof) in proofs.iter().enumerate() {
             assert_eq!(proof.coin, landed.coins[i]);
@@ -388,10 +362,10 @@ pub(crate) mod tests {
     #[test]
     fn the_coin_opens_against_the_prepared_sigils_sent_root() {
         let landed = landed(&[coin(5), coin(4), coin(6)]);
-        let proof = CoinProof::prove(landed.witness(1), B).unwrap();
+        let proof = MOCK.coin_proof(landed.witness(1)).unwrap();
         let refused = |witness: CoinWitness| {
             assert!(matches!(
-                CoinProof::prove(witness, B),
+                MOCK.coin_proof(witness),
                 Err(RelationError::Violated(
                     "coin does not open below the prepared sigil's sent count"
                 ))
@@ -414,10 +388,10 @@ pub(crate) mod tests {
 
         let mut elsewhere = proof.clone();
         elsewhere.sent_root = CoinAccumulatorRoot([8u8; 32]);
-        assert!(!elsewhere.verify(B));
+        assert!(!MOCK.verify_coin(&elsewhere));
         let mut beyond = proof.clone();
         beyond.sent_count = 1;
-        assert!(!beyond.verify(B));
+        assert!(!MOCK.verify_coin(&beyond));
     }
 
     /// A coin at or past the exposed count is not in the finalised state —
@@ -426,15 +400,15 @@ pub(crate) mod tests {
     #[test]
     fn only_coins_below_the_sent_count_prove() {
         let landed = landed(&[coin(4), coin(5)]);
-        assert!(CoinProof::prove(landed.witness(0), B).is_ok());
-        assert!(CoinProof::prove(landed.witness(1), B).is_ok());
+        assert!(MOCK.coin_proof(landed.witness(0)).is_ok());
+        assert!(MOCK.coin_proof(landed.witness(1)).is_ok());
         let later = [coin(4), coin(5), coin(6)];
         let mut witness = landed.witness(1);
         witness.coin = later[2];
         witness.index = 2;
         witness.opening = sent_coin_opening(&later, 2).unwrap();
         assert!(matches!(
-            CoinProof::prove(witness, B),
+            MOCK.coin_proof(witness),
             Err(RelationError::Violated(
                 "coin does not open below the prepared sigil's sent count"
             ))
@@ -450,7 +424,7 @@ pub(crate) mod tests {
         let mut unchained = landed.witness(0);
         unchained.chain = MmrConsistencyProof::identity();
         assert!(matches!(
-            CoinProof::prove(unchained, B),
+            MOCK.coin_proof(unchained),
             Err(RelationError::Violated(
                 "publication root does not extend the exclusion proof's root"
             ))
@@ -459,7 +433,7 @@ pub(crate) mod tests {
         let mut other = landed.witness(0);
         other.publication.record.commitment =
             crate::claim::sigil::AccountStateCommitment::dummy(99);
-        assert!(CoinProof::prove(other, B).is_err());
+        assert!(MOCK.coin_proof(other).is_err());
     }
 
     /// The wire bytes of both handoffs, of the prepared sigil and of an
@@ -469,7 +443,7 @@ pub(crate) mod tests {
     fn handoff_and_statement_encodings_are_pinned() {
         let pin = |bytes: Vec<u8>| (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes)));
         let landed = landed(&[coin(5), coin(4)]);
-        let proof = CoinProof::prove(landed.witness(1), B).unwrap();
+        let proof = MOCK.coin_proof(landed.witness(1)).unwrap();
         let pending = landed.pending(1);
         let (_, account) =
             crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());

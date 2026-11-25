@@ -100,10 +100,16 @@ the archive over all history; the wallet asks both through one layer (see
 `crates/wallet/src/service/proofs.rs` (`Proofs::consistency`).
 
 Each wallet transition runs the spec relation that checks it
-(`crates/core/src/relations/state_transition`): genesis at creation, the
-outgoing-coin relation on a send, the incoming-coin relation on a receive,
-update ledger state, and ratchet, plus the spec's PrepareSigil at
-`finalise`. The wallet persists the latest account proof, whose statement
+(`crates/core/src/relations/state_transition`) through the wallet's prover
+(`Wallet<P: AccountProver = Mock>`, which holds it beside the account and does
+not persist it): genesis at creation, the outgoing-coin relation on a send,
+the incoming-coin relation on a receive, update ledger state, and ratchet,
+plus the spec's PrepareSigil at `finalise`. The wallet makes its own checks,
+builds the next state with the `AccountState` method, has the prover prove
+it, and stores the returned state and proof only if the prover accepts. A
+keyfile or backup is loaded with `Mock` under the window its account proof
+carries; `finalise`, `ratchet` and `coin_proof` refuse a caller's window
+other than the account's. The wallet persists the latest account proof, whose statement
 carries the complete output commitment and latest ledger root of that
 transition. With recursive verification stubbed, `Wallet::build` checks the
 stored proof's ledger root, anchor, sent root and finalised index against the
@@ -113,7 +119,7 @@ The next checked transition records its own output commitment and ledger root.
 
 The pending sigil is kept **prepared** in a `PreparedSigil`, which contains
 the sigil, exclusion root `ℓ_t` and its ordinal, and sent root and count.
-`prepare_sigil` checks the account proof with the stub and opens the sigil's
+`prepare_sigil` decides the account proof with the prover and opens the sigil's
 commitment to the state using the wallet's stored blind. It also checks the
 key, exclusion range, and a private MMR consistency proof from the state's
 `ledger_state` to `ℓ_t`. `Wallet::finalise` requires those two roots to be equal

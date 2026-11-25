@@ -43,6 +43,7 @@ use crate::{
         sigil::Signature,
     },
     hash::{Digest, hash_bytes},
+    relations::{AccountProver, Mock},
     resource::{
         id::{Address, PublicKey, tag},
         value::Value,
@@ -529,8 +530,9 @@ impl WithdrawalPolicy {
 /// Serialises to a hex string, like a handoff, for the submission; see the
 /// `Display`/`FromStr` impls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WithdrawalClaim {
-    pub handoff: CoinHandoff,
+#[serde(bound = "")]
+pub struct WithdrawalClaim<P: AccountProver = Mock> {
+    pub handoff: CoinHandoff<P>,
     pub opening: WithdrawalOpening,
 }
 
@@ -562,7 +564,7 @@ impl std::fmt::Display for ClaimError {
 
 impl std::error::Error for ClaimError {}
 
-impl WithdrawalClaim {
+impl<P: AccountProver> WithdrawalClaim<P> {
     /// The coin claimed, untimed as its sender holds it.
     pub fn coin(&self) -> &Coin {
         self.handoff.coin()
@@ -572,12 +574,15 @@ impl WithdrawalClaim {
     pub fn key(&self) -> Digest {
         withdrawal_key(self.coin())
     }
+}
 
+impl WithdrawalClaim {
     /// What the bridge checks on submission, besides the receipt (checked
     /// against the key its network pins, which no relation holds) and its
     /// paid set: the handoff verifies as a payee would verify it, the
     /// opening is of the coin's recipient, and the destination and value pass
-    /// `policy`. The handoff is checked against the bridge's consensus window.
+    /// `policy`. The handoff is decided by the mock prover under the bridge's
+    /// consensus window.
     /// Lightning syntax, canonical encoding and safe value conversion
     /// are checked here; runtime admission separately checks network and expiry.
     /// This is necessary proof/policy validation, not evidence that a payout
@@ -587,9 +592,10 @@ impl WithdrawalClaim {
         policy: &WithdrawalPolicy,
         uniqueness_window: u32,
     ) -> Result<(), ClaimError> {
+        let prover = Mock { uniqueness_window };
         let verifies = match &self.handoff {
-            CoinHandoff::Proof(proof) => proof.verify(uniqueness_window),
-            CoinHandoff::Pending(pending) => pending.verify(uniqueness_window),
+            CoinHandoff::Proof(proof) => prover.verify_coin(proof),
+            CoinHandoff::Pending(pending) => pending.verify(&prover),
         };
         if !verifies {
             return Err(ClaimError::HandoffRejected);
@@ -713,13 +719,15 @@ mod tests {
     use crate::{
         claim::{coin::PendingCoin, sigil::Nullifier},
         ledger::StateRoot,
-        relations::prepare_sigil::prepare_sigil,
         resource::id::IDSeed,
         state::account::account_state::sent_coin_opening,
         testing::{bundle, sigil},
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     fn invoice(currency: Currency, amount: Option<u64>, expiry: u64) -> String {
         let mut builder = lightning_invoice::InvoiceBuilder::new(currency)
@@ -1035,16 +1043,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(
-            &account,
-            7,
-            signed,
-            range.root,
-            &range.range,
-            &ancestry.proof,
-            B,
-        )
-        .unwrap();
+        let prepared = MOCK
+            .prepare_sigil(
+                &account,
+                7,
+                signed,
+                range.root,
+                &range.range,
+                &ancestry.proof,
+            )
+            .unwrap();
         PendingCoin {
             prepared,
             coin: coins[index],
