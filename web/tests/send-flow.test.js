@@ -63,6 +63,9 @@ const decide = (book, requested, parse) => async text => {
   return { payee: named, attribution: payee && !payee.pending ? named : null };
 };
 
+const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
+const PAY = /^Pay (.*)$/;
+
 async function harness({ book = defaultBook, requested = [], start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
@@ -110,7 +113,6 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
-      if (name.includes("modal")) return { Modal: ({ open, children, onClose }) => open ? React.createElement("section", null, children, React.createElement("button", { onClick: onClose }, "Close modal")) : null };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
       if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled }) => {
         // As the real control does, keep the last handler it was rendered
@@ -147,8 +149,23 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
     checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
     lastCheck() { assert.ok(checks.length, "unlock step shown"); return checks.at(-1); },
     buttons(label) { return [...host.querySelectorAll("button")].filter(button => button.getAttribute("aria-label") === label || button.textContent === label); },
-    button(label) { return [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
-    async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
+    // A kept payment's row opens its Edit ("Change the payment to …") and
+    // Remove ("Remove the payment to …"): until it is opened, the row stands
+    // for them, and clicking one opens the row first.
+    // Choosing the first payee, a contact's row opens its Send ("Send to …"),
+    // Request and Edit; choosing another, a tap ("Pay …") picks it at once.
+    // "Pay …" stands for either.
+    button(label) {
+      const pay = typeof label === "string" && label.match(PAY);
+      return this.buttons(label)[0]
+        ?? (PAYEE_ACTION.test(label) ? this.buttons(`Payment to ${label.match(PAYEE_ACTION)[1]}`)[0] : undefined)
+        ?? (pay ? this.buttons(`Send to ${pay[1]}`)[0] ?? this.buttons(pay[1]).find(button => button.hasAttribute("aria-expanded")) : undefined);
+    },
+    async pay(name) { await this.click(`Pay ${name}`); },
+    async click(label) {
+      if (typeof label === "string" && PAYEE_ACTION.test(label) && !this.buttons(label)[0]) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
+      if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
+      const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
     async scan(value) { assert.ok(scanner, "scanner mounted"); await act(async () => { scanner.onResult(value); await tick(); }); },
     entered() { return [...[...host.querySelectorAll('[aria-label="Requests entered"] li')].map(row => row.textContent), host.querySelector("textarea")?.value]; },
@@ -163,7 +180,8 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
         await tick();
       });
     },
-    async pasteFromClipboard() { await this.type(await clipboard()); },
+    // The Paste tile reads the clipboard into the field and takes it.
+    async pasteFromClipboard() { await this.click("Paste"); await this.settle(() => {}); },
     async type(value) { await this.click("Paste"); await this.fill(value); await this.click("Done"); },
     async finishNavigation() { await this.settle(() => { for (const [timer, finish] of navigationTimers) { navigationTimers.delete(timer); finish(); } }); },
     async close() { await act(async () => { root.unmount(); await tick(); }); host.remove(); },
@@ -222,7 +240,7 @@ test("Send: list errors identify original lines and leave existing payments inta
     },
   });
   try {
-    await app.click("Pay Alice");
+    await app.pay("Alice");
     await app.click("5");
     await app.click("Add another payment");
     await app.pasteFromClipboard();
@@ -233,7 +251,7 @@ test("Send: list errors identify original lines and leave existing payments inta
       "Entry 4: Duplicate recipient",
       "Entry 5: Use a Glass payment request",
     ]);
-    assert.ok(app.button("Change the payment to Alice"));
+    assert.ok(app.button("Back"), "Alice stays kept on the pad");
     assert.equal(app.button("Slide to send 3 payments"), undefined);
     assert.equal(app.sent.length, 0);
 
@@ -257,7 +275,7 @@ test("Send: a late pasted list cannot replace recipient selection after leaving 
   const app = await harness({ clipboard: async () => "alice\nbob", parseRequest: () => parsing.promise });
   try {
     await app.pasteFromClipboard();
-    await app.click("Close modal");
+    await app.click("Contact list");
     await app.click("Scan");
     await app.settle(() => parsing.resolve(invoice("alice")));
     assert.ok(app.button("Scanner back"));
@@ -266,21 +284,21 @@ test("Send: a late pasted list cannot replace recipient selection after leaving 
   } finally { await app.close(); }
 });
 
-test("Send: a late list cannot restore a payment removed during its read", async () => {
+test("Send: a list still being read when Back returns to the pad does not land", async () => {
   const parsing = deferred();
   const app = await harness({
     clipboard: async () => "bob\ncara",
     parseRequest: async value => value === "alice" ? invoice("alice") : parsing.promise,
   });
   try {
-    await app.click("Pay Alice");
+    await app.pay("Alice");
     await app.click("5");
     await app.click("Add another payment");
     await app.pasteFromClipboard();
-    await app.click("Remove the payment to Alice");
+    await app.click("Back");
     await app.settle(() => parsing.resolve(invoice("bob")));
-    assert.equal(app.button("Change the payment to Alice"), undefined);
-    assert.deepEqual(app.entered(), ["bob", "cara"]);
+    assert.ok(app.button("Payment to Alice"), "back on the pad with Alice");
+    assert.equal(app.button("Payment to bob…bob"), undefined, "the abandoned list adds nothing");
   } finally { await app.close(); }
 });
 
@@ -297,24 +315,6 @@ test("Send: a list corrected to one other destination is read on its own", async
     assert.equal(app.host.querySelector("textarea"), null);
     assert.doesNotMatch(app.host.textContent, /Entry 1/);
     assert.equal(app.button("Paste"), undefined, "the withdrawal is on the pad");
-  } finally { await app.close(); }
-});
-
-test("Send: removing a kept payment leaves a single request read running", async () => {
-  const parsing = deferred();
-  const app = await harness({
-    clipboard: async () => "bob",
-    parseRequest: async value => value === "alice" ? invoice("alice") : parsing.promise,
-  });
-  try {
-    await app.click("Pay Alice");
-    await app.click("5");
-    await app.click("Add another payment");
-    await app.pasteFromClipboard();
-    await app.click("Remove the payment to Alice");
-    await app.settle(() => parsing.resolve(invoice("bob")));
-    assert.equal(app.button("Change the payment to Alice"), undefined);
-    assert.ok(app.button("Slide to send"), "the request being read reaches the pad");
   } finally { await app.close(); }
 });
 
@@ -409,7 +409,8 @@ test("Send: a Bitcoin address already withdrawn to is warned of, and used only w
     await app.click("Use a new address");
     assert.doesNotMatch(app.host.textContent, /You already withdrew/);
     assert.equal(app.button("Use anyway"), undefined);
-    await app.type("bc1-fresh"); await app.click("5");
+    // The field it was pasted into stays open for the new one.
+    await app.fill("bc1-fresh"); await app.click("Done"); await app.click("5");
     await app.click("Slide to withdraw");
     assert.equal(app.sent[0]?.withdraw?.to, "bc1-fresh");
     assert.equal(app.sent[0].withdraw.reuse, undefined);
@@ -515,12 +516,12 @@ test("Send: a recipient added again after a pasted list is refused at the slide"
     await app.click("Change the payment to bob…bob");
     await app.click("2");
     await app.click("Add another payment");
-    await app.click("Pay Alice");
+    await app.pay("Alice");
     await app.click("3");
     await app.click("Slide to send 3 payments");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /Two payments have the same recipient/);
-    await app.click(app.buttons("Remove the payment to Alice")[0]);
+    await app.click("Remove the payment to Alice");
     assert.doesNotMatch(app.host.textContent, /Two payments have the same recipient/, "removing a duplicate retires the refusal");
     await app.click("Slide to send 2 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [["bob", 2], ["alice", 3]]);
@@ -541,7 +542,7 @@ test("Send: a corrected list's last line that does not read stays in the field",
 test("Send: a failed correction keeps list checks and the text for the next one", async () => {
   const app = await harness({ clipboard: async () => "not-a-request\nalso-not" });
   try {
-    await app.click("Pay Alice");
+    await app.pay("Alice");
     await app.click("5");
     await app.click("Add another payment");
     await app.pasteFromClipboard();
@@ -606,7 +607,7 @@ for (const isBitcoin of [false, true]) {
   });
 }
 
-test("Send: Paste opens the focused request modal without waiting for clipboard access", async () => {
+test("Send: Paste opens the focused request field without waiting for clipboard access", async () => {
   let reads = 0;
   const app = await harness({ clipboard: () => { reads++; return new Promise(() => {}); } });
   try {
@@ -616,10 +617,56 @@ test("Send: Paste opens the focused request modal without waiting for clipboard 
     assert.ok(field);
     assert.equal(document.activeElement, field);
     assert.equal(field.value, "");
-    assert.equal(reads, 0);
+    assert.equal(reads, 1, "the clipboard is asked for, and the field does not wait on it");
     await app.fill("alice");
     await app.click("Done");
     assert.ok(app.button("Slide to send"));
+  } finally { await app.close(); }
+});
+
+test("Send: Paste takes what the clipboard holds as Done would, unless the field was typed in or closed meanwhile", async () => {
+  const taken = await harness({ clipboard: async () => "alice" });
+  try {
+    await taken.pasteFromClipboard();
+    assert.ok(taken.button("Slide to send"), "the clipboard's request is on the pad");
+  } finally { await taken.close(); }
+  for (const typed of ["bo", "bob,"]) {
+    const clipboard = deferred();
+    const app = await harness({ clipboard: () => clipboard.promise });
+    try {
+      await app.click("Paste");
+      await app.fill(typed);
+      await app.settle(() => clipboard.resolve("alice"));
+      assert.equal(app.button("Slide to send"), undefined, "what was typed is not replaced and nothing is submitted");
+      assert.deepEqual(app.entered(), typed === "bo" ? ["bo"] : ["bob", ""], typed === "bo" ? "a draft counts" : "an entry finished counts");
+    } finally { await app.close(); }
+  }
+  const clipboard = deferred();
+  const closed = await harness({ clipboard: () => clipboard.promise });
+  try {
+    await closed.click("Paste");
+    await closed.click("Contact list");
+    assert.equal(closed.host.querySelector("textarea"), null);
+    await closed.settle(() => clipboard.resolve("alice"));
+    assert.equal(closed.button("Slide to send"), undefined, "a field closed takes nothing");
+    assert.equal(closed.host.querySelector("textarea"), null);
+    assert.ok(closed.button("Alice"), "the contacts stay");
+  } finally { await closed.close(); }
+});
+
+test("Send: Back from choosing the next payee returns to the pad with the last payee kept", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await app.pay("Alice"); await app.click("2");
+    await app.click("Add another payment");
+    await app.type("bob"); await app.click("3");
+    await app.click("Add another payee");
+    assert.equal(app.button("Payment to Alice"), undefined, "choosing: the payees kept are not listed");
+    await app.click("Back");
+    assert.ok(app.button("Payment to Alice") && app.button("Payment to bob…bob"), "both kept payees are back");
+    assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the last one kept is on the pad");
+    await app.click("Slide to send 2 payments");
+    assert.equal(JSON.stringify(app.sent[0].batch.map(p => [p.address, p.amount])), '[["alice",2],["bob",3]]', "the unfinished choice is dropped");
   } finally { await app.close(); }
 });
 
@@ -630,14 +677,14 @@ for (const kind of ["withdrawal"]) {
     const options = { draft, withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: () => status.promise } };
     const first = await harness(options);
     try {
-      await first.click("Pay Alice"); await first.click("2"); await first.click("Add another payment");
+      await first.pay("Alice"); await first.click("2"); await first.click("Add another payment");
       await first.type("bc1-target");
       await first.click("3");
     } finally { await first.close(); }
     const app = await harness(options);
     try {
       await app.settle(() => status.reject(new Error("Bridge unavailable")));
-      await app.click("Change the payment to Alice");
+      await app.click("Back");
       const confirm = app.button("Slide to send") ?? app.button("Slide to send 2 payments");
       assert.ok(confirm, "kept payment can still be confirmed");
       await app.click(confirm);
@@ -687,7 +734,7 @@ test("Send: a background refusal before navigation keeps the payment on the pad 
     return { accepted: true };
   } });
   try {
-    await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
+    await app.pay("Alice"); await app.click("5"); await app.click("Slide to send");
     assert.equal(app.button("Slide to send").getAttribute("data-confirmed-label"), "Sending");
     await app.click("Slide to send");
     assert.equal(app.sent.length, 1, "an accepted in-flight task prevents another submission");
@@ -717,7 +764,7 @@ for (const kind of ["ordinary payment", "batch", "withdrawal"]) {
     });
     try {
       if (kind === "withdrawal") await app.type("bc1-target");
-      else await app.click("Pay Alice");
+      else await app.pay("Alice");
       await app.click(kind === "batch" ? "2" : "5");
       if (kind === "batch") {
         await app.click("Add another payment"); await app.type("original"); await app.click("3");
@@ -742,7 +789,7 @@ test("Send: a rejected handoff shows its reason on the pad without consuming the
   const reason = "Wallet changed; retry with the current wallet";
   const app = await harness({ onSend: () => ({ accepted: false, reason }) });
   try {
-    await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
+    await app.pay("Alice"); await app.click("5"); await app.click("Slide to send");
     assert.match(app.host.textContent, /Wallet changed; retry with the current wallet/);
     assert.ok(app.button("Slide to send"));
     assert.ok(app.draft.current, "a payment known not to have been made stays available to correct");
@@ -792,7 +839,7 @@ for (const acknowledgement of [undefined, true]) {
   test(`Send: ${acknowledgement === undefined ? "an absent" : "a boolean"} acknowledgement cannot claim a payment was accepted`, async () => {
     const app = await harness({ onSend: () => acknowledgement });
     try {
-      await app.click("Pay Alice"); await app.click("5"); await app.click("Slide to send");
+      await app.pay("Alice"); await app.click("5"); await app.click("Slide to send");
       assert.ok(app.draft.current, "handoff requires an explicit acceptance result");
       await app.finishNavigation();
       assert.equal(app.done(), 0);
@@ -806,7 +853,7 @@ test("Send: choosing a replacement payee on the first step detaches the original
     return invoice(value);
   } });
   try {
-    await app.click("Pay Alice");
+    await app.pay("Alice");
     await app.click("Delete"); await app.click("3"); await app.click("Slide to send");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].address, "alice");
@@ -832,7 +879,7 @@ for (const made of [false, true]) {
       await app.click("Gift"); await app.click("5");
       if (made) { await app.click("Slide to send a gift"); await app.click("Gift back"); }
       else await app.click("Back");
-      await app.click("Pay Alice"); await app.click("Slide to send");
+      await app.pay("Alice"); await app.click("Slide to send");
       assert.equal(app.sent.length, 0, "the gift amount belongs only to that gift");
       await app.click("3"); await app.click("Slide to send");
       assert.equal(app.sent.length, 1);
@@ -865,7 +912,7 @@ test("Send: an invalid submitted request keeps its text and error for correction
   } finally { await app.close(); }
 });
 
-test("Send: a withdrawal's Paste opens the focused field without reading the clipboard", async () => {
+test("Send: a withdrawal's Paste opens the focused field and takes what the clipboard holds", async () => {
   let reads = 0;
   const app = await harness({
     start: { withdraw: true },
@@ -874,13 +921,8 @@ test("Send: a withdrawal's Paste opens the focused field without reading the cli
   });
   try {
     await app.click("Paste");
-    assert.equal(reads, 0, "the clipboard is left to the field's own paste");
-    const input = app.host.querySelector("input");
-    assert.ok(input, "the address field opens at once");
-    assert.equal(input.value, "");
-    assert.ok(document.activeElement === input, "focused in the tap, so the keyboard and its paste menu come up");
-    await app.fill("bc1-target"); await app.click("Done");
-    assert.ok(app.button("Slide to withdraw"));
+    assert.equal(reads, 1);
+    assert.ok(app.button("Slide to withdraw"), "the address the clipboard held is taken");
   } finally { await app.close(); }
 });
 
@@ -1101,17 +1143,17 @@ test("Send: Lightning preview checks the bridge network before confirmation", as
   } finally { await app.close(); }
 });
 
-test("Send: paying a contact tells them nothing unless the payer opts in", async () => {
-  for (const tell of [false, true]) {
+test("Send: paying a contact tells them who paid unless the payer turns it off", async () => {
+  for (const tell of [true, false]) {
     const app = await harness();
     try {
-      await app.click("Pay Alice"); await app.click("5");
-      assert.ok(app.button("Tell Alice it was me"), "a contact's card offers the opt-in");
+      await app.pay("Alice"); await app.click("5");
+      assert.ok(app.button("Tell Alice it was me"), "a contact's card offers the switch");
       assert.ok(app.button("Change the payment to Alice"));
-      if (tell) await app.click("Tell Alice it was me");
+      if (!tell) await app.click("Tell Alice it was me");
       await app.click("Slide to send");
       assert.equal(app.sent[0].address, "alice");
-      assert.equal(app.sent[0].tell, tell, tell ? "the opt-in is passed on" : "anonymous by default");
+      assert.equal(app.sent[0].tell, tell, tell ? "told by default" : "anonymous once turned off");
     } finally { await app.close(); }
   }
 });
@@ -1123,7 +1165,7 @@ test("Send: a request a contact sent offers the opt-in, and one nobody vouches f
     assert.ok(app.button("Tell Alice it was me"));
     assert.ok(app.button("Change the payment to Alice"));
     await app.click("Slide to send");
-    assert.equal(app.sent[0].tell, false);
+    assert.equal(app.sent[0].tell, true, "told by default");
   } finally { await app.close(); }
   const stranger = await harness({ requested: [{ request: "alice-request", from: 1, fromName: "Alice", address: "a1" }], parseRequest: async value => invoice(value) });
   try {
@@ -1148,7 +1190,6 @@ test("Send: the opt-in names the contact the wallet attributes the payment to, a
     assert.ok(app.button("Tell Alice it was me"));
     assert.equal(app.button("Tell Carol it was me"), undefined);
     assert.ok(app.button("Change the payment to Alice"));
-    await app.click("Tell Alice it was me");
     await app.click("Slide to send");
     assert.equal(app.sent[0].tell, true);
   } finally { await app.close(); }
@@ -1211,7 +1252,10 @@ const replaced = ({ clipboard }) => {
 };
 
 test("Send: an answer for a request replaced since names nothing on the pad", async () => {
-  const { late, aliceAnswer, shopAnswer, options } = replaced({ clipboard: async () => "alice\nbob" });
+  // The clipboard gives the list once: the Paste that opens the field to
+  // type the shop's request in reads nothing.
+  const lists = ["alice\nbob"];
+  const { late, aliceAnswer, shopAnswer, options } = replaced({ clipboard: async () => lists.shift() ?? "" });
   const app = await harness(options);
   try {
     await app.pasteFromClipboard();
@@ -1237,9 +1281,10 @@ test("Send: an answer for a request replaced since names no pasted payment", asy
   try {
     await app.pasteFromClipboard();
     await app.click("5");
-    await app.click("Add another payment");
     await app.click("Remove the payment to alice…alice");
     // The shop's pasted payment comes onto the pad in its place.
+    await app.click("5");
+    await app.click("Add another payment");
     await app.pasteFromClipboard();
     await app.settle(() => late.alice.resolve(aliceAnswer));
     await app.settle(() => late.shop.resolve(shopAnswer));
@@ -1270,14 +1315,52 @@ test("Send: Settings, in the foot of the contacts, hold the share-my-card switch
   } finally { await stranger.close(); }
 });
 
-test("Send: the opt-in belongs to its own payment among several", async () => {
+test("Send: + under the payees adds another, a payee's row opens Edit and Remove, and Cancel starts over", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
-    await app.click("Pay Alice"); await app.click("2"); await app.click("Tell Alice it was me");
+    assert.equal(app.buttons("Pay Alice").length, 0, "the first payee: a contact's row opens its actions");
+    await app.click("Alice");
+    assert.ok(app.buttons("Send to Alice")[0] && app.buttons("Request from Alice")[0] && app.buttons("Edit Alice")[0]);
+    await app.click("Send to Alice"); await app.click("2");
+    await app.click("Add another payee");
+    assert.ok(app.button("Back"), "choosing the next payee");
+    assert.ok(app.buttons("Pay Alice")[0], "another payee: a tap picks the contact at once");
+    assert.equal(app.buttons("Send to Alice").length, 0);
+    assert.equal(app.button("Payment to Alice"), undefined, "the payees kept wait on the pad, unseen");
+    await app.type("bob"); await app.click("3");
+    assert.equal(app.buttons("Remove the payment to Alice").length, 0, "no × on a row: its actions open with it");
+    await app.click("Payment to Alice");
+    assert.ok(app.buttons("Change the payment to Alice")[0] && app.buttons("Remove the payment to Alice")[0]);
+    await app.click("Remove the payment to Alice");
+    assert.equal(app.button("Payment to Alice"), undefined);
+    await app.click("Cancel the payment");
+    assert.equal(app.button("Payment to bob…bob"), undefined, "every payment kept is dropped");
+    assert.ok(app.button("Pay Alice"), "back to choosing a payee");
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: the switch belongs to its own payment among several", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await app.pay("Alice"); await app.click("2");
     await app.click("Add another payment");
     await app.type("original"); await app.click("3");
     await app.click("Slide to send 2 payments");
     assert.equal(JSON.stringify(app.sent[0].batch.map(p => [p.address, !!p.tell])), '[["alice",true],["original",false]]');
+  } finally { await app.close(); }
+});
+
+test("Send: a payee brought back onto the pad keeps its own switch", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob" };
+  const app = await harness({ book: { contacts: [alice, bob], introductions: [] }, parseRequest: async value => invoice(value) });
+  try {
+    await app.pay("Alice"); await app.click("Tell Alice it was me"); await app.click("2");
+    await app.click("Add another payment");
+    await app.pay("Bob"); await app.click("3");
+    await app.click("Payment to Alice"); await app.click("Change the payment to Alice");
+    await app.click("Slide to send 2 payments");
+    assert.equal(JSON.stringify(app.sent[0].batch.map(p => [p.address, !!p.tell])), '[["alice",false],["bob",true]]');
   } finally { await app.close(); }
 });
 

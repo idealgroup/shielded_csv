@@ -95,5 +95,10 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       mailboxPayments[t.recipientMailbox] = (mailboxPayments[t.recipientMailbox] ?? 0) + 1;
     }
   }
-  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, sentRequests, receivedRequests };
+  // A request an introduction carried: `paid` as the wallet says of a
+  // contact's (a payment sent to its mailbox), and `landed` once such a
+  // payment is confirmed, from the whole history, not only the rows shown.
+  const landed = new Set(transfers.filter((t) => t.direction === "OUTGOING" && t.status === "COMPLETED" && t.recipientMailbox).map((t) => t.recipientMailbox));
+  const introduced = introductions.map((i) => ({ ...i, requests: i.requests.map((r) => ({ ...r, landed: landed.has(r.mailbox) })) }));
+  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions: introduced, sentRequests, receivedRequests };
 }

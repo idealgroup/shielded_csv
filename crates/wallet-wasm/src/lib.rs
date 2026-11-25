@@ -1824,9 +1824,11 @@ impl GlassWallet {
 
     /// The introductions waiting for a decision, oldest first, as the last
     /// `receive` found them: `[{ card, mailbox, timestamp, requests: [{
-    /// request, hash, amount, memo, timestamp }] }]`, `mailbox` the card's
-    /// mailbox `H_addr(Q, b)` in hex, which names the introduction to
-    /// `accept_introduction` and `dismiss_introduction`; `requests` those the
+    /// request, hash, mailbox, amount, memo, timestamp, paid }] }]`,
+    /// `mailbox` the card's mailbox `H_addr(Q, b)` in hex, which names the
+    /// introduction to `accept_introduction` and `dismiss_introduction` (a
+    /// request's `mailbox`: the one it pays, and `paid` whether this wallet
+    /// has paid it there, as `requests` says of a contact's); `requests` those the
     /// card's holder asked to be paid, which become requests from the contact
     /// on acceptance.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
@@ -1834,9 +1836,11 @@ impl GlassWallet {
         struct RequestView {
             request: String,
             hash: String,
+            mailbox: String,
             amount: Option<u64>,
             memo: Option<String>,
             timestamp: u64,
+            paid: bool,
         }
         #[derive(Serialize)]
         struct View {
@@ -1845,8 +1849,8 @@ impl GlassWallet {
             timestamp: u64,
             requests: Vec<RequestView>,
         }
-        let views = self
-            .service()?
+        let service = self.service()?;
+        let views = service
             .introductions()
             .iter()
             .map(|i| {
@@ -1861,9 +1865,11 @@ impl GlassWallet {
                             Ok(RequestView {
                                 request: r.request.encode().map_err(error)?,
                                 hash: hex::encode(r.request.request_hash().map_err(error)?),
+                                mailbox: hex::encode(r.request.opening.mailbox().0),
                                 amount: r.request.amount.map(|a| a.0),
                                 memo: r.request.memo.clone(),
                                 timestamp: r.posted_at,
+                                paid: service.has_paid(&r.request.opening),
                             })
                         })
                         .collect::<Result<_, JsValue>>()?,
