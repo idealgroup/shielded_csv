@@ -554,7 +554,10 @@ introductions the payee never reads (a wallet takes introductions on its public
 card only). The record is odd, so a wallet that does not know it still pays a
 card as a request.
 Editing a request's terms signs it again under a fresh nonce
-(`WalletService::resign`).
+(`WalletService::resign`), with every other term it carries: courier, amount,
+memo, the card mark and any record the wallet does not know. Every request the
+wallet signs goes through one helper (`Wallet::sign_request`), so a card whose
+courier is changed stays a card, and a term added later is carried too.
 
 A typed request must use the dedicated fields for the courier, amount,
 memo and card mark. The wallet rejects those types in the extension records before

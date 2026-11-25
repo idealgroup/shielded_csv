@@ -632,7 +632,8 @@ struct TransferView {
     recipient_mailbox: Option<String>,
     /// For a received coin, the card its payer attached (authenticated under
     /// its own key): the contact card to `add_contact` the payer with, or
-    /// `null`.
+    /// `null`. In `history`, also `null` once a contact holds that card,
+    /// current or earlier: the payer is a contact already.
     payer_card: Option<String>,
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
@@ -1264,6 +1265,17 @@ impl GlassWallet {
             .iter()
             .rev()
             .map(|t| TransferView {
+                payer_card: t
+                    .payer_card
+                    .as_ref()
+                    .filter(|card| {
+                        service
+                            .wallet()
+                            .contacts()
+                            .holding(card.0.mailbox())
+                            .is_none()
+                    })
+                    .and_then(|card| card.0.encode().ok()),
                 withdrawal: service.wallet().withdrawal(t.id).map(|w| WithdrawalView {
                     address: w
                         .opening
@@ -1353,7 +1365,7 @@ impl GlassWallet {
     /// The requests this wallet sent contacts, oldest first, each with how
     /// it stands: `[{ contact, contact_name, request, hash, address, amount,
     /// memo, created, state, changed_at }]`. `state` is `"open"`, `"paid"`
-    /// (a coin to its address was credited, pending or complete),
+    /// (a coin to its address was credited: a pending handoff does not count),
     /// `"declined"` (by the contact) or `"cancelled"` (by this wallet);
     /// `created` and `changed_at` are unix seconds (`0` without a clock).
     /// `contact_name` is `null` for a contact since removed.
@@ -1547,7 +1559,8 @@ impl GlassWallet {
 
     /// `request`, one of this wallet's own, naming `courier` instead
     /// (`undefined` for none), the rest kept: the same address, so a payment
-    /// to either is this wallet's. Signed again under a fresh nonce.
+    /// to either is this wallet's, and every other term, a card's mark
+    /// included, so a card stays a card. Signed again under a fresh nonce.
     pub fn with_courier(
         &self,
         request: String,

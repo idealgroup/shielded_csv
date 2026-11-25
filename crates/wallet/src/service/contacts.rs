@@ -114,11 +114,18 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Move the public card to a fresh address, for instance after spam:
     /// cards shared before go stale, and what is posted to their addresses
-    /// is still collected, but its introductions are no longer taken.
+    /// is still collected, but its introductions are no longer taken. The
+    /// introductions found on it are dropped; those found on cards given
+    /// with payments stay.
     pub async fn rotate_public_card(&mut self) -> Result<PaymentRequest, Error> {
         self.settle().await?;
+        let retired = self
+            .wallet
+            .contacts()
+            .public_card()
+            .map(|index| self.wallet.opening_at(index).mailbox());
         let index = self.issue_public_card().await?;
-        self.introductions.clear();
+        self.introductions.retain(|i| Some(i.mailbox) != retired);
         self.card_at(index, None)
     }
 
@@ -361,19 +368,23 @@ impl<P: AccountProver> WalletService<P> {
         if contact.card.0.courier.is_none() {
             return Err(Error::NoCourier);
         }
-        let courier = contact.courier.clone();
+        let courier = contact
+            .courier
+            .clone()
+            .or(self.wallet.contacts().courier().cloned())
+            .or(self.network.courier.clone());
+        // An introduction carries this wallet's card for the contact, which
+        // the contact refuses unless it names a courier to answer at.
+        if contact.pending && courier.is_none() {
+            return Err(Error::NoCourier);
+        }
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
-        let request = self.wallet.signed_request(
-            self.network.chain,
-            index,
-            courier
-                .or(self.wallet.contacts().courier().cloned())
-                .or(self.network.courier.clone()),
-            amount,
-            memo,
-        )?;
-        if self.contact(id)?.pending {
+        let request =
+            self.wallet
+                .signed_request(self.network.chain, index, courier, amount, memo)?;
+        let pending = self.contact(id)?.pending;
+        if pending {
             let contact = self.contact(id)?;
             let card = self.card_at(contact.my_card(), contact.courier.as_ref())?;
             let introduction = CourierMessage::<P>::Introduction {
@@ -399,18 +410,23 @@ impl<P: AccountProver> WalletService<P> {
             .await?;
         }
         let created_at = self.now().unwrap_or(0);
-        self.wallet
+        let contact = self
+            .wallet
             .contacts_mut()
             .get_mut(id)
-            .expect("known contact")
-            .requests
-            .push(SentRequest {
-                index,
-                request: Card(request.clone()),
-                created_at,
-                state: RequestState::Open,
-                changed_at: created_at,
-            });
+            .expect("known contact");
+        // The introduction's card, like the request, names this courier: the
+        // contact posts its acceptance there, and pays the request there.
+        if pending {
+            contact.told = request.courier.clone();
+        }
+        contact.requests.push(SentRequest {
+            index,
+            request: Card(request.clone()),
+            created_at,
+            state: RequestState::Open,
+            changed_at: created_at,
+        });
         self.persist().await?;
         Ok(request)
     }

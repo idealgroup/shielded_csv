@@ -252,6 +252,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 40 records the courier each card given with a payment names.
 // Format 39 adds the share-card setting and the cards given with payments,
 // and a transfer's attached or received card.
 // Format 38 adds the opaque application data a front end keeps with the
@@ -296,7 +297,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 39;
+const KEYFILE_FORMAT: u32 = 40;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1009,7 +1010,15 @@ impl<P: AccountProver> Wallet<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, RequestError> {
-        self.sign_request(chain, index, courier, amount, memo, false)
+        self.sign_request(
+            index,
+            PaymentRequest {
+                courier,
+                amount,
+                memo,
+                ..self.request_for(chain, index)
+            },
+        )
     }
 
     /// A contact card for the issued address at `index`: an any-amount
@@ -1020,30 +1029,44 @@ impl<P: AccountProver> Wallet<P> {
         index: u32,
         courier: Option<String>,
     ) -> Result<PaymentRequest, RequestError> {
-        self.sign_request(chain, index, courier, None, None, true)
+        self.sign_request(
+            index,
+            PaymentRequest {
+                courier,
+                card: true,
+                ..self.request_for(chain, index)
+            },
+        )
     }
 
-    fn sign_request(
+    /// `request`, for the issued address at `index`, signed by that address's
+    /// mailbox key under a fresh random nonce, with every term it carries kept as it
+    /// is: its courier, amount and memo, its card mark, and any record this
+    /// version does not know. The one way this wallet signs a request, so
+    /// re-signing one with a term changed carries all the others, a term
+    /// added later included.
+    pub fn sign_request(
         &self,
-        chain: Chain,
         index: u32,
-        courier: Option<String>,
-        amount: Option<Value>,
-        memo: Option<String>,
-        card: bool,
+        request: PaymentRequest,
     ) -> Result<PaymentRequest, RequestError> {
         if index >= self.addresses_issued {
             return Err(RequestError::Malformed("address is not issued"));
         }
-        let nonce: [u8; 16] = rand::make_rng::<StdRng>().random();
+        if request.opening != self.opening_at(index) {
+            return Err(RequestError::Malformed("not the address at that index"));
+        }
         PaymentRequest {
-            courier,
-            amount,
-            memo,
-            card,
-            ..PaymentRequest::new(chain, self.network(), self.opening_at(index), nonce)
+            nonce: rand::make_rng::<StdRng>().random(),
+            signature: None,
+            ..request
         }
         .signed(&self.mailbox_key(index))
+    }
+
+    /// A bare request for the address at `index`, unsigned, with no terms.
+    fn request_for(&self, chain: Chain, index: u32) -> PaymentRequest {
+        PaymentRequest::new(chain, self.network(), self.opening_at(index), [0; 16])
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -3784,6 +3807,23 @@ mod tests {
     }
 
     #[test]
+    fn a_format_39_keyfile_with_a_shared_card_is_refused_as_older() {
+        // Format 39 as the revision before shared cards recorded their
+        // courier wrote it: one card given with a payment, kept as a bare
+        // index. Not a real wallet. Refused by its format, before its
+        // contacts would fail to decode under the current layout.
+        let bytes = include_bytes!("../tests/fixtures/format39-shared-card.bin");
+        assert!(Wallet::keyfile_is_older(bytes));
+        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+        // With its format rewritten to the current one it is no keyfile of
+        // this version at all, which is not older.
+        let mut current = bytes.to_vec();
+        current[0] = KEYFILE_FORMAT as u8;
+        assert!(!Wallet::keyfile_is_older(&current));
+        assert_eq!(Wallet::from_keyfile(&current), Err(WalletError::BadKeyfile));
+    }
+
+    #[test]
     fn an_old_format_keyfile_is_refused() {
         let w = wallet(1);
         let mut bytes = w.to_keyfile();
@@ -4838,7 +4878,7 @@ mod tests {
             ),
             (
                 1794,
-                "2ea361c30b6ca7269494d9596cf936f6f9376d3a32184c18134c5fed19218cf7".to_string()
+                "ab91457997d8443d154f3f6f8c875474b8849b5f13e96937cd277039fd666524".to_string()
             )
         );
     }

@@ -53,6 +53,10 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     const moved = GlassWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));
     assert.deepEqual([moved.address, moved.courier], [address, "https://other.invalid"]);
     assert.equal(GlassWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
+    // A card moved to another courier stays a card: its mark is signed again with the rest.
+    const movedCard = GlassWallet.parse_request(network, wallet.with_courier(card, "https://other.invalid"));
+    assert.deepEqual([movedCard.card, movedCard.address, movedCard.courier], [true, addressOf(card), "https://other.invalid"]);
+    assert.equal(priced.card, false);
 
     // Sharing a card with payments is a wallet setting, off by default.
     assert.equal(wallet.share_card(), false);

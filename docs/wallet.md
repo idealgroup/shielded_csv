@@ -885,7 +885,12 @@ acted on, a request or introduction listed, a cancellation or contact update
 applied, and any other kind or an envelope that does not open is refused. A pull
 credits, keeps or refuses an entry, then deletes it from the courier once the
 wallet is saved. A retry saves a pending coin before deleting its courier entry,
-even if a failed save had already added the coin in memory. Deferred entries
+even if a failed save had already added the coin in memory. Likewise a decline, a
+cancellation, or a payer's card attached to a received coin is saved each time its
+entry is taken, even when memory already has it, and the entry is deleted only
+after that save succeeds: a failed save is undone in memory
+(`persist_or_restore`), or kept there unsaved when storage cannot be read back, and
+either way the entry stays for a later pull to apply and save. Deferred entries
 stay, and so do requests and introductions,
 which the session keeps only in memory until the user acts on them. An entry that fails for a reason of its own (a coin
 that overflows the balance, an invalid sender coin proof, or junk) is counted
@@ -1145,7 +1150,9 @@ read.
 the wallet marks as its public card, issuing one on first use;
 `rotate_public_card` moves it to a fresh address. The old address stays issued, so
 it is still collected, but it is no longer the public card: an introduction posted
-to it is refused.
+to it is refused. The introductions listed from it are dropped with it; those
+listed from cards given with payments (below) stay, since their entries are not
+listed again in the session.
 
 **Introduction.** `add_contact(name, card)` issues a fresh address as this
 wallet's card for the owner of a public card and records the contact, `pending`,
@@ -1157,7 +1164,12 @@ public card's mailbox, where `card` is her card for it, `request` the signed
 request, and `attribution` her proof that she sent exactly these (below). Each
 request made while the contact is still pending is posted so, and is recorded in
 the contact's `requests` as for an accepted contact, so that its payment is found
-and shown. It is not sent again after acceptance. An `Introduction` with no
+and shown. The card and the request name the courier the cards for the contact name
+then, recorded as the contact's `told`, so the acceptance and the payment posted
+there are collected after that courier changes. Each request's address is also
+collected at the courier that request names, and while the contact is pending the
+wallet's card for it at the courier each request sent names, so a request sent
+before a later one named another courier is still collected where it named. It is not sent again after acceptance. An `Introduction` with no
 `request` is still read, but nothing in the wallet sends one.
 `cancel_contact_request` fails with `Error::ContactPending` for a pending contact:
 the public card takes introductions only, so the introduction cannot be withdrawn;
@@ -1198,7 +1210,10 @@ introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
 a courier, since they are posted there: `add_contact` and `accept_introduction`
 refuse a card that names none (`Error::NoCourier`), and `add_contact` also refuses
-when the card this wallet would send names none, before issuing an address. An
+when the card this wallet would send names none, before issuing an address;
+`send_contact_request` to a pending contact likewise fails with `Error::NoCourier`
+before issuing or sending anything when its card for the contact would name none
+(the courier was cleared since). An
 introduction received whose card names no courier is deleted unlisted, like a
 malformed entry on the public card. A contact's card in an update may
 name none: it means "pay me directly only, send me nothing". Requests,
@@ -1212,9 +1227,22 @@ carry a card of this wallet's for the payee, so the payee can add this wallet as
 contact from the received payment. `pay` issues a fresh address as that card
 (before the payments are signed, so unmaking one does not unissue it), records its
 index with the contacts, and keeps it as the transfer's `sender_card` with
-`card_shared`; for a contact that has not accepted yet it attaches the card the
-wallet already made for it, and for an accepted contact nothing is attached
-(`tell_sender` decides, as before). The payer records no contact for the payee: its
+`card_shared`. A contact that has not accepted yet gets a fresh card the same way;
+an accepted contact gets nothing (`tell_sender` decides, as before). The card for a
+pending contact is not the one the wallet made for that contact: that card goes in
+the contact's own introductions, and a payee that had added the wallet from it, and
+been accepted, would take a later such introduction as a request from the contact
+it added, and answer that contact rather than the pending one. A fresh card takes
+introductions as the public card does: a payee that adds the payer from it asks
+for a payment in an introduction posted there, and accepting it adds the payee as a
+new contact beside any pending one, as when two wallets add each other from their
+public cards. The card names the courier the cards name when it is issued (the
+courier set for every contact, else the wallet's), which is recorded with its
+index (`Contacts::shared`): its mailbox is collected there whatever courier is set
+later, and every delivery and retry attaches the card naming that courier, so the
+payee sees one card. Where the card would name no courier (the wallet has none for
+its cards), nothing is attached and no address is issued, since nobody could be
+added from such a card. The payer records no contact for the payee: its
 only handle on the payee is the request or card it paid, which names no public
 card, and a contact per payee would link them. A courier delivery, the pending
 handoff and the later proof alike, sends a `CardedHandoff { handoff, card,
@@ -1224,9 +1252,11 @@ the handoff and the card. A direct file carries no card. The receiver checks the
 attribution against the carried card in `open_entry`, and treats an unverified
 message as a plain handoff, so nobody can attach a card to a payment that is not
 authenticated under that card's key; the coin is credited either way. A verified
-card for this network, naming no amount or memo and not one of the wallet's own, is
-saved with the received transfer (`Transfer::payer_card`, also when it arrives with
+card for this network, marked as a card and naming a courier, and not one of the
+wallet's own, is saved with the received transfer (`Transfer::payer_card`, also when it arrives with
 a later handoff of a coin already credited), and `payer_card(transfer)` returns it.
+The browser's `history` leaves it out (`payer_card: null`) once a contact holds that
+card, current or earlier, so the app offers to add only a payer it does not know.
 `add_contact(name, card)` takes it as it takes any public card: the payer's address
 behind it takes introductions like a public card (`Contacts::shared`), so asking the
 new contact reaches the payer as an introduction with the request, to accept or
@@ -1236,14 +1266,22 @@ dismiss as usual. It proves that the payer holds the card's key, not who the pay
 collected at, cards kept for contacts first, so that an update is applied before
 messages sealed under the card it brings. The mailboxes where contacts are told to
 post (the public card, the cards kept for contacts, and the addresses of requests
-sent to them) are collected where the cards name: the contact's own courier if one
+sent to them) are collected where the cards name (a card given with a payment, at
+the courier it named when given, above): the contact's own courier if one
 was set for it, else the courier set for every contact
 (`contacts_courier`, which the web app adds to the couriers it collects at, so a
 restored browser finds it), else the wallet's; and also at the courier named by the
 card last sent that contact (`told`: the introduction's card, the acceptance's, or
 the last update's or new card), if that differs, since the contact posts there until
 it applies a newer card. So an acceptance or payment posted to the courier an
-introduction named is still collected after the wallet changed courier. Any other
+introduction named is still collected after the wallet changed courier. A request's
+own address is also collected at the courier the request names, whatever its state,
+since a payment may be in flight there after a cancellation or decline; and while
+the contact is pending, this wallet's card for it is also collected at the courier
+each request sent it names, where the acceptance of the introduction carrying that
+request is posted. Each of these applies only to its own mailbox: an older
+request's courier is not sent listings for the contact's other addresses.
+Any other
 address is collected at the wallet's. Every issued address is also collected at
 each **collection courier** (`set_collect_couriers`, session state; URLs a request
 could not name are skipped): the web app sets the couriers it has used and lets one
@@ -1293,9 +1331,10 @@ another hash and is listed again.
 **Request outcomes.** Tombstones decide what is ignored; outcomes decide what
 the history shows, and are kept in the keyfile and the backup. Each request sent
 to a contact (`sent_requests`, with the contact) has a time and a state: `Open`,
-`Paid` once a coin to its address is credited, pending or completed (checked at the
-end of each pull and credit, and it overrides any other state, since the coin
-arrived), `Declined` when the contact sends a decline, and `Cancelled` when this
+`Paid` once a coin to its address is credited (checked at the end of each pull and
+credit, and it overrides any other state, since the coin arrived; a handoff still
+pending its sigil's publication does not count, since it may yet be dropped on an
+expired anchor and `Paid` is final), `Declined` when the contact sends a decline, and `Cancelled` when this
 wallet cancels it (`cancel_contact_request`). Each request listed to this wallet
 (`received_requests`: hash, mailbox a payment to it goes to, contact, amount, memo, time received, state, time of
 the last change; the newest 100 are kept, so the history no longer depends on the
@@ -1853,11 +1892,11 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 39, which adds the share-card setting and the cards given with payments
-(see Contacts) to format 38; format 36 adds the record of a payment a `pay` is
-making and the intent each sent payment was made under. Format 35 is for
-consensus version 21. Older formats are refused and a wallet
-is created anew.
+format 40, which records the courier each card given with a payment names (see
+Contacts), on format 39's share-card setting and format 38; format 36 adds the
+record of a payment a `pay` is making and the intent each sent payment was made
+under. Format 35 is for consensus version 21. Older formats are refused and a
+wallet is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -2551,7 +2590,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 39 adds the share-card setting, the cards
+Wallet keyfile and backup format 40 records the courier each card given with a
+payment names. Format 39 adds the share-card setting, the cards
 given with payments, and a transfer's attached or received card. Format 38
 adds the application data a front end keeps
 with the wallet. Format 37 adds the outcomes of requests sent and listed and
@@ -2586,7 +2626,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 39.
+record and require format 40.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

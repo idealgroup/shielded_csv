@@ -1889,9 +1889,33 @@ impl<P: AccountProver> WalletService<P> {
                                 }
                             }
                         }
+                        // A request's address also where the request names,
+                        // whatever came of it, since a payment to it may be
+                        // in flight there; and while the contact is pending,
+                        // this wallet's card for it where each request sent
+                        // in an introduction names, since the acceptance is
+                        // posted there. Whatever courier is set since.
+                        let card = contact.pending && contact.mine.contains(&index);
+                        for sent in contact
+                            .requests
+                            .iter()
+                            .filter(|sent| card || sent.index == index)
+                        {
+                            if let Some(courier) = sent.request.0.courier.as_deref()
+                                && !couriers.contains(&courier)
+                            {
+                                couriers.push(courier);
+                            }
+                        }
                     }
                 }
-                Role::Public => couriers.extend(shared),
+                // A card given with a payment is collected at the courier it
+                // names, which stays as it was given; the public card where
+                // the cards name now.
+                Role::Public => match contacts.shared_courier(index) {
+                    Some(given) => couriers.push(given),
+                    None => couriers.extend(shared),
+                },
                 Role::Other => couriers.extend(default),
             }
             for courier in self
@@ -1961,39 +1985,50 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// The card to attach to the payment to `recipient` that `tell_sender`
-    /// does not already tell, if sharing is on: this wallet's card for a
-    /// contact that has not accepted yet, else a fresh one, which takes
-    /// introductions like the public card. None for a contact told or not,
-    /// as the user chose.
+    /// does not already tell, if sharing is on: a fresh one, which takes
+    /// introductions like the public card and names the courier the cards
+    /// name now. None for an accepted contact, told or not as the user
+    /// chose, and none where the card would name no courier. A contact
+    /// that has not accepted yet gets a fresh card too, not this wallet's
+    /// card for it: that card goes in the contact's own introduction, and a
+    /// payee that added this wallet from it would take that introduction
+    /// for one from the contact it added.
     async fn card_to_share(&mut self, recipient: &MailboxOpening) -> Result<Option<u32>, Error> {
         if !self.share_card() {
             return Ok(None);
         }
-        match self.payee_contact(recipient) {
-            Some(contact) if contact.pending => Ok(Some(contact.my_card())),
-            Some(_) => Ok(None),
-            None => {
-                let address = self.wallet.new_address();
-                let index = self.wallet.index_of_address(address).expect("just issued");
-                self.wallet.contacts_mut().add_shared_card(index);
-                self.persist().await?;
-                Ok(Some(index))
-            }
+        if self.payee_contact(recipient).is_some_and(|c| !c.pending) {
+            return Ok(None);
         }
+        // A card that names no courier is one the payee could not add this
+        // wallet from: nothing could be sent to it.
+        let Some(courier) = self
+            .wallet
+            .contacts()
+            .courier()
+            .or(self.network.courier.as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let address = self.wallet.new_address();
+        let index = self.wallet.index_of_address(address).expect("just issued");
+        self.wallet.contacts_mut().add_shared_card(index, courier);
+        self.persist().await?;
+        Ok(Some(index))
     }
 
     /// The card attached to the handoff of `transfer`, if any: this wallet's
-    /// card at its sender card, naming the courier it names for a contact.
+    /// card given with it, naming the courier it named when it was given, so
+    /// that every delivery and retry carries the same card.
     fn attached_card(&self, transfer: &Transfer) -> Result<Option<PaymentRequest>, Error> {
         let Some(index) = transfer.sender_card.filter(|_| transfer.card_shared) else {
             return Ok(None);
         };
-        let courier = self
-            .contacts()
-            .iter()
-            .find(|c| c.mine.contains(&index))
-            .and_then(|c| c.courier.as_ref());
-        self.card_at(index, courier).map(Some)
+        let Some(courier) = self.wallet.contacts().shared_courier(index) else {
+            return Ok(None);
+        };
+        self.card_at(index, Some(courier)).map(Some)
     }
 
     fn now(&self) -> Option<u64> {
@@ -2044,8 +2079,9 @@ impl<P: AccountProver> WalletService<P> {
         self.wallet.contacts().received()
     }
 
-    /// Mark the requests sent whose address was credited a coin, pending or
-    /// completed, paid.
+    /// Mark the requests sent whose address was credited a coin paid. A coin
+    /// still pending its sigil's publication does not count: it may yet be
+    /// dropped on an expired anchor, and paid is final.
     async fn settle_paid_requests(&mut self) -> Result<(), Error> {
         let credited: Vec<Address> = self
             .wallet
@@ -2053,12 +2089,6 @@ impl<P: AccountProver> WalletService<P> {
             .iter()
             .filter(|t| t.direction == Direction::Received)
             .map(|t| t.counterparty)
-            .chain(
-                self.wallet
-                    .incoming()
-                    .iter()
-                    .map(|i| i.pending.coin.recipient),
-            )
             .collect();
         let at = self.now().unwrap_or(0);
         if self
@@ -2185,21 +2215,16 @@ impl<P: AccountProver> WalletService<P> {
         )?)
     }
 
-    /// `request`, one of this wallet's own, with the terms it now carries
-    /// signed again under a fresh nonce by its address's mailbox key.
+    /// `request`, one of this wallet's own, with every term it now carries
+    /// signed again under a fresh nonce by its address's mailbox key
+    /// ([`Wallet::sign_request`]): a card stays a card.
     pub fn resign(&self, request: &PaymentRequest) -> Result<PaymentRequest, Error> {
         request.check_scope(self.network.chain, self.network.id())?;
         let index = self
             .wallet
             .index_of_mailbox(request.mailbox())
             .ok_or(Error::NotOurAddress)?;
-        Ok(self.wallet.signed_request(
-            self.network.chain,
-            index,
-            request.courier.clone(),
-            request.amount,
-            request.memo.clone(),
-        )?)
+        Ok(self.wallet.sign_request(index, request.clone())?)
     }
 
     /// Name another courier as this wallet's, or none: new payment requests
@@ -5289,20 +5314,27 @@ impl<P: AccountProver> WalletService<P> {
                     .take_handoff(handoff, mailbox.opening, entry.posted_at)
                     .await?;
                 // The coin is kept even if the card is not: it must be a
-                // card for this network that is not one of this wallet's own.
+                // card for this network that is not one of this wallet's own,
+                // and name a courier, or its payer could not be added from it.
+                // It is saved before the entry is consumed, even when it was
+                // attached already: a failed save that could not be read back
+                // keeps it in memory unsaved, and the retry must save it.
                 if card
                     .check_scope(self.network.chain, self.network.id())
                     .is_ok()
                     && card.card
+                    && card.courier.is_some()
                     && self.wallet.index_of_mailbox(card.mailbox()).is_none()
-                    && self
+                {
+                    let before = self.wallet.clone();
+                    if self
                         .wallet
                         .attach_payer_card(&identifier, Card(*card.clone()))
-                {
-                    if let Some(received) = &mut received {
+                        && let Some(received) = &mut received
+                    {
                         received.transfer.payer_card = Some(Card(*card));
                     }
-                    self.persist().await?;
+                    self.persist_or_restore(before).await?;
                 }
                 Ok(Taken::Done(received.map(Box::new)))
             }
@@ -5335,14 +5367,18 @@ impl<P: AccountProver> WalletService<P> {
             (Some(from), CourierMessage::Decline { request_hash }) => {
                 self.finish_rotation(from, index, None, courier).await?;
                 let at = self.now().unwrap_or(0);
-                if self.wallet.contacts_mut().settle_sent(
+                // Saved before the entry is consumed, even when the decline
+                // was applied already, as a cancellation is: a failed save
+                // that could not be read back keeps it in memory unsaved, and
+                // the retry must save it.
+                let before = self.wallet.clone();
+                self.wallet.contacts_mut().settle_sent(
                     from,
                     &request_hash,
                     RequestState::Declined,
                     at,
-                ) {
-                    self.persist().await?;
-                }
+                );
+                self.persist_or_restore(before).await?;
                 Ok(Taken::Done(None))
             }
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {

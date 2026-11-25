@@ -256,9 +256,17 @@ pub struct Contacts {
     /// Whether a payment to a payee that is no contact carries a card of this
     /// wallet's for the payee (off by default).
     share_card: bool,
-    /// The blind indices of the cards given with payments: like the public
-    /// card, they take introductions.
-    shared: Vec<u32>,
+    /// The cards given with payments: like the public card, they take
+    /// introductions.
+    shared: Vec<SharedCard>,
+}
+
+/// A card given with a payment: its blind index, and the courier it names,
+/// where it is collected whatever the courier set since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SharedCard {
+    index: u32,
+    courier: String,
 }
 
 impl Contacts {
@@ -275,8 +283,17 @@ impl Contacts {
         self.share_card = on;
     }
 
-    pub(crate) fn add_shared_card(&mut self, index: u32) {
-        self.shared.push(index);
+    /// Keep the card at `index`, naming `courier`, as one given with a payment.
+    pub(crate) fn add_shared_card(&mut self, index: u32, courier: String) {
+        self.shared.push(SharedCard { index, courier });
+    }
+
+    /// The courier the card given with a payment at `index` names, if it is one.
+    pub fn shared_courier(&self, index: u32) -> Option<&String> {
+        self.shared
+            .iter()
+            .find(|card| card.index == index)
+            .map(|card| &card.courier)
     }
 
     pub(crate) fn set_public_card(&mut self, index: u32) {
@@ -360,7 +377,7 @@ impl Contacts {
 
     /// What the mailbox of the address at blind index `index` is kept for.
     pub fn role(&self, index: u32) -> Role {
-        if self.public == Some(index) || self.shared.contains(&index) {
+        if self.public == Some(index) || self.shared_courier(index).is_some() {
             return Role::Public;
         }
         self.contacts
