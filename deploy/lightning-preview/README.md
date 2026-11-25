@@ -1,11 +1,16 @@
 # Lightning withdrawal preview
 
-On dev-wallet staging, `deploy/staging/glass_coins.toml` enables Lightning
-through the funded Mutinynet LND service and keeps the X-post gate enabled.
-The staging node account needs a readable restricted macaroon and CA
-certificate under `/etc/glass-faucet-test/lightning/`. The workflow checks
-these before installing and verifies that the deployed bridge advertises
-both the gate and Signet Lightning.
+This preview runs the Lightning withdrawal design that has since been
+replaced by the Lightning payout service (`glass lightning`, [API.md](../../API.md#lightning-payout-service)).
+It keeps running from its own pinned build; current code no longer has
+that bridge path.
+
+On dev-wallet staging, `deploy/staging/glass_coins.toml` runs the payout
+service (`[lightning]`, `glass-faucet-test-lightning.service`) on the funded Mutinynet
+LND service, and keeps the X-post gate for on-chain withdrawals. The staging
+account needs a readable restricted macaroon and CA certificate under
+`/etc/glass-faucet-test/lightning/`. The workflow checks these before
+installing and verifies that the deployed payout service pays on Signet.
 
 This staging generation uses a fresh network marker, ledger, courier, and
 bridge store. It retains the previous generation's directories for rollback.
@@ -54,7 +59,7 @@ The bridge uses the existing `glass-lnd` Mutinynet node on loopback 8081,
 with its restricted payment macaroon. Retain that node's identity, payment
 history, channel state, and the preview's bridge claim log. TLS verification
 uses a private CA and a `CA:FALSE` server certificate, as described in
-[API.md](../../API.md#lightning-payouts). The server certificate expires after
+[API.md](../../API.md#lightning-payout-service). The server certificate expires after
 two years; the root-only issuance material is under
 `/var/lib/glass-lnd-recovery/tls-pki/` on the VPS. Renew before expiration
 without replacing the wallet or channel data.

@@ -1,10 +1,11 @@
 # glass_coins.toml for the staging site, deployed from main by
 # .github/workflows/deploy-staging.yml: main's wallet on a network of its own
-# that differs from the demo network (deploy/glass_coins.toml) in three ways.
+# that differs from the demo network (deploy/glass_coins.toml) in four ways.
 # The validator sequences it (`sequencing`, [validator] block_time_ms); the
-# faucet runs a campaign with GitHub and X sign-ins ([faucet]); and a bridge
-# pays withdrawals behind a post gate ([bridge]). The services bind on
-# loopback, ports 9480-9570, beside whatever else the host runs; Caddy serves
+# faucet runs a campaign with GitHub and X sign-ins ([faucet]); a bridge
+# pays withdrawals behind a post gate ([bridge]); and a Lightning payout service pays
+# Lightning for coins ([lightning]). The services bind on
+# loopback, ports 9480-9575, beside whatever else the host runs; Caddy serves
 # them over HTTPS under the paths the app's network.json names
 # (deploy/staging/site.caddy). The workflow puts the site's host name in
 # place of DEPLOY_HOST, and the faucet's own host (FAUCET_HOST in the
@@ -94,17 +95,9 @@ min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 3 starts in bridge-v3; the
-# older stores stay in bridge-v1 and bridge-v2, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v3"
-
-# Lightning payouts use the funded Mutinynet LND on the staging host.
-# The operator installs the restricted macaroon and CA certificate locally.
-[bridge.lightning]
-endpoint = "https://127.0.0.1:8081"
-macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
-tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
-fee_limit_sats = 10
+# another format, even an empty one. Format 4 starts in bridge-v4; the
+# stores of formats 1 to 3 stay in bridge-v1 to bridge-v3, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v4"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs
@@ -118,6 +111,28 @@ epoch = "staging-4"
 tokens = 8
 require = ["@ShieldedCSV"]
 oembed = "http://127.0.0.1:9570/oembed"
+
+# Lightning (glass lightning, glass-faucet-test-lightning.service): a wallet of its own
+# takes coins paid to its quotes and the funded Mutinynet LND on the staging
+# host pays them on, or the coins are paid back. Its wallet and payout log are
+# kept under /var/lib (the unit's StateDirectory), since a refund is owed
+# from them across restarts. The operator installs the restricted macaroon
+# and CA certificate locally.
+[lightning]
+addr = "127.0.0.1:9575"
+data_dir = "/var/lib/glass-faucet-test/lightning"
+courier = "https://DEPLOY_HOST/courier"
+network = "signet"
+min_sats = 100
+max_sats = 20000
+daily_sats = 500000
+retry_secs = 600
+
+[lightning.lnd]
+endpoint = "https://127.0.0.1:8081"
+macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
+tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
+fee_limit_sats = 10
 
 # The faucet's own wallet. It lives under /run with the faucet's records, so
 # every restart of the faucet starts it with a new wallet and no sign-ins:

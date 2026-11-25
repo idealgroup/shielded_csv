@@ -207,7 +207,7 @@ class StagingSite(unittest.TestCase):
         for path in STAGING.glob('*.service'):
             unit = path.read_text()
             self.assertIn('User=glass-faucet-test\n', unit, path.name)
-        for name in ['node', 'faucet']:
+        for name in ['node', 'faucet', 'lightning']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
         self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())

@@ -53,6 +53,7 @@ def main(host, faucet_host, config_path, network_path):
         ("metrics", "metrics"),
         ("captcha", "create"),
         ("bridge", "bridge"),
+        ("lightning", "lightning"),
     ]:
         network[key] = f"{origin}/{path}"
     # Faucet UI and OAuth have their own origin; keep this tied to the
