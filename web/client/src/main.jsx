@@ -1385,34 +1385,16 @@ function MyCardView({ actions, onMessage }) {
   );
 }
 
-// The contact modals: `modal` is `{ contact }` or `{ introduction }`, or null;
-// the last one shown stays through the modal's exit animation, so it fades
-// out whole.
-function ContactModal({ modal, book, nameField, actions, onClose, onPay }) {
+// The contact modal: `modal` is `{ contact }`, or null; the last one shown
+// stays through the modal's exit animation, so it fades out whole.
+function ContactModal({ modal, book, nameField, actions, onClose }) {
   const last = useRef(null);
   if (modal) last.current = modal;
   const shown = modal ?? last.current;
-  const asked = shown?.introduction?.requests.length;
-  const title = asked > 1 ? "Someone sent you requests" : asked ? "Someone sent you a request" : shown?.introduction ? "Someone wants to be your contact" : "Contact";
   return (
-    <Modal open={!!modal} onClose={onClose} title={title}>
+    <Modal open={!!modal} onClose={onClose} title="Contact">
       {shown?.contact ? (
         <ContactDetail contact={book.contacts.find((c) => c.id === shown.contact.id) ?? shown.contact} contacts={book.contacts} sent={book.sent.filter((r) => r.contact === shown.contact.id)} courier={wallet.courier()} nameField={nameField} actions={actions} onBack={onClose} />
-      ) : shown?.introduction ? (
-        <AddContact
-          introduction={shown.introduction}
-          contacts={book.contacts}
-          nameField={nameField}
-          onAccept={async (name, pay) => {
-            await actions.acceptIntroduction(shown.introduction.mailbox, name);
-            onClose();
-            if (pay) onPay(shown.introduction.requests[0].request);
-          }}
-          onDismiss={async () => {
-            await actions.dismissIntroduction(shown.introduction.mailbox);
-            onClose();
-          }}
-        />
       ) : null}
     </Modal>
   );
@@ -1825,7 +1807,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const setContactPanel = (next) => {
     cancelRead();
     flushSync(() => setPanel(next));
-    if (next.view === "add") nameField.current?.focus({ preventScroll: true });
+    if (next.view === "add" || next.view === "intro") nameField.current?.focus({ preventScroll: true });
   };
   useEffect(() => {
     if (mode !== "to") {
@@ -2523,7 +2505,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
                     actions={actions}
                     onPick={(c) => resolve(c.card)}
                     onEdit={(c) => edit({ contact: c })}
-                    onIntroduction={(intro) => edit({ introduction: intro })}
+                    onPay={(request) => resolve(request)}
                   />
                 )}
               </div>
@@ -2621,7 +2603,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
         )}
       </AnimatePresence>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={(request) => resolve(request)} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
       <Modal open={typing} onClose={() => { if (!start.withdraw) cancelRead(); setTyping(false); }} initialFocusRef={typedField} title={start.withdraw ? "Bitcoin or Lightning destination" : "Payment request"}>
         <form
           onSubmit={(event) => {
@@ -3114,7 +3096,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   };
 
   // The contact book's modals and the courier, shared with Activity.
-  const people = usePeople({ book, actions, onCourier, onCourierChanged: () => showOnly(null), onPay });
+  const people = usePeople({ book, actions, onCourier, onCourierChanged: () => showOnly(null) });
   const { edit } = people;
   // The field filters the contacts; a contact card pasted into it opens
   // Add contact with the card in place.
@@ -3335,7 +3317,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 onPick={(c) => openPad(c)}
                 onPickFaucet={() => faucet.onOpen()}
                 onEdit={(c) => edit({ contact: c })}
-                onIntroduction={(intro) => edit({ introduction: intro })}
+                onPay={onPay}
               />
             </Slide>
           ) : (
@@ -3368,7 +3350,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
 // courier, and the modals that open over either (a contact's page, My card,
 // adding a contact, adding a courier). `onCourier` names the courier in the
 // request on show; `onCourierChanged` runs once a new courier is taken.
-function usePeople({ book, actions, onCourier, onCourierChanged, onPay }) {
+function usePeople({ book, actions, onCourier, onCourierChanged }) {
   const [courier, setCourierState] = useState(() => wallet.courier());
   // Contact book views, in a modal (`ContactModal`): this wallet's card,
   // adding a contact, a contact's page or an introduction's.
@@ -3384,7 +3366,7 @@ function usePeople({ book, actions, onCourier, onCourierChanged, onPay }) {
   const [panel, setPanelState] = useState({ view: "list" });
   const setPanel = (next) => {
     flushSync(() => setPanelState(next));
-    if (next.view === "add") nameField.current?.focus({ preventScroll: true });
+    if (next.view === "add" || next.view === "intro") nameField.current?.focus({ preventScroll: true });
   };
   const take = async (url) => {
     await wallet.setCourier(url);
@@ -3415,7 +3397,7 @@ function usePeople({ book, actions, onCourier, onCourierChanged, onPay }) {
           }}
         />
       </Modal>
-      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} onPay={onPay} />
+      <ContactModal modal={modal} book={book} nameField={nameField} actions={actions} onClose={() => setModal(null)} />
     </>
   );
   return { edit, settingsSlide, modals, panel, setPanel, nameField };
@@ -3583,16 +3565,17 @@ function CardMessage({ message }) {
 // frame: the contacts as rows, and under a line, as Activity's Explorer row
 // has it, My card (left) and Add contact (right). Those two put their own
 // view in the card in place of the rows (`panel`: `{ view: "list" | "card" |
-// "add", card? }`, kept by the host, which `onPanel` changes), and each
-// turns into Contact list while its view shows, to go back. A tap on a
-// contact picks it to ask or pay (`verb`; one still pending can be), its pen
-// opens its page. `introductions` come first, each opening its own page to
-// accept or dismiss; one that came with a request shows it. `faucet`: the
+// "add" | "intro", card?, introduction? }`, kept by the host, which
+// `onPanel` changes), and each turns into Contact list while its view shows,
+// to go back. A tap on a contact picks it to ask or pay (`verb`; one still
+// pending can be), its pen opens its page. `introductions` come first, each
+// opening its own view in the card to accept or dismiss; one that came with
+// a request shows it, and Accept and pay hands it to `onPay`. `faucet`: the
 // faucet's row, `{ first, line }`, first while it has something to pay and
 // last otherwise, with no pen. `message` is the card's first row; a view's
 // own takes its place while it shows. `allContacts`: every contact, which the
 // form checks a new name against.
-function ContactRows({ contacts, allContacts, introductions = [], sent = [], empty, verb = "Ask", faucet, message, panel, onPanel, nameField, actions, onPick, onPickFaucet, onEdit, onIntroduction }) {
+function ContactRows({ contacts, allContacts, introductions = [], sent = [], empty, verb = "Ask", faucet, message, panel, onPanel, nameField, actions, onPick, onPickFaucet, onEdit, onPay }) {
   const [own, setOwn] = useState(null);
   useEffect(() => setOwn(null), [panel.view]);
   const view = panel.view;
@@ -3621,6 +3604,24 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
           <Fade key={view} className="absolute inset-0 flex flex-col">
             {view === "card" ? (
               <MyCardView actions={actions} onMessage={setOwn} />
+            ) : view === "intro" ? (
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
+                <AddContact
+                  introduction={panel.introduction}
+                  contacts={allContacts}
+                  nameField={nameField}
+                  onMessage={setOwn}
+                  onAccept={async (name, pay) => {
+                    await actions.acceptIntroduction(panel.introduction.mailbox, name);
+                    onPanel({ view: "list" });
+                    if (pay) onPay(panel.introduction.requests[0].request);
+                  }}
+                  onDismiss={async () => {
+                    await actions.dismissIntroduction(panel.introduction.mailbox);
+                    onPanel({ view: "list" });
+                  }}
+                />
+              </div>
             ) : view === "add" ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
                 <AddContact
@@ -3640,7 +3641,7 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
         <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
             depth={0}
-            onClick={() => onIntroduction(intro)}
+            onClick={() => onPanel({ view: "intro", introduction: intro })}
             aria-label={`Review the introduction from ${shortAddress(intro.mailbox)}`}
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
@@ -3692,8 +3693,8 @@ function ContactRows({ contacts, allContacts, introductions = [], sent = [], emp
         <TextAction icon={view === "card" ? LIST_ICON : SHARE_ICON} onClick={() => onPanel({ view: view === "card" ? "list" : "card" })}>
           {view === "card" ? "Contact list" : "My card"}
         </TextAction>
-        <TextAction icon={view === "add" ? LIST_ICON : ADD_ICON} onClick={() => onPanel({ view: view === "add" ? "list" : "add" })}>
-          {view === "add" ? "Contact list" : "Add contact"}
+        <TextAction icon={view === "add" || view === "intro" ? LIST_ICON : ADD_ICON} onClick={() => onPanel({ view: view === "add" || view === "intro" ? "list" : "add" })}>
+          {view === "add" || view === "intro" ? "Contact list" : "Add contact"}
         </TextAction>
       </div>
     </div>
@@ -5778,7 +5779,7 @@ export function App() {
     const renamed = await wallet.nameCourier(shown);
     setRequest((now) => (now === shown ? renamed : now));
   };
-  const people = usePeople({ book, actions: contactActions, onCourier: changeCourier, onCourierChanged: () => showRequest(null), onPay: (request) => openSend(request) });
+  const people = usePeople({ book, actions: contactActions, onCourier: changeCourier, onCourierChanged: () => showRequest(null) });
   const activityTurn = activityView === "history" ? -1 : 1;
   const activitySettings = activityView === "settings" || activityView === "courier";
 
@@ -5999,7 +6000,7 @@ export function App() {
                             actions={contactActions}
                             onPick={(c) => people.edit({ contact: c })}
                             onEdit={(c) => people.edit({ contact: c })}
-                            onIntroduction={(intro) => people.edit({ introduction: intro })}
+                            onPay={(request) => openSend(request)}
                           />
                         </Slide>
                       ) : activitySettings ? (
