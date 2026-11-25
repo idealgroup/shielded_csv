@@ -4333,8 +4333,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1753,
-                "db2e3ca703620ed02983b389fab6a30b1865ec7386b8f44e7254b787dd184d92".to_string()
+                1785,
+                "5912cff170fbbc005838e8f16c0e419e6213c09391c41dcc14ebcbc67686a1c8".to_string()
             )
         );
     }

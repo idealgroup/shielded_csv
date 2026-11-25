@@ -7114,9 +7114,9 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
     let mnemonic = alice.wallet().mnemonic().unwrap();
     let seed = IDSeed(mnemonic.to_seed("")[..32].try_into().unwrap());
     let key = seed.genesis_privkey(&StateRoot::genesis().digest());
-    let recurrence_height = original.block.height + B;
+    let recurrence_height = original.inclusion.block.height + B;
     let mut root = original.root;
-    for height in original.block.height + 1..=recurrence_height {
+    for height in original.inclusion.block.height + 1..=recurrence_height {
         let sigil = if height == recurrence_height {
             let sigil = key.sign_account_state(&AccountStateCommitment([7; 32]), root.digest());
             assert_eq!(sigil.nullifier(), nullifier);
@@ -7141,9 +7141,15 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
     {
         let vrpc = nodes.vrpc.lock().await;
         let recent = vrpc.inclusion(nullifier).unwrap();
-        assert_eq!(recent.block.ordinal, original.block.ordinal + u64::from(B));
+        assert_eq!(
+            recent.inclusion.block.ordinal,
+            original.inclusion.block.ordinal + u64::from(B)
+        );
         assert!(!recent.matches_sigil(&candidate));
-        assert!(vrpc.ledger().lock().unwrap().first_retained_ordinal() > original.block.ordinal);
+        assert!(
+            vrpc.ledger().lock().unwrap().first_retained_ordinal()
+                > original.inclusion.block.ordinal
+        );
     }
 
     let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));

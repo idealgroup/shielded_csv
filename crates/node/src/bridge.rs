@@ -1726,7 +1726,7 @@ fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &Pending
     };
     let nullifier = pending.nullifier();
     let publication = vrpc::canonical_inclusion_from(ledger, nullifier, start).filter(|proof| {
-        (first..=deadline).contains(&proof.block.ordinal) && proof.verify(&nullifier)
+        (first..=deadline).contains(&proof.inclusion.block.ordinal) && proof.verify(&nullifier)
     });
     let Some(publication) = publication else {
         // A missing publication can also mean pruned or unreadable records.
@@ -3807,7 +3807,16 @@ mod tests {
                 .root_consistency_between(&genesis, &range.root)
                 .unwrap();
             let pending = PendingCoin {
-                prepared: prepare_sigil(&account, 7, signed, &range, &chain.proof, B).unwrap(),
+                prepared: prepare_sigil(
+                    &account,
+                    7,
+                    signed,
+                    range.root,
+                    &range.range,
+                    &chain.proof,
+                    B,
+                )
+                .unwrap(),
                 coin,
                 index: 0,
                 opening: sent_coin_opening(&[coin], 0).unwrap(),
@@ -3892,7 +3901,7 @@ mod tests {
         };
         land(&index, 2, root, nullifier);
         let settled = bridge.settle().await.unwrap();
-        assert!(settled.paid.is_empty());
+        assert!(settled.recorded.is_empty());
         assert_eq!(settled.rejected, vec![claim.key()]);
         assert!(matches!(
             bridge.record(&claim.key()).unwrap().state,

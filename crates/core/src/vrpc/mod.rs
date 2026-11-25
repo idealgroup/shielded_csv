@@ -35,14 +35,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::claim::sigil::{AccountStateCommitment, inclusion_leaf};
-use crate::hash::Digest;
-use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::{
-    Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
-    Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share, tiles_cover,
+    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
+    RangeNonInclusion, SharedLedger, SigilInclusion, SigilStore, StateRoot, share, tiles_cover,
 };
 use crate::parameters::Consensus;
 
@@ -352,7 +349,7 @@ pub fn recent_inclusion_from<I: SigilStore>(
 ) -> Option<InclusionResponse> {
     ledger.with_ledger(|ledger| {
         let located = ledger.recent_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, located)
     })
 }
 
@@ -365,7 +362,7 @@ pub fn canonical_inclusion_from<I: SigilStore>(
     ledger.with_ledger(|ledger| {
         let located =
             ledger.canonical_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, located)
     })
 }
 
@@ -1050,7 +1047,7 @@ mod tests {
         let inclusive =
             canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::At(old))
                 .expect("account lookup includes the account anchor's block");
-        assert_eq!(inclusive.block.ordinal, 1);
+        assert_eq!(inclusive.inclusion.block.ordinal, 1);
         assert!(
             canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::After(old))
                 .is_none()
@@ -1070,8 +1067,8 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(recent, archive);
-        assert_eq!(archive.block.ordinal, 8);
-        assert_eq!(archive.block.height, 9);
+        assert_eq!(archive.inclusion.block.ordinal, 8);
+        assert_eq!(archive.inclusion.block.height, 9);
         let expiry = candidate_expiry(service.ledger(), nullifier, &endpoint).unwrap();
         assert_eq!(expiry.root, deadline);
         assert_eq!(expiry.tiles.last().unwrap().block.ordinal, 7);

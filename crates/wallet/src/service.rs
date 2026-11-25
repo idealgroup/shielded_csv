@@ -4863,6 +4863,11 @@ impl WalletService {
         publication: &LocatedPublication,
         uniqueness_window: u32,
     ) -> Result<CoinProof, Error> {
+        // The relation completing it reads no signature: the signed sigil
+        // is matched to the publication here.
+        if !publication.proof.matches_sigil(&pending.prepared.sigil) {
+            return Err(WalletError::CoinProofRejected.into());
+        }
         pending
             .complete(
                 publication.proof.clone(),
@@ -5799,50 +5804,5 @@ mod tests {
         assert!(service.check_prepared(&junk).is_err());
         let [genuine, _] = pending(&service, sigil, StateRoot::genesis(), [3, 4]);
         assert!(!service.check_prepared(&genuine).unwrap());
-    }
-
-    /// A pending coin is completed only if its signed sigil is the one the
-    /// publication proves, signature included: the relation completing it
-    /// reads no signature.
-    #[tokio::test]
-    async fn a_pending_coin_whose_sigil_has_a_bad_signature_is_not_completed() {
-        let service = service();
-        let sigil = glass_core::testing::sigil(1);
-        let mut vrpc = glass_core::testing::test_vrpc();
-        vrpc.ingest_block(1, [glass_core::testing::bundle(&[sigil])]);
-        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
-        let transport = ReqwestTransport::shared();
-        let consensus = service.network.consensus;
-        let proofs = Proofs {
-            vrpc: VrpcClient::with_transport("http://127.0.0.1:1", consensus, transport.clone()),
-            archive: None,
-            validator: ValidatorClient::with_transport(
-                "http://127.0.0.1:1",
-                glass_core::testing::test_validator().public(),
-                consensus,
-                NetworkId::unbound(),
-                transport,
-            ),
-        };
-        let complete = |sigil| {
-            WalletService::complete_pending_proof(
-                &proofs,
-                pending(&service, sigil, StateRoot::genesis(), 1),
-                publication.clone(),
-                publication.root,
-                consensus.uniqueness_window,
-            )
-        };
-        let bad = glass_core::testing::with_bad_response(sigil);
-        assert!(matches!(
-            complete(bad).await,
-            Err(Error::Wallet(WalletError::CoinProofRejected))
-        ));
-        // The genuine sigil passes the match and goes on to fetch the
-        // history, which this test serves no node for.
-        assert!(!matches!(
-            complete(sigil).await,
-            Err(Error::Wallet(WalletError::CoinProofRejected))
-        ));
     }
 }

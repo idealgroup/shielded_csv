@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(
             verify_sigil(
                 &prepared,
-                &publication,
+                &publication.inclusion,
                 &publication.root,
                 &chain.proof,
                 crate::parameters::UNIQUENESS_WINDOW,

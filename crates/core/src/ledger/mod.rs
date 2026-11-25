@@ -2157,10 +2157,7 @@ impl Ledger<Archival> {
     /// transition* landed, *who submitted it*, and *in which block*. The
     /// block's history path is the one under [`Self::root_after`] the block:
     /// the block is that root's newest leaf.
-    pub fn prove_nullifier_inclusion(
-        &self,
-        nullifier: &Nullifier,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    pub fn prove_nullifier_inclusion(&self, nullifier: &Nullifier) -> Option<SigilInclusion> {
         self.archived_nullifier_inclusion_from(nullifier, 0)
     }
 }
@@ -2171,7 +2168,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         if self.sigils.archival_log().is_some() {
             self.archived_nullifier_inclusion_from(nullifier, start)
         } else {
@@ -2183,7 +2180,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         let log = self.sigils.archival_log()?;
         let (ordinal, index, record) = log.find_from(nullifier, start)?;
         let (height, smt_root) = log.block_meta(ordinal)?;
@@ -2203,7 +2200,11 @@ impl<I: SigilStore> Ledger<I> {
         if self.window.history().retrieve(&ordinal) != Some(block.leaf()) {
             return None;
         }
-        Some((record, block_proof, block))
+        Some(SigilInclusion {
+            record,
+            block_proof,
+            block,
+        })
     }
 }
 
@@ -2252,10 +2253,7 @@ impl<I: SigilStore> Ledger<I> {
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
-    pub fn recent_nullifier_inclusion(
-        &self,
-        nullifier: &Nullifier,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    pub fn recent_nullifier_inclusion(&self, nullifier: &Nullifier) -> Option<SigilInclusion> {
         self.recent_nullifier_inclusion_from(nullifier, self.first_retained_ordinal())
     }
 
@@ -2298,7 +2296,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         let deque_start = self.first_retained_ordinal();
         let skip = usize::try_from(start.saturating_sub(deque_start)).ok()?;
         for (idx, entry) in self.blocks.iter().enumerate().skip(skip) {
