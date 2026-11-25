@@ -44,7 +44,7 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    pub fn id(&self) -> MailboxId {
+    pub fn mailbox(&self) -> MailboxId {
         self.opening.mailbox()
     }
 }
@@ -320,7 +320,7 @@ impl CourierClient {
         struct Listed {
             entries: Vec<WireEntry>,
         }
-        let info = envelope_info(self.hrp, Purpose::List, &mailbox.id());
+        let info = envelope_info(self.hrp, Purpose::List, &mailbox.mailbox());
         let listed: Listed = hex::decode(sealed)
             .ok()
             .and_then(|envelope| open(&mailbox.key, None, &info, &envelope))
@@ -350,7 +350,7 @@ impl CourierClient {
             .authorised(
                 "GET",
                 mailbox,
-                &format!("/{}/{}", hex::encode(mailbox.id().0), hex::encode(id)),
+                &format!("/{}/{}", hex::encode(mailbox.mailbox().0), hex::encode(id)),
             )
             .await?;
         if response.status == 404 {
@@ -365,7 +365,7 @@ impl CourierClient {
             .authorised(
                 "DELETE",
                 mailbox,
-                &format!("/{}/{}", hex::encode(mailbox.id().0), hex::encode(id)),
+                &format!("/{}/{}", hex::encode(mailbox.mailbox().0), hex::encode(id)),
             )
             .await?;
         body(response).map(|_| ())
@@ -585,7 +585,9 @@ mod tests {
             .as_secs();
         for mailbox in &mailboxes {
             for n in 0..CourierLimits::default().mailbox_cap as u32 {
-                store.post(&mailbox.id(), &n.to_be_bytes(), now).unwrap();
+                store
+                    .post(&mailbox.mailbox(), &n.to_be_bytes(), now)
+                    .unwrap();
             }
         }
         let url = glass_node::testing::spawn_courier(store).await;
@@ -620,7 +622,11 @@ mod tests {
         let holding: Vec<_> = (0..count).filter(|&i| !lists[i].is_empty()).collect();
         // The cycle repeats a mailbox, so it is listed wherever it appears.
         assert!(holding.contains(&(count - 1)));
-        assert!(holding.iter().all(|&i| mailboxes[i].id() == last.id()));
+        assert!(
+            holding
+                .iter()
+                .all(|&i| mailboxes[i].mailbox() == last.mailbox())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

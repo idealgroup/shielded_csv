@@ -3,11 +3,11 @@
 //! Routes (see [`glass_core::courier`] for the signatures; every request
 //! but a post and the health check carries an `Authorization: Mailbox` header):
 //! - `GET /health` — liveness.
-//! - `POST /{address}` — store an envelope behind the address's mailbox opening,
+//! - `POST /{mailbox}` — store an envelope behind the mailbox's opening,
 //!   deduplicated by content hash; the reply never says whether it was held.
-//! - `GET /{address}` — list entries oldest first, sealed to the address's mailbox key.
-//! - `GET /{address}/{id}` — fetch the stored envelope.
-//! - `DELETE /{address}/{id}` — delete it; idempotent.
+//! - `GET /{mailbox}` — list entries oldest first, sealed to its mailbox key.
+//! - `GET /{mailbox}/{id}` — fetch the stored envelope.
+//! - `DELETE /{mailbox}/{id}` — delete it; idempotent.
 //! - `POST /list` — list many mailboxes at once.
 //! - `PUT /backup/{key}` — replace the account backup `key` names, signed
 //!   by that key (see [`glass_core::backup`]).
@@ -524,12 +524,12 @@ impl Courier {
             )
     }
 
-    /// The mailbox opening of the mailbox `address` if the request carries a
+    /// The mailbox opening of the mailbox `mailbox` if the request carries a
     /// valid mailbox authorization for it.
     #[allow(clippy::result_large_err)]
     fn mailbox(
         &self,
-        address: &MailboxId,
+        mailbox: &MailboxId,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
@@ -538,7 +538,7 @@ impl Courier {
         let (subject, t, signature) = authorization_header(headers, 64).ok_or_else(unauthorized)?;
         let opening = MailboxOpening::from_bytes(&subject.try_into().expect("64 bytes"))
             .map_err(|_| unauthorized())?;
-        if opening.mailbox() != *address
+        if opening.mailbox() != *mailbox
             || !self.signed(&opening.key, method.as_str(), uri, t, &signature, now)
         {
             return Err(unauthorized());
@@ -594,8 +594,8 @@ pub fn router(store: Arc<CourierStore>, url: PublicUrl, hrp: &'static str) -> Ro
     Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/list", post(list_many))
-        .route("/{address}", get(list).post(post_message))
-        .route("/{address}/{id}", get(fetch).delete(delete))
+        .route("/{mailbox}", get(list).post(post_message))
+        .route("/{mailbox}/{id}", get(fetch).delete(delete))
         .route(
             "/backup/{key}",
             get(backup)
@@ -676,32 +676,32 @@ fn parse_entry_id(id: &str) -> Result<Digest, Response> {
         })
 }
 
-/// The body is the address's mailbox opening, then the envelope. Posting is
+/// The body is the mailbox opening, then the envelope. Posting is
 /// open, so the reply is the same whether or not the courier already held the
 /// envelope.
 async fn post_message(
     State(courier): State<Arc<Courier>>,
-    RoutePath(address): RoutePath<String>,
+    RoutePath(mailbox): RoutePath<String>,
     body: Bytes,
 ) -> Response {
-    let address = match parse_address(&address) {
+    let mailbox = match parse_address(&mailbox) {
         Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let opening = body
         .first_chunk::<64>()
         .and_then(|opening| MailboxOpening::from_bytes(opening).ok())
-        .filter(|opening| opening.mailbox() == address);
+        .filter(|opening| opening.mailbox() == mailbox);
     if opening.is_none() {
         return (
             StatusCode::BAD_REQUEST,
-            "the body is the address's 64-byte opening, then the envelope",
+            "the body is the mailbox's 64-byte opening, then the envelope",
         )
             .into_response();
     }
     let envelope = body.slice(64..);
     match blocking(courier.store.clone(), move |s| {
-        s.post(&address, &envelope, now())
+        s.post(&mailbox, &envelope, now())
     })
     .await
     {
@@ -725,21 +725,21 @@ async fn post_message(
 
 async fn list(
     State(courier): State<Arc<Courier>>,
-    RoutePath(address): RoutePath<String>,
+    RoutePath(mailbox): RoutePath<String>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let address = match parse_address(&address) {
+    let mailbox = match parse_address(&mailbox) {
         Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let now = now();
-    let opening = match courier.mailbox(&address, &method, &uri, &headers, now) {
+    let opening = match courier.mailbox(&mailbox, &method, &uri, &headers, now) {
         Ok(opening) => opening,
         Err(r) => return r,
     };
-    match blocking(courier.store.clone(), move |s| s.list(&address, now)).await {
+    match blocking(courier.store.clone(), move |s| s.list(&mailbox, now)).await {
         Ok(entries) => ([OCTET_STREAM], courier.sealed_list(&opening, entries)).into_response(),
         Err(e) => io_error(e),
     }
@@ -792,11 +792,11 @@ async fn list_many(
         openings.push(opening);
     }
     let lists = blocking(courier.store.clone(), {
-        let addresses: Vec<_> = openings.iter().map(MailboxOpening::mailbox).collect();
+        let mailboxes: Vec<_> = openings.iter().map(MailboxOpening::mailbox).collect();
         move |s| {
-            addresses
+            mailboxes
                 .iter()
-                .map(|address| s.list(address, now))
+                .map(|mailbox| s.list(mailbox, now))
                 .collect::<io::Result<Vec<_>>>()
         }
     })
@@ -816,12 +816,12 @@ async fn list_many(
 
 async fn fetch(
     State(courier): State<Arc<Courier>>,
-    RoutePath((address, id)): RoutePath<(String, String)>,
+    RoutePath((mailbox, id)): RoutePath<(String, String)>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let address = match parse_address(&address) {
+    let mailbox = match parse_address(&mailbox) {
         Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
@@ -830,10 +830,10 @@ async fn fetch(
         Err(r) => return r,
     };
     let now = now();
-    if let Err(r) = courier.mailbox(&address, &method, &uri, &headers, now) {
+    if let Err(r) = courier.mailbox(&mailbox, &method, &uri, &headers, now) {
         return r;
     }
-    match blocking(courier.store.clone(), move |s| s.fetch(&address, &id, now)).await {
+    match blocking(courier.store.clone(), move |s| s.fetch(&mailbox, &id, now)).await {
         Ok(Some(body)) => ([OCTET_STREAM], body).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => io_error(e),
@@ -843,12 +843,12 @@ async fn fetch(
 /// Idempotent: an entry already gone is deleted all the same.
 async fn delete(
     State(courier): State<Arc<Courier>>,
-    RoutePath((address, id)): RoutePath<(String, String)>,
+    RoutePath((mailbox, id)): RoutePath<(String, String)>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let address = match parse_address(&address) {
+    let mailbox = match parse_address(&mailbox) {
         Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
@@ -857,10 +857,10 @@ async fn delete(
         Err(r) => return r,
     };
     let now = now();
-    if let Err(r) = courier.mailbox(&address, &method, &uri, &headers, now) {
+    if let Err(r) = courier.mailbox(&mailbox, &method, &uri, &headers, now) {
         return r;
     }
-    match blocking(courier.store.clone(), move |s| s.delete(&address, &id, now)).await {
+    match blocking(courier.store.clone(), move |s| s.delete(&mailbox, &id, now)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => io_error(e),
     }

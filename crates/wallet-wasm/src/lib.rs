@@ -1494,7 +1494,7 @@ impl GlassWallet {
         #[derive(Serialize)]
         struct View {
             card: String,
-            address: String,
+            mailbox: String,
             timestamp: u64,
         }
         let views = self
@@ -1504,7 +1504,7 @@ impl GlassWallet {
             .map(|i| {
                 Ok(View {
                     card: i.card.encode().map_err(error)?,
-                    address: hex::encode(i.card.mailbox().0),
+                    mailbox: hex::encode(i.card.mailbox().0),
                     timestamp: i.posted_at,
                 })
             })
@@ -1512,11 +1512,11 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Accept the introduction from the card with mailbox `address` as
+    /// Accept the introduction from the card with mailbox `mailbox` as
     /// contact `name`;
     /// they are sent a card of their own. Returns the contact's id.
-    pub async fn accept_introduction(&self, address: String, name: String) -> Result<u32, JsValue> {
-        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&address)?);
+    pub async fn accept_introduction(&self, mailbox: String, name: String) -> Result<u32, JsValue> {
+        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
@@ -1528,9 +1528,9 @@ impl GlassWallet {
         Ok(id)
     }
 
-    /// Dismiss the introduction from the card with mailbox `address`.
-    pub async fn dismiss_introduction(&self, address: String) -> Result<(), JsValue> {
-        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&address)?);
+    /// Dismiss the introduction from the card with mailbox `mailbox`.
+    pub async fn dismiss_introduction(&self, mailbox: String) -> Result<(), JsValue> {
+        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();

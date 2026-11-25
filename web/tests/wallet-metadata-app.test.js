@@ -180,13 +180,13 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       },
       acceptIntroduction: async (address, name) => {
         contactCalls.push({ name: "acceptIntroduction", args: [address, name] });
-        const intro = book.introductions.find(i => i.address === address);
+        const intro = book.introductions.find(i => i.mailbox === address);
         book.introductions = book.introductions.filter(i => i !== intro);
         book.contacts = [...book.contacts, { id: book.contacts.length + 1, name, card: intro.card, pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] }];
       },
       dismissIntroduction: async address => {
         contactCalls.push({ name: "dismissIntroduction", args: [address] });
-        book.introductions = book.introductions.filter(i => i.address !== address);
+        book.introductions = book.introductions.filter(i => i.mailbox !== address);
       },
       sendRequest: async (id, amount, memo) => {
         contactCalls.push({ name: "sendRequest", args: [id, amount, memo] });
@@ -2448,7 +2448,7 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
 test("real App: an introduction is accepted under a name or dismissed", async () => {
   for (const accept of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
-    app.book.introductions = [{ card: "tscsv1introducer", address: "intro-address", timestamp: 1_800_000_000 }];
+    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000 }];
     try {
       await contactsMode(app);
       const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));

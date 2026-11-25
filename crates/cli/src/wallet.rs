@@ -398,9 +398,9 @@ enum ContactCommand {
     Introductions,
     /// Accept the introduction from a card's mailbox (hex, from
     /// `introductions`) as a contact.
-    Accept { address: String, name: String },
+    Accept { mailbox: String, name: String },
     /// Dismiss the introduction from a card's mailbox.
-    Dismiss { address: String },
+    Dismiss { mailbox: String },
     /// Tell a contact, or every contact, which courier this wallet's cards
     /// for them name: `--courier`, none with `--no-courier`, else the
     /// wallet's configured courier. The card is kept, unless `--new-card`
@@ -726,14 +726,14 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 println!("{}  {}", hex::encode(i.card.mailbox().0), i.posted_at);
             }
         }
-        ContactCommand::Accept { address, name } => {
-            let mailbox = parse_mailbox(&address)?;
+        ContactCommand::Accept { mailbox, name } => {
+            let mailbox = parse_mailbox(&mailbox)?;
             wallet.receive(Origin::Courier).await?;
             let id = wallet.accept_introduction(mailbox, name).await?;
             println!("contact {id} added");
         }
-        ContactCommand::Dismiss { address } => {
-            let mailbox = parse_mailbox(&address)?;
+        ContactCommand::Dismiss { mailbox } => {
+            let mailbox = parse_mailbox(&mailbox)?;
             wallet.receive(Origin::Courier).await?;
             wallet.dismiss_introduction(mailbox).await?;
         }

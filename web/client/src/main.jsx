@@ -1050,7 +1050,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.address)} asked to be your contact. Name them to accept.</p>}
+      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.mailbox)} asked to be your contact. Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1284,11 +1284,11 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
           contacts={book.contacts}
           nameField={nameField}
           onAccept={async (name) => {
-            await actions.acceptIntroduction(shown.introduction.address, name);
+            await actions.acceptIntroduction(shown.introduction.mailbox, name);
             onClose();
           }}
           onDismiss={async () => {
-            await actions.dismissIntroduction(shown.introduction.address);
+            await actions.dismissIntroduction(shown.introduction.mailbox);
             onClose();
           }}
           onBack={onClose}
@@ -3327,16 +3327,16 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {introductions.map((intro) => (
-        <div key={intro.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
           <PressDepth
             depth={0}
             onClick={() => onIntroduction(intro)}
-            aria-label={`Review the introduction from ${shortAddress(intro.address)}`}
+            aria-label={`Review the introduction from ${shortAddress(intro.mailbox)}`}
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
             <span className="w-full truncate text-[14px] font-semibold">Wants to be your contact</span>
-            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.address)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
           </PressDepth>
         </div>
       ))}
