@@ -1180,6 +1180,22 @@ mod tests {
         })
     }
 
+    /// The wire bytes of an inclusion response, pinned by length and digest:
+    /// a wallet sends and persists it, and nothing else pins it.
+    #[test]
+    fn the_inclusion_response_encoding_is_pinned() {
+        let mut vrpc = vrpc(4, 8);
+        vrpc.ingest_block(1, [bundle(&[sigil(1), sigil(2)])]);
+        let bytes = vrpc.inclusion(sigil(2).nullifier()).unwrap().to_bytes();
+        assert_eq!(
+            (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes))),
+            (
+                330,
+                "44dce22973c4b3ce8b7301b3787f1cf17f8cc4a2f365800328498f932df58604".to_string()
+            )
+        );
+    }
+
     #[test]
     fn serves_verifiable_non_inclusion_over_the_configured_window() {
         let mut vrpc = vrpc(4, 8);
