@@ -127,7 +127,8 @@ pub struct CoinWitness<P: AccountProver = Mock> {
 impl<P: AccountProver> CoinProof<P> {
     /// The hash-only half of the statement: the coin, untimed as its sender
     /// holds it, opens at `index` under `sent_root`, below `sent_count`.
-    pub(crate) fn opens(&self) -> bool {
+    /// Part of every prover's [`AccountProver::verify_coin`].
+    pub fn opens(&self) -> bool {
         !self.coin.is_finalised()
             && self.index < self.sent_count
             && MmrAccumulator::verify_inclusion_at(

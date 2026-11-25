@@ -191,7 +191,7 @@ fn pay(
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
         .unwrap();
-    (coin, w.finalise(range, vrpc.uniqueness_window()).unwrap())
+    (coin, w.finalise(range).unwrap())
 }
 
 fn save(path: &Path, wallet: &Wallet) {
@@ -229,12 +229,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &chain.proof,
-                v.uniqueness_window(),
-            )
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
         publication.root
     };
@@ -260,12 +255,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .root_consistency_between(&root1, &publication.root)
             .unwrap();
         alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &chain.proof,
-                v.uniqueness_window(),
-            )
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
         publication.root
     };
@@ -383,12 +373,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &chain.proof,
-                v.uniqueness_window(),
-            )
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -448,12 +433,7 @@ async fn a_bare_coin_code_is_refused() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &chain.proof,
-                v.uniqueness_window(),
-            )
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -479,10 +459,7 @@ async fn a_bare_coin_code_is_refused() {
     assert!(err.contains("not enough to credit"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
-    let plaintext = alice
-        .coin_proof(&CoinCode::new(&coin), WINDOW)
-        .unwrap()
-        .to_string();
+    let plaintext = alice.coin_proof(&CoinCode::new(&coin)).unwrap().to_string();
     let plaintext_file = dir.join("plaintext.proof");
     std::fs::write(&plaintext_file, &plaintext).unwrap();
     for legacy in [&plaintext, plaintext_file.to_str().unwrap()] {
@@ -536,15 +513,10 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &chain.proof,
-                WINDOW,
-            )
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
     }
-    let proof = alice.coin_proof(&CoinCode::new(&coin), WINDOW).unwrap();
+    let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
     let courier =
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
     courier
@@ -595,13 +567,8 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
         let chain = v
             .root_consistency_between(&bob.ledger_state(), &publication.root)
             .unwrap();
-        bob.ratchet(
-            &publication,
-            &attest(publication.root),
-            &chain.proof,
-            WINDOW,
-        )
-        .unwrap();
+        bob.ratchet(&publication, &attest(publication.root), &chain.proof)
+            .unwrap();
     }
     save(&bob_key, &bob);
     let (ok, out, err) = glass(&dir, &bob_key, &args).await;

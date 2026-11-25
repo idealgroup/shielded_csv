@@ -153,7 +153,8 @@ startup.
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements. It changes the proof and handoff
 encodings. Wallet keyfiles and backups took format 31 with it, and bridge
-stores use format 2. Earlier files are refused. The version changes the network identity
+stores format 2 (now 3, which also keeps a settled pending coin's completed
+proof). Earlier files are refused. The version changes the network identity
 and genesis root. L2 block and signature encodings and the ledger sidecar
 layout (format 23) remain the same, and nodes require a fresh version-17 history.
 

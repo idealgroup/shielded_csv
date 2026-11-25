@@ -210,7 +210,7 @@ class StagingSite(unittest.TestCase):
         for name in ['node', 'faucet']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65 66\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+        self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
     def restart(self, base, statuses):
         """Run the node restart against the stand-in host, the node exiting
@@ -266,18 +266,19 @@ class StagingSite(unittest.TestCase):
                 self.assertEqual(actions.count('start'), len(statuses.split(',')))
 
     def test_no_status_is_handled_twice_and_any_other_failure_keeps_the_log(self):
-        for statuses, log_kept in [('1', True), ('65,65', True), ('65,1', True),
+        for statuses, log_kept in [('1', True), ('78', True), ('65,78', True), ('65,65', True), ('65,1', True),
                                    ('66,66', False), ('66,65', False), ('65,66,65', False)]:
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
                 host, data, result = self.restart(Path(temporary), statuses)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual((data / 'node-v12/archive/bundles.jsonl').exists(), log_kept)
                 self.assertEqual((data / 'node-v12/archive/queue.bin').exists(), log_kept)
+                self.assertEqual((data / 'bridge/withdrawals.jsonl').read_text(), 'kept')
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
         for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
                      ROOT / 'deploy/glasscoins-node.service']:
-            self.assertIn('RestartPreventExitStatus=65 66\n', unit.read_text(), unit.name)
+            self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
         # The L1 demo starts its whole directory over for either status.
         restart = workflow_step('Install and restart the node', 'deploy.yml')
         self.assertIn('[ "$status" = 65 ] || [ "$status" = 66 ] || exit 1\n', restart)

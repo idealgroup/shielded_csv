@@ -32,7 +32,6 @@ const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 /// A ledger the exclusion range a sigil is prepared over is drawn from.
 trait Ranges {
     fn range_as_of(&self, w: &Wallet) -> glass_core::vrpc::RangeNonInclusionResponse;
-    fn window(&self) -> u32;
 }
 
 impl<S: glass_core::ledger::SigilStore> Ranges for glass_core::vrpc::VrpcService<S> {
@@ -40,18 +39,12 @@ impl<S: glass_core::ledger::SigilStore> Ranges for glass_core::vrpc::VrpcService
         self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
             .expect("the wallet's anchor and ledger state are in the vRPC's history")
     }
-    fn window(&self) -> u32 {
-        self.uniqueness_window()
-    }
 }
 
 impl Ranges for Archive {
     fn range_as_of(&self, w: &Wallet) -> glass_core::vrpc::RangeNonInclusionResponse {
         self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
             .expect("the wallet's anchor and ledger state are in the archive's history")
-    }
-    fn window(&self) -> u32 {
-        self.ledger().config().consensus.uniqueness_window
     }
 }
 
@@ -69,7 +62,7 @@ fn pay(
 ) {
     let coin = w.send(to, amount).unwrap();
     let range = ranges.range_as_of(w);
-    (coin, w.finalise(range, ranges.window()).unwrap())
+    (coin, w.finalise(range).unwrap())
 }
 
 /// `root` as the validator a wallet pins attests it.
@@ -172,17 +165,10 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .unwrap()
         .proof;
     let finalised = wallet
-        .ratchet(
-            &landed,
-            &attest(landed.root),
-            &chain,
-            vrpc.uniqueness_window(),
-        )
+        .ratchet(&landed, &attest(landed.root), &chain)
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
-    let proof = wallet
-        .coin_proof(&CoinCode::new(&coin), vrpc.uniqueness_window())
-        .unwrap();
+    let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
     anchor(&mut recipient_wallet, &vrpc, landed.root);
     recipient_wallet
         .receive_proof(&proof, &MmrConsistencyProof::identity())
@@ -263,12 +249,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
         .root_consistency_between(&alice.ledger_state(), &landed.root)
         .unwrap();
     alice
-        .ratchet(
-            &landed,
-            &attest(landed.root),
-            &chain.proof,
-            vrpc.uniqueness_window(),
-        )
+        .ratchet(&landed, &attest(landed.root), &chain.proof)
         .unwrap();
 
     // Two more blocks: the spend is now outside the window B entirely.
@@ -475,9 +456,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         .root_consistency_between(&alice.ledger_state(), &landed.root)
         .unwrap();
     alice
-        .ratchet(&landed, &attest(landed.root), &chain.proof, B)
+        .ratchet(&landed, &attest(landed.root), &chain.proof)
         .unwrap();
-    let proof = alice.coin_proof(&code, B).unwrap();
+    let proof = alice.coin_proof(&code).unwrap();
     // Bob moves to the root the publication verifies under and credits the
     // coin *as Alice recorded it* — the proof names the payee, so one for
     // someone else would be refused here.

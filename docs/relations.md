@@ -31,6 +31,17 @@ the default. `Mock` checks each relation in the clear and returns stub proofs;
 a real prover implements the trait instead. A relation that consumes a
 predecessor statement decides it with the same prover.
 
+A prover in another crate implements the trait with public API alone
+(`crates/core/tests/external_prover.rs` wraps `Mock` in a newtype this way).
+`Account::from_transition` builds a transition's result from the claimed
+state, its opening and the prover's proof; `Account::blind` is the
+predecessor commitment's opening, a private witness; on
+`AccountValidityProof`, `relation()` is the prover's proof, `anchor()`,
+`sent_root()` and `finalised_index()` the stub's legacy metadata, and
+`with_relation` carries a statement over to another prover's proof type.
+`PreparedSigil`, `CoinProof` and `CoinWitness` have public fields, and
+`CoinProof::opens` is the hash-only opening check a coin decider makes.
+
 Publication-gap arithmetic uses checked subtraction throughout: an exclusion
 endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
 `prepare_sigil` derives that endpoint from an authenticated, bounded history
@@ -44,8 +55,20 @@ statement's `uniqueness_window` against the prover's. Each transition decides
 its predecessors with that same prover. Preparation
 uses it to check that the authenticated exclusion snapshots cover the range
 continuously. Finalisation uses it to check the distance from the exclusion
-endpoint to publication. Wallet and bridge verification use their own ledger
-configuration, building a `Mock` from it. The statement equality is executable in Rust. The proof markers
+endpoint to publication. The wallet and `WalletService` decide with the
+wallet's prover, which the `Mock` constructors build from the network's or
+keyfile's window and `Network::check` matches to the network's. The node's
+bridge (`Bridge<S, P = Mock>`) holds one prover, built once when it opens
+(`Mock` from the node's consensus window, or any prover through
+`Bridge::open_with_prover`, which awaits the ledger's lock to read the window
+from the ledger it is given, so the two cannot disagree), and decides claims on submission
+(`WithdrawalClaim::verify`) and completes and decides pending coins on
+settlement with it. Independently of that prover, the bridge requires every
+handoff's `uniqueness_window` to be its ledger's consensus window, at
+admission and at settlement. It keeps the coin proof it completed for a
+settled pending coin, and refuses to open a claim log holding a claim, or such
+a completed proof, its prover cannot decode or does not decide under that
+window (the node exits 78, and its systemd units do not restart it); it decides both again before any payout. The statement equality is executable in Rust. The proof markers
 are stubs, so cryptographically enforcing the window inside a recursive proof
 still requires the proof backend.
 

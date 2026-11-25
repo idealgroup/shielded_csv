@@ -106,10 +106,27 @@ not persist it): genesis at creation, the outgoing-coin relation on a send,
 the incoming-coin relation on a receive, update ledger state, and ratchet,
 plus the spec's PrepareSigil at `finalise`. The wallet makes its own checks,
 builds the next state with the `AccountState` method, has the prover prove
-it, and stores the returned state and proof only if the prover accepts. A
-keyfile or backup is loaded with `Mock` under the window its account proof
-carries; `finalise`, `ratchet` and `coin_proof` refuse a caller's window
-other than the account's. The wallet persists the latest account proof, whose statement
+it, and stores the returned state, proof and blind (the opening the prover
+returns, which need not be the predecessor's) only if the prover accepts.
+`Wallet::{generate_at,from_mnemonic,from_keyfile,from_backup}_with_prover`
+take a configured prover, and a keyfile or backup whose stored proofs do not
+verify under it is refused; a prover that refuses genesis is an error
+(`WalletError::Relation`) from the first two. The `Mock` constructors without the suffix load a
+keyfile or backup with `Mock` under the window its account proof carries.
+`WalletService<P = Mock>` likewise has `create`, `open`, `restore` and
+`open_gift` with `_with_prover` variants, and `gift_status_with_prover`, and
+decides incoming prepared sigils and coin proofs with the wallet's prover.
+`create` and `open_gift` check a new wallet against the network
+(`Network::check`, as `open` and `restore` do) before saving it, so a prover
+for another window saves nothing. `finalise`, `ratchet` and `coin_proof` take
+no window: they prove and decide under the window of the wallet's prover,
+which matches the account's. `handoff` still takes a caller-supplied window and
+refuses one other than the account's, for a finalised coin as for a pending
+one. Reading or giving a gift needs no genesis proof: `gift_status_with_prover`,
+`give` (whose payment request is signed by the derived gift keys) and
+reopening a saved gift account (`open_gift_with_prover`) derive the gift's
+keys and address from its secret alone, and the configured prover proves a
+genesis only when `open_gift` creates the account in empty storage. The wallet persists the latest account proof, whose statement
 carries the complete output commitment and latest ledger root of that
 transition. With recursive verification stubbed, `Wallet::build` checks the
 stored proof's ledger root, anchor, sent root and finalised index against the
@@ -854,7 +871,8 @@ that carries the account's secret.
   proof that is missing, invalid or unattested, and a failing lifetime-range
   proof, is an ordinary error to try again, and the account's storage and the
   caller's pending gift stay (a rogue vRPC cannot make a gift look swept).
-- `WalletService::gift_status(network, transport, gift)` says where a gift
+- `WalletService::gift_status(network, transport, gift)` (with `Mock`; or
+  `gift_status_with_prover`, decoding the mailbox as that prover's handoffs) says where a gift
   stands from the ledger and the courier alone, making no account and storing
   nothing: `Claimed` (the first nullifier is in the ledger, attested as
   above), else `Ready { amount }` (a coin proof for the gift's address waits in

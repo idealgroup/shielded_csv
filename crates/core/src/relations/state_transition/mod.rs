@@ -72,6 +72,47 @@ pub struct AccountValidityProof<P: AccountProver = Mock> {
     pub uniqueness_window: u32,
 }
 
+impl<P: AccountProver> AccountValidityProof<P> {
+    /// The prover's proof of the statement: what
+    /// [`AccountProver::verify_account`] decides.
+    pub fn relation(&self) -> &P::AccountProof {
+        &self.relation
+    }
+
+    /// The same statement and metadata carrying `relation`, another
+    /// prover's proof: for a prover that wraps or converts another's proofs.
+    pub fn with_relation<Q: AccountProver>(
+        &self,
+        relation: Q::AccountProof,
+    ) -> AccountValidityProof<Q> {
+        AccountValidityProof {
+            relation,
+            commitment: self.commitment,
+            ledger_state: self.ledger_state,
+            anchor: self.anchor,
+            sent_root: self.sent_root,
+            finalised_index: self.finalised_index,
+            uniqueness_window: self.uniqueness_window,
+        }
+    }
+
+    /// Legacy stub metadata, outside the recursive statement: the output
+    /// state's anchor.
+    pub fn anchor(&self) -> StateRoot {
+        self.anchor
+    }
+
+    /// Legacy stub metadata: the output state's sent-coin root.
+    pub fn sent_root(&self) -> CoinAccumulatorRoot {
+        self.sent_root
+    }
+
+    /// Legacy stub metadata: the output state's finalised index.
+    pub fn finalised_index(&self) -> u64 {
+        self.finalised_index
+    }
+}
+
 /// The private state and opening that a relation uses with its account proof.
 #[derive(Clone)]
 pub struct Account<P: AccountProver = Mock> {
@@ -101,7 +142,12 @@ impl<P: AccountProver> Account<P> {
         }
     }
 
-    pub(crate) fn from_transition(
+    /// Assemble the output of a state transition a prover has just proved:
+    /// `state` opened by `blind`, with the statement and the stub's legacy
+    /// metadata derived from `state` and `relation` as the prover's proof.
+    /// Provers outside this crate build their [`AccountProver`] results with
+    /// this.
+    pub fn from_transition(
         state: AccountState,
         blind: u128,
         relation: P::AccountProof,
@@ -117,6 +163,13 @@ impl<P: AccountProver> Account<P> {
             uniqueness_window,
         };
         Self::new(state, blind, proof)
+    }
+
+    /// The opening of [`AccountValidityProof::commitment`]: a private
+    /// witness the prover needs when this account is a relation's
+    /// predecessor. Never log it.
+    pub fn blind(&self) -> u128 {
+        self.blind
     }
 
     /// Decide the proof with `prover` ([`AccountProver::verify_account`])

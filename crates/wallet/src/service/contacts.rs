@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::contacts::{AppliedRotation, Card, Contact, PendingRotation, SentRequest};
-use crate::message::seal_message;
+use crate::message::seal_message_for;
 
 /// An introduction posted to this wallet's public card: a card for the
 /// wallet from someone who found its public card, waiting for the user to
@@ -21,7 +21,7 @@ pub struct Introduction {
     pub(super) entry: Digest,
 }
 
-impl WalletService {
+impl<P: AccountProver> WalletService<P> {
     /// This wallet's contacts, oldest first.
     pub fn contacts(&self) -> &[Contact] {
         self.wallet.contacts().list()
@@ -157,7 +157,7 @@ impl WalletService {
             .send(
                 &card.opening,
                 None,
-                &CourierMessage::Introduction { card: mine },
+                &CourierMessage::<P>::Introduction { card: mine },
             )
             .await?;
         let id = self
@@ -196,7 +196,7 @@ impl WalletService {
         let time = self.now().unwrap_or(0).max(1);
         let mine = self.card_at(index, None)?;
         let told = mine.courier.clone();
-        let update = CourierMessage::ContactUpdate { card: mine, time };
+        let update = CourierMessage::<P>::ContactUpdate { card: mine, time };
         self.courier_client(courier)?
             .send(
                 &introduction.card.opening,
@@ -269,7 +269,7 @@ impl WalletService {
     async fn send_to_contact(
         &mut self,
         id: ContactId,
-        message: &CourierMessage,
+        message: &CourierMessage<P>,
     ) -> Result<(), Error> {
         // A message sealed under a card still being rotated in, or sent to
         // a card applied from the peer's rotation, depends on that rotation:
@@ -323,7 +323,7 @@ impl WalletService {
         )?;
         self.send_to_contact(
             id,
-            &CourierMessage::Request {
+            &CourierMessage::<P>::Request {
                 request: request.clone(),
             },
         )
@@ -356,7 +356,7 @@ impl WalletService {
         if !sent {
             return Err(Error::NoSuchRequest);
         }
-        self.send_to_contact(id, &CourierMessage::Cancel { request_hash })
+        self.send_to_contact(id, &CourierMessage::<P>::Cancel { request_hash })
             .await
     }
 
@@ -419,7 +419,7 @@ impl WalletService {
             contact.sent_at = time;
             self.persist_contact_state(id, before).await?;
         }
-        self.send_to_contact(id, &CourierMessage::ContactUpdate { card, time })
+        self.send_to_contact(id, &CourierMessage::<P>::ContactUpdate { card, time })
             .await?;
         let contact = self.wallet.contacts_mut().get_mut(id).expect("confirmed");
         contact.sent_at = time;
@@ -515,11 +515,11 @@ impl WalletService {
         let index = self.wallet.addresses_issued() - 1;
         let card = self.card_at(index, courier.as_ref())?;
         let told = card.courier.clone();
-        let envelope = seal_message(
+        let envelope = seal_message_for(
             self.network.chain.hrp(),
             &recipient,
             Some(&self.wallet.mailbox_key(previous)),
-            &CourierMessage::ContactUpdate { card, time },
+            &CourierMessage::<P>::ContactUpdate { card, time },
         )
         .ok_or(courier::ClientError::Unsendable)?;
 
@@ -570,7 +570,11 @@ impl WalletService {
 
     /// A save error can leave the updated state in memory. Keep it available
     /// for retry, but confirm a successful save before using it over the wire.
-    async fn persist_contact_state(&mut self, id: ContactId, before: Wallet) -> Result<(), Error> {
+    async fn persist_contact_state(
+        &mut self,
+        id: ContactId,
+        before: Wallet<P>,
+    ) -> Result<(), Error> {
         let saved = self.persist_or_restore(before).await;
         if saved.is_ok() {
             self.unconfirmed_contact_saves.clear();
@@ -666,8 +670,11 @@ impl WalletService {
         mailbox: MailboxId,
         time: u64,
     ) -> Result<(), Error> {
-        self.send_to_contact(from, &CourierMessage::CardRotationAck { mailbox, time })
-            .await
+        self.send_to_contact(
+            from,
+            &CourierMessage::<P>::CardRotationAck { mailbox, time },
+        )
+        .await
     }
 
     /// Finish from an explicitly matching acknowledgement or validated

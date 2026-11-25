@@ -289,9 +289,10 @@ pub enum CoinHandoff<P: AccountProver = Mock> {
 /// [`CoinHandoff`] by reference, encoding identically, so a proof or pending
 /// coin can be written without cloning it.
 #[derive(Serialize)]
-enum CoinHandoffRef<'a> {
-    Proof(&'a CoinProof),
-    Pending(&'a PendingCoin),
+#[serde(bound = "")]
+enum CoinHandoffRef<'a, P: AccountProver> {
+    Proof(&'a CoinProof<P>),
+    Pending(&'a PendingCoin<P>),
 }
 
 impl<P: AccountProver> CoinHandoff<P> {
@@ -318,13 +319,13 @@ fn write_hex<T: Serialize>(value: &T, f: &mut std::fmt::Formatter<'_>) -> std::f
     f.write_str(&hex::encode(crate::wire::encode(value)))
 }
 
-impl std::fmt::Display for CoinHandoff {
+impl<P: AccountProver> std::fmt::Display for CoinHandoff<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write_hex(self, f)
     }
 }
 
-impl std::str::FromStr for CoinHandoff {
+impl<P: AccountProver> std::str::FromStr for CoinHandoff<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
@@ -333,13 +334,13 @@ impl std::str::FromStr for CoinHandoff {
     }
 }
 
-impl std::fmt::Display for CoinProof {
+impl<P: AccountProver> std::fmt::Display for CoinProof<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Proof(self), f)
+        write_hex(&CoinHandoffRef::<P>::Proof(self), f)
     }
 }
 
-impl std::str::FromStr for CoinProof {
+impl<P: AccountProver> std::str::FromStr for CoinProof<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
@@ -350,13 +351,13 @@ impl std::str::FromStr for CoinProof {
     }
 }
 
-impl std::fmt::Display for PendingCoin {
+impl<P: AccountProver> std::fmt::Display for PendingCoin<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Pending(self), f)
+        write_hex(&CoinHandoffRef::<P>::Pending(self), f)
     }
 }
 
-impl std::str::FromStr for PendingCoin {
+impl<P: AccountProver> std::str::FromStr for PendingCoin<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {

@@ -16,7 +16,10 @@ RestartSec=2
 # retaining the signed publisher log, pending queue and courier data.
 # 66: the signed publisher log is of another consensus version; the deploy
 # job sets it aside with the ledger and starts a new network.
-RestartPreventExitStatus=65 66
+# 78: the bridge claim log holds a record the node's verifier cannot decode
+# or decide, written under another verifier or corrupted; it records payouts
+# and no rebuild repairs it, so it is left to an operator.
+RestartPreventExitStatus=65 66 78
 
 [Install]
 WantedBy=multi-user.target

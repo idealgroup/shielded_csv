@@ -10,6 +10,7 @@ use crate::withdrawal_tokens::Gate;
 use glass_core::claim::sigil::Signature;
 use glass_core::claim::withdrawal::{ScriptType, WithdrawalClaim, WithdrawalPolicy};
 use glass_core::hash::Digest;
+use glass_core::relations::AccountProver;
 use glass_core::resource::id::PublicKey;
 use glass_core::resource::value::Value;
 use glass_core::wire;
@@ -350,16 +351,19 @@ impl BridgeClient {
 
     /// Submit `claim`. The bridge verifies it and answers with its
     /// acknowledgement, the same one for a claim it already holds.
-    pub async fn submit(&self, claim: &WithdrawalClaim) -> Result<Acknowledged, ClientError> {
+    pub async fn submit<P: AccountProver>(
+        &self,
+        claim: &WithdrawalClaim<P>,
+    ) -> Result<Acknowledged, ClientError> {
         self.submit_with(claim, None).await
     }
 
     /// [`Self::submit`], with the withdrawal token a gated bridge needs to
     /// admit a coin it holds no claim for: the token and then the claim, to
     /// `POST /gated-claims`.
-    pub async fn submit_with(
+    pub async fn submit_with<P: AccountProver>(
         &self,
-        claim: &WithdrawalClaim,
+        claim: &WithdrawalClaim<P>,
         token: Option<&[u8]>,
     ) -> Result<Acknowledged, ClientError> {
         let (route, payload) = match token {
