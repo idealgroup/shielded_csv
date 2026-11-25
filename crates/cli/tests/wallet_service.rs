@@ -478,6 +478,7 @@ fn recipient(
         amount: amount.map(Value),
         destination,
         tell_sender: false,
+        intent: None,
     }
 }
 
@@ -2713,6 +2714,7 @@ fn envelopes(
 fn tell(to: &PaymentRequest, amount: Option<u64>) -> Recipient {
     Recipient {
         tell_sender: true,
+        intent: None,
         ..recipient(to, amount, None)
     }
 }
@@ -12366,6 +12368,248 @@ async fn a_pay_killed_after_signing_stands_and_is_not_repeated_silently() {
         .await
         .unwrap();
     assert_eq!(alice.history().len(), 2);
+}
+
+/// `recipients`, each made under the intent beside it (none if `None`).
+fn intended(recipients: &[Recipient], intents: &[Option<&str>]) -> Vec<Recipient> {
+    recipients
+        .iter()
+        .zip(intents)
+        .map(|(recipient, intent)| Recipient {
+            intent: intent.map(str::to_string),
+            ..recipient.clone()
+        })
+        .collect()
+}
+
+/// A payment made under an intent is not made again under it: a caller
+/// that lost the answer and asks again is told what was paid, however many
+/// payments were made since. An intent whose payment was unmade as
+/// interrupted is free again, and pays once.
+#[tokio::test]
+async fn a_pay_asked_again_under_its_intent_is_not_made_twice() {
+    let mut nodes = Nodes::start().await;
+    let (stored, recipients) = killed_pay(&nodes, "/status").await;
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    let paid = alice
+        .pay(
+            intended(&recipients, &[Some("queued-1")]),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid.ids, [0]);
+    // Kept with the payment, as a reopened wallet shows.
+    assert_eq!(
+        stored_wallet(&stored).await.intent_payment("queued-1"),
+        Some(0)
+    );
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    // A batch naming it pays none of its recipients, and says which was paid.
+    let batch = [recipients.clone(), recipients.clone()].concat();
+    assert!(matches!(
+        alice
+            .pay(
+                intended(&batch, &[Some("queued-2"), Some("queued-1")]),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await,
+        Err(Error::IntentPaid { intents, ids }) if intents == ["queued-1"] && ids == [0]
+    ));
+    assert_eq!(alice.history().len(), 1);
+    // Later payments under other intents do not free it.
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let many: Vec<String> = (0..120).map(|i| format!("later-{i}")).collect();
+    let many: Vec<Option<&str>> = many.iter().map(|id| Some(id.as_str())).collect();
+    alice.mint(Value(200)).await.unwrap();
+    for chunk in many.chunks(12) {
+        let batch: Vec<Recipient> = (0..chunk.len()).flat_map(|_| recipients.clone()).collect();
+        alice
+            .pay(intended(&batch, chunk), Duration::ZERO, |_| async {})
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        assert!(matches!(
+            alice.ratchet().await,
+            Ok(RatchetOutcome::Landed(_))
+        ));
+    }
+    assert!(matches!(
+        alice
+            .pay(
+                intended(&recipients, &[Some("queued-1")]),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await,
+        Err(Error::IntentPaid { intents, .. }) if intents == ["queued-1"]
+    ));
+    // Another intent, or none, is another payment; an intent named twice,
+    // or empty, is refused.
+    let before = alice.history().len();
+    alice
+        .pay(
+            intended(&recipients, &[Some("queued-2")]),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice.history().len(), before + 1);
+    for refused in [vec![Some("")], vec![Some("x"), Some("x")]] {
+        let batch: Vec<Recipient> = refused.iter().flat_map(|_| recipients.clone()).collect();
+        assert!(matches!(
+            alice
+                .pay(intended(&batch, &refused), Duration::ZERO, |_| async {})
+                .await,
+            Err(Error::InvalidIntent)
+        ));
+    }
+}
+
+/// A `pay` naming the intent of an earlier one cut short after it signed is
+/// told the intent was paid; if its caller stops waiting while that is
+/// saved, the record stays, and the next `pay` is refused instead.
+#[tokio::test]
+async fn an_intent_refusal_stopped_inside_its_save_is_made_again() {
+    let nodes = Nodes::start().await;
+    let (mut funded, _) = nodes.wallet().await;
+    funded.mint(Value(10)).await.unwrap();
+    let (bob, _) = nodes.wallet().await;
+    let to = signed_request(&bob, None, None);
+    let queued = intended(
+        &[recipient(&to, Some(1), Some(Destination::FileDownload))],
+        &[Some("queued-1")],
+    );
+    let storage = Stalling {
+        inner: Arc::new(MemoryStorage::new()),
+        when: |w| w.ratchet_pending() && w.interrupted_payment().is_none(),
+        on: OnSave::Stall,
+        armed: Arc::new(false.into()),
+        loads_stall: Arc::default(),
+    };
+    storage
+        .inner
+        .save(&funded.wallet().to_keyfile())
+        .await
+        .unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: hanging_publisher("/tx").await,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    let killed = tokio::time::timeout(
+        Duration::from_millis(500),
+        alice.pay(queued.clone(), Duration::from_secs(60), |_| async {}),
+    )
+    .await;
+    assert!(killed.is_err(), "cut short after signing");
+    drop(alice);
+    storage
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(500),
+        alice.pay(queued, Duration::ZERO, |_| async {}),
+    )
+    .await;
+    assert!(stopped.is_err(), "stopped inside the refusal's save");
+    assert_eq!(alice.wallet().interrupted_payment(), Some(&[0][..]));
+    storage
+        .armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        alice
+            .pay(
+                vec![recipient(&to, Some(1), Some(Destination::FileDownload))],
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await,
+        Err(Error::PaymentInterrupted { ids }) if ids == [0]
+    ));
+    assert_eq!(alice.history().len(), 1);
+}
+
+/// The intent of a `pay` killed before it signed goes with its coins.
+#[tokio::test]
+async fn an_unmade_payment_releases_its_intent() {
+    let nodes = Nodes::start().await;
+    let (mut funded, _) = nodes.wallet().await;
+    funded.mint(Value(10)).await.unwrap();
+    let (bob, _) = nodes.wallet().await;
+    let to = signed_request(&bob, None, None);
+    let recipients = intended(
+        &[recipient(&to, Some(1), Some(Destination::FileDownload))],
+        &[Some("queued-1")],
+    );
+    let stored = Arc::new(MemoryStorage::new());
+    stored.save(&funded.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: hanging_publisher("/status").await,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    let killed = tokio::time::timeout(
+        Duration::from_millis(500),
+        alice.pay(recipients.clone(), Duration::from_secs(60), |_| async {}),
+    )
+    .await;
+    assert!(killed.is_err());
+    drop(alice);
+    assert_eq!(
+        stored_wallet(&stored).await.intent_payment("queued-1"),
+        Some(0)
+    );
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SavedPendingStorage(stored.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.wallet().intent_payment("queued-1"), None);
+    let paid = alice
+        .pay(recipients, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(paid.ids, [0]);
+    assert_eq!(alice.history().len(), 1);
 }
 
 /// A `pay` that returns, with a failure too, leaves no record of a payment

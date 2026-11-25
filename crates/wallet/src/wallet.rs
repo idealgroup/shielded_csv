@@ -249,7 +249,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 36 adds the payment a `pay` is making, kept until it has returned.
+// Format 36 adds the payment a `pay` is making, kept until it has returned,
+// and the caller's intent each sent payment was made under.
 // Format 35 drops the finalised index from the account state, its commitment
 // and the account proof (consensus version 21); the finalised count is read
 // off the last finalisation.
@@ -352,6 +353,10 @@ pub struct PaymentAttempt<P: AccountProver = Mock> {
     /// back whole if it is unmade.
     tombstones: Vec<Digest>,
 }
+
+/// The longest intent a sent payment may be made under
+/// ([`Transfer::intent`]), in bytes.
+pub const INTENT_ID_BYTES: usize = 128;
 
 /// A finalisation ratcheted on: the prepared sigil, its publication proof,
 /// and the consistency proof from the exclusion root to the publication root
@@ -1236,6 +1241,7 @@ impl<P: AccountProver> Wallet<P> {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            intent: None,
         });
         Ok(())
     }
@@ -1744,6 +1750,23 @@ impl<P: AccountProver> Wallet<P> {
         });
     }
 
+    /// The sent payment made under intent `id` ([`Transfer::intent`]), if
+    /// this wallet made one. Kept with the payment in history, for as long
+    /// as the wallet keeps it.
+    pub fn intent_payment(&self, id: &str) -> Option<u64> {
+        self.history
+            .iter()
+            .find(|t| t.direction == Direction::Sent && t.intent.as_deref() == Some(id))
+            .map(|t| t.id)
+    }
+
+    /// Record the most recent transfer as made under `intent`.
+    pub(crate) fn intend_last_transfer(&mut self, intent: Option<String>) {
+        if let Some(last) = self.history.last_mut() {
+            last.intent = intent;
+        }
+    }
+
     /// The `pay` has returned: its payment is no longer under way. Whether
     /// one was recorded.
     pub(crate) fn end_payment(&mut self) -> bool {
@@ -1851,6 +1874,7 @@ impl<P: AccountProver> Wallet<P> {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            intent: None,
         });
         Ok(coin)
     }
@@ -4651,8 +4675,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1784,
-                "b31cdcc168632b15d8088e753c7ac63c5a486068d933d8858a2c3c2f1dd970a1".to_string()
+                1786,
+                "b7b98a9571c20ffc7bfee1ee34dcd1f513f53405c03d54fd1b0fe614f0012098".to_string()
             )
         );
     }

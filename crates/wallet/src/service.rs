@@ -501,6 +501,12 @@ pub struct Recipient {
     /// is then authenticated under the card this wallet gave it. Anonymous
     /// otherwise.
     pub tell_sender: bool,
+    /// The caller's name for this payment (a queued send, say), kept with
+    /// it in history ([`crate::history::Transfer::intent`]). A `pay` naming
+    /// an intent already paid is refused, and pays nothing
+    /// ([`Error::IntentPaid`]). At most
+    /// [`crate::wallet::INTENT_ID_BYTES`] bytes, and named once per `pay`.
+    pub intent: Option<String>,
 }
 
 /// What a [`WalletService::pay`] did.
@@ -717,6 +723,17 @@ pub enum Error {
     },
     /// Local storage could not confirm the outcome of a payment.
     PaymentOutcomeUncertain,
+    /// A `pay` was refused, and made nothing, because payments were already
+    /// made under some of the intents its recipients name
+    /// ([`Recipient::intent`]): those `intents`, and the payments `ids` made
+    /// under them. The other recipients were not paid either.
+    IntentPaid {
+        intents: Vec<String>,
+        ids: Vec<u64>,
+    },
+    /// A payment intent was empty, too long
+    /// ([`crate::wallet::INTENT_ID_BYTES`]), or named twice in one `pay`.
+    InvalidIntent,
     /// A `pay` was refused, and made nothing, because an earlier one never
     /// returned (the process was killed, a browser tab closed) after its
     /// sigil was signed: the payments `ids` were made then and stand. Told
@@ -903,6 +920,16 @@ impl std::fmt::Display for Error {
             Error::PaymentOutcomeUncertain => write!(
                 f,
                 "payment storage could not be confirmed; reopen the wallet and check payment history before retrying"
+            ),
+            Error::IntentPaid { intents, ids } => write!(
+                f,
+                "nothing was paid now: {intents:?} were already paid, as payments {ids:?} in \
+                 this wallet's history"
+            ),
+            Error::InvalidIntent => write!(
+                f,
+                "a payment intent is 1 to {} bytes, and is named once in a payment",
+                crate::wallet::INTENT_ID_BYTES
             ),
             Error::PaymentInterrupted { ids } => write!(
                 f,
@@ -2115,6 +2142,7 @@ impl<P: AccountProver> WalletService<P> {
             amount: Some(amount),
             destination: None,
             tell_sender: false,
+            intent: None,
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -2394,6 +2422,7 @@ impl<P: AccountProver> WalletService<P> {
                 amount: Some(amount),
                 destination: None,
                 tell_sender: false,
+                intent: None,
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
@@ -2629,8 +2658,44 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        let intents: Vec<&String> = recipients
+            .iter()
+            .filter_map(|r| r.intent.as_ref())
+            .collect();
+        if intents.iter().enumerate().any(|(i, id)| {
+            id.is_empty() || id.len() > crate::wallet::INTENT_ID_BYTES || intents[..i].contains(id)
+        }) {
+            return Err(Error::InvalidIntent);
+        }
         self.settle().await?;
         let unmade = self.unmake_interrupted();
+        let mut paid_intents = Vec::new();
+        let mut paid_ids: Vec<u64> = Vec::new();
+        for id in &intents {
+            if let Some(paid) = self.wallet.intent_payment(id) {
+                paid_intents.push((*id).clone());
+                paid_ids.push(paid);
+            }
+        }
+        if !paid_intents.is_empty() {
+            // The caller now knows how an interrupted payment under these
+            // intents stands: it is not named to the next `pay` as well.
+            if self
+                .wallet
+                .interrupted_payment()
+                .is_some_and(|ids| ids.iter().all(|id| paid_ids.contains(id)))
+            {
+                // Told now either way: if the save fails, or the caller
+                // stops waiting during it, the record stays, and the next
+                // call is refused once more, making nothing.
+                let _ = self.drop_payment_record().await;
+            }
+            paid_ids.sort_unstable();
+            return Err(Error::IntentPaid {
+                intents: paid_intents,
+                ids: paid_ids,
+            });
+        }
         if !unmade && let Some(ids) = self.wallet.interrupted_payment().map(<[u64]>::to_vec) {
             self.refuse_interrupted().await;
             return Err(Error::PaymentInterrupted { ids });
@@ -2816,6 +2881,7 @@ impl<P: AccountProver> WalletService<P> {
                 self.wallet = snapshot;
                 return Err(e);
             }
+            self.wallet.intend_last_transfer(recipient.intent.clone());
             self.tombstone_paid(&recipient.to);
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }

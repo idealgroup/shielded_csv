@@ -76,6 +76,26 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     localStorage.setItem = save;
     assert.equal((await GlassWallet.open(network)).balance(), 5n);
 
+    // A queued send paid under its queue id, whose tab then lost the
+    // answer: asked again under that id, the wallet pays nothing more.
+    saved.clear();
+    const { wallet: queuing } = await GlassWallet.create(network);
+    await queuing.mint(5n);
+    const queuedTo = await queuing.new_request();
+    let first = null;
+    queuing.pay([{ to: queuedTo, amount: 1, manual: true, intent: "queued-1" }], 0).catch((e) => { first = e; });
+    await pause();
+    abort();
+    await pause();
+    assert.deepEqual(first?.paymentIds, [0]);
+    const retried = await GlassWallet.open(network);
+    await assert.rejects(
+      retried.pay([{ to: queuedTo, amount: 1, manual: true, intent: "queued-1" }], 0),
+      (error) => error.paidIntents?.[0] === "queued-1" && error.paymentIdsPaid?.[0] === 0 && !error.paymentIds,
+    );
+    assert.equal(retried.balance(), 4n);
+    assert.deepEqual(sent(retried), ["pending"]);
+
     // A new wallet, whose pay is cut short by the page being left.
     saved.clear();
     const { wallet: leaving } = await GlassWallet.create(network);

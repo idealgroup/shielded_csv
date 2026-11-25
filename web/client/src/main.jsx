@@ -4913,7 +4913,7 @@ export function App() {
     const ids = removed();
     if (ids.length) return { accepted: false, ...rejectRemoved(ids, false) };
     setFailure(null);
-    const context = { holder, current, removed, beforePay, rejectRemoved, report };
+    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
@@ -5001,7 +5001,7 @@ export function App() {
   // singleton and batch recovery use that evidence, never a separate global
   // history count that another tab could advance between wallet calls.
   const sendPayments = async (scheduled, batch, context) => {
-    const { current, removed, beforePay, rejectRemoved, report } = context;
+    const { holder, saved, current, removed, beforePay, rejectRemoved, report } = context;
     let items = scheduled;
     let attempted = false;
     const total = items.reduce((sum, p) => sum + p.amount, 0);
@@ -5015,15 +5015,47 @@ export function App() {
       if (!current()) return;
       beforePay();
       attempted = true;
+      // Queued sends are paid under their queue ids: the wallet keeps each
+      // with its payment, so one this tab paid and could not mark done (it
+      // closed first, or the queue's write failed) is not paid again.
       // Only a contact can be told who paid (the opt-in on the pad).
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
-      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell });
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, ...(items[0].queued ? { intent: items[0].queued } : {}) });
       if (!current()) return;
       complete();
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
       if (!current() || e?.walletReplaced) return;
+      if (attempted && Array.isArray(e?.paidIntents) && e.paidIntents.length) {
+        // Paid before, under these queue ids: those rows are done. Nothing
+        // was paid now, so the others in this send are not paid either:
+        // they go back to Send, without the rows already sent, to review
+        // and send again.
+        const paid = new Set(e.paidIntents);
+        const done = items.filter((p) => paid.has(p.queued));
+        for (const p of done) completeQueued(p.queued);
+        refresh();
+        if (done.length === items.length) {
+          report({ key: Date.now(), title: "Already sent", detail: "This queued payment was sent earlier, and is in Activity.", actionLabel: "Refresh", action: () => current() && refresh() }, "made");
+          return;
+        }
+        // Named by payee alone: the draft's amount may have been changed
+        // since the row was paid, and Activity shows what was paid.
+        const named = done.map((p) => `the payment to ${p.recipient?.contact?.name || (p.recipient?.mailbox && nameAtMailbox(p.recipient.mailbox)) || shortAddress(p.recipient?.address || p.address)}`).join(", ");
+        return report({
+          key: Date.now(),
+          title: "Some payments already sent",
+          detail: `Already sent earlier, and in Activity: ${named}. Nothing was sent now. Review the other payments and send them again.`,
+          actionLabel: "Review payments",
+          action: () => {
+            if (!current()) return;
+            holder.current ??= filterSendDraft(saved, (p) => !paid.has(p.queued));
+            setFailure(null);
+            openSend();
+          },
+        }, "not-made", { removedQueued: done.map((p) => p.queued) });
+      }
       const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
       if (outcome === "made") {
         complete();

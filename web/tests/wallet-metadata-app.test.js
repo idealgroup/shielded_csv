@@ -1204,6 +1204,36 @@ test("real App: a queued Send draft retains its queue association across tabs an
   } finally { await app.close(); }
 });
 
+test("real App: a batch with a queued payment already sent gives the other payments back to review", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  const asked = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  // The wallet paid the queued row earlier (its tab closed before the queue
+  // heard): the whole batch is refused and nothing is paid now.
+  app.wallet.payMany = async (batch) => {
+    asked.push(Array.from(batch, (p) => ({ ...p })));
+    throw Object.assign(new Error("already paid"), { paidIntents: ["q-one"], paymentIdsPaid: [0], paymentOutcome: "not-made" });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    // The row's amount is changed in the draft from the 5 it was paid at.
+    await app.click("Delete"); await app.click("7");
+    await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(asked.map((b) => b.map((p) => [p.intent ?? null, p.amount])), [[["q-one", 7], [null, 3]]]);
+    assert.match(app.host.textContent, /the payment to payee/);
+    assert.doesNotMatch(app.host.textContent, /₿ ?7 to payee/, "the draft's amount is not reported as paid");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [], "the row paid earlier is done");
+    assert.ok(app.button("Change the payment to bob…bob"), "the unpaid payment is back in Send to review");
+    assert.equal(Boolean(app.button("Change the payment to payee…payee")), false, "the paid row is not offered again");
+  } finally { await app.close(); }
+});
+
 test("real App: replacing a queued payee in Send preserves the original queue item", async () => {
   const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
@@ -1687,7 +1717,7 @@ for (const lostReply of [false, true]) {
       await app.payTo("other-payee"); await app.click("3");
       await app.click("Activity"); await app.click("Send");
       await app.click("Slide to send 2 payments"); await app.click("Activity");
-      assert.deepEqual(paid, [[{ to: "payee", amount: 5 }, { to: "other-payee", amount: 3 }]]);
+      assert.deepEqual(paid, [[{ to: "payee", amount: 5, intent: "q-one" }, { to: "other-payee", amount: 3 }]], "the queued row is paid under its queue id");
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
       assert.equal(Boolean(app.button("Queued payment")), false, "a completed batch must retire the queued intent it paid");
     } finally { await app.close(); }

@@ -236,3 +236,16 @@ test("a payment requiring reconciliation keeps its intent despite unchanged hist
   const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
   assert.equal(error.paymentOutcome, "unknown");
 });
+
+test("a payment refused as paid under its intents made nothing now", async () => {
+  let seen;
+  const b = sharedWallet({ pay: async (...args) => {
+    seen = args;
+    throw Object.assign(new Error("already paid"), { paidIntents: ["q1"], paymentIdsPaid: [0] });
+  } });
+  const error = await refusal(createWalletDriver(b.options).pay("alice", 3, { intent: "q1" }));
+  assert.equal(seen[0][0].intent, "q1");
+  assert.equal(seen[2], 0);
+  assert.equal(error.paymentOutcome, "not-made");
+  assert.deepEqual(error.paidIntents, ["q1"]);
+});

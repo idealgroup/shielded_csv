@@ -877,6 +877,7 @@ fn recipients(
                 amount,
                 destination,
                 tell_sender,
+                intent: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

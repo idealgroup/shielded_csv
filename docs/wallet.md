@@ -122,13 +122,28 @@ request that finishes once the page is being left suspends: the call
 stops where it was, as a killed process does, and saves nothing more. A
 `pageshow` (a page brought back from the back/forward cache) ends that.
 
+A caller can also name what it asked for: each `Recipient` may carry an
+`intent` (the browser passes its queued sends' ids), at most 128 bytes and
+named once per `pay`, saved on that payment's transfer in history
+(`Transfer::intent`) in the save that holds its coin. It is kept as long as
+the payment is, so a queued send asked again after any number of other
+payments is still found. A `pay` naming an intent already paid makes nothing,
+for any of its recipients, and fails with `Error::IntentPaid { intents, ids }`,
+naming the intents found and the payments made under them; the browser marks
+those queued sends done and gives the other recipients back to Send to review
+([web app](../web/README.md)). That covers what the attempt record alone
+cannot: a caller that lost the answer after the record was dropped, as a tab
+that closed, or whose queue write failed, before it marked a queued send
+done. A payment unmade as interrupted takes its transfers, and so its
+intents, with it, so asking again pays once.
+
 A failure to save the completed attempt reports an uncertain outcome. The browser
-reports the payment's outcome as unknown and offers no retry. Nothing is awaited between that save
+keeps the queued intent for reconciliation. Nothing is awaited between that save
 and the return, so a caller cannot be stopped after the record is gone and before
 it has the answer: the paid requests leave the list at once, and their courier
 entries are deleted by the next pull, which finds them tombstoned. A caller
-stopped inside that save itself can still lose the answer with the record gone.
-`pay_deferred` records nothing: the faucet keeps
+stopped inside that save itself can still lose the answer with the record gone;
+one that pays under an intent is then refused when it asks again. `pay_deferred` records nothing: the faucet keeps
 its own record of each payout against the wallet's history, and after a
 restart publishes the coins it finds there. `withdraw` records nothing either:
 a withdrawal killed before its sigil was signed is not unmade, and its coin,
@@ -1610,7 +1625,8 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 36, which adds the record of a payment a `pay` is making. Format 35
+format 36, which adds the record of a payment a `pay` is making and the
+intent each sent payment was made under. Format 35
 is for consensus version 21. Older
 formats are refused and a wallet
 is created anew.
@@ -2308,7 +2324,8 @@ asks remain until their own payments arrive or the user removes them. The app do
 refusal, and the earlier payment may still arrive.
 
 Wallet keyfile and backup format 36 adds the record of a payment a `pay`
-is making, kept until it has returned. Format 35 drops the finalised index from the
+is making, kept until it has returned, and the intent each sent payment was
+made under. Format 35 drops the finalised index from the
 account state, its commitment and the account proof; the wallet reads the
 finalised count off the last finalisation it keeps. Format 34 holds coins and
 history that pay version-20 addresses, the blinded ID alone. Format 33 holds

@@ -253,6 +253,17 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
     }
+    // Paid earlier under intents this call names: nothing was made now, so
+    // no `paymentIds`; the intents settled, and what paid them.
+    if let glass_wallet::service::Error::IntentPaid { intents, ids } = &e {
+        let intents: js_sys::Array = intents
+            .iter()
+            .map(|id| JsValue::from(id.as_str()))
+            .collect();
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paidIntents".into(), &intents.into());
+        let _ = js_sys::Reflect::set(&value, &"paymentIdsPaid".into(), &ids.into());
+    }
     if matches!(
         e,
         glass_wallet::service::Error::PaymentInterrupted { .. }
@@ -1742,8 +1753,11 @@ impl GlassWallet {
     /// handoff under this wallet's card for the payee when it is a contact
     /// (`to` its card or the request it sent), anonymous otherwise. Asks the ledger for up to
     /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
-    /// `deliver` finish the payments). Returns `{ ids, nullifier, balance,
-    /// landed, deliveries: [{ id, delivered?, proof?, error? }] }`.
+    /// `deliver` finish the payments). A recipient's `intent` is the
+    /// caller's name for it (a queued send): kept with its payment, so a
+    /// call naming one already paid fails with `paidIntents` and
+    /// `paymentIdsPaid` and pays none of its recipients. Returns `{ ids, nullifier, balance, landed, deliveries: [{
+    /// id, delivered?, proof?, error? }] }`.
     pub async fn pay(&self, recipients: JsValue, timeout_ms: u32) -> Result<JsValue, JsValue> {
         #[derive(serde::Deserialize)]
         struct RecipientInput {
@@ -1757,6 +1771,9 @@ impl GlassWallet {
             /// Tell the payee, if it is a contact, who paid.
             #[serde(default)]
             tell_sender: bool,
+            /// The caller's name for this payment (a queued send).
+            #[serde(default)]
+            intent: Option<String>,
         }
         let inputs: Vec<RecipientInput> =
             serde_wasm_bindgen::from_value(recipients).map_err(error)?;
@@ -1776,6 +1793,7 @@ impl GlassWallet {
                         (false, false, None) => None,
                     },
                     tell_sender: input.tell_sender,
+                    intent: input.intent,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
