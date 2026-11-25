@@ -140,7 +140,7 @@ use glass_core::relations::state_transition::{
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
-use glass_core::resource::id::{Address, AddressOpening, IDSeed, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
@@ -258,8 +258,8 @@ impl std::fmt::Debug for Wallet {
 // contact and restored lookahead courier routes.
 // Format 27 adds the contacts, the public card and the request tombstones,
 // and the card that tells a payee who paid.
-// Format 26 keeps the opening of the address each sent payment paid, which a
-// post to its courier carries. Format 25 follows the address-key preimage: old
+// Format 26 keeps the mailbox opening of the address each sent payment paid, which a
+// post to its courier carries. Format 25 follows the mailbox-key preimage: old
 // addresses no longer open.
 // Format 24 adds the identity of the network the account was made on, under
 // consensus version 14's hashes: the account commitment, coin identifiers and
@@ -276,7 +276,7 @@ impl std::fmt::Debug for Wallet {
 const KEYFILE_FORMAT: u32 = 34;
 
 /// How many addresses beyond a backup's count a wallet restored from it
-/// collects: cards revealed after its last upload (spec: Address keys).
+/// collects: cards revealed after its last upload (spec: Mailbox keys).
 const RESTORE_LOOKAHEAD: u32 = 2;
 
 /// Retried display lookups never affect payment or proof validity.
@@ -773,7 +773,9 @@ impl Wallet {
         // Every pending incoming coin verifies and is addressed here.
         if wallet.incoming.iter().any(|incoming| {
             !incoming.pending.verify(wallet.uniqueness_window())
-                || wallet.index_paid(incoming.pending.coin.recipient).is_none()
+                || wallet
+                    .index_of_address(incoming.pending.coin.recipient)
+                    .is_none()
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -837,34 +839,34 @@ impl Wallet {
     }
 
     /// The opening of the first receiving address.
-    pub fn opening(&self) -> AddressOpening {
+    pub fn opening(&self) -> MailboxOpening {
         self.opening_at(0)
     }
 
     /// The account's diversified address at blind index `index`. Addresses are
     /// mutually unlinkable and all simultaneously valid; see [`Address`].
     pub fn address_at(&self, index: u32) -> Address {
-        self.opening_at(index).pays()
+        self.opening_at(index).address()
     }
 
-    /// The public opening `(Q, b)` of the address at `index`: what the
+    /// The mailbox opening `(Q, b)` of the address at `index`: what the
     /// wallet shares in place of the bare address.
-    pub fn opening_at(&self, index: u32) -> AddressOpening {
+    pub fn opening_at(&self, index: u32) -> MailboxOpening {
         let seed = IDSeed(self.seed);
-        AddressOpening {
-            key: seed.address_key(index).derive_pubkey(),
+        MailboxOpening {
+            key: seed.mailbox_key(index).derive_pubkey(),
             binding: Address::binding(&self.state.identity, &seed.address_blind(index)),
         }
     }
 
-    /// The secret key of the address at `index`: it signs the requests and
-    /// mailbox access of that address alone.
-    pub fn address_key(&self, index: u32) -> PrivateKey {
-        IDSeed(self.seed).address_key(index)
+    /// The secret mailbox key of the address at `index`: it signs the
+    /// requests and mailbox access of that address alone.
+    pub fn mailbox_key(&self, index: u32) -> PrivateKey {
+        IDSeed(self.seed).mailbox_key(index)
     }
 
     /// A request for the issued address at `index`, signed by that address's
-    /// key and carrying a fresh random nonce. Fails for an address this
+    /// mailbox key and carrying a fresh random nonce. Fails for an address this
     /// wallet has not issued: it signs requests for its own addresses only.
     pub fn signed_request(
         &self,
@@ -884,7 +886,7 @@ impl Wallet {
             memo,
             ..PaymentRequest::new(chain, self.network(), self.opening_at(index), nonce)
         }
-        .signed(&self.address_key(index))
+        .signed(&self.mailbox_key(index))
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -920,23 +922,24 @@ impl Wallet {
     }
 
     /// The index of the issued address whose courier mailbox is `mailbox`
-    /// ([`AddressOpening::mailbox`]), if it is one of this account's own: a
+    /// ([`MailboxOpening::mailbox`]), if it is one of this account's own: a
     /// scan over the issued indices (fine at demo scale; a real wallet would
     /// index it). `None` means the mailbox is not this account's.
-    pub fn index_of(&self, mailbox: Address) -> Option<u32> {
+    pub fn index_of_mailbox(&self, mailbox: MailboxId) -> Option<u32> {
         (0..self.addresses_issued).find(|&index| self.opening_at(index).mailbox() == mailbox)
     }
 
     /// The index of the issued address a coin to `paid` pays, if it is one
-    /// of this account's own: as [`Self::index_of`], by the address itself.
-    pub fn index_paid(&self, paid: Address) -> Option<u32> {
+    /// of this account's own: as [`Self::index_of_mailbox`], by the address
+    /// itself.
+    pub fn index_of_address(&self, paid: Address) -> Option<u32> {
         (0..self.addresses_issued).find(|&index| self.address_at(index) == paid)
     }
 
     /// The blind opening `paid` as one of this account's own addresses, the
     /// witness [`AccountState::receive`] takes.
     fn witness_for(&self, paid: Address) -> Option<Digest> {
-        Some(IDSeed(self.seed).address_blind(self.index_paid(paid)?))
+        Some(IDSeed(self.seed).address_blind(self.index_of_address(paid)?))
     }
 
     /// The current balance.
@@ -1244,12 +1247,12 @@ impl Wallet {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination), and the opening of the address it pays.
+    /// chose another destination), and the mailbox opening of the address it pays.
     pub fn route_last_transfer(
         &mut self,
         courier: Option<String>,
         requested: Option<String>,
-        recipient: AddressOpening,
+        recipient: MailboxOpening,
         sender_card: Option<u32>,
     ) {
         if let Some(last) = self.history.last_mut() {
@@ -1466,7 +1469,7 @@ impl Wallet {
         {
             return Err(WalletError::CoinProofRejected);
         }
-        if self.index_paid(pending.coin.recipient).is_none() {
+        if self.index_of_address(pending.coin.recipient).is_none() {
             return Err(WalletError::Balance(BalanceError::WrongRecipient));
         }
         if self.has_received(&pending.coin.identifier) {

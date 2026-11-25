@@ -1225,11 +1225,11 @@ impl GlassWallet {
                     hash: hex::encode(r.hash()),
                     from: r.from,
                     from_name: service.contact(r.from).ok().map(|c| c.name.clone()),
-                    address: hex::encode(r.request.opening.pays().to_bytes()),
+                    address: hex::encode(r.request.opening.address().to_bytes()),
                     amount: r.request.amount.map(|a| a.0),
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
-                    paid: service.has_paid(&r.request.opening.pays()),
+                    paid: service.has_paid(&r.request.opening.address()),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1317,7 +1317,7 @@ impl GlassWallet {
             memo: Option<String>,
         }
         to_js(&View {
-            address: hex::encode(request.opening.pays().to_bytes()),
+            address: hex::encode(request.opening.address().to_bytes()),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
@@ -1488,7 +1488,7 @@ impl GlassWallet {
 
     /// The introductions waiting for a decision, oldest first, as the last
     /// `receive` found them: `[{ card, address, timestamp }]`, `address` the
-    /// card's address in hex, which names the introduction to
+    /// card's mailbox in hex, which names the introduction to
     /// `accept_introduction` and `dismiss_introduction`.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
@@ -1504,7 +1504,7 @@ impl GlassWallet {
             .map(|i| {
                 Ok(View {
                     card: i.card.encode().map_err(error)?,
-                    address: hex::encode(i.card.address().to_bytes()),
+                    address: hex::encode(i.card.mailbox().0),
                     timestamp: i.posted_at,
                 })
             })
@@ -1512,30 +1512,31 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Accept the introduction from the card at `address` as contact `name`;
+    /// Accept the introduction from the card with mailbox `address` as
+    /// contact `name`;
     /// they are sent a card of their own. Returns the contact's id.
     pub async fn accept_introduction(&self, address: String, name: String) -> Result<u32, JsValue> {
-        let address = glass_core::resource::id::Address(parse_hash32(&address)?);
+        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&address)?);
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let id = service
             .borrow_mut()
-            .accept_introduction(address, name)
+            .accept_introduction(mailbox, name)
             .await
             .map_err(service_error)?;
         Ok(id)
     }
 
-    /// Dismiss the introduction from the card at `address`.
+    /// Dismiss the introduction from the card with mailbox `address`.
     pub async fn dismiss_introduction(&self, address: String) -> Result<(), JsValue> {
-        let address = glass_core::resource::id::Address(parse_hash32(&address)?);
+        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&address)?);
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         service
             .borrow_mut()
-            .dismiss_introduction(address)
+            .dismiss_introduction(mailbox)
             .await
             .map_err(error)
     }

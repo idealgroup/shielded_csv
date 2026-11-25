@@ -1,5 +1,5 @@
 //! HTTP client for a courier's mailboxes and account backups. Mailbox reads
-//! and deletions, and backup reads, carry a signature by the address's key
+//! and deletions, and backup reads, carry a signature by the address's mailbox key
 //! (or the backup key); everything a mailbox holds is a sealed envelope that
 //! the wallet opens ([`crate::message`]), and the courier never sees inside.
 
@@ -13,7 +13,7 @@ use glass_core::courier::{
     PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
 };
 use glass_core::hash::Digest;
-use glass_core::resource::id::{Address, AddressOpening, PrivateKey, PublicKey};
+use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use serde::Deserialize;
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
@@ -35,21 +35,21 @@ pub type SharedClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
 pub type SharedClock = Arc<dyn Fn() -> u64>;
 
-/// A mailbox the wallet reads: the opening of its address, which the courier
+/// A mailbox the wallet reads: the mailbox opening of its address, which the courier
 /// checks, and the key that signs for it.
 #[derive(Clone, Copy)]
 pub struct Mailbox {
-    pub opening: AddressOpening,
+    pub opening: MailboxOpening,
     pub key: PrivateKey,
 }
 
 impl Mailbox {
-    pub fn address(&self) -> Address {
+    pub fn id(&self) -> MailboxId {
         self.opening.mailbox()
     }
 }
 
-/// A courier's mailboxes, addressed by recipient address digest.
+/// A courier's mailboxes, each named by its [`MailboxId`].
 #[derive(Clone)]
 pub struct CourierClient {
     transport: SharedTransport,
@@ -216,7 +216,7 @@ impl CourierClient {
         }
     }
 
-    /// A signed request on `mailbox`'s address: `GET`, or `DELETE` of an entry.
+    /// A signed request on `mailbox`: `GET`, or `DELETE` of an entry.
     async fn authorised(
         &self,
         method: &'static str,
@@ -240,7 +240,7 @@ impl CourierClient {
     /// `sender` adds authenticated attribution inside the base envelope.
     pub async fn send(
         &self,
-        to: &AddressOpening,
+        to: &MailboxOpening,
         sender: Option<&PrivateKey>,
         message: &CourierMessage,
     ) -> Result<Delivered, ClientError> {
@@ -253,7 +253,7 @@ impl CourierClient {
     /// checks the opening.
     pub async fn post(
         &self,
-        to: &AddressOpening,
+        to: &MailboxOpening,
         envelope: &[u8],
     ) -> Result<Delivered, ClientError> {
         let response = self
@@ -278,7 +278,7 @@ impl CourierClient {
 
     /// The entries in each of `mailboxes`, oldest first, in order: one
     /// request per [`LISTS_PER_REQUEST`] mailboxes, each listing sealed by the courier to its
-    /// address's key.
+    /// address's mailbox key.
     pub async fn list(&self, mailboxes: &[Mailbox]) -> Result<Vec<Vec<Entry>>, ClientError> {
         let mut lists = Vec::with_capacity(mailboxes.len());
         for chunk in mailboxes.chunks(LISTS_PER_REQUEST) {
@@ -320,7 +320,7 @@ impl CourierClient {
         struct Listed {
             entries: Vec<WireEntry>,
         }
-        let info = envelope_info(self.hrp, Purpose::List, &mailbox.address());
+        let info = envelope_info(self.hrp, Purpose::List, &mailbox.id());
         let listed: Listed = hex::decode(sealed)
             .ok()
             .and_then(|envelope| open(&mailbox.key, None, &info, &envelope))
@@ -350,7 +350,7 @@ impl CourierClient {
             .authorised(
                 "GET",
                 mailbox,
-                &format!("/{}/{}", hex::encode(mailbox.address().0), hex::encode(id)),
+                &format!("/{}/{}", hex::encode(mailbox.id().0), hex::encode(id)),
             )
             .await?;
         if response.status == 404 {
@@ -365,7 +365,7 @@ impl CourierClient {
             .authorised(
                 "DELETE",
                 mailbox,
-                &format!("/{}/{}", hex::encode(mailbox.address().0), hex::encode(id)),
+                &format!("/{}/{}", hex::encode(mailbox.id().0), hex::encode(id)),
             )
             .await?;
         body(response).map(|_| ())
@@ -434,9 +434,9 @@ mod tests {
 
     /// The mailbox of address `n`: its opening and the key that signs for it.
     fn mailbox(n: u8) -> Mailbox {
-        let key = IDSeed([n; 32]).address_key(0);
+        let key = IDSeed([n; 32]).mailbox_key(0);
         Mailbox {
-            opening: AddressOpening {
+            opening: MailboxOpening {
                 key: key.derive_pubkey(),
                 binding: [n; 32],
             },
@@ -449,7 +449,7 @@ mod tests {
     fn handoff_to(mailbox: &Mailbox) -> CoinHandoff {
         let coin = Coin {
             identifier: [1; 32],
-            recipient: mailbox.address(),
+            recipient: mailbox.opening.address(),
             amount: Value(3),
             anchor: StateRoot::empty(),
         };
@@ -535,11 +535,11 @@ mod tests {
 
         let envelope = client.fetch(&owner, &delivered.id).await.unwrap().unwrap();
         assert_eq!(envelope.len() as u64, listed.size);
-        let open = |key: &PrivateKey, opening: &AddressOpening| {
+        let open = |key: &PrivateKey, opening: &MailboxOpening| {
             open_message(Chain::Local.hrp(), opening, key, None, &envelope)
         };
         assert_eq!(open(&owner.key, &owner.opening), Some(message));
-        // Another address's key reads nothing, nor does the right key under
+        // Another address's mailbox key reads nothing, nor does the right key under
         // another network's prefix.
         assert_eq!(open(&other.key, &owner.opening), None);
         assert_eq!(open(&other.key, &other.opening), None);
@@ -585,9 +585,7 @@ mod tests {
             .as_secs();
         for mailbox in &mailboxes {
             for n in 0..CourierLimits::default().mailbox_cap as u32 {
-                store
-                    .post(&mailbox.address(), &n.to_be_bytes(), now)
-                    .unwrap();
+                store.post(&mailbox.id(), &n.to_be_bytes(), now).unwrap();
             }
         }
         let url = glass_node::testing::spawn_courier(store).await;
@@ -622,11 +620,7 @@ mod tests {
         let holding: Vec<_> = (0..count).filter(|&i| !lists[i].is_empty()).collect();
         // The cycle repeats a mailbox, so it is listed wherever it appears.
         assert!(holding.contains(&(count - 1)));
-        assert!(
-            holding
-                .iter()
-                .all(|&i| mailboxes[i].address() == last.address())
-        );
+        assert!(holding.iter().all(|&i| mailboxes[i].id() == last.id()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

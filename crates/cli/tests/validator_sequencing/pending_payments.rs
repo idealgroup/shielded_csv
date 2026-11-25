@@ -723,7 +723,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     fixture
         .courier
         .post(
-            &other.address(),
+            &other.mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &other.opening,

@@ -533,15 +533,16 @@ rather than deleting individual payment records.
 
 ## Courier
 
-Persistent mailboxes on default port `:8110`, one per address. Addresses and
+Persistent mailboxes on default port `:8110`, one per address, each named
+by its mailbox `H_addr(Q, b)` (`{address}` in the routes). Mailboxes and
 entry ids are 64-character hex digests; an entry's id is the hash of its
 stored envelope. Posts are open; every other mailbox route, and backup reads,
 carry `Authorization: Mailbox <hex(subject ‖ t ‖ sig)>` (`glass_core::courier`,
-spec "Mailbox access"): `subject` is the address's 64-byte opening `Q ‖ b`
+spec "Mailbox access"): `subject` is the address's 64-byte mailbox opening `Q ‖ b`
 (the backup key for a backup read), `t` the Unix time as 8 big-endian bytes,
 and `sig` a BIP340 signature by `Q` over the courier's origin, the
 uppercase method, the request's path and query as received, and `t`. The
-courier answers `401` unless `H_addr(Q, b)` is the path's address, `t` is
+courier answers `401` unless `H_addr(Q, b)` is the path's mailbox, `t` is
 within 300 s of its clock and the signature verifies; it keeps no state for
 this. Every response carries a `Date` header for a wallet whose clock
 disagrees.
@@ -549,8 +550,8 @@ disagrees.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200`, `OK` |
-| `POST /{address}` | Unauthenticated; octet-stream body: the address's 64-byte opening, then the envelope. `201` JSON `{ id }`, the same whether or not the envelope was already held. `400` bad address, an opening that does not hash to it, or an empty envelope; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
-| `GET /{address}` | Signed. `200` octet-stream: an envelope sealed to the address key (`Purpose::List`, the node's network prefix) holding JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `401`; `500` I/O error. |
+| `POST /{address}` | Unauthenticated; octet-stream body: the address's 64-byte mailbox opening, then the envelope. `201` JSON `{ id }`, the same whether or not the envelope was already held. `400` bad address, an opening that does not hash to it, or an empty envelope; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
+| `GET /{address}` | Signed. `200` octet-stream: an envelope sealed to the mailbox key (`Purpose::List`, the node's network prefix) holding JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `401`; `500` I/O error. |
 | `GET /{address}/{id}` | Signed. `200` octet-stream envelope as posted, or `404` absent/expired. `400` bad address or id; `401`; `500` I/O error. |
 | `DELETE /{address}/{id}` | Signed. `204`, also when the entry is already gone. `400` bad address or id; `401`; `500` I/O error. |
 | `POST /list` | Body: `t`, then `Q ‖ b ‖ sig` for each of at most 256 mailboxes, each `sig` over method `POST` and target `/list`. `200` JSON `{ lists: [hex envelope] }`, one per mailbox in order, each as `GET /{address}` returns. `401` if any entry fails (nothing is listed); `400` malformed or over 256 entries. |
@@ -623,7 +624,7 @@ that fails the pinned key is rejected with a receipt-specific diagnostic.
 Once its account can transition, it credits a pending coin whose sigil has
 landed, or a whole proof. Requests, cancellations and contact updates count only
 when sealed by a contact under its current card (see docs/wallet.md); posting
-needs the address's opening but no signature, so a mailbox can still be filled
+needs the address's mailbox opening but no signature, so a mailbox can still be filled
 with entries nobody asked for.
 
 The courier may lose or withhold handoffs; receivers verify every one themselves,

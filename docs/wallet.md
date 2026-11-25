@@ -152,7 +152,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests and mailbox access |
+| mailbox key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests and mailbox access |
 | address | `H(0x14 ‖ identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
 | mailbox | `H(0x04 ‖ Q_i ‖ address_i)` | the courier mailbox of an address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
@@ -625,13 +625,13 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the account ID; the address key is the wallet's.**
+**Addresses commit to the account ID; the mailbox key is the wallet's.**
 Varying `i` gives diversified addresses with independent-looking keys and
 blinds, all valid at once. The key and blind depend only on the seed and
 index. Distinct accounts using the same seed and index therefore share `Q_i`
 and `blind_i`. Their different account IDs give different addresses.
 `Q_i` is bound to the address only by the signed request or card carrying
-both, and names, with it, the address's courier mailbox. Anyone comparing the public openings can link the addresses
+both, and names, with it, the address's courier mailbox. Anyone comparing the mailbox openings can link the addresses
 by the repeated `Q_i`, while the blinded IDs still hide the account IDs.
 
 For address recovery the keyfile stores the issued counter
@@ -656,8 +656,8 @@ pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address in one signed batch request (256 mailboxes at most per
 request), since a request carries no expiry and a payment may arrive on an old
-one. The courier answers each listing sealed to that address's key, and
-every entry is an HPKE envelope the wallet opens under that address's key
+one. The courier answers each listing sealed to that address's mailbox key, and
+every entry is an HPKE envelope the wallet opens under that address's mailbox key
 (anonymously, or authenticated under a contact's card keys; see
 [Contacts](#contacts-and-authenticated-messages)) into a
 [courier message](spec.md#courier-messages) (`CourierMessage`): a handoff is
@@ -877,7 +877,7 @@ that carries the account's secret.
   Making the wallet there is still allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
   then cannot be swept at all, and the coin is gone. The gift link holds the
-  throwaway seed, so it derives the address key that signs the mailbox reads
+  throwaway seed, so it derives the mailbox key that signs the mailbox reads
   and opens the sealed entries; a pull deletes the entry once the coin is
   saved, so a second copy of the account can no longer pull it and is handed the
   coin by hand (the giver's `handoff_for`) to race the first. Until then only whoever
@@ -896,7 +896,7 @@ this way, and by a channel you trust.
 ## Contacts and authenticated messages
 
 Contacts, cards and the authenticated courier messages are the spec's
-[Contact cards](spec.md#address-keys) and [Courier messages](spec.md#courier-messages);
+[Contact cards](spec.md#mailbox-keys) and [Courier messages](spec.md#courier-messages);
 the state is `crates/wallet/src/contacts.rs` (persisted in the keyfile and its
 backup) and the flows are `WalletService`'s (`crates/wallet/src/service/contacts.rs`).
 
@@ -1096,9 +1096,9 @@ courier's URL, which is parsed into the origin and path prefix its signatures
 cover (`glass_core::courier::PublicUrl`, the node's own implementation), and
 the network's request prefix, which envelopes are bound to. Listing, reading and
 deleting a mailbox entry, and reading a backup, carry `Authorization: Mailbox …`,
-a signature by the address's key (the backup key, for a backup) over the
+a signature by the address's mailbox key (the backup key, for a backup) over the
 method, the target with its prefix, and the time `t`
-([API](../API.md#courier)). A post carries the address's opening and no signature.
+([API](../API.md#courier)). A post carries the address's mailbox opening and no signature.
 The time is the wallet's clock plus the courier's lead over it, which is kept
 across requests and learnt from the `Date` header of a `401`, after which the
 request is sent once more; a wallet with no clock starts at zero and learns the
@@ -2149,8 +2149,8 @@ introduced the compact publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
-with each sent payment the opening of the address it paid, which a post to its
-courier carries; format 25 follows the address-key preimage (old addresses no
+with each sent payment the mailbox opening of the address it paid, which a post to its
+courier carries; format 25 follows the mailbox-key preimage (old addresses no
 longer open); format 24 adds the identity of the network the account
 was made on, under consensus version 14's hashes: a wallet opened or restored
 under another network's configuration is refused (`Error::OtherNetwork`). Format 23 added typed Lightning withdrawal openings and

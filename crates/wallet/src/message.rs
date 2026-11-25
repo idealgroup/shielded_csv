@@ -10,7 +10,7 @@ use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::parameters::NetworkId;
 use glass_core::relations::coin::CoinHandoff;
-use glass_core::resource::id::{Address, AddressOpening, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use glass_core::wire;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub enum CourierMessage {
         attribution: Vec<u8>,
     },
     /// An acknowledgement of a durably applied contact-card rotation.
-    CardRotationAck { address: Address, time: u64 },
+    CardRotationAck { mailbox: MailboxId, time: u64 },
 }
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
@@ -63,7 +63,7 @@ enum Wire {
         attribution: Vec<u8>,
     },
     CardRotationAck {
-        address: Address,
+        address: MailboxId,
         time: u64,
     },
 }
@@ -95,8 +95,8 @@ impl CourierMessage {
                 handoff: handoff.clone(),
                 attribution: attribution.clone(),
             },
-            Self::CardRotationAck { address, time } => Wire::CardRotationAck {
-                address: *address,
+            Self::CardRotationAck { mailbox, time } => Wire::CardRotationAck {
+                address: *mailbox,
                 time: *time,
             },
         }))
@@ -124,7 +124,10 @@ impl CourierMessage {
                 handoff,
                 attribution,
             },
-            Wire::CardRotationAck { address, time } => Self::CardRotationAck { address, time },
+            Wire::CardRotationAck { address, time } => Self::CardRotationAck {
+                mailbox: address,
+                time,
+            },
         })
     }
 }
@@ -133,18 +136,18 @@ impl CourierMessage {
 /// key, including when it carries a separate authenticated attribution.
 pub fn seal_message(
     hrp: &str,
-    to: &AddressOpening,
+    to: &MailboxOpening,
     sender: Option<&PrivateKey>,
     message: &CourierMessage,
 ) -> Option<Vec<u8>> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
-    let address = to.mailbox();
-    let info = envelope_info(hrp, Purpose::Message, &address);
+    let mailbox = to.mailbox();
+    let info = envelope_info(hrp, Purpose::Message, &mailbox);
     if let (Some(sender), CourierMessage::Handoff { handoff }) = (sender, message) {
         let message = attributed_handoff(
             to,
             sender,
-            &envelope_info(hrp, Purpose::Attribution, &address),
+            &envelope_info(hrp, Purpose::Attribution, &mailbox),
             handoff.clone(),
             &mut rng,
         );
@@ -157,18 +160,18 @@ pub fn seal_message(
 /// The caller chooses a sender key belonging to this mailbox's contact.
 pub fn verifies_attribution(
     hrp: &str,
-    address: Address,
+    mailbox: MailboxId,
     key: &PrivateKey,
     sender: &PublicKey,
     handoff: &CoinHandoff,
     attribution: &[u8],
 ) -> bool {
-    let info = envelope_info(hrp, Purpose::Attribution, &address);
+    let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
     verifies_handoff_attribution(&info, key, sender, handoff, attribution)
 }
 
 fn attributed_handoff(
-    to: &AddressOpening,
+    to: &MailboxOpening,
     sender: &PrivateKey,
     info: &Digest,
     handoff: CoinHandoff,
@@ -198,12 +201,12 @@ fn verifies_handoff_attribution(
         .is_some_and(|digest| digest == hash_bytes(&wire::encode(handoff)))
 }
 
-/// The message `envelope` holds for the wallet whose address key is `key`,
+/// The message `envelope` holds for the wallet whose mailbox key is `key`,
 /// opened in anonymous mode when `sender` is `None`, else as authenticated
 /// by that card key. `None` if it does not open so, or holds no message.
 pub fn open_message(
     hrp: &str,
-    opening: &AddressOpening,
+    opening: &MailboxOpening,
     key: &PrivateKey,
     sender: Option<&PublicKey>,
     envelope: &[u8],
@@ -236,11 +239,11 @@ impl DetachedHandoff {
 
     pub(crate) fn seal(
         network: NetworkId,
-        to: &AddressOpening,
+        to: &MailboxOpening,
         sender: Option<&PrivateKey>,
         handoff: CoinHandoff,
     ) -> Option<Self> {
-        let recipient = to.pays();
+        let recipient = to.address();
         if handoff.coin().recipient != recipient {
             return None;
         }
@@ -389,8 +392,8 @@ mod tests {
     use glass_core::resource::value::Value;
 
     fn card(n: u8) -> (PaymentRequest, PrivateKey) {
-        let key = IDSeed([n; 32]).address_key(0);
-        let opening = AddressOpening {
+        let key = IDSeed([n; 32]).mailbox_key(0);
+        let opening = MailboxOpening {
             key: key.derive_pubkey(),
             binding: [n; 32],
         };
@@ -408,7 +411,7 @@ mod tests {
     fn handoff() -> CoinHandoff {
         let coin = Coin {
             identifier: [1; 32],
-            recipient: card(1).0.opening.pays(),
+            recipient: card(1).0.opening.address(),
             amount: Value(3),
             anchor: StateRoot::empty(),
         };
@@ -443,7 +446,7 @@ mod tests {
                 time: 1_700_000_000,
             },
             CourierMessage::CardRotationAck {
-                address: card.address(),
+                mailbox: card.mailbox(),
                 time: 1_700_000_000,
             },
             CourierMessage::AttributedHandoff {
@@ -538,26 +541,26 @@ mod tests {
         );
         assert!(
             parsed
-                .open(network, to.opening.pays(), &other_key)
+                .open(network, to.opening.address(), &other_key)
                 .is_none()
         );
         assert!(
             parsed
-                .open(another_network, to.opening.pays(), &key)
+                .open(another_network, to.opening.address(), &key)
                 .is_none()
         );
         assert!(
             parsed
-                .open(network, other.opening.pays(), &other_key)
+                .open(network, other.opening.address(), &other_key)
                 .is_none()
         );
 
-        let (opened, attribution) = parsed.open(network, to.opening.pays(), &key).unwrap();
+        let (opened, attribution) = parsed.open(network, to.opening.address(), &key).unwrap();
         assert_eq!(opened, handoff);
         let attribution = attribution.unwrap();
         assert!(parsed.verifies_attribution(
             network,
-            to.opening.pays(),
+            to.opening.address(),
             &key,
             &sender.derive_pubkey(),
             &handoff,
@@ -565,7 +568,7 @@ mod tests {
         ));
         assert!(!again.verifies_attribution(
             network,
-            to.opening.pays(),
+            to.opening.address(),
             &key,
             &sender.derive_pubkey(),
             &handoff,
@@ -574,17 +577,21 @@ mod tests {
 
         let mut corrupted = parsed.clone();
         *corrupted.ciphertext.last_mut().unwrap() ^= 1;
-        assert!(corrupted.open(network, to.opening.pays(), &key).is_none());
+        assert!(
+            corrupted
+                .open(network, to.opening.address(), &key)
+                .is_none()
+        );
         corrupted = parsed;
         corrupted.selector = direct_hash(
             "scsv/direct-selector/v1",
             another_network,
-            to.opening.pays(),
+            to.opening.address(),
             &corrupted.salt,
         );
         assert!(
             corrupted
-                .open(another_network, to.opening.pays(), &key)
+                .open(another_network, to.opening.address(), &key)
                 .is_none()
         );
     }
@@ -614,10 +621,10 @@ mod tests {
             verifies_attribution(hrp, address, &key, sender, handoff, &attribution)
         };
         let sender = sender.derive_pubkey();
-        assert!(verifies(recipient.address(), &sender, &handoff));
-        assert!(!verifies(other.address(), &sender, &handoff));
+        assert!(verifies(recipient.mailbox(), &sender, &handoff));
+        assert!(!verifies(other.mailbox(), &sender, &handoff));
         assert!(!verifies(
-            recipient.address(),
+            recipient.mailbox(),
             &other_key.derive_pubkey(),
             &handoff
         ));
@@ -626,7 +633,7 @@ mod tests {
         };
         altered.coin.amount = Value(4);
         assert!(!verifies(
-            recipient.address(),
+            recipient.mailbox(),
             &sender,
             &CoinHandoff::Proof(altered)
         ));

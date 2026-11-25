@@ -40,13 +40,13 @@ impl ID {
 
     /// This ID's diversified address at `index` (see [`Address::open`]).
     pub fn address(&self, index: u32) -> Address {
-        self.opening(index).pays()
+        self.opening(index).address()
     }
 
-    /// The public opening `(Q, b)` of this ID's address at `index`.
-    pub fn opening(&self, index: u32) -> AddressOpening {
-        AddressOpening {
-            key: self.randomness.address_key(index).derive_pubkey(),
+    /// The mailbox opening `(Q, b)` of this ID's address at `index`.
+    pub fn opening(&self, index: u32) -> MailboxOpening {
+        MailboxOpening {
+            key: self.randomness.mailbox_key(index).derive_pubkey(),
             binding: Address::binding(&self.identity(), &self.randomness.address_blind(index)),
         }
     }
@@ -76,8 +76,8 @@ pub(crate) mod tag {
     pub const SALT: u8 = 0x02;
     /// [`IDSeed::address_blind`] — a per-index address blinding factor.
     pub const ADDRESS_BLIND: u8 = 0x03;
-    /// [`Address::mailbox`] — the courier mailbox of an address.
-    pub const ADDRESS: u8 = 0x04;
+    /// [`MailboxId::of`] — the courier mailbox of an address.
+    pub const MAILBOX: u8 = 0x04;
     /// [`IDSeed::master_xpriv`] — the BIP32 master every ephemeral key
     /// descends from.
     pub const KEY_SCHEDULE: u8 = 0x05;
@@ -94,7 +94,7 @@ pub(crate) mod tag {
     pub const BACKUP_CIPHER: u8 = 0x09;
     // 0x0a, 0x0b and 0x0c are retired: the backup message, the per-seed
     // contact key and the request message moved to the courier's tagged
-    // hashes (`crate::courier`) and per-address keys. Never reuse them.
+    // hashes (`crate::courier`) and per-mailbox keys. Never reuse them.
     /// An MMR root: the bagged peaks bound to the leaf count
     /// (`crate::ledger::mmr`).
     pub const MMR_ROOT: u8 = 0x0d;
@@ -126,8 +126,8 @@ pub(crate) mod tag {
     /// [`Address::binding`] — the half of an address that binds it to the
     /// account id: `H_bid(identity, blind)`.
     pub const ADDRESS_BINDING: u8 = 0x14;
-    /// [`IDSeed::address_key`] — the per-index key an address commits to.
-    pub const ADDRESS_KEY: u8 = 0x15;
+    /// [`IDSeed::mailbox_key`] — the per-index key of an address's mailbox.
+    pub const MAILBOX_KEY: u8 = 0x15;
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -322,9 +322,9 @@ impl IDSeed {
         hash_bytes(&preimage)
     }
 
-    /// The secret key of the account's address at `index`, which the address
-    /// commits to and which signs its requests and mailbox access and
-    /// receives its courier messages:
+    /// The secret mailbox key of the account's address at `index`, which
+    /// names the address's mailbox ([`MailboxId::of`]), signs its requests
+    /// and mailbox access and receives its courier messages:
     ///
     /// ```text
     /// q_i = H(0x15 ‖ seed ‖ i_le)
@@ -333,9 +333,9 @@ impl IDSeed {
     /// A hash of the seed rather than a BIP32 child, so that the openings of
     /// two addresses show no relation between their keys. From the seed, so
     /// seed-only recovery restores every address with its key.
-    pub fn address_key(&self, index: u32) -> PrivateKey {
+    pub fn mailbox_key(&self, index: u32) -> PrivateKey {
         let mut preimage = [0u8; 37];
-        preimage[0] = tag::ADDRESS_KEY;
+        preimage[0] = tag::MAILBOX_KEY;
         preimage[1..33].copy_from_slice(&self.0);
         preimage[33..].copy_from_slice(&index.to_le_bytes());
         PrivateKey(
@@ -470,25 +470,25 @@ impl PublicKey {
 }
 
 /// A payment address: a blinded commitment to an account ID (the spec's
-/// Address), or the courier mailbox named after one.
+/// Address), what a coin pays.
 ///
 /// ```text
-/// address_i = b_i = H(0x14 ‖ identity ‖ blind_i)   (Address::open, what a coin pays)
-/// mailbox_i = H(0x04 ‖ Q_i ‖ b_i)                  (Address::mailbox)
+/// address_i = b_i = H(0x14 ‖ identity ‖ blind_i)   (Address::open)
+/// mailbox_i = H(0x04 ‖ Q_i ‖ b_i)                  (MailboxId::of)
 /// ```
 ///
 /// where `identity` is [`IDSeed::identity`], `blind_i` is
-/// [`IDSeed::address_blind`] and `Q_i` the x-only public key of
-/// [`IDSeed::address_key`]. The blind hides *which* account an address
-/// belongs to; varying `i` gives **diversified addresses** — many
+/// [`IDSeed::address_blind`] and `Q_i`, the mailbox key, the x-only public
+/// key of [`IDSeed::mailbox_key`]. The blind hides *which* account an
+/// address belongs to; varying `i` gives **diversified addresses** — many
 /// simultaneously valid, mutually unlinkable addresses for one ID.
 ///
 /// `Q_i` is the wallet's: what a payer verifies a request's signature under
 /// and encrypts courier messages to, and, with `b_i`, the name of the
-/// courier mailbox those messages are posted to. It is bound to the address
-/// only by the signed request or card that carries both; no relation reads
-/// it. Parties share an address as its [`AddressOpening`] `(Q, b)`, which
-/// shows nothing of the account.
+/// courier mailbox those messages are posted to ([`MailboxId`]). It is bound
+/// to the address only by the signed request or card that carries both; no
+/// relation reads it. Parties share an address as its [`MailboxOpening`]
+/// `(Q, b)`, which shows nothing of the account.
 ///
 /// **Layout is protocol format**: the receiving side re-derives it to check the
 /// spec's "Address belongs to current account" condition — see
@@ -497,16 +497,6 @@ impl PublicKey {
 pub struct Address(pub Digest);
 
 impl Address {
-    /// The courier mailbox of the address `binding` under the key `key`.
-    /// Never a coin's recipient.
-    pub fn mailbox(key: &PublicKey, binding: &Digest) -> Self {
-        let mut preimage = [0u8; 65];
-        preimage[0] = tag::ADDRESS;
-        preimage[1..33].copy_from_slice(&key.to_bytes());
-        preimage[33..].copy_from_slice(binding);
-        Self(hash_bytes(&preimage))
-    }
-
     /// The binding `b = H_bid(identity, blind)` of an address to an account.
     pub fn binding(identity: &Digest, blind: &Digest) -> Digest {
         let mut preimage = [0u8; 65];
@@ -526,24 +516,42 @@ impl Address {
     }
 }
 
-/// The public opening `(Q, b)` of an address: what parties share in place of
-/// the bare address, so that a payer can check signatures by `Q` and encrypt
-/// to it. It identifies one address and nothing of its account.
+/// The courier mailbox of an address under a mailbox key, `H_addr(Q, b)`:
+/// where messages to the address are posted, and never a coin's recipient
+/// (see [`Address`]). Encoded as [`Address`] is, as one digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddressOpening {
+pub struct MailboxId(pub Digest);
+
+impl MailboxId {
+    /// The mailbox of the address `binding` under the mailbox key `key`.
+    pub fn of(key: &PublicKey, binding: &Digest) -> Self {
+        let mut preimage = [0u8; 65];
+        preimage[0] = tag::MAILBOX;
+        preimage[1..33].copy_from_slice(&key.to_bytes());
+        preimage[33..].copy_from_slice(binding);
+        Self(hash_bytes(&preimage))
+    }
+}
+
+/// The mailbox opening `(Q, b)` of an address: what parties share in place
+/// of the bare address, so that a payer can check signatures by the mailbox
+/// key `Q` and encrypt to it. It identifies one address and nothing of its
+/// account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxOpening {
     pub key: PublicKey,
     pub binding: Digest,
 }
 
-impl AddressOpening {
+impl MailboxOpening {
     /// The courier mailbox this opening names, `H(0x04 ‖ Q ‖ b)`
-    /// ([`Address::mailbox`]).
-    pub fn mailbox(&self) -> Address {
-        Address::mailbox(&self.key, &self.binding)
+    /// ([`MailboxId::of`]).
+    pub fn mailbox(&self) -> MailboxId {
+        MailboxId::of(&self.key, &self.binding)
     }
 
     /// The address a coin to this opening pays, `b` ([`Address::open`]).
-    pub fn pays(&self) -> Address {
+    pub fn address(&self) -> Address {
         Address(self.binding)
     }
 
@@ -809,7 +817,7 @@ mod tests {
             "bcd1738c521ab59663deba090a70a5e70047727ffb1a5dd7b578a2dc2e97b79d"
         );
         assert_eq!(
-            hex(&seed.address_key(0).derive_pubkey().to_bytes()),
+            hex(&seed.mailbox_key(0).derive_pubkey().to_bytes()),
             "18e579fc924ae2decac038f768e22735733a2ecd83bfc28e1e6b69edd436f5d8"
         );
         assert_eq!(
@@ -817,8 +825,8 @@ mod tests {
             "9425cb4816704245ea2ed37b81df6f05ae1a56e4ec7a8daa36123b5e35695994"
         );
         assert_eq!(
-            hex(&Address::mailbox(
-                &seed.address_key(0).derive_pubkey(),
+            hex(&MailboxId::of(
+                &seed.mailbox_key(0).derive_pubkey(),
                 &Address::binding(&identity, &seed.address_blind(0))
             )
             .0),

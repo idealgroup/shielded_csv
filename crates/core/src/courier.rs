@@ -1,6 +1,6 @@
 //! What wallets and couriers compute for each other: the signatures that
 //! authorise mailbox access and backup uploads, and the HPKE envelope every
-//! courier message travels in (spec: Address keys, Courier messages).
+//! courier message travels in (spec: Mailbox keys, Courier messages).
 //!
 //! None of this is in a circuit, so the hashes are BIP340 tagged SHA-256
 //! hashes ([`tagged_hash`]) rather than the protocol hash of
@@ -15,7 +15,7 @@ use bitcoin_hpke::{
 use secp256k1::{Message, Parity, SECP256K1};
 
 use crate::claim::sigil::Signature;
-use crate::resource::id::{Address, PrivateKey, PublicKey};
+use crate::resource::id::{MailboxId, PrivateKey, PublicKey};
 
 type Kem = SecpK256HkdfSha256;
 type KemPublic = <Kem as bitcoin_hpke::Kem>::PublicKey;
@@ -111,7 +111,7 @@ pub fn fresh(t: u64, now: u64) -> bool {
 }
 
 /// The `Authorization` header value for a mailbox request:
-/// `Mailbox <hex(subject ‖ t ‖ σ)>`, where `subject` is an address's opening
+/// `Mailbox <hex(subject ‖ t ‖ σ)>`, where `subject` is an address's mailbox opening
 /// `Q ‖ b` or, for a backup, its 32-byte key.
 pub fn authorization(subject: &[u8], t: u64, signature: &Signature) -> String {
     let mut bytes = subject.to_vec();
@@ -235,13 +235,13 @@ pub enum Purpose {
 }
 
 /// The envelope's HPKE `info`:
-/// `H_env(len ‖ hrp ‖ version ‖ purpose ‖ addr_R)`.
-pub fn envelope_info(hrp: &str, purpose: Purpose, recipient: &Address) -> [u8; 32] {
+/// `H_env(len ‖ hrp ‖ version ‖ purpose ‖ mailbox_R)`.
+pub fn envelope_info(hrp: &str, purpose: Purpose, recipient: &MailboxId) -> [u8; 32] {
     let mut preimage = Vec::new();
     push_prefixed(&mut preimage, hrp.as_bytes());
     preimage.push(ENVELOPE_VERSION);
     preimage.push(purpose as u8);
-    preimage.extend_from_slice(&recipient.to_bytes());
+    preimage.extend_from_slice(&recipient.0);
     tagged_hash(TAG_ENVELOPE, &preimage)
 }
 
@@ -356,7 +356,7 @@ mod tests {
     use rand::SeedableRng;
 
     fn key(index: u32) -> PrivateKey {
-        IDSeed([3u8; 32]).address_key(index)
+        IDSeed([3u8; 32]).mailbox_key(index)
     }
 
     #[test]
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn envelopes_open_in_their_own_mode_only() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(1);
-        let info = envelope_info("rscsv", Purpose::Message, &Address([1u8; 32]));
+        let info = envelope_info("rscsv", Purpose::Message, &MailboxId([1u8; 32]));
         let parities: Vec<_> = (0..8)
             .map(|i| {
                 let k = key(i);
@@ -452,12 +452,12 @@ mod tests {
     fn an_envelope_opens_only_under_its_own_info() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(2);
         let recipient = key(0);
-        let info = envelope_info("rscsv", Purpose::Message, &Address([1u8; 32]));
+        let info = envelope_info("rscsv", Purpose::Message, &MailboxId([1u8; 32]));
         let sealed = seal(&recipient.derive_pubkey(), None, &info, b"x", &mut rng);
         for other in [
-            envelope_info("tscsv", Purpose::Message, &Address([1u8; 32])),
-            envelope_info("rscsv", Purpose::List, &Address([1u8; 32])),
-            envelope_info("rscsv", Purpose::Message, &Address([2u8; 32])),
+            envelope_info("tscsv", Purpose::Message, &MailboxId([1u8; 32])),
+            envelope_info("rscsv", Purpose::List, &MailboxId([1u8; 32])),
+            envelope_info("rscsv", Purpose::Message, &MailboxId([2u8; 32])),
         ] {
             assert_eq!(open(&recipient, None, &other, &sealed), None);
         }
@@ -499,7 +499,7 @@ mod tests {
             "45a6d57118368ed0b5123423e62355957ba27f169203f1dab574892cae0441de"
         );
         assert_eq!(
-            hex::encode(envelope_info("rscsv", Purpose::List, &Address([1u8; 32]))),
+            hex::encode(envelope_info("rscsv", Purpose::List, &MailboxId([1u8; 32]))),
             "517e6cfa4ad5fcca9ad62597807a7e3ec63e6a148d7d72e7b6e4bcd5697cec40"
         );
         let mut long = Vec::new();

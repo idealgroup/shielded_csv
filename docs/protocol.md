@@ -493,7 +493,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | Type | Field | Value |
 |---|---|---|
 | 0 | version | `u8`, required, `1` |
-| 2 | address | 64 bytes, required: the opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `b`, and posts the handoff to the mailbox `H(0x04 ‖ Q ‖ b)` |
+| 2 | address | 64 bytes, required: the mailbox opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `b`, and posts the handoff to the mailbox `H(0x04 ‖ Q ‖ b)` |
 | 3 | courier | UTF-8 URL, `https` or, for a loopback host only, `http`, with no userinfo, query or fragment: where the payer delivers the coin handoff |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
@@ -522,7 +522,7 @@ courier message to the card the contact gave it, where the contact's wallet find
 it ([incoming requests](wallet.md#contacts-and-authenticated-messages)).
 
 **Signed requests.** A request is signed by the key `Q` of the address it
-pays, `IDSeed::address_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340
+pays, `IDSeed::mailbox_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340
 signature (without auxiliary randomness, so the same request signs the same)
 over the **request hash**
 

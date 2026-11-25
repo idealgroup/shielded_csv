@@ -3,9 +3,9 @@
 //! Routes (see [`glass_core::courier`] for the signatures; every request
 //! but a post and the health check carries an `Authorization: Mailbox` header):
 //! - `GET /health` — liveness.
-//! - `POST /{address}` — store an envelope behind the address's opening,
+//! - `POST /{address}` — store an envelope behind the address's mailbox opening,
 //!   deduplicated by content hash; the reply never says whether it was held.
-//! - `GET /{address}` — list entries oldest first, sealed to the address's key.
+//! - `GET /{address}` — list entries oldest first, sealed to the address's mailbox key.
 //! - `GET /{address}/{id}` — fetch the stored envelope.
 //! - `DELETE /{address}/{id}` — delete it; idempotent.
 //! - `POST /list` — list many mailboxes at once.
@@ -33,7 +33,7 @@ use glass_core::courier::{
     PublicUrl, Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
 };
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
-use glass_core::resource::id::{Address, AddressOpening, PublicKey};
+use glass_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
 use serde::Serialize;
 
 use crate::rpc::{OCTET_STREAM, parse_address};
@@ -56,7 +56,7 @@ const BACKUP_HEADER: usize = 32 + 64;
 /// Unix seconds, big-endian.
 const STORED_AT: usize = 8;
 /// The directory backups are kept in, beside the mailboxes: not hex, so no
-/// address names it.
+/// mailbox names it.
 const BACKUPS: &str = "backup";
 
 /// How much the courier holds, and for how long.
@@ -144,7 +144,7 @@ struct Store {
     backup_bytes: u64,
 }
 
-/// Mailboxes on disk: `<dir>/<address>/<posted_at>-<id>.proof`, and
+/// Mailboxes on disk: `<dir>/<mailbox>/<posted_at>-<id>.proof`, and
 /// backups as `<dir>/backup/<key>`, behind the time they were stored, one
 /// lock around every operation so dedup, caps and expiry stay consistent.
 pub struct CourierStore {
@@ -304,17 +304,17 @@ impl CourierStore {
         })
     }
 
-    /// Store `body` in `address`'s mailbox, durably, unless it is already there.
+    /// Store `body` in the mailbox `mailbox`, durably, unless it is already there.
     ///
     /// The caps are checked before whether the body is held already, so a
     /// full mailbox or store refuses a copy too: the reply never tells a
     /// poster whether an earlier copy is still there, or was read and deleted.
-    pub fn post(&self, address: &Address, body: &[u8], now: u64) -> Result<Posted, PostError> {
+    pub fn post(&self, mailbox: &MailboxId, body: &[u8], now: u64) -> Result<Posted, PostError> {
         let mut store = self.store.lock().unwrap();
         if body.is_empty() {
             return Err(PostError::Empty);
         }
-        let dir = store.dir.join(hex::encode(address.0));
+        let dir = store.dir.join(hex::encode(mailbox.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         let id = hash_bytes(body);
         if entries.len() >= self.limits.mailbox_cap {
@@ -344,18 +344,18 @@ impl CourierStore {
         Ok(Posted { id, new: true })
     }
 
-    /// The unexpired entries of `address`'s mailbox, oldest first.
-    pub fn list(&self, address: &Address, now: u64) -> io::Result<Vec<Entry>> {
+    /// The unexpired entries of the mailbox `mailbox`, oldest first.
+    pub fn list(&self, mailbox: &MailboxId, now: u64) -> io::Result<Vec<Entry>> {
         let mut store = self.store.lock().unwrap();
-        let dir = store.dir.join(hex::encode(address.0));
+        let dir = store.dir.join(hex::encode(mailbox.0));
         Ok(expire(&mut store, &dir, self.limits.ttl_secs, now)?.0)
     }
 
-    /// Delete entry `id` from `address`'s mailbox; nothing happens if it is
+    /// Delete entry `id` from the mailbox `mailbox`; nothing happens if it is
     /// already gone.
-    pub fn delete(&self, address: &Address, id: &Digest, now: u64) -> io::Result<()> {
+    pub fn delete(&self, mailbox: &MailboxId, id: &Digest, now: u64) -> io::Result<()> {
         let mut store = self.store.lock().unwrap();
-        let dir = store.dir.join(hex::encode(address.0));
+        let dir = store.dir.join(hex::encode(mailbox.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         if let Some(entry) = entries.iter().find(|e| &e.id == id) {
             fs::remove_file(entry_path(&dir, entry))?;
@@ -366,9 +366,9 @@ impl CourierStore {
     }
 
     /// The body of entry `id`, if present and unexpired.
-    pub fn fetch(&self, address: &Address, id: &Digest, now: u64) -> io::Result<Option<Vec<u8>>> {
+    pub fn fetch(&self, mailbox: &MailboxId, id: &Digest, now: u64) -> io::Result<Option<Vec<u8>>> {
         let mut store = self.store.lock().unwrap();
-        let dir = store.dir.join(hex::encode(address.0));
+        let dir = store.dir.join(hex::encode(mailbox.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
         entries
             .iter()
@@ -524,19 +524,19 @@ impl Courier {
             )
     }
 
-    /// The opening of `address` if the request carries a valid mailbox
-    /// authorization for it.
+    /// The mailbox opening of the mailbox `address` if the request carries a
+    /// valid mailbox authorization for it.
     #[allow(clippy::result_large_err)]
     fn mailbox(
         &self,
-        address: &Address,
+        address: &MailboxId,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
         now: u64,
-    ) -> Result<AddressOpening, Response> {
+    ) -> Result<MailboxOpening, Response> {
         let (subject, t, signature) = authorization_header(headers, 64).ok_or_else(unauthorized)?;
-        let opening = AddressOpening::from_bytes(&subject.try_into().expect("64 bytes"))
+        let opening = MailboxOpening::from_bytes(&subject.try_into().expect("64 bytes"))
             .map_err(|_| unauthorized())?;
         if opening.mailbox() != *address
             || !self.signed(&opening.key, method.as_str(), uri, t, &signature, now)
@@ -547,7 +547,7 @@ impl Courier {
     }
 
     /// `entries` as the list `opening`'s owner alone can read.
-    fn sealed_list(&self, opening: &AddressOpening, entries: Vec<Entry>) -> Vec<u8> {
+    fn sealed_list(&self, opening: &MailboxOpening, entries: Vec<Entry>) -> Vec<u8> {
         let json = serde_json::to_vec(&ListResponse {
             entries: entries
                 .into_iter()
@@ -676,8 +676,8 @@ fn parse_entry_id(id: &str) -> Result<Digest, Response> {
         })
 }
 
-/// The body is the address's opening, then the envelope. Posting is open, so
-/// the reply is the same whether or not the courier already held the
+/// The body is the address's mailbox opening, then the envelope. Posting is
+/// open, so the reply is the same whether or not the courier already held the
 /// envelope.
 async fn post_message(
     State(courier): State<Arc<Courier>>,
@@ -685,12 +685,12 @@ async fn post_message(
     body: Bytes,
 ) -> Response {
     let address = match parse_address(&address) {
-        Ok(a) => Address(a),
+        Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let opening = body
         .first_chunk::<64>()
-        .and_then(|opening| AddressOpening::from_bytes(opening).ok())
+        .and_then(|opening| MailboxOpening::from_bytes(opening).ok())
         .filter(|opening| opening.mailbox() == address);
     if opening.is_none() {
         return (
@@ -731,7 +731,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Response {
     let address = match parse_address(&address) {
-        Ok(a) => Address(a),
+        Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let now = now();
@@ -774,7 +774,7 @@ async fn list_many(
     let mut openings = Vec::new();
     for entry in entries.as_chunks::<ENTRY>().0 {
         let (opening, signature) = entry.split_at(64);
-        let opening = AddressOpening::from_bytes(opening.try_into().expect("64 bytes"));
+        let opening = MailboxOpening::from_bytes(opening.try_into().expect("64 bytes"));
         let signature = secp256k1::schnorr::Signature::from_slice(signature);
         let (Ok(opening), Ok(signature)) = (opening, signature) else {
             return unauthorized();
@@ -792,7 +792,7 @@ async fn list_many(
         openings.push(opening);
     }
     let lists = blocking(courier.store.clone(), {
-        let addresses: Vec<_> = openings.iter().map(AddressOpening::mailbox).collect();
+        let addresses: Vec<_> = openings.iter().map(MailboxOpening::mailbox).collect();
         move |s| {
             addresses
                 .iter()
@@ -822,7 +822,7 @@ async fn fetch(
     headers: HeaderMap,
 ) -> Response {
     let address = match parse_address(&address) {
-        Ok(a) => Address(a),
+        Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let id = match parse_entry_id(&id) {
@@ -849,7 +849,7 @@ async fn delete(
     headers: HeaderMap,
 ) -> Response {
     let address = match parse_address(&address) {
-        Ok(a) => Address(a),
+        Ok(a) => MailboxId(a),
         Err(r) => return r,
     };
     let id = match parse_entry_id(&id) {
@@ -999,7 +999,7 @@ mod tests {
     fn courier_dedup_opaque_bodies_and_caps() {
         let dir = scratch();
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
-        let address = Address([1; 32]);
+        let address = MailboxId([1; 32]);
         assert!(matches!(
             store.post(&address, &[], 1),
             Err(PostError::Empty)
@@ -1023,7 +1023,7 @@ mod tests {
             Err(PostError::MailboxFull)
         ));
         assert!(matches!(
-            store.post(&Address([2; 32]), &[0; 64], 3),
+            store.post(&MailboxId([2; 32]), &[0; 64], 3),
             Err(PostError::StoreFull)
         ));
         assert_eq!(store.list(&address, 3).unwrap()[0].posted_at, 1);
@@ -1034,7 +1034,7 @@ mod tests {
     fn courier_expiry_fetch_list_and_sweep() {
         let dir = scratch();
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
-        let address = Address([1; 32]);
+        let address = MailboxId([1; 32]);
         let first = store.post(&address, b"first", 1).unwrap();
         assert_eq!(store.fetch(&address, &first.id, 11).unwrap(), None);
         store.post(&address, b"second", 12).unwrap();
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn courier_reopen_cleans_temporary_files_and_restores_total() {
         let dir = scratch();
-        let address = Address([1; 32]);
+        let address = MailboxId([1; 32]);
         let limits = CourierLimits {
             store_cap_bytes: ENTRY_FLOOR,
             ..limits()
@@ -1061,7 +1061,7 @@ mod tests {
         let store = CourierStore::open(dir.clone(), limits).unwrap();
         assert!(!tmp.exists());
         assert!(matches!(
-            store.post(&Address([2; 32]), b"x", 2),
+            store.post(&MailboxId([2; 32]), b"x", 2),
             Err(PostError::StoreFull)
         ));
         assert_eq!(store.sweep(11).unwrap(), 1);
@@ -1081,7 +1081,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
-        let address = Address([7; 32]);
+        let address = MailboxId([7; 32]);
         store.post(&address, b"proof", 100).unwrap();
 
         let mailbox = dir.join(hex::encode(address.0));
@@ -1097,10 +1097,10 @@ mod tests {
         let dir = scratch();
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
         for i in 0..2 {
-            store.post(&Address([i; 32]), b"x", 1).unwrap();
+            store.post(&MailboxId([i; 32]), b"x", 1).unwrap();
         }
         assert!(matches!(
-            store.post(&Address([2; 32]), b"x", 1),
+            store.post(&MailboxId([2; 32]), b"x", 1),
             Err(PostError::StoreFull)
         ));
         fs::remove_dir_all(dir).unwrap();
@@ -1261,7 +1261,7 @@ mod tests {
             .unwrap();
         // They leave the mailboxes their whole cap, and the reverse.
         for i in 0..2 {
-            store.post(&Address([i; 32]), b"proof", 1).unwrap();
+            store.post(&MailboxId([i; 32]), b"proof", 1).unwrap();
         }
         let (_, signature) = signed(1, &backup_digest(b"second"), b"third");
         store
@@ -1281,7 +1281,7 @@ mod tests {
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
         assert!(!dir.join(BACKUPS).join(".tmp-leftover").exists());
         assert!(matches!(
-            store.post(&Address([2; 32]), b"x", 2),
+            store.post(&MailboxId([2; 32]), b"x", 2),
             Err(PostError::StoreFull)
         ));
         let (_, signature) = signed(2, &ZERO_DIGEST, b"other");
@@ -1298,7 +1298,7 @@ mod tests {
     async fn the_sweeper_sweeps_when_it_starts() {
         let dir = scratch();
         let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
-        let address = Address([5; 32]);
+        let address = MailboxId([5; 32]);
         store.post(&address, b"posted at Unix time 1", 1).unwrap();
         let mailbox = dir.join(hex::encode(address.0));
         assert!(mailbox.exists());
@@ -1404,7 +1404,7 @@ mod tests {
 
     fn open_list(
         key: &PrivateKey,
-        address: &Address,
+        address: &MailboxId,
         envelope: &[u8],
     ) -> Option<Vec<serde_json::Value>> {
         let info = envelope_info(HRP, Purpose::List, address);
@@ -1413,16 +1413,16 @@ mod tests {
         Some(json["entries"].as_array().unwrap().clone())
     }
 
-    /// Someone who owns a mailbox: an address key and its opening.
+    /// Someone who owns a mailbox: a mailbox key and its opening.
     struct Owner {
         key: PrivateKey,
-        opening: AddressOpening,
+        opening: MailboxOpening,
     }
 
     fn owner(n: u8) -> Owner {
-        let key = IDSeed([n; 32]).address_key(0);
+        let key = IDSeed([n; 32]).mailbox_key(0);
         Owner {
-            opening: AddressOpening {
+            opening: MailboxOpening {
                 key: key.derive_pubkey(),
                 binding: [n; 32],
             },
@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["id"], id);
         assert_eq!(entries[0]["size"], 8);
-        // Only the address key opens the list.
+        // Only the mailbox key opens the list.
         let target = format!("/{}", alice.address());
         let (_, sealed) = server
             .send("GET", &target, alice.auth("GET", &target), vec![])

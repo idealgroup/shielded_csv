@@ -18,7 +18,7 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
-use glass_core::resource::id::AddressOpening;
+use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -180,13 +180,13 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
 fn pay(
     w: &mut Wallet,
     vrpc: &FullVrpc,
-    to: AddressOpening,
+    to: MailboxOpening,
     amount: Value,
 ) -> (
     glass_core::claim::coin::Coin,
     glass_core::transaction::Transaction,
 ) {
-    let coin = w.send(to.pays(), amount).unwrap();
+    let coin = w.send(to.address(), amount).unwrap();
     w.route_last_transfer(None, None, to, None);
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
