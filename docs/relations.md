@@ -11,8 +11,14 @@ each other, returning the first violated constraint as a `RelationError`
 naming it, so a wallet can run them on its own transitions. `state_transition` holds
 the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `prepare_sigil` holds the spec's PrepareSigil and
-`verifySigil`, `coin` the coin proof and the pending coin a payee completes
-it from, and `exclusion` and `publication` the evidence checks they share.
+`verifySigil`, `coin` the coin proof, and `exclusion` and `publication` the
+evidence checks they share. The relations hold only the checks a proof system
+will arithmetize. The claimed state they check is built by an `AccountState`
+method (`send`, `receive`, `update_ledger_state`, `ratchet`), which the ledger-state
+and ratchet relations also build their expected state with. Everything else belongs to
+the wallet and its services: the handoffs and the pending coin a payee completes
+(`claim::coin`), signatures, receipts, validator attestations, vRPC responses and
+the mailbox key.
 
 Publication-gap arithmetic uses checked subtraction throughout: an exclusion
 endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
