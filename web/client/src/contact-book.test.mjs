@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { contactAddresses, contactOfRequest } from "./contact-book.js";
+import { contactAddresses, contactMailboxes, contactOfRequest } from "./contact-book.js";
 
 const alice = { id: 1, name: "Alice", card: "alice-card", requests: [{ request: "asked-alice", hash: "h" }] };
 const bob = { id: 2, name: "Bob", card: "bob-card", requests: [] };
 const parse = async (text) => {
   if (text === "unreadable") throw new Error("malformed payment request");
-  return { address: `address-of-${text}` };
+  return { address: `address-of-${text}`, mailbox: `mailbox-of-${text}` };
 };
 
-test("a contact's addresses are its card, the requests sent it and the requests it sent", async () => {
-  const known = await contactAddresses([alice, bob], [
-    { request: "from-bob", from: 2 },
-    { request: "unreadable", from: 1 },
-  ], parse);
+test("the addresses named by contact are only the requests this wallet sent", async () => {
+  const known = await contactAddresses([alice, bob], parse);
+  assert.equal(JSON.stringify(known), JSON.stringify({ "address-of-asked-alice": 1 }));
+});
+
+test("a contact's mailboxes are its card's and the requests it sent, not those sent it", async () => {
+  const known = await contactMailboxes([alice, bob], [{ request: "from-bob", from: 2 }], parse);
   assert.equal(JSON.stringify(known), JSON.stringify({
-    "address-of-alice-card": 1, "address-of-asked-alice": 1, "address-of-bob-card": 2, "address-of-from-bob": 2,
+    "mailbox-of-alice-card": 1, "mailbox-of-bob-card": 2, "mailbox-of-from-bob": 2,
   }));
 });
 

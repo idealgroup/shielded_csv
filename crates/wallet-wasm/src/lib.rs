@@ -534,6 +534,11 @@ struct TransferView {
     /// For a sent payment, the courier its request named, even when the
     /// payer chose to hand the proof over itself.
     request_courier: Option<String>,
+    /// For a sent payment made to a request, the courier mailbox
+    /// `H_addr(Q, b)` its handoff went to (hex): who was paid, since
+    /// `counterparty`, the address `b`, can be paired with anyone's mailbox.
+    /// `null` for a received coin or a payment to no request.
+    recipient_mailbox: Option<String>,
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
     withdrawal: Option<WithdrawalView>,
@@ -609,6 +614,7 @@ impl From<&Transfer> for TransferView {
             txid: t.txid.clone(),
             courier: t.courier.clone(),
             request_courier: t.request_courier.clone(),
+            recipient_mailbox: t.recipient_opening.map(|o| hex::encode(o.mailbox().0)),
             withdrawal: None,
         }
     }
@@ -1229,7 +1235,7 @@ impl GlassWallet {
                     amount: r.request.amount.map(|a| a.0),
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
-                    paid: service.has_paid(&r.request.opening.address()),
+                    paid: service.has_paid(&r.request.opening),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1302,7 +1308,8 @@ impl GlassWallet {
     }
 
     /// Read a payment request for `network`, checking its signature:
-    /// `{ address, courier, amount, memo }`. Static, so reading one never
+    /// `{ address, mailbox, courier, amount, memo }`, `address` the blinded
+    /// ID `b` a coin pays and `mailbox` where its handoff goes. Static, so reading one never
     /// waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
@@ -1312,12 +1319,14 @@ impl GlassWallet {
         #[derive(Serialize)]
         struct View {
             address: String,
+            mailbox: String,
             courier: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
         }
         to_js(&View {
             address: hex::encode(request.opening.address().to_bytes()),
+            mailbox: hex::encode(request.mailbox().0),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
@@ -1487,8 +1496,8 @@ impl GlassWallet {
     }
 
     /// The introductions waiting for a decision, oldest first, as the last
-    /// `receive` found them: `[{ card, address, timestamp }]`, `address` the
-    /// card's mailbox in hex, which names the introduction to
+    /// `receive` found them: `[{ card, mailbox, timestamp }]`, `mailbox` the
+    /// card's mailbox `H_addr(Q, b)` in hex, which names the introduction to
     /// `accept_introduction` and `dismiss_introduction`.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]

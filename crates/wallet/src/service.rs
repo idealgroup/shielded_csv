@@ -1757,13 +1757,17 @@ impl WalletService {
         &self.requests
     }
 
-    /// Whether this wallet has sent a payment to `address`: a request on an
-    /// address of its own is paid once it has.
-    pub fn has_paid(&self, address: &Address) -> bool {
-        self.wallet
-            .history()
-            .iter()
-            .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
+    /// Whether this wallet has sent a payment to the request whose opening
+    /// is `opening`: a payment to its address `b` and handoff to its mailbox.
+    /// A payment to the same `b` through another mailbox does not count,
+    /// since anyone can name `b` with a key of their own, and its handoff
+    /// never reached this request's mailbox.
+    pub fn has_paid(&self, opening: &MailboxOpening) -> bool {
+        self.wallet.history().iter().any(|t| {
+            t.direction == Direction::Sent
+                && t.counterparty == opening.address()
+                && t.recipient_opening == Some(*opening)
+        })
     }
 
     /// Whether the receipt for the pending sigil is held: every
