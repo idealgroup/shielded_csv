@@ -818,8 +818,9 @@ impl Wallet {
     /// `(seed, id_accumulator, index)`, where the spec draws a fresh key per
     /// finalisation.
     ///
-    /// Called from exactly two places: [`Self::build`], which re-derives what
-    /// the index already implies, and [`Self::ratchet`], which bumps it first.
+    /// Called from [`Self::build`], which re-derives what the index already
+    /// implies; [`Self::ratchet`] reaches the same keys through
+    /// [`AccountState::ratchet`] before it bumps the index.
     fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
         self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
@@ -1066,7 +1067,7 @@ impl Wallet {
             return Err(WalletError::UnchainableRoot);
         }
         let mut advanced = self.state.clone();
-        advanced.ledger_state = new_root;
+        advanced.update_ledger_state(new_root);
         let uniqueness_window = self.uniqueness_window();
         self.advance(advanced, |account, claimed| {
             update_ledger_state::update_ledger_state(
@@ -1427,7 +1428,7 @@ impl Wallet {
         );
         self.receive(&coin)?;
         let mut credited = std::mem::replace(&mut self.state, before.0.clone());
-        credited.ledger_state = placed;
+        credited.update_ledger_state(placed);
         let checked = self.advance(credited, |account, claimed| {
             update_incoming_coin_accumulator(
                 account,
@@ -1935,21 +1936,21 @@ impl Wallet {
         // The account anchors at the root right after the sigil's block — the
         // publication proof verifies the block as that root's newest leaf
         // (`InclusionResponse::verify`) — which is where the key rotated in
-        // became spendable.
-        let finalised_state = self.state.clone();
-        let index = self.index;
-        self.index += 1;
-        self.rotate_keys();
-        self.state.anchor = published_at;
-        self.state.ledger_state = published_at;
-        // Every coin sent so far is finalised by this publication: `send` is
-        // refused while a ratchet is pending, so the list is exactly what
-        // the sigil committed to, and the watermark moves to its end.
+        // became spendable. The key schedule shifts down one slot, to the
+        // keys at the next rotation index ([`Self::rotate_keys`]), and every
+        // coin sent so far is finalised: `send` is refused while a ratchet
+        // is pending, so the sent coins are exactly what the sigil committed
+        // to.
         let first = self.state.finalised_index as usize;
-        self.state.finalised_index = self.sent_coins.len() as u64;
-        let ratcheted = std::mem::replace(&mut self.state, finalised_state);
+        let mut ratcheted = self.state.clone();
+        ratcheted.ratchet(
+            IDSeed(self.seed)
+                .ephemeral_privkey(&self.id_accumulator, self.index + 2)
+                .derive_pubkey(),
+            published_at,
+        );
         let blind = self.state_blind;
-        let checked = self.advance(ratcheted, |account, claimed| {
+        self.advance(ratcheted, |account, claimed| {
             ratchet::ratchet(
                 account,
                 claimed,
@@ -1960,12 +1961,8 @@ impl Wallet {
                 consistency.clone(),
                 uniqueness_window,
             )
-        });
-        if let Err(e) = checked {
-            self.index = index;
-            self.rotate_keys();
-            return Err(e);
-        }
+        })?;
+        self.index += 1;
         self.pending = None;
         self.finalisation = Some(Finalisation {
             prepared,

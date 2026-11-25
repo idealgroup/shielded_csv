@@ -86,7 +86,7 @@ pub fn update_ledger_state(
     )?;
 
     let mut expected = prior.state;
-    expected.ledger_state = advanced;
+    expected.update_ledger_state(advanced);
     ensure(
         claimed == expected,
         "claimed state changes a field other than ledgerState",

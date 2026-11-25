@@ -136,11 +136,11 @@ pub fn update_incoming_coin_accumulator(
     )?;
 
     let mut expected = state.state;
-    expected.ledger_state = check_coin_anchor(
+    expected.update_ledger_state(check_coin_anchor(
         expected.ledger_state,
         coin.anchor,
         &ledger_consistency.into(),
-    )?;
+    )?);
     // The same proof that showed the identifier absent yields the root with
     // the coin's leaf inserted: the one way the received root moves.
     expected.received = crate::claim::coin::CoinAccumulatorRoot(

@@ -135,11 +135,7 @@ pub fn advanced_account_state(
     publication_root: StateRoot,
 ) -> AccountState {
     let mut state = finalised.clone();
-    state.pubkey = state.nullifier_pubkey;
-    state.nullifier_pubkey = new_nullifier;
-    state.anchor = publication_root;
-    state.ledger_state = publication_root;
-    state.finalised_index = state.sent_count();
+    state.ratchet(new_nullifier, publication_root);
     state
 }
 

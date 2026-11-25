@@ -3,7 +3,8 @@
 //! [`AccountState`] is the data that is persisted and proven: owner, the
 //! ephemeral public keys in flight, balance, the roots of the two coin
 //! accumulators, and the ledger anchors. The shipping `Wallet` owns one and
-//! drives it (`mint`/`send`/`receive`), keeping the plaintext coins beside it
+//! drives it (`genesis`, `mint`, `send`, `receive`, `update_ledger_state`,
+//! `ratchet`: one method a transition), keeping the plaintext coins beside it
 //! as the witnesses the roots are updated from. It carries no private key —
 //! the wallet re-derives those from its seed and rotation index.
 //!
@@ -243,6 +244,28 @@ impl AccountState {
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&self.pubkey.to_bytes());
         hash_bytes(&preimage)
+    }
+
+    /// Move `ledger_state` to `root`, every other field kept: the spec's
+    /// *Update ledger state*. That `root` extends the one held is the
+    /// caller's to prove
+    /// ([`update_ledger_state`](crate::relations::state_transition::update_ledger_state)).
+    pub fn update_ledger_state(&mut self, root: StateRoot) {
+        self.ledger_state = root;
+    }
+
+    /// The ratchet once this state's sigil landed under `published_at`: the
+    /// key schedule shifts down one slot (`pubkey` takes `nullifier_pubkey`,
+    /// and `upcoming` follows it), `anchor` and `ledger_state` both move to
+    /// `published_at`, and every coin sent so far is finalised. The checks
+    /// that make it a valid ratchet are
+    /// [`ratchet`](crate::relations::state_transition::ratchet)'s.
+    pub fn ratchet(&mut self, upcoming: PublicKey, published_at: StateRoot) {
+        self.pubkey = self.nullifier_pubkey;
+        self.nullifier_pubkey = upcoming;
+        self.anchor = published_at;
+        self.ledger_state = published_at;
+        self.finalised_index = self.sent_count();
     }
 
     /// Credit `amount` to the balance out of thin air — a bootstrap for the demo
