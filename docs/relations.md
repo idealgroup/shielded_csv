@@ -38,9 +38,14 @@ guarantees that an admitted publication can use the original preparation,
 and receiver expiry uses the same anchor as sender recovery. Older or newer
 sigil anchors are rejected; the account anchor remains private.
 
-The publication check matches the full wallet sigil to the compact inclusion
-leaf by key, commitment, anchor and public nonce. It verifies the supplied
-BIP340 signature so a different response scalar cannot open the same leaf.
+The publication check matches the sigil's published fields to the compact
+inclusion leaf: key, commitment, anchor and public nonce
+(`InclusionResponse::matches_published`). It reads no signature. Every
+caller that runs a relation over a publication first matches the signed
+sigil to it, BIP340 signature included (`InclusionResponse::matches_sigil`),
+so a different response scalar cannot open the same leaf: `Wallet::ratchet`,
+`Wallet::coin_proof`, the wallet service's pending-coin completion and the
+bridge's settlement.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a
