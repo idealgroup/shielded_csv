@@ -14,13 +14,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinAccumulatorRoot, CoinId, coin_identifier};
+use crate::claim::coin::{Coin, CoinId, ReceivedCoinsRoot, SentCoinsRoot, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
-use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof, MmrPeaks};
-use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
+use crate::ledger::accumulator::{
+    Accumulator, AppendOnlyAccumulator, InclusionAccumulator, NonInclusionAccumulator,
+    ReceivedAbsence, ReceivedCoins, SentCoins, SentFrontier, SentOpening,
+};
 use crate::resource::id::{Address, PublicKey, tag};
 use crate::resource::value::Value;
 
@@ -131,15 +132,15 @@ pub struct AccountState {
     /// history, and it is the coin's time that says so. Updated from a
     /// non-inclusion proof ([`Self::receive`]); the coins themselves are the
     /// wallet's.
-    pub received: CoinAccumulatorRoot,
+    pub received: ReceivedCoinsRoot,
     /// The sent-coins accumulator — the spec's `sentCoins` and
     /// `finalisedOutgoingCoins` in one append-only MMR over every coin this
-    /// account has sent, in sending order — reduced to its peaks
-    /// ([`MmrPeaks`]): the root in the form that admits an append, so a coin
-    /// is added without the list ([`Self::send`]). The commitment binds the
+    /// account has sent, in sending order — reduced to its frontier
+    /// ([`SentFrontier`], the MMR's peaks): the root in the form that admits
+    /// an append, so a coin is added without the list ([`Self::send`]). The commitment binds the
     /// bagged root ([`Self::sent_root`]); a coin proof opens one leaf against
     /// it. A leaf never changes once appended.
-    pub sent: MmrPeaks,
+    pub sent: SentFrontier,
     /// How many leading sent coins are finalised: a ratchet sets it to the
     /// sent count, and nothing else moves it. The coins at index
     /// `< finalised_index` have been published on-chain in a sigil this
@@ -172,21 +173,21 @@ impl AccountState {
             nullifier_pubkey: upcoming,
             ledger_state,
             anchor: ledger_state,
-            received: CoinAccumulatorRoot::empty(),
-            sent: MmrPeaks::empty(),
+            received: ReceivedCoinsRoot::empty(),
+            sent: SentFrontier::default(),
             finalised_index: 0,
         }
     }
 
     /// The root of the received-coins accumulator ([`Self::received`]).
-    pub fn received_root(&self) -> CoinAccumulatorRoot {
+    pub fn received_root(&self) -> ReceivedCoinsRoot {
         self.received
     }
 
     /// The root of the sent-coins accumulator: the peaks bagged. The empty
     /// root when nothing has been sent.
-    pub fn sent_root(&self) -> CoinAccumulatorRoot {
-        CoinAccumulatorRoot(self.sent.root())
+    pub fn sent_root(&self) -> SentCoinsRoot {
+        SentCoinsRoot(self.sent.root())
     }
 
     /// How many coins this account has sent — the index the next one takes.
@@ -281,8 +282,8 @@ impl AccountState {
     /// Spend `amount` to `recipient`, debiting the balance and returning the
     /// coin. Its identifier binds the post-debit account-state hash, the coin's
     /// index, and the payee and amount — see [`coin_identifier`]. The coin's
-    /// leaf is appended to the sent accumulator through its peaks; the coin
-    /// itself is the caller's to keep.
+    /// leaf is appended to the sent accumulator through its frontier; the
+    /// coin itself is the caller's to keep.
     pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
         if !amount.in_range() {
             return Err(BalanceError::Overflow);
@@ -299,7 +300,13 @@ impl AccountState {
             // A sent coin is never timed in its sender's accumulator.
             anchor: crate::ledger::StateRoot::empty(),
         };
-        self.sent = self.sent.append(&coin.outgoing_leaf());
+        self.sent = SentCoins::root_after_append(
+            &self.sent_root().digest(),
+            &coin.outgoing_leaf(),
+            &self.sent,
+        )
+        .expect("a state's sent frontier is its sent root's")
+        .1;
         Ok(coin)
     }
 
@@ -332,14 +339,14 @@ impl AccountState {
         &mut self,
         coin: &Coin,
         blind: &Digest,
-        absence: &CompiledNonInclusionProof,
+        absence: &ReceivedAbsence,
     ) -> Result<(), BalanceError> {
         if coin.recipient != Address::open(&self.identity, blind) {
             return Err(BalanceError::WrongRecipient);
         }
-        let received = SmtAccumulator::root_after_insert(
+        let received = ReceivedCoins::root_after_insert(
             &self.received.digest(),
-            &key_of(&coin.identifier),
+            &ReceivedCoins::key_of(&coin.identifier),
             &coin.received_leaf(),
             absence,
         )
@@ -348,56 +355,51 @@ impl AccountState {
             .balance
             .checked_add(coin.amount)
             .ok_or(BalanceError::Overflow)?;
-        self.received = CoinAccumulatorRoot(received);
+        self.received = ReceivedCoinsRoot(received);
         Ok(())
     }
 }
 
 /// The received-coins accumulator over `coins`, as the wallet holding them
-/// rebuilds it: each coin's leaf ([`Coin::received_leaf`]) under
-/// [`key_of`]`(identifier)`. Its root is [`AccountState::received`] for an
-/// account that received exactly these.
-pub fn received_coins_smt(coins: &[Coin]) -> SmtAccumulator {
-    let mut smt = SmtAccumulator::new();
+/// rebuilds it: each coin's leaf ([`Coin::received_leaf`]) under the key of
+/// its identifier. Its root is [`AccountState::received`] for an account
+/// that received exactly these.
+pub fn received_coins_smt(coins: &[Coin]) -> ReceivedCoins {
+    let mut received = ReceivedCoins::default();
     for coin in coins {
-        smt.insert(&key_of(&coin.identifier), &coin.received_leaf());
+        received.insert(
+            &ReceivedCoins::key_of(&coin.identifier),
+            &coin.received_leaf(),
+        );
     }
-    smt
+    received
 }
 
 /// Non-inclusion of `identifier` among `coins`, verifiable under
 /// [`received_coins_smt`]`(coins)`'s root — the witness
 /// [`AccountState::receive`] and the incoming-coin relation take. `None` if
 /// a coin with that identifier is among them.
-pub fn received_coin_absence(
-    coins: &[Coin],
-    identifier: &CoinId,
-) -> Option<CompiledNonInclusionProof> {
+pub fn received_coin_absence(coins: &[Coin], identifier: &CoinId) -> Option<ReceivedAbsence> {
     if coins.iter().any(|c| &c.identifier == identifier) {
         return None;
     }
-    let key = key_of(identifier);
-    Some(
-        received_coins_smt(coins)
-            .get_non_inclusion_proof(&key)
-            .compile(&key),
-    )
+    Some(received_coins_smt(coins).get_non_inclusion_proof(&ReceivedCoins::key_of(identifier)))
 }
 
 /// The sent-coins accumulator over `coins` in order, as the wallet holding
-/// them rebuilds it. Its peaks are [`AccountState::sent`] for an account
+/// them rebuilds it. Its frontier is [`AccountState::sent`] for an account
 /// that sent exactly these.
-pub fn sent_coins_mmr(coins: &[Coin]) -> MmrAccumulator {
-    let mut mmr = MmrAccumulator::new();
-    mmr.batch_append(coins.iter().map(Coin::outgoing_leaf));
-    mmr
+pub fn sent_coins_mmr(coins: &[Coin]) -> SentCoins {
+    let mut sent = SentCoins::default();
+    sent.batch_append(coins.iter().map(Coin::outgoing_leaf));
+    sent
 }
 
 /// The opening of `coins[index]` under [`sent_coins_mmr`]`(coins)`'s root,
-/// verifiable with [`MmrAccumulator::verify_inclusion_at`]. `None` if there
-/// is no such coin.
-pub fn sent_coin_opening(coins: &[Coin], index: usize) -> Option<MmrInclusionProof> {
-    sent_coins_mmr(coins).inclusion_proof_as_of(index as u64, coins.len() as u64)
+/// verifiable with [`InclusionAccumulator::verify_inclusion_at`]. `None` if
+/// there is no such coin.
+pub fn sent_coin_opening(coins: &[Coin], index: usize) -> Option<SentOpening> {
+    sent_coins_mmr(coins).get_inclusion_proof(&(index as u64))
 }
 
 #[cfg(test)]
@@ -438,10 +440,11 @@ mod tests {
     #[test]
     fn sending_appends_to_the_sent_accumulator() {
         let mut s = state();
-        assert_eq!(s.received_root(), CoinAccumulatorRoot::empty());
-        assert_eq!(s.sent_root(), CoinAccumulatorRoot::empty());
+        assert_eq!(s.received_root(), ReceivedCoinsRoot::empty());
+        assert_eq!(s.sent_root(), SentCoinsRoot::empty());
         assert_eq!(s.sent_count(), 0);
-        assert_eq!(CoinAccumulatorRoot::empty().digest(), ZERO_DIGEST);
+        assert_eq!(SentCoinsRoot::empty().digest(), ZERO_DIGEST);
+        assert_eq!(ReceivedCoinsRoot::empty().digest(), ZERO_DIGEST);
         assert_eq!(sent_coin_opening(&[], 0), None);
 
         s.mint(Value(10)).unwrap();
@@ -451,17 +454,17 @@ mod tests {
         assert!(!a.is_finalised());
         let coins = [a, b];
         assert_eq!(s.sent_count(), 2);
-        assert_eq!(s.sent, sent_coins_mmr(&coins).peaks());
+        assert_eq!(s.sent, sent_coins_mmr(&coins).frontier());
         assert_eq!(s.sent_root().digest(), sent_coins_mmr(&coins).get_root());
         // Each sent coin opens at its own index under the sent root.
         let opening = sent_coin_opening(&coins, 0).expect("in range");
-        assert!(MmrAccumulator::verify_inclusion_at(
+        assert!(SentCoins::verify_inclusion_at(
             &s.sent_root().digest(),
             &a.outgoing_leaf(),
             0,
             &opening
         ));
-        assert!(!MmrAccumulator::verify_inclusion_at(
+        assert!(!SentCoins::verify_inclusion_at(
             &s.sent_root().digest(),
             &b.outgoing_leaf(),
             0,
@@ -495,7 +498,7 @@ mod tests {
             s.received_root().digest(),
             received_coins_smt(&[first]).get_root()
         );
-        assert_ne!(s.received_root(), CoinAccumulatorRoot::empty());
+        assert_ne!(s.received_root(), ReceivedCoinsRoot::empty());
 
         // Received: no absence proof exists, and the old one is stale.
         assert_eq!(received_coin_absence(&[first], &first.identifier), None);
@@ -565,11 +568,11 @@ mod tests {
         assert_ne!(finalised.commit(7), base);
 
         let mut resent = s.clone();
-        resent.sent = MmrPeaks::empty().append(&coin(1, StateRoot::empty()).outgoing_leaf());
+        resent.sent = SentFrontier::default().append(&coin(1, StateRoot::empty()).outgoing_leaf());
         assert_ne!(resent.commit(7), base);
 
         let mut received = s.clone();
-        received.received = CoinAccumulatorRoot([4u8; 32]);
+        received.received = ReceivedCoinsRoot([4u8; 32]);
         assert_ne!(received.commit(7), base);
 
         assert_ne!(s.commit(8), base);

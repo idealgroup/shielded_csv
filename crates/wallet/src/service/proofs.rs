@@ -57,7 +57,7 @@ use crate::vrpc::VrpcClient;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{
     StateRoot,
-    mmr::{MmrAccumulator, MmrConsistencyProof},
+    accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
 use glass_core::parameters::Consensus;
 use glass_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
@@ -73,7 +73,7 @@ pub(super) struct Extension {
     pub(super) tip: AttestedRoot,
     /// The consistency proof from the root held to `tip`: the identity when
     /// they are the same root. Verified, as [`Proofs::consistency`]'s is.
-    pub(super) consistency: MmrConsistencyProof,
+    pub(super) consistency: HistoryExtension,
     /// The service the consistency proof is from.
     pub(super) via: Source,
 }
@@ -223,7 +223,7 @@ impl Service<'_> {
         self,
         from: &StateRoot,
         to: &StateRoot,
-    ) -> Result<Option<MmrConsistencyProof>, ClientError> {
+    ) -> Result<Option<HistoryExtension>, ClientError> {
         let response = match self {
             Self::Vrpc(vrpc) => vrpc.root_consistency_between(from, to).await,
             Self::Archive(archive) => archive.root_consistency_between(from, to).await,
@@ -418,7 +418,7 @@ impl Proofs {
         max: Option<u64>,
     ) -> Result<Reach, Error> {
         let (consistency, via) = if tip.root() == *held {
-            (MmrConsistencyProof::identity(), Source::Vrpc)
+            (HistoryExtension::identity(), Source::Vrpc)
         } else if let Some(max) = max {
             match self.consistency_within(held, &tip.root(), max).await? {
                 Some(chain) => chain,
@@ -443,7 +443,7 @@ impl Proofs {
         &self,
         from: &StateRoot,
         to: &StateRoot,
-    ) -> Result<(MmrConsistencyProof, Source), Error> {
+    ) -> Result<(HistoryExtension, Source), Error> {
         let mut asked = Asked::default();
         for service in self.services() {
             let proof = service
@@ -482,7 +482,7 @@ impl Proofs {
         from: &StateRoot,
         to: &StateRoot,
         max_leaves: u64,
-    ) -> Result<Option<(MmrConsistencyProof, Source)>, Error> {
+    ) -> Result<Option<(HistoryExtension, Source)>, Error> {
         let mut asked = Asked::default();
         let mut too_far = false;
         for service in self.services() {
@@ -807,7 +807,7 @@ impl Proofs {
             .attested(&proof.root, response.attestation.as_ref())
             .await?;
         let chained = if start.root() == proof.root {
-            Ok(Some(MmrConsistencyProof::identity()))
+            Ok(Some(HistoryExtension::identity()))
         } else if let Some(max) = max_gap {
             self.consistency_within(&start.root(), &proof.root, max.into())
                 .await
@@ -824,11 +824,9 @@ impl Proofs {
             Ok(None) | Err(Error::Pruned(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(gap) = MmrAccumulator::verified_extension(
-            &proof.root.digest(),
-            &start.root().digest(),
-            &consistency,
-        ) else {
+        let Some(gap) =
+            History::verified_extension(&proof.root.digest(), &start.root().digest(), &consistency)
+        else {
             return Err(Error::InvalidProof("invalid publication consistency proof"));
         };
         if (matches!(start, InclusionStart::After(_)) && gap == 0)
@@ -965,10 +963,10 @@ impl Proofs {
 
 /// How many blocks `proof` shows root `to` to be past root `from`. A proof
 /// that does not connect the two is a wrong answer.
-fn connecting(from: &StateRoot, to: &StateRoot, proof: &MmrConsistencyProof) -> Result<u64, Error> {
-    MmrAccumulator::verified_extension(&to.digest(), &from.digest(), proof).ok_or(
-        Error::InvalidProof("a consistency proof does not connect the roots asked for"),
-    )
+fn connecting(from: &StateRoot, to: &StateRoot, proof: &HistoryExtension) -> Result<u64, Error> {
+    History::verified_extension(&to.digest(), &from.digest(), proof).ok_or(Error::InvalidProof(
+        "a consistency proof does not connect the roots asked for",
+    ))
 }
 
 /// What the services asked so far have left unsettled: the rules this

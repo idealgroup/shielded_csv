@@ -293,23 +293,24 @@ immutable and untimed, which the sender's accumulator holds and a coin proof
 opens; and its **received leaf** `H(0x23 ‖ identifier ‖ payee ‖ amount ‖ anchor)`
 (`Coin::received_leaf`), the coin as credited, time included, which the
 receiver's accumulator holds. `received_coins` (the spec's `receivedCoins`) is a
-sparse Merkle tree keyed by `key_of(identifier)` and holding each coin's
+sparse Merkle tree (`ReceivedCoins`) keyed by `key_of(identifier)` and holding each coin's
 whole leaf (`SmtAccumulator::insert`, the primitive the window SMT's
 `append` also goes through), so the root binds every received coin's terms
 and time — what a fork rollback needs to find the credits that sat in the
-rolled-back history. `sent_coins` is one append-only MMR over every coin the
+rolled-back history. `sent_coins` is one append-only MMR (`SentCoins`) over every coin the
 account has ever sent, in order, and `finalised_index` is the watermark:
 coins below it are finalised, and the rest are pending outgoing coins.
 A ratchet moves the watermark to the end of the list and
 touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
 field is the empty root in the sender's accumulator, always). The state
 holds **no coins**: `AccountState::received` is the SMT root,
-`AccountState::sent` the MMR reduced to its peaks (`MmrPeaks`, the root in
-the form that admits an append), and the plaintext lists live in the wallet
+`AccountState::sent` the MMR reduced to its frontier (`SentFrontier`, its
+peaks: the root in the form that admits an append), and the plaintext lists live in the wallet
 (`Wallet::{received_coins, sent_coins}`, persisted in the keyfile) as the
-witnesses. A send appends to the peaks with no witness at all; a receive
+witnesses. A send appends through the frontier the state holds
+(`SentCoins::root_after_append`); a receive
 takes the coin's non-inclusion proof and recomputes the SMT root with the
-leaf inserted (`SmtAccumulator::root_after_insert`), so the relation moves
+leaf inserted (`ReceivedCoins::root_after_insert`), so the relation moves
 the root from the same proof that showed the coin unreceived. `Wallet::build`
 refuses a keyfile whose lists do not reproduce the state's roots.
 A coin's *time* is supplied by the coin proof, not the leaf: the root the
@@ -320,7 +321,7 @@ sigil of the same account carries that later time, since sent leaves never
 change; that makes a fork rollback conservative and never unsafe. A coin is the same coin by its `identifier`:
 the incoming-coin relation takes a non-inclusion proof of
 `key_of(identifier)` under the received root
-(`AccountState::received_absence`), so a repeated identifier is refused
+(`received_coin_absence`), so a repeated identifier is refused
 whatever payee or time it is presented with. Re-deriving the identifier needs
 the sending account's state hash and the coin's index within it, which a
 receiver never has; what a receiver credits is the coin the proof carries

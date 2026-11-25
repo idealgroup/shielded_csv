@@ -414,6 +414,7 @@ fn range_tiles<I: SigilStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::accumulator::AppendOnlyAccumulator;
     use crate::ledger::mmr::MmrAccumulator;
     use crate::ledger::{Archival, LedgerConfig, StateRoot, share};
     use crate::testing::{bundle, sigil};

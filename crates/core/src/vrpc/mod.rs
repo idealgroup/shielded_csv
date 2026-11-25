@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+use crate::ledger::accumulator::{AppendOnlyAccumulator, History};
+use crate::ledger::mmr::MmrConsistencyProof;
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::{
     Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
@@ -717,11 +718,8 @@ impl CandidateExpiryResponse {
         if &self.nullifier != expected_nullifier {
             return None;
         }
-        let blocks = MmrAccumulator::verified_extension(
-            &root.digest(),
-            &anchor.digest(),
-            &self.consistency,
-        )?;
+        let blocks =
+            History::verified_extension(&root.digest(), &anchor.digest(), &self.consistency)?;
         if blocks == 0 {
             return self.tiles.is_empty().then_some(0);
         }

@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sparse_merkle_tree::{
-    BranchKey, BranchNode, CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree,
-    merge::MergeValue, traits::StoreWriteOps,
+    BranchKey, BranchNode, CompiledMerkleProof, H256, SparseMerkleTree, merge::MergeValue,
+    traits::StoreWriteOps,
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
@@ -56,30 +56,10 @@ pub struct SmtAccumulator {
     tree: Smt,
 }
 
-/// Proof that no item is stored under a key: a Merkle path showing the key's
-/// leaf is the zero value under the claimed root.
-#[derive(Debug, Clone)]
-pub struct SmtNonInclusionProof {
-    proof: MerkleProof,
-}
-
-impl SmtNonInclusionProof {
-    /// Compile to the wire-serializable form for `key` (the key this proof was
-    /// requested for). The rich [`MerkleProof`] is not serialisable; its
-    /// compiled program is a plain byte string that verifies standalone via
-    /// [`SmtAccumulator::verify_compiled_non_inclusion`]. Consumes the proof.
-    pub fn compile(self, key: &Digest) -> CompiledNonInclusionProof {
-        let compiled = self
-            .proof
-            .compile(vec![to_h256(key)])
-            .expect("a single-key non-inclusion proof compiles");
-        CompiledNonInclusionProof(compiled.into())
-    }
-}
-
-/// The wire form of a [`SmtNonInclusionProof`]: the compiled Merkle-proof
-/// program. Serialisable (unlike the rich proof) and verified against a root
-/// and key with [`SmtAccumulator::verify_compiled_non_inclusion`].
+/// Proof that no item is stored under a key: the compiled program of a
+/// Merkle path showing the key's leaf is the zero value under the claimed
+/// root. A plain byte string, so it serialises for the wire and verifies
+/// standalone ([`NonInclusionAccumulator::verify_non_inclusion`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledNonInclusionProof(pub Vec<u8>);
 
@@ -134,38 +114,6 @@ impl SmtAccumulator {
         self.tree
             .update(to_h256(key), to_h256(value))
             .expect("in-memory store");
-    }
-
-    /// The root the tree rooting to `root` has once `key` is set to `value`,
-    /// given `proof` shows `key` absent from it: the same path recomputed
-    /// with the new leaf. `None` if `proof` does not show `key` absent under
-    /// `root`, or `value` is the all-zero digest that marks an absent key.
-    /// This is how a party holding only a root updates it.
-    pub fn root_after_insert(
-        root: &Digest,
-        key: &Digest,
-        value: &Digest,
-        proof: &CompiledNonInclusionProof,
-    ) -> Option<Digest> {
-        if *value == [0u8; 32] || !Self::verify_compiled_non_inclusion(root, key, proof) {
-            return None;
-        }
-        CompiledMerkleProof(proof.0.clone())
-            .compute_root::<KeccakSmtHasher>(vec![(to_h256(key), to_h256(value))])
-            .ok()
-            .map(|h| to_digest(&h))
-    }
-
-    /// Verify a [`CompiledNonInclusionProof`]: recompute the root assuming
-    /// `key` maps to the zero (absent) value and compare it to `root`.
-    pub fn verify_compiled_non_inclusion(
-        root: &Digest,
-        key: &Digest,
-        proof: &CompiledNonInclusionProof,
-    ) -> bool {
-        CompiledMerkleProof(proof.0.clone())
-            .verify::<KeccakSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
-            .unwrap_or(false)
     }
 
     /// Prove `item` is stored in the window, or `None` if it is not. The
@@ -332,7 +280,7 @@ impl Accumulator for SmtAccumulator {
     type Root = Digest;
 
     fn append(&mut self, item: Digest) {
-        self.insert(&key_of(&item), &item);
+        self.insert(&Self::key_of(&item), &item);
     }
 
     fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
@@ -364,22 +312,49 @@ impl RemovableAccumulator for SmtAccumulator {
 }
 
 impl NonInclusionAccumulator for SmtAccumulator {
-    type NonInclusionProof = SmtNonInclusionProof;
+    type NonInclusionProof = CompiledNonInclusionProof;
 
-    fn get_non_inclusion_proof(&self, key: &Digest) -> SmtNonInclusionProof {
-        let proof = self
+    fn get_non_inclusion_proof(&self, key: &Digest) -> CompiledNonInclusionProof {
+        let compiled = self
             .tree
             .merkle_proof(vec![to_h256(key)])
-            .expect("in-memory store");
-        SmtNonInclusionProof { proof }
+            .expect("in-memory store")
+            .compile(vec![to_h256(key)])
+            .expect("a single-key non-inclusion proof compiles");
+        CompiledNonInclusionProof(compiled.into())
     }
 
-    fn verify_non_inclusion(root: &Digest, key: &Digest, proof: &SmtNonInclusionProof) -> bool {
-        proof
-            .proof
-            .clone()
+    /// Recompute the root assuming `key` maps to the zero (absent) value and
+    /// compare it to `root`.
+    fn verify_non_inclusion(
+        root: &Digest,
+        key: &Digest,
+        proof: &CompiledNonInclusionProof,
+    ) -> bool {
+        CompiledMerkleProof(proof.0.clone())
             .verify::<KeccakSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
             .unwrap_or(false)
+    }
+
+    fn key_of(item: &Digest) -> Digest {
+        key_of(item)
+    }
+
+    /// The same path recomputed with the new leaf. The all-zero `item`
+    /// marks an absent key, and cannot be stored.
+    fn root_after_insert(
+        root: &Digest,
+        key: &Digest,
+        item: &Digest,
+        proof: &CompiledNonInclusionProof,
+    ) -> Option<Digest> {
+        if *item == [0u8; 32] || !Self::verify_non_inclusion(root, key, proof) {
+            return None;
+        }
+        CompiledMerkleProof(proof.0.clone())
+            .compute_root::<KeccakSmtHasher>(vec![(to_h256(key), to_h256(item))])
+            .ok()
+            .map(|h| to_digest(&h))
     }
 }
 
@@ -580,24 +555,24 @@ mod tests {
         // Absent key: the compiled proof verifies against the root, and
         // survives a serde round-trip (the wire path).
         let absent = key_of(&item(42));
-        let compiled = acc.get_non_inclusion_proof(&absent).compile(&absent);
+        let compiled = acc.get_non_inclusion_proof(&absent);
         let bytes = bincode::serde::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
         let (compiled, _): (CompiledNonInclusionProof, _) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+        assert!(SmtAccumulator::verify_non_inclusion(
             &root, &absent, &compiled
         ));
 
         // Present key: its compiled "non-inclusion" proof must not verify.
         let present = key_of(&item(3));
-        let compiled = acc.get_non_inclusion_proof(&present).compile(&present);
-        assert!(!SmtAccumulator::verify_compiled_non_inclusion(
+        let compiled = acc.get_non_inclusion_proof(&present);
+        assert!(!SmtAccumulator::verify_non_inclusion(
             &root, &present, &compiled
         ));
 
         // Absent-key proof against the wrong root must not verify.
-        let compiled = acc.get_non_inclusion_proof(&absent).compile(&absent);
-        assert!(!SmtAccumulator::verify_compiled_non_inclusion(
+        let compiled = acc.get_non_inclusion_proof(&absent);
+        assert!(!SmtAccumulator::verify_non_inclusion(
             &ZERO_DIGEST,
             &absent,
             &compiled
@@ -653,10 +628,8 @@ mod tests {
         let restored = SmtAccumulator::from_snapshot_bytes(&bytes).unwrap();
         assert_eq!(restored.get_root(), root);
         let absent = key_of(&item(42));
-        let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
-        assert!(SmtAccumulator::verify_compiled_non_inclusion(
-            &root, &absent, &proof
-        ));
+        let proof = restored.get_non_inclusion_proof(&absent);
+        assert!(SmtAccumulator::verify_non_inclusion(&root, &absent, &proof));
         let membership = restored.compiled_inclusion_proof(&item(3)).unwrap();
         assert!(SmtAccumulator::verify_compiled_inclusion(
             &root,
@@ -721,10 +694,8 @@ mod tests {
         let restored = SmtAccumulator::from_snapshot_bytes(&old).unwrap();
         assert_eq!(restored.get_root(), root);
         let absent = key_of(&item(42));
-        let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
-        assert!(SmtAccumulator::verify_compiled_non_inclusion(
-            &root, &absent, &proof
-        ));
+        let proof = restored.get_non_inclusion_proof(&absent);
+        assert!(SmtAccumulator::verify_non_inclusion(&root, &absent, &proof));
         let membership = restored.compiled_inclusion_proof(&item(3)).unwrap();
         assert!(SmtAccumulator::verify_compiled_inclusion(
             &root,
@@ -840,8 +811,8 @@ mod tests {
             }
             let restored = SmtAccumulator::from_snapshot_bytes(&acc.to_snapshot_bytes()).unwrap();
             let absent = key_of(&item(2));
-            let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
-            assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            let proof = restored.get_non_inclusion_proof(&absent);
+            assert!(SmtAccumulator::verify_non_inclusion(
                 &acc.get_root(),
                 &absent,
                 &proof

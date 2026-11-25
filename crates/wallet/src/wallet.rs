@@ -130,8 +130,9 @@ use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signatu
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
-use glass_core::ledger::mmr::MmrInclusionProof;
-use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+use glass_core::ledger::accumulator::{
+    AppendOnlyAccumulator, History, HistoryExtension, SentOpening,
+};
 use glass_core::parameters::{NetworkId, UNIQUENESS_WINDOW};
 use glass_core::relations::coin::CoinWitness;
 use glass_core::relations::prepare_sigil::PreparedSigil;
@@ -328,7 +329,7 @@ pub struct Pending<P: AccountProver = Mock> {
 pub struct Finalisation<P: AccountProver = Mock> {
     pub prepared: PreparedSigil<P>,
     pub publication: InclusionResponse,
-    pub chain: MmrConsistencyProof,
+    pub chain: HistoryExtension,
 }
 
 /// A coin handed to this wallet before its sigil landed, verified and kept
@@ -729,7 +730,7 @@ impl<P: AccountProver> Wallet<P> {
             != glass_core::ledger::accumulator::Accumulator::get_root(&received_coins_smt(
                 &p.received_coins,
             ))
-            || p.state.sent != sent_coins_mmr(&p.sent_coins).peaks()
+            || p.state.sent != sent_coins_mmr(&p.sent_coins).frontier()
             || p.state.finalised_index as usize > p.sent_coins.len()
         {
             return Err(WalletError::BadKeyfile);
@@ -1105,7 +1106,7 @@ impl<P: AccountProver> Wallet<P> {
     /// untrusted server cannot feed the wallet a stale or forged root. Every
     /// wallet holds a real root from birth, the genesis root at the least,
     /// so there is no first root taken on trust: `consistency` must prove
-    /// `new_root` extends the held root ([`MmrAccumulator::verify_consistency`])
+    /// `new_root` extends the held root ([`History::verify_consistency`])
     /// — the identity proof when the root is unchanged.
     ///
     /// The caller must have already verified `new_root` is validator-signed;
@@ -1114,12 +1115,12 @@ impl<P: AccountProver> Wallet<P> {
     pub fn update_ledger_state(
         &mut self,
         new_root: StateRoot,
-        consistency: &MmrConsistencyProof,
+        consistency: &HistoryExtension,
     ) -> Result<(), WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        if !MmrAccumulator::verify_consistency(
+        if !History::verify_consistency(
             &new_root.digest(),
             &self.state.ledger_state.digest(),
             consistency,
@@ -1445,7 +1446,7 @@ impl<P: AccountProver> Wallet<P> {
     /// Credit the coin a [`CoinProof`] proves, as the incoming-coin relation
     /// would: the proof verifies, and the coin's time is placed in this
     /// wallet's history by `consistency` in whichever direction the two
-    /// roots stand ([`MmrAccumulator::verify_consistency`], hash-only) —
+    /// roots stand ([`History::verify_consistency`], hash-only) —
     /// the identity proof when they are the same root. A wallet ahead of the
     /// coin's time keeps its ledger state; one behind it moves onto the
     /// coin's time, the same ledger-state advance any other move makes.
@@ -1457,7 +1458,7 @@ impl<P: AccountProver> Wallet<P> {
     pub fn receive_proof(
         &mut self,
         proof: &CoinProof<P>,
-        consistency: &MmrConsistencyProof,
+        consistency: &HistoryExtension,
     ) -> Result<(), WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
@@ -1588,13 +1589,13 @@ impl<P: AccountProver> Wallet<P> {
     fn placed_ledger_state(
         &self,
         time: StateRoot,
-        consistency: &MmrConsistencyProof,
+        consistency: &HistoryExtension,
     ) -> Option<StateRoot> {
         let held = self.state.ledger_state;
-        if MmrAccumulator::verify_consistency(&held.digest(), &time.digest(), consistency) {
+        if History::verify_consistency(&held.digest(), &time.digest(), consistency) {
             return Some(held);
         }
-        if MmrAccumulator::verify_consistency(&time.digest(), &held.digest(), consistency) {
+        if History::verify_consistency(&time.digest(), &held.digest(), consistency) {
             return Some(time);
         }
         None
@@ -1909,7 +1910,7 @@ impl<P: AccountProver> Wallet<P> {
                 exclusion.root,
                 &exclusion.range,
                 // finalise requires the exclusion endpoint to equal ledgerState.
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             )
             .map_err(WalletError::Relation)?;
         self.pending = Some(Pending {
@@ -1946,7 +1947,7 @@ impl<P: AccountProver> Wallet<P> {
         &mut self,
         publication: &InclusionResponse,
         attested: &AttestedRoot,
-        consistency: &MmrConsistencyProof,
+        consistency: &HistoryExtension,
     ) -> Result<Vec<Coin>, WalletError> {
         // A sigil ratchets the account exactly once. Ratcheting again on the
         // same publication would rotate the keys a second time and re-time
@@ -1977,7 +1978,7 @@ impl<P: AccountProver> Wallet<P> {
         // The ratchet relation moves `ledgerState` onto the publication root
         // by an append-only advance from what the account held; so does the
         // wallet.
-        if !MmrAccumulator::verify_consistency(
+        if !History::verify_consistency(
             &published_at.digest(),
             &self.state.ledger_state.digest(),
             consistency,
@@ -2135,11 +2136,7 @@ impl<P: AccountProver> Wallet<P> {
     /// The coin at `index` as this account recorded it — not as a code
     /// restates it: a handoff carries the sender's own terms — and its
     /// opening under the sent root `prepared` exposes.
-    fn sent_coin_under(
-        &self,
-        prepared: &PreparedSigil<P>,
-        index: usize,
-    ) -> (Coin, MmrInclusionProof) {
+    fn sent_coin_under(&self, prepared: &PreparedSigil<P>, index: usize) -> (Coin, SentOpening) {
         let committed = &self.sent_coins[..prepared.sent_count as usize];
         let opening = sent_coin_opening(committed, index).expect("the coin is in the list");
         (self.sent_coins[index], opening)
@@ -3073,7 +3070,7 @@ mod tests {
         archive: &glass_core::archive::Archive,
         w: &Wallet,
         publication: &InclusionResponse,
-    ) -> MmrConsistencyProof {
+    ) -> HistoryExtension {
         archive
             .root_consistency_between(&w.ledger_state(), &publication.root)
             .unwrap()
@@ -3664,7 +3661,7 @@ mod tests {
             coin: sent,
             index: 0,
             opening: senders_coins.inclusion_proof_as_of(0, 1).unwrap(),
-            sent_root: glass_core::claim::coin::CoinAccumulatorRoot(senders_coins.get_root()),
+            sent_root: glass_core::claim::coin::SentCoinsRoot(senders_coins.get_root()),
             sent_count: 1,
             anchor: root1,
             uniqueness_window: B,
@@ -3760,7 +3757,7 @@ mod tests {
                 first_sigil,
                 first_exclusion.root,
                 &first_exclusion.range,
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             )
             .unwrap();
         let account = MOCK
@@ -3833,7 +3830,7 @@ mod tests {
                 second_sigil,
                 second_exclusion.root,
                 &second_exclusion.range,
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             )
             .unwrap();
         let account = MOCK
@@ -3938,7 +3935,7 @@ mod tests {
                 sigil,
                 exclusion.root,
                 &exclusion.range,
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             )
             .unwrap();
         let accepted = MOCK
@@ -4853,7 +4850,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(publication.root),
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             ),
             Err(WalletError::NotOurPublication)
         );
@@ -4878,7 +4875,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(StateRoot::genesis()),
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -4887,7 +4884,7 @@ mod tests {
             w.ratchet(
                 &someone_elses,
                 &attest(someone_elses.root),
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -4937,7 +4934,7 @@ mod tests {
             alice.ratchet(
                 &again,
                 &attest(again.root),
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             ),
             Err(WalletError::AlreadyRatcheted)
         );
@@ -5117,7 +5114,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(publication.root),
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -5209,7 +5206,7 @@ mod tests {
             .unwrap();
         assert_eq!(bob.state.anchor, publication_b.root);
         assert_eq!(bob.state.anchor, proof.time());
-        bob.receive_proof(&proof, &MmrConsistencyProof::identity())
+        bob.receive_proof(&proof, &HistoryExtension::identity())
             .unwrap();
         assert_eq!(bob.balance(), Value(7));
     }
@@ -5445,7 +5442,7 @@ mod tests {
             .unwrap();
         assert!(alice.ratchet_pending());
         bob.set_ledger_state(publication.root);
-        bob.receive_proof(&proof, &MmrConsistencyProof::identity())
+        bob.receive_proof(&proof, &HistoryExtension::identity())
             .unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert!(
@@ -5630,7 +5627,7 @@ mod tests {
             .complete(publication.clone(), publication.root, chain, &MOCK)
             .unwrap();
         bob.set_ledger_state(publication.root);
-        bob.receive_proof(&proof, &MmrConsistencyProof::identity())
+        bob.receive_proof(&proof, &HistoryExtension::identity())
             .unwrap();
         assert!(bob.incoming().is_empty());
         assert_eq!(bob.balance(), Value(3));

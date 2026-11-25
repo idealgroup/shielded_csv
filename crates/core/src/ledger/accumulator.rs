@@ -7,11 +7,25 @@
 //!   root). Every accumulator implements this.
 //! - [`InclusionAccumulator`]: proves and verifies that an item is included.
 //! - [`NonInclusionAccumulator`]: proves and verifies that no item exists for
-//!   a key.
+//!   a key, and inserts under a key proven absent.
+//! - [`AppendOnlyAccumulator`]: an inclusion accumulator a verifier follows
+//!   from root to root: one root extends another, the proven leaf is the
+//!   newest, and a root advances by an append given the tree's frontier.
 //!
 //! A node that can only serve inclusion proofs implements `Accumulator +
 //! InclusionAccumulator` and simply omits `NonInclusionAccumulator`; the type
 //! system then prevents callers from asking it for a non-inclusion proof.
+//!
+//! The verifier-side methods take roots and proofs, never a tree, so a party
+//! holding only a root checks and advances it. The proof system and the
+//! wallet name the trees they use by role ([`History`], [`SentCoins`],
+//! [`ReceivedCoins`], [`Window`], [`BlockSigils`]) and call these traits on
+//! the role; each role is an alias, so a tree is swapped by implementing the
+//! traits for another type and changing its alias.
+
+use super::block_tree::BlockTree;
+use super::mmr::MmrAccumulator;
+use super::smt::SmtAccumulator;
 
 /// Shared append-only machinery and the associated types common to every
 /// accumulator. Items are addressed by a [`Self::Key`] (e.g. a hashed public
@@ -58,6 +72,85 @@ pub trait InclusionAccumulator: Accumulator {
     /// Verify an inclusion proof: that `item` is committed under `root`.
     fn verify_inclusion(root: &Self::Root, item: &Self::Item, proof: &Self::InclusionProof)
     -> bool;
+
+    /// The insertion-order index of the leaf `proof` opens, as the proof
+    /// states it, or `None` if it states none. A proof that
+    /// [`Self::verify_inclusion`] accepts under a root opens its item at
+    /// this index of the tree that root commits to.
+    fn proven_index(proof: &Self::InclusionProof) -> Option<u64>;
+
+    /// Whether `proof` opens `item` under `root` at exactly `index`, not
+    /// merely somewhere in the tree.
+    fn verify_inclusion_at(
+        root: &Self::Root,
+        item: &Self::Item,
+        index: u64,
+        proof: &Self::InclusionProof,
+    ) -> bool {
+        Self::proven_index(proof) == Some(index) && Self::verify_inclusion(root, item, proof)
+    }
+}
+
+/// An append-only inclusion accumulator whose root binds its leaf count,
+/// verified from root to root: a later root extends an earlier one, an
+/// opening is of the newest leaf, and a root advances by an append.
+///
+/// An append needs the tree's *frontier* (its newest path, or its peaks)
+/// beside the root. The prover keeps it; a party whose state holds only the
+/// root takes it as a witness, which [`Self::root_after_append`] checks
+/// against the root.
+pub trait AppendOnlyAccumulator: InclusionAccumulator {
+    /// Proof that one root extends another by appended leaves.
+    type ExtensionProof;
+    /// What an append needs beside the root.
+    type Frontier;
+
+    /// The number of leaves `new_root` extends `prev_root` by, if `proof`
+    /// shows it an append-only extension of it; `Some(0)` for equal roots
+    /// and the proof of no leaves.
+    fn verified_extension(
+        new_root: &Self::Root,
+        prev_root: &Self::Root,
+        proof: &Self::ExtensionProof,
+    ) -> Option<u64>;
+
+    /// Whether `proof` shows `new_root` an append-only extension of
+    /// `prev_root`: [`Self::verified_extension`] without the count.
+    fn verify_consistency(
+        new_root: &Self::Root,
+        prev_root: &Self::Root,
+        proof: &Self::ExtensionProof,
+    ) -> bool {
+        Self::verified_extension(new_root, prev_root, proof).is_some()
+    }
+
+    /// Whether the leaf `proof` opens is the newest leaf of the tree it
+    /// opens under, as the proof states the tree's size. The root binds the
+    /// size, so this holds of the root once [`Self::verify_inclusion`] does.
+    fn proves_newest(proof: &Self::InclusionProof) -> bool;
+
+    /// Whether `proof` opens `item` under `root` at `index` as the newest
+    /// leaf of the tree `root` commits to.
+    fn verify_tip_inclusion(
+        root: &Self::Root,
+        item: &Self::Item,
+        index: u64,
+        proof: &Self::InclusionProof,
+    ) -> bool {
+        Self::proves_newest(proof) && Self::verify_inclusion_at(root, item, index, proof)
+    }
+
+    /// The frontier of this tree.
+    fn frontier(&self) -> Self::Frontier;
+
+    /// The root after appending `item` to the tree `root` commits to, and
+    /// the frontier after it, given `frontier`, that tree's frontier; `None`
+    /// if `frontier` is not the frontier of the tree `root` commits to.
+    fn root_after_append(
+        root: &Self::Root,
+        item: &Self::Item,
+        frontier: &Self::Frontier,
+    ) -> Option<(Self::Root, Self::Frontier)>;
 }
 
 /// An accumulator that supports removing previously appended items.
@@ -88,4 +181,52 @@ pub trait NonInclusionAccumulator: Accumulator {
         key: &Self::Key,
         proof: &Self::NonInclusionProof,
     ) -> bool;
+
+    /// The key [`Accumulator::append`] stores `item` under, and the key a
+    /// caller proves the absence of an item by.
+    fn key_of(item: &Self::Item) -> Self::Key;
+
+    /// The root after storing `item` under `key` in the tree `root` commits
+    /// to, given `proof` that `key` is absent from it; `None` if `proof` does
+    /// not show `key` absent under `root`, or `item` cannot be stored. This
+    /// is how a party holding only a root inserts.
+    fn root_after_insert(
+        root: &Self::Root,
+        key: &Self::Key,
+        item: &Self::Item,
+        proof: &Self::NonInclusionProof,
+    ) -> Option<Self::Root>;
 }
+
+/// The ledger's history: one leaf per nullifier-bearing block, whose root
+/// the validator signs ([`super::StateRoot`]).
+pub type History = MmrAccumulator;
+/// An opening of a block's leaf in [`History`].
+pub type HistoryOpening = <History as InclusionAccumulator>::InclusionProof;
+/// Proof that one history root extends another.
+pub type HistoryExtension = <History as AppendOnlyAccumulator>::ExtensionProof;
+
+/// An account's sent coins, in sending order: one leaf a coin
+/// ([`crate::claim::coin::Coin::outgoing_leaf`]).
+pub type SentCoins = MmrAccumulator;
+/// An opening of a sent coin's leaf in [`SentCoins`].
+pub type SentOpening = <SentCoins as InclusionAccumulator>::InclusionProof;
+/// What appending to [`SentCoins`] needs beside its root.
+pub type SentFrontier = <SentCoins as AppendOnlyAccumulator>::Frontier;
+
+/// An account's received coins, keyed by identifier: each coin's leaf
+/// ([`crate::claim::coin::Coin::received_leaf`]) under the key of its
+/// identifier.
+pub type ReceivedCoins = SmtAccumulator;
+/// Proof that a coin identifier is absent from [`ReceivedCoins`].
+pub type ReceivedAbsence = <ReceivedCoins as NonInclusionAccumulator>::NonInclusionProof;
+
+/// The window of the last `B` blocks' nullifiers, as of one block.
+pub type Window = SmtAccumulator;
+/// Proof that a nullifier is absent from a [`Window`].
+pub type WindowAbsence = <Window as NonInclusionAccumulator>::NonInclusionProof;
+
+/// One block's sigil records.
+pub type BlockSigils = BlockTree;
+/// An opening of a sigil record in [`BlockSigils`].
+pub type SigilOpening = <BlockSigils as InclusionAccumulator>::InclusionProof;

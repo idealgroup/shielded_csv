@@ -35,8 +35,8 @@ use crate::{
     claim::{coin::Coin, sigil::Sigil},
     hash::Digest,
     ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot, mmr::MmrConsistencyProof,
-        smt::CompiledNonInclusionProof,
+        RangeNonInclusion, SigilInclusion, StateRoot,
+        accumulator::{HistoryExtension, ReceivedAbsence},
     },
 };
 
@@ -79,7 +79,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         &self,
         prior: Account<Self>,
         claimed: AccountState,
-        consistency: impl Into<MmrConsistencyProof>,
+        consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError>;
     /// Update the outgoing coin accumulator
     /// ([`state_transition::outgoing_coin`]).
@@ -98,8 +98,8 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         claimed: AccountState,
         coin_proof: CoinProof<Self>,
         blind: Digest,
-        absence: CompiledNonInclusionProof,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        absence: ReceivedAbsence,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError>;
     /// Ratchet ([`state_transition::ratchet`]).
     #[allow(clippy::too_many_arguments)]
@@ -110,8 +110,8 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         blind: u128,
         prepared: &PreparedSigil<Self>,
         publication: &SigilInclusion,
-        sigil_chain: impl Into<MmrConsistencyProof>,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        sigil_chain: impl Into<HistoryExtension>,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError>;
     /// PrepareSigil ([`prepare_sigil`]).
     fn prepare_sigil(
@@ -121,7 +121,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         sigil: Sigil,
         end: StateRoot,
         range: &RangeNonInclusion,
-        ledger_consistency: &MmrConsistencyProof,
+        ledger_consistency: &HistoryExtension,
     ) -> Result<PreparedSigil<Self>, RelationError>;
     /// The account coin case ([`coin`]).
     fn coin_proof(&self, witness: CoinWitness<Self>) -> Result<CoinProof<Self>, RelationError>;

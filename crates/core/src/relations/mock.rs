@@ -5,14 +5,16 @@
 use crate::{
     account::AccountState,
     claim::{
-        coin::{Coin, CoinAccumulatorRoot, coin_identifier},
+        coin::{Coin, ReceivedCoinsRoot, coin_identifier},
         sigil::Sigil,
     },
     hash::Digest,
     ledger::{
         RangeNonInclusion, SigilInclusion, StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
-        smt::{CompiledNonInclusionProof, SmtAccumulator, key_of},
+        accumulator::{
+            AppendOnlyAccumulator, History, HistoryExtension, NonInclusionAccumulator,
+            ReceivedAbsence, ReceivedCoins, SentCoins,
+        },
     },
     relations::{
         AccountProver, RelationError,
@@ -69,7 +71,7 @@ impl AccountProver for Mock {
         )?;
         ensure(state.balance == Value::default(), "genesis balance != 0")?;
         ensure(
-            state.received == CoinAccumulatorRoot::empty(),
+            state.received == ReceivedCoinsRoot::empty(),
             "genesis account has received coins",
         )?;
         ensure(state.sent_count() == 0, "genesis account has sent coins")?;
@@ -90,7 +92,7 @@ impl AccountProver for Mock {
         &self,
         prior: Account,
         claimed: AccountState,
-        consistency: impl Into<MmrConsistencyProof>,
+        consistency: impl Into<HistoryExtension>,
     ) -> Result<Account, RelationError> {
         ensure(
             prior.verify(self),
@@ -148,9 +150,15 @@ impl AccountProver for Mock {
             coin.identifier == coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
             "coin identifier does not match its derivation",
         )?;
-        // The leaf joins the sent accumulator through its peaks: the one
+        // The leaf joins the sent accumulator through its frontier: the one
         // append this relation makes, and the only way the sent root moves.
-        expected.sent = expected.sent.append(&coin.outgoing_leaf());
+        expected.sent = SentCoins::root_after_append(
+            &expected.sent_root().digest(),
+            &coin.outgoing_leaf(),
+            &expected.sent,
+        )
+        .expect("a state's sent frontier is its sent root's")
+        .1;
         ensure(
             claimed == expected,
             "claimed state does not match the outgoing-coin update",
@@ -171,8 +179,8 @@ impl AccountProver for Mock {
         claimed: AccountState,
         coin_proof: CoinProof,
         blind: Digest,
-        absence: CompiledNonInclusionProof,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        absence: ReceivedAbsence,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account, RelationError> {
         ensure(state.verify(self), "account validity proof does not verify")?;
         ensure(self.verify_coin(&coin_proof), "coin proof does not verify")?;
@@ -182,14 +190,15 @@ impl AccountProver for Mock {
             coin.recipient == Address::open(&state.state.identity, &blind),
             "coin is not addressed to this account",
         )?;
-        ensure(
-            SmtAccumulator::verify_compiled_non_inclusion(
-                &state.state.received_root().digest(),
-                &key_of(&coin.identifier),
-                &absence,
-            ),
-            "coin is not proven unreceived",
-        )?;
+        // The proof that shows the identifier absent yields the root with the
+        // coin's leaf inserted: the one way the received root moves.
+        let received = ReceivedCoins::root_after_insert(
+            &state.state.received_root().digest(),
+            &ReceivedCoins::key_of(&coin.identifier),
+            &coin.received_leaf(),
+            &absence,
+        )
+        .ok_or(RelationError::Violated("coin is not proven unreceived"))?;
 
         let mut expected = state.state;
         expected.update_ledger_state(check_coin_anchor(
@@ -197,17 +206,7 @@ impl AccountProver for Mock {
             coin.anchor,
             &ledger_consistency.into(),
         )?);
-        // The same proof that showed the identifier absent yields the root with
-        // the coin's leaf inserted: the one way the received root moves.
-        expected.received = CoinAccumulatorRoot(
-            SmtAccumulator::root_after_insert(
-                &expected.received.digest(),
-                &key_of(&coin.identifier),
-                &coin.received_leaf(),
-                &absence,
-            )
-            .expect("verified above"),
-        );
+        expected.received = ReceivedCoinsRoot(received);
         ensure(coin.amount.in_range(), "coin value out of range")?;
         expected.balance = expected
             .balance
@@ -234,8 +233,8 @@ impl AccountProver for Mock {
         blind: u128,
         prepared: &PreparedSigil,
         publication: &SigilInclusion,
-        sigil_chain: impl Into<MmrConsistencyProof>,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        sigil_chain: impl Into<HistoryExtension>,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account, RelationError> {
         ensure(
             finalised.verify(self),
@@ -267,7 +266,7 @@ impl AccountProver for Mock {
         sigil: Sigil,
         end: StateRoot,
         range: &RangeNonInclusion,
-        ledger_consistency: &MmrConsistencyProof,
+        ledger_consistency: &HistoryExtension,
     ) -> Result<PreparedSigil, RelationError> {
         ensure(
             account.verify(self),
@@ -296,7 +295,7 @@ impl AccountProver for Mock {
             self.uniqueness_window,
         )?;
         ensure(
-            MmrAccumulator::verify_consistency(
+            History::verify_consistency(
                 &end.digest(),
                 &state.ledger_state.digest(),
                 ledger_consistency,
@@ -364,7 +363,7 @@ impl AccountProver for Mock {
     /// The spec's "recursively verify incoming coin proof π_c": the stub
     /// holds, the statement's window is this one, and the coin's leaf opens
     /// at `index` against the sent root below the count the statement
-    /// carries ([`MmrAccumulator::verify_inclusion_at`]). All hash-only, so a
+    /// carries ([`Coin::opens_at`]). All hash-only, so a
     /// relation can make them.
     fn verify_coin(&self, proof: &CoinProof) -> bool {
         proof.uniqueness_window == self.uniqueness_window

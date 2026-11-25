@@ -19,12 +19,12 @@
 //!   `blind` is supplied by the caller; `identity` is read from `state`, the
 //!   account being credited — so knowing another account's identity and
 //!   blinds proves nothing here.
-//! - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
-//!   `key_of(c.identifier)` unset in the received-coins accumulator under
-//!   the root `σ` commits to
-//!   ([`SmtAccumulator::verify_compiled_non_inclusion`]) — the recipient is
-//!   not double-receiving, whatever time or address the coin is presented
-//!   with.
+//! - `c ∉ σ.receivedCoins`, by identifier: `absence` proves the key of
+//!   `c.identifier` unset in the received-coins accumulator under the root
+//!   `σ` commits to, and yields the root with the coin's leaf inserted
+//!   ([`NonInclusionAccumulator::root_after_insert`] on [`ReceivedCoins`]) —
+//!   the recipient is not double-receiving, whatever time or address the
+//!   coin is presented with.
 //! - `c.anchor` sits in the receiver's own ledger history, in whichever
 //!   direction — see `check_coin_anchor`. This is the relation's only tie
 //!   to the ledger, and it is hash-only: no validator signature is verified
@@ -45,12 +45,13 @@
 //! [`CoinProof::anchor_is_attested`]: crate::relations::coin::CoinProof::anchor_is_attested
 //! [`AccountState::receive`]: crate::account::AccountState::receive
 //! [`Address::open`]: crate::resource::id::Address::open
-//! [`SmtAccumulator::verify_compiled_non_inclusion`]: crate::ledger::smt::SmtAccumulator::verify_compiled_non_inclusion
+//! [`NonInclusionAccumulator::root_after_insert`]: crate::ledger::accumulator::NonInclusionAccumulator::root_after_insert
+//! [`ReceivedCoins`]: crate::ledger::accumulator::ReceivedCoins
 
 use crate::{
     ledger::{
         StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
+        accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
     },
     relations::RelationError,
 };
@@ -84,7 +85,7 @@ impl IncomingCoinProof {
 ///   it, on exactly the terms of any other ledger-state advance — that same
 ///   subroutine, including its no-move case.
 ///
-/// Both directions are [`MmrAccumulator::verify_consistency`] — hash
+/// Both directions are [`History::verify_consistency`] — hash
 /// operations only, the identity proof when the receiver already sits at the
 /// coin's anchor. No validator signature is checked: `coin_anchor` is the
 /// coin proof's statement, and what places it in real history is the
@@ -93,14 +94,10 @@ impl IncomingCoinProof {
 pub(crate) fn check_coin_anchor(
     ledger_state: StateRoot,
     coin_anchor: StateRoot,
-    consistency: &MmrConsistencyProof,
+    consistency: &HistoryExtension,
 ) -> Result<StateRoot, RelationError> {
     let receiver_is_ahead = coin_anchor != ledger_state
-        && MmrAccumulator::verify_consistency(
-            &ledger_state.digest(),
-            &coin_anchor.digest(),
-            consistency,
-        );
+        && History::verify_consistency(&ledger_state.digest(), &coin_anchor.digest(), consistency);
     if receiver_is_ahead {
         return Ok(ledger_state);
     }
@@ -165,7 +162,7 @@ mod tests {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).expect("in range"),
-            sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
+            sent_root: crate::claim::coin::SentCoinsRoot(mmr.get_root()),
             sent_count: 1,
             anchor,
             uniqueness_window: B,

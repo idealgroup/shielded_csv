@@ -35,7 +35,7 @@ use ckb_merkle_mountain_range::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::accumulator::{Accumulator, InclusionAccumulator};
+use super::accumulator::{Accumulator, AppendOnlyAccumulator, InclusionAccumulator};
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 use crate::resource::id::tag;
@@ -574,6 +574,13 @@ impl InclusionAccumulator for MmrAccumulator {
             .map(|bagged| bound_root(leaf_count, &bagged) == *root)
             .unwrap_or(false)
     }
+
+    /// A leaf's position is the size of the MMR it was appended to, so the
+    /// leaf count of that size is its index. A position that is no leaf's,
+    /// or a leaf too far out to index, states none.
+    fn proven_index(proof: &MmrInclusionProof) -> Option<u64> {
+        leaf_count_of_size(proof.pos)
+    }
 }
 
 /// An append-only *consistency* proof between two states of this MMR: that a
@@ -680,63 +687,17 @@ impl MmrAccumulator {
             leaves,
         })
     }
+}
 
-    /// Like [`InclusionAccumulator::verify_inclusion`], but additionally binds
-    /// the proof to a specific `leaf_index`: the item must sit at exactly that
-    /// insertion-order position, not merely somewhere in the tree. Used where
-    /// the position itself carries meaning — a history ordinal a
-    /// [`RangeNonInclusion`](super::RangeNonInclusion)'s coverage math depends
-    /// on — so an untrusted server cannot pass off a proof for a leaf at a
-    /// different position.
-    pub fn verify_inclusion_at(
-        root: &Digest,
-        item: &Digest,
-        leaf_index: u64,
-        proof: &MmrInclusionProof,
-    ) -> bool {
-        // `leaf_index` is an attacker-controlled wire field; `leaf_index_to_pos`
-        // computes ~`2 * leaf_index`, which overflows near `u64::MAX` (a panic
-        // under overflow-checks). A genuine leaf index is astronomically below
-        // this bound, and a wrong-but-in-bounds index still fails the position/
-        // root check below.
-        if leaf_index >= u64::MAX / 2 {
-            return false;
-        }
-        proof.pos == leaf_index_to_pos(leaf_index)
-            && <Self as InclusionAccumulator>::verify_inclusion(root, item, proof)
-    }
+/// The history and an account's sent coins are this MMR
+/// ([`super::accumulator::History`], [`super::accumulator::SentCoins`]); its
+/// frontier is its peaks.
+impl AppendOnlyAccumulator for MmrAccumulator {
+    type ExtensionProof = MmrConsistencyProof;
+    type Frontier = MmrPeaks;
 
-    /// Like [`Self::verify_inclusion_at`], additionally requiring `leaf_index`
-    /// to be the **newest** leaf of the MMR `root` commits to: the proof's size
-    /// must be exactly the size an MMR has right after that leaf. The size is
-    /// trustworthy because the root binds the leaf count it implies
-    /// ([`bound_root`]) — bagging the peaks alone would not, since a path can
-    /// be laid out as another size and reconstruct the same bagged digest
-    /// from prover-chosen siblings. A proof for an older leaf carries the
-    /// current (larger) size and fails here.
-    pub fn verify_tip_inclusion(
-        root: &Digest,
-        item: &Digest,
-        leaf_index: u64,
-        proof: &MmrInclusionProof,
-    ) -> bool {
-        leaf_index < u64::MAX / 2
-            && proof.mmr_size == leaf_index_to_mmr_size(leaf_index)
-            && Self::verify_inclusion_at(root, item, leaf_index, proof)
-    }
-
-    /// The authenticated number of appended leaves between these roots.
-    pub fn verified_extension(
-        new_root: &Digest,
-        prev_root: &Digest,
-        proof: &MmrConsistencyProof,
-    ) -> Option<u64> {
-        Self::verify_consistency(new_root, prev_root, proof)
-            .then_some(proof.incremental.len() as u64)
-    }
-
-    /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
-    /// trusted root) extends `prev_root` by an append-only sequence.
+    /// A [`MmrConsistencyProof`]: that `new_root` (the current, trusted
+    /// root) extends `prev_root` by the proof's appended leaves.
     ///
     /// Both roots bind their leaf counts ([`bound_root`]), and both counts
     /// come from the proof: the new one from its `mmr_size`, the prior one
@@ -745,28 +706,23 @@ impl MmrAccumulator {
     /// positions those counts give them, the same construction as
     /// `MerkleProof::verify_incremental`, which this reproduces so each
     /// bagged digest can be bound to its count before the comparison.
-    pub fn verify_consistency(
+    fn verified_extension(
         new_root: &Digest,
         prev_root: &Digest,
         proof: &MmrConsistencyProof,
-    ) -> bool {
+    ) -> Option<u64> {
         // An unchanged root is trivially consistent (no blocks since).
         if new_root == prev_root {
-            return proof.incremental.is_empty();
+            return proof.incremental.is_empty().then_some(0);
         }
-        let Some(new_count) = leaf_count_of_size(proof.mmr_size) else {
-            return false;
-        };
+        let new_count = leaf_count_of_size(proof.mmr_size)?;
         let appended = proof.incremental.len() as u64;
         if appended == 0 || appended >= new_count {
-            return false;
+            return None;
         }
         let prev_count = new_count - appended;
-        let Some(prev_bagged) = prior_bagged_root(proof, prev_count) else {
-            return false;
-        };
-        if bound_root(prev_count, &prev_bagged) != *prev_root {
-            return false;
+        if bound_root(prev_count, &prior_bagged_root(proof, prev_count)?) != *prev_root {
+            return None;
         }
         let leaves = proof
             .incremental
@@ -776,8 +732,35 @@ impl MmrAccumulator {
             .collect();
         MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
             .calculate_root(leaves)
-            .map(|bagged| bound_root(new_count, &bagged) == *new_root)
-            .unwrap_or(false)
+            .ok()
+            .filter(|bagged| bound_root(new_count, bagged) == *new_root)
+            .map(|_| appended)
+    }
+
+    /// The proof's size has to be exactly the size an MMR has right after
+    /// its leaf. The size is trustworthy because the root binds the leaf
+    /// count it implies ([`bound_root`]); bagging the peaks alone would not,
+    /// since a path can be laid out as another size and reconstruct the same
+    /// bagged digest from prover-chosen siblings. A proof for an older leaf
+    /// carries the current (larger) size and fails here.
+    fn proves_newest(proof: &MmrInclusionProof) -> bool {
+        Self::proven_index(proof)
+            .is_some_and(|index| proof.mmr_size == leaf_index_to_mmr_size(index))
+    }
+
+    fn frontier(&self) -> MmrPeaks {
+        self.peaks()
+    }
+
+    fn root_after_append(
+        root: &Digest,
+        item: &Digest,
+        frontier: &MmrPeaks,
+    ) -> Option<(Digest, MmrPeaks)> {
+        (frontier.root() == *root).then(|| {
+            let next = frontier.append(item);
+            (next.root(), next)
+        })
     }
 }
 

@@ -13,7 +13,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
-use glass_core::ledger::mmr::MmrConsistencyProof;
+use glass_core::ledger::accumulator::HistoryExtension;
 use glass_core::parameters::{Consensus, ConsensusMismatch};
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::RootConsistencyResponse;
@@ -74,7 +74,7 @@ pub struct BlockPublications {
 /// ([`HttpClient::root_consistency_within`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundedConsistency {
-    Proof(MmrConsistencyProof),
+    Proof(HistoryExtension),
     /// A root is not in the service's history (another service may have it).
     Unknown,
     /// The roots are further apart than the bound asked for.

@@ -59,10 +59,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::coin::{Coin, CoinAccumulatorRoot},
+    claim::coin::{Coin, SentCoinsRoot},
     ledger::{
         SigilInclusion, StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
+        accumulator::{HistoryExtension, SentOpening},
     },
     relations::{AccountProver, Mock, prepare_sigil::PreparedSigil},
 };
@@ -89,11 +89,11 @@ pub struct CoinProof<P: AccountProver = Mock> {
     pub coin: Coin,
     /// The coin's index in the sender's sent coins.
     pub index: u64,
-    /// The MMR opening of `coin`'s leaf at `index` under `sent_root`.
-    pub opening: MmrInclusionProof,
+    /// The opening of `coin`'s leaf at `index` under `sent_root`.
+    pub opening: SentOpening,
     /// `R`: the sent-coin root of the state the finalising sigil committed
     /// to, from the prepared sigil's statement.
-    pub sent_root: CoinAccumulatorRoot,
+    pub sent_root: SentCoinsRoot,
     /// `N`: its length; every leaf below it is finalised.
     pub sent_count: u64,
     /// `ℓ_pub`: the root the sigil's publication verified under, the coin's
@@ -116,12 +116,12 @@ pub struct CoinWitness<P: AccountProver = Mock> {
     /// seen the validator attest.
     pub published_at: StateRoot,
     /// The consistency proof from `prepared.end` to `published_at`.
-    pub chain: MmrConsistencyProof,
+    pub chain: HistoryExtension,
     /// The coin, untimed, at `index` in the sent coins `prepared` exposes,
     /// with its `opening` there.
     pub coin: Coin,
     pub index: u64,
-    pub opening: MmrInclusionProof,
+    pub opening: SentOpening,
 }
 
 impl<P: AccountProver> CoinProof<P> {
@@ -129,14 +129,8 @@ impl<P: AccountProver> CoinProof<P> {
     /// holds it, opens at `index` under `sent_root`, below `sent_count`.
     /// Part of every prover's [`AccountProver::verify_coin`].
     pub fn opens(&self) -> bool {
-        !self.coin.is_finalised()
-            && self.index < self.sent_count
-            && MmrAccumulator::verify_inclusion_at(
-                &self.sent_root.digest(),
-                &self.coin.outgoing_leaf(),
-                self.index,
-                &self.opening,
-            )
+        self.coin
+            .opens_at(self.index, &self.opening, &self.sent_root, self.sent_count)
     }
 
     /// The coin's time: the root the finalising sigil's publication verified
@@ -198,7 +192,7 @@ pub(crate) mod tests {
         coins: Vec<Coin>,
         pub(crate) prepared: PreparedSigil,
         pub(crate) publication: InclusionResponse,
-        pub(crate) chain: MmrConsistencyProof,
+        pub(crate) chain: HistoryExtension,
     }
 
     pub(crate) fn landed(coins: &[Coin]) -> Landed {
@@ -388,7 +382,7 @@ pub(crate) mod tests {
         refused(timed);
 
         let mut elsewhere = proof.clone();
-        elsewhere.sent_root = CoinAccumulatorRoot([8u8; 32]);
+        elsewhere.sent_root = SentCoinsRoot([8u8; 32]);
         assert!(!MOCK.verify_coin(&elsewhere));
         let mut beyond = proof.clone();
         beyond.sent_count = 1;
@@ -423,7 +417,7 @@ pub(crate) mod tests {
     fn the_coin_proves_only_under_its_own_sigils_publication() {
         let landed = landed(&[coin(4)]);
         let mut unchained = landed.witness(0);
-        unchained.chain = MmrConsistencyProof::identity();
+        unchained.chain = HistoryExtension::identity();
         assert!(matches!(
             MOCK.coin_proof(unchained),
             Err(RelationError::Violated(
