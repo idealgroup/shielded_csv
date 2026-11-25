@@ -25,6 +25,12 @@
           # targets wasm32 and libc headers.
           clang = pkgs.llvmPackages.clang-unwrapped;
           wasiHeaders = pkgs.pkgsCross.wasi32.wasilibc.dev;
+          nodejs = pkgs.nodejs_22;
+          # The web app's npm packages, from web/package-lock.json.
+          webModules = pkgs.importNpmLock.buildNodeModules {
+            npmRoot = ./web;
+            inherit nodejs;
+          };
         in
         {
           default = pkgs.mkShell {
@@ -35,9 +41,17 @@
               # Must match the wasm-bindgen version in Cargo.lock;
               # scripts/build-wasm.sh installs the right one when it does not.
               pkgs.wasm-bindgen-cli_0_2_127
-              pkgs.nodejs_22
+              nodejs
               pkgs.python3
+              pkgs.importNpmLock.hooks.linkNodeModulesHook
             ];
+            npmDeps = webModules;
+            # Links web/node_modules to the packages above, wherever in the
+            # repository the shell is entered.
+            shellHook = ''
+              npmRoot="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/web"
+              linkNodeModulesHook
+            '';
             CC_wasm32_unknown_unknown = "${clang}/bin/clang";
             CFLAGS_wasm32_unknown_unknown = "-isystem ${wasiHeaders}/include/wasm32-wasip1";
             # Tells scripts/build-wasm.sh the toolchain is already here.
