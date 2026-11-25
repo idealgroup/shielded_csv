@@ -280,7 +280,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // range starts at that block's root regardless of the ledger moving on
     // since.
     assert_eq!(alice.anchor(), landed.root);
-    assert_eq!(landed.block.ordinal, 2);
+    assert_eq!(landed.inclusion.block.ordinal, 2);
     let nullifier = alice.next_nullifier();
     let range = vrpc
         .range_non_inclusion(nullifier, &alice.anchor())
@@ -544,9 +544,10 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     // into the MMR leaf: re-labelling it breaks verification.
     let response = archive.inclusion(nullifier).unwrap();
     assert!(response.verify(&nullifier));
-    assert_eq!(response.publisher, identity);
+    assert_eq!(response.inclusion.record.publisher, identity);
     let mut relabelled = response.clone();
-    relabelled.publisher = PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public();
+    relabelled.inclusion.record.publisher =
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public();
     assert!(!relabelled.verify(&nullifier));
 
     // A bundle nobody signed for is dropped whole — its sigils never land.

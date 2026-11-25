@@ -34,11 +34,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
     ledger::{
-        StateRoot,
+        RangeNonInclusion, SigilInclusion, StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
     relations::{RelationError, ensure, state_transition::Account},
-    vrpc::{InclusionResponse, RangeNonInclusionResponse},
 };
 
 /// The recursive proof of [`prepare_sigil`] — the PCD stub.
@@ -91,7 +90,8 @@ impl PreparedSigil {
 
 /// The spec's `PrepareSigil`: prove, before publication, that `sigil` (ξ)
 /// finalises the account `account` (Σ) once it lands, with `blind` opening
-/// ξ's commitment and `range` the exclusion evidence for Σ's key.
+/// ξ's commitment and `range` the exclusion evidence for Σ's key, checked
+/// under `end`.
 ///
 /// - The current Rust checks validate Σ's ledger root against the account
 ///   proof statement, and the legacy account proof metadata.
@@ -103,10 +103,10 @@ impl PreparedSigil {
 ///   which is what ties every field of Σ, not just its pubkey, to what is
 ///   published on-chain. PCD must use the same Σ for both openings. The
 ///   account and sigil commitments may use different blinds.
-/// - `ξ.anchor == range.root` — consensus freshness and exclusion freshness
+/// - `ξ.anchor == end` — consensus freshness and exclusion freshness
 ///   refer to the same root.
 /// - `range` proves Σ's key absent from Σ's own anchor through the newest
-///   block of its root ([`super::exclusion::check_exclusion`]); that root
+///   block of `end` ([`super::exclusion::check_exclusion`]); that root
 ///   is `ℓ_t`.
 /// - `ledger_consistency` proves `ℓ_t` extends Σ's `ledgerState`. Together
 ///   with `verify_sigil`'s link to the publication root, this binds every
@@ -121,7 +121,8 @@ pub fn prepare_sigil(
     account: &Account,
     blind: u128,
     sigil: Sigil,
-    range: &RangeNonInclusionResponse,
+    end: StateRoot,
+    range: &RangeNonInclusion,
     ledger_consistency: &MmrConsistencyProof,
     uniqueness_window: u32,
 ) -> Result<PreparedSigil, RelationError> {
@@ -141,14 +142,19 @@ pub fn prepare_sigil(
         "sigil's commitment does not open to the finalised state",
     )?;
     ensure(
-        sigil.anchor == range.root.digest(),
+        sigil.anchor == end.digest(),
         "sigil anchor is not the exclusion endpoint",
     )?;
-    let end_ordinal =
-        super::exclusion::check_exclusion(state.pubkey, state.anchor, range, uniqueness_window)?;
+    let end_ordinal = super::exclusion::check_exclusion(
+        state.pubkey,
+        state.anchor,
+        end,
+        range,
+        uniqueness_window,
+    )?;
     ensure(
         MmrAccumulator::verify_consistency(
-            &range.root.digest(),
+            &end.digest(),
             &state.ledger_state.digest(),
             ledger_consistency,
         ),
@@ -156,7 +162,7 @@ pub fn prepare_sigil(
     )?;
     Ok(PreparedSigil {
         sigil,
-        end: range.root,
+        end,
         end_ordinal,
         sent_root: state.sent_root(),
         sent_count: state.sent_count(),
@@ -173,7 +179,8 @@ pub fn prepare_sigil(
 /// - `publication` proves the sigil — same key, commitment, anchor and
 ///   public nonce — landed under `published_at`, its block that root's
 ///   newest leaf ([`super::publication::check_publication`]). The signature
-///   is the caller's to match ([`InclusionResponse::matches_sigil`]).
+///   is the caller's to match
+///   ([`InclusionResponse::matches_sigil`](crate::vrpc::InclusionResponse::matches_sigil)).
 /// - `chain` proves `published_at` an append-only extension of
 ///   `prepared.end` (`ℓ_t`) and authenticates the number of blocks appended.
 ///   The verified gap and publication ordinal determine the exclusion ordinal.
@@ -184,7 +191,7 @@ pub fn prepare_sigil(
 /// publication. Nothing here reads account state.
 pub fn verify_sigil(
     prepared: &PreparedSigil,
-    publication: &InclusionResponse,
+    publication: &SigilInclusion,
     published_at: &StateRoot,
     chain: &MmrConsistencyProof,
     uniqueness_window: u32,
@@ -217,7 +224,7 @@ mod tests {
     use crate::{
         claim::sigil::Nullifier,
         resource::id::IDSeed,
-        vrpc::{FullVrpc, RootConsistencyResponse},
+        vrpc::{FullVrpc, InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse},
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
@@ -251,7 +258,8 @@ mod tests {
             &account,
             7,
             sigil,
-            &range,
+            range.root,
+            &range.range,
             &vrpc
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
@@ -317,7 +325,15 @@ mod tests {
             .unwrap();
         assert!(prepared.verify(B));
         assert!(matches!(
-            prepare_sigil(&account, 7, sigil, &range, &ancestry.proof, B + 1),
+            prepare_sigil(
+                &account,
+                7,
+                sigil,
+                range.root,
+                &range.range,
+                &ancestry.proof,
+                B + 1
+            ),
             Err(RelationError::Violated(
                 "account validity proof does not verify"
             ))
@@ -346,7 +362,8 @@ mod tests {
             &account,
             7,
             sigil,
-            &range,
+            range.root,
+            &range.range,
             &MmrConsistencyProof::identity(),
             crate::parameters::UNIQUENESS_WINDOW,
         )
@@ -408,9 +425,10 @@ mod tests {
                         &divergent,
                         7,
                         sigil,
-                        &range,
+                        range.root,
+                        &range.range,
                         witness,
-                        crate::parameters::UNIQUENESS_WINDOW,
+                        crate::parameters::UNIQUENESS_WINDOW
                     ),
                     Err(RelationError::Violated(
                         "exclusion root does not extend the account's ledger state"
@@ -428,9 +446,10 @@ mod tests {
                 &account,
                 7,
                 sigil,
-                &range,
+                range.root,
+                &range.range,
                 &MmrConsistencyProof::identity(),
-                crate::parameters::UNIQUENESS_WINDOW,
+                crate::parameters::UNIQUENESS_WINDOW
             ),
             Err(RelationError::Violated(
                 "exclusion root does not extend the account's ledger state"
@@ -449,7 +468,8 @@ mod tests {
             &account,
             7,
             sigil,
-            &range,
+            range.root,
+            &range.range,
             &vrpc
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
@@ -468,7 +488,8 @@ mod tests {
             &account,
             99,
             sigil,
-            &range,
+            range.root,
+            &range.range,
             &vrpc
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
@@ -499,7 +520,8 @@ mod tests {
             &account,
             7,
             sigil,
-            &range,
+            range.root,
+            &range.range,
             &vrpc
                 .root_consistency_between(&account.state.ledger_state, &range.root)
                 .unwrap()
@@ -517,7 +539,7 @@ mod tests {
         let (publication, chain) = land(&mut vrpc, 2, sigil, &prepared.end);
         verify_sigil(
             &prepared,
-            &publication,
+            &publication.inclusion,
             &publication.root,
             &chain.proof,
             crate::parameters::UNIQUENESS_WINDOW,
@@ -556,7 +578,7 @@ mod tests {
         let (publication, chain) = land(&mut vrpc, 2, other, &prepared.end);
         verify_sigil(
             &prepared,
-            &publication,
+            &publication.inclusion,
             &publication.root,
             &chain.proof,
             crate::parameters::UNIQUENESS_WINDOW,
@@ -574,7 +596,7 @@ mod tests {
         assert!(matches!(
             verify_sigil(
                 &prepared,
-                &publication,
+                &publication.inclusion,
                 &publication.root,
                 &MmrConsistencyProof::identity(),
                 crate::parameters::UNIQUENESS_WINDOW,
@@ -612,7 +634,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(&account, 7, sigil, &range, &ancestry.proof, b).unwrap();
+        let prepared = prepare_sigil(
+            &account,
+            7,
+            sigil,
+            range.root,
+            &range.range,
+            &ancestry.proof,
+            b,
+        )
+        .unwrap();
         for k in 0..b - 1 {
             let now = vrpc.non_inclusion(Nullifier::RESERVED).root;
             let filler = crate::testing::sigil_anchored(1_000_001 + u128::from(k), now);
@@ -620,10 +651,17 @@ mod tests {
         }
         let (publication, chain) = land(&mut vrpc, 1 + b, sigil, &prepared.end);
         assert_eq!(
-            publication.block.ordinal - prepared.end_ordinal,
+            publication.inclusion.block.ordinal - prepared.end_ordinal,
             u64::from(b)
         );
-        verify_sigil(&prepared, &publication, &publication.root, &chain.proof, b).unwrap();
+        verify_sigil(
+            &prepared,
+            &publication.inclusion,
+            &publication.root,
+            &chain.proof,
+            b,
+        )
+        .unwrap();
     }
     #[test]
     fn preparation_requires_the_sigil_anchor_to_equal_the_exclusion_endpoint() {
@@ -647,7 +685,8 @@ mod tests {
                     &account,
                     7,
                     sigil,
-                    &range,
+                    range.root,
+                    &range.range,
                     &ancestry.proof,
                     crate::parameters::UNIQUENESS_WINDOW
                 ),

@@ -1852,7 +1852,8 @@ impl Wallet {
             &self.account(),
             self.state_blind,
             sigil,
-            &exclusion,
+            exclusion.root,
+            &exclusion.range,
             // finalise requires the exclusion endpoint to equal ledgerState.
             &MmrConsistencyProof::identity(),
             uniqueness_window,
@@ -1898,7 +1899,10 @@ impl Wallet {
         // A sigil ratchets the account exactly once. Ratcheting again on the
         // same publication would rotate the keys a second time and re-time
         // nothing, so it is refused outright.
-        if self.ratcheted.contains(&publication.nullifier) {
+        if self
+            .ratcheted
+            .contains(&publication.inclusion.record.nullifier)
+        {
             return Err(WalletError::AlreadyRatcheted);
         }
         let Some(pending) = self.pending.as_ref() else {
@@ -1951,7 +1955,7 @@ impl Wallet {
                 claimed,
                 blind,
                 &prepared,
-                publication.clone(),
+                &publication.inclusion,
                 consistency.clone(),
                 consistency.clone(),
                 uniqueness_window,
@@ -2075,7 +2079,7 @@ impl Wallet {
         CoinProof::prove(
             CoinWitness {
                 prepared: finalisation.prepared.clone(),
-                publication: finalisation.publication.clone(),
+                publication: finalisation.publication.inclusion.clone(),
                 published_at: finalisation.publication.root,
                 chain: finalisation.chain.clone(),
                 coin,
@@ -3579,7 +3583,8 @@ mod tests {
             &account,
             blind,
             first_sigil,
-            &first_exclusion,
+            first_exclusion.root,
+            &first_exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3589,7 +3594,7 @@ mod tests {
             first_ratcheted_state.clone(),
             blind,
             &first_prepared,
-            first_publication,
+            &first_publication.inclusion,
             first_consistency.proof.clone(),
             first_consistency,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -3651,7 +3656,8 @@ mod tests {
             &account,
             blind,
             second_sigil,
-            &second_exclusion,
+            second_exclusion.root,
+            &second_exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3661,7 +3667,7 @@ mod tests {
             w.state.clone(),
             blind,
             &second_prepared,
-            second_publication,
+            &second_publication.inclusion,
             second_consistency.proof.clone(),
             second_consistency,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -3762,7 +3768,8 @@ mod tests {
             &prior,
             w.state_blind,
             sigil,
-            &exclusion,
+            exclusion.root,
+            &exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3772,7 +3779,7 @@ mod tests {
             w.state.clone(),
             w.state_blind,
             &prepared,
-            publication,
+            &publication.inclusion,
             advance.proof.clone(),
             advance,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -4574,7 +4581,7 @@ mod tests {
         archive.ingest_block(3, [bundle(&[sigil(3)])]);
 
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert_eq!(publication.block.ordinal, 1);
+        assert_eq!(publication.inclusion.block.ordinal, 1);
         alice
             .ratchet(
                 &publication,

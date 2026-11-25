@@ -258,7 +258,7 @@ impl PendingCoin {
         CoinProof::prove(
             CoinWitness {
                 prepared: self.prepared,
-                publication,
+                publication: publication.inclusion,
                 published_at,
                 chain,
                 coin: self.coin,

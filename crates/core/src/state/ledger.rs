@@ -202,7 +202,7 @@ mod tests {
         // which transition was accepted, not merely that a nullifier appeared.
         let other = signed_sigil(2).0;
         let mut tampered = proof.clone();
-        tampered.commitment = other.msg;
+        tampered.inclusion.record.commitment = other.msg;
         assert!(!tampered.verify(&nullifier));
 
         assert!(proof.matches_sigil(&spent));
@@ -213,17 +213,17 @@ mod tests {
         assert_eq!(altered.published(), spent.published());
         assert!(!proof.matches_sigil(&altered));
         let mut tampered = proof.clone();
-        tampered.anchor[0] ^= 1;
+        tampered.inclusion.record.anchor[0] ^= 1;
         assert!(!tampered.verify(&nullifier));
 
         // The public nonce is part of the authenticated leaf.
         let mut tampered = proof.clone();
-        tampered.nonce = other.published().nonce;
+        tampered.inclusion.record.nonce = other.published().nonce;
         assert!(!tampered.verify(&nullifier));
 
         // ...and for the nullifier itself.
         let mut tampered = proof;
-        tampered.nullifier = other.nullifier();
+        tampered.inclusion.record.nullifier = other.nullifier();
         assert!(!tampered.verify(&nullifier));
         assert!(!tampered.verify(&other.nullifier()));
     }

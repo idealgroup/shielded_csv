@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::AccountState,
     claim::{coin::CoinAccumulatorRoot, sigil::AccountStateCommitment},
-    ledger::{StateRoot, mmr::MmrConsistencyProof},
+    ledger::{SigilInclusion, StateRoot, mmr::MmrConsistencyProof},
     relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
-    vrpc::InclusionResponse,
 };
 
 /// The proof produced by whichever state-transition relation last advanced an
@@ -204,7 +203,7 @@ fn check_advance(
     finalised: &AccountState,
     claimed: &AccountState,
     prepared: &PreparedSigil,
-    publication: &InclusionResponse,
+    publication: &SigilInclusion,
     blind: u128,
     sigil_chain: &MmrConsistencyProof,
     ledger_consistency: &MmrConsistencyProof,

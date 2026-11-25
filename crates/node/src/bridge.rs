@@ -2854,7 +2854,8 @@ mod tests {
             &account,
             7,
             signed,
-            &range,
+            range.root,
+            &range.range,
             &ancestry.proof,
             vrpc.uniqueness_window(),
         )
@@ -3947,7 +3948,7 @@ mod tests {
             vrpc.ingest_block(publication_height, [sigil_bundle]);
             let publication = vrpc.inclusion(nullifier).unwrap();
             assert_eq!(
-                publication.block.ordinal,
+                publication.inclusion.block.ordinal,
                 end_ordinal + u64::from(max_anchor_age)
             );
             publication.root
@@ -4870,8 +4871,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B)
-                        .unwrap(),
+                    prepared: prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                        B,
+                    )
+                    .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -5027,7 +5036,16 @@ mod tests {
                 .root_consistency_between(&StateRoot::genesis(), &range.root)
                 .unwrap();
             let new = PendingCoin {
-                prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B).unwrap(),
+                prepared: prepare_sigil(
+                    &account,
+                    7,
+                    signed,
+                    range.root,
+                    &range.range,
+                    &ancestry.proof,
+                    B,
+                )
+                .unwrap(),
                 coin,
                 index: 0,
                 opening: old.opening.clone(),
@@ -5147,8 +5165,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B)
-                        .unwrap(),
+                    prepared: prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                        B,
+                    )
+                    .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),

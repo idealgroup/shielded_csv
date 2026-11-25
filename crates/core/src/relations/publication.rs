@@ -1,13 +1,13 @@
 //! Publication proofs: a sigil is included in the consensus accumulator.
 //!
-//! [`InclusionResponse::verify_against_root`] does the local merkle/MMR work,
+//! [`SigilInclusion::verify`] does the local merkle/MMR work,
 //! hash-only, against the `ledger_state` its caller supplies — the root the
 //! publication is claimed under, `ℓ_pub`, which the caller
 //! ([`super::prepare_sigil::verify_sigil`]) separately proves an append-only
 //! extension of the root the exclusion evidence ended at. That check proves
 //! the sigil's block the *newest* leaf of the root, so `ℓ_pub` is the root
-//! the ledger had right after the sigil landed. The response's own root is
-//! never read, and no signature is verified. This module adds the checks
+//! the ledger had right after the sigil landed. The inclusion names no root
+//! of its own, and no signature is verified. This module adds the checks
 //! neither makes: that the accepted transition it proves is `sigil` itself —
 //! same key, commitment, anchor and public nonce, its published fields — and
 //! not merely another transition sharing its nullifier (nullifiers can
@@ -27,9 +27,14 @@
 //! The sigil's BIP340 signature is not the relation's: every caller that
 //! runs one over a publication first matches the signed sigil to it,
 //! signature included ([`InclusionResponse::matches_sigil`]).
+//!
+//! [`InclusionResponse::matches_sigil`]: crate::vrpc::InclusionResponse::matches_sigil
 
 use super::{RelationError, ensure};
-use crate::{claim::sigil::PublishedSigil, ledger::StateRoot, vrpc::InclusionResponse};
+use crate::{
+    claim::sigil::PublishedSigil,
+    ledger::{SigilInclusion, StateRoot},
+};
 
 /// The number of blocks between the last one the exclusion evidence covered
 /// and the one the sigil landed in — `None` if the sigil did not land
@@ -46,9 +51,9 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 /// evidence covered, from [`super::exclusion::check_exclusion`]) for the two
 /// to compose soundly.
 ///
-/// - The response's nullifier (checked by
-///   [`InclusionResponse::verify_against_root`]), commitment, anchor and public nonce
-///   must all match `sigil`'s own ([`InclusionResponse::matches_published`]).
+/// - The record's nullifier (checked by [`SigilInclusion::verify`]),
+///   commitment, anchor and public nonce must all match `sigil`'s own
+///   ([`SigilInclusion::matches_published`]).
 ///   No signature is read.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
 ///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
@@ -58,12 +63,12 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 pub fn check_publication(
     sigil: &PublishedSigil,
     covered_through: u64,
-    publication: &InclusionResponse,
+    publication: &SigilInclusion,
     ledger_state: &StateRoot,
     uniqueness_window: u32,
 ) -> Result<(), RelationError> {
     ensure(
-        publication.verify_against_root(ledger_state, &sigil.nullifier()),
+        publication.verify(ledger_state, &sigil.nullifier()),
         "publication proof does not verify",
     )?;
     ensure(
@@ -108,7 +113,7 @@ mod tests {
         check_publication(
             &sigil.published(),
             0,
-            &publication,
+            &publication.inclusion,
             &root,
             crate::parameters::UNIQUENESS_WINDOW,
         )
@@ -135,9 +140,16 @@ mod tests {
             let outcome = vrpc.ingest_block(b, [crate::testing::bundle(&[sigil])]);
             assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
             let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
-            assert_eq!(publication.block.ordinal, u64::from(b));
+            assert_eq!(publication.inclusion.block.ordinal, u64::from(b));
             // Exclusion through genesis still composes at n - t = A = B.
-            check_publication(&sigil.published(), 0, &publication, &publication.root, b).unwrap();
+            check_publication(
+                &sigil.published(),
+                0,
+                &publication.inclusion,
+                &publication.root,
+                b,
+            )
+            .unwrap();
 
             // One block later, a previously unseen nullifier with the same
             // genesis anchor is rejected by freshness, not uniqueness.
@@ -170,7 +182,7 @@ mod tests {
         check_publication(
             &sigil.published(),
             0,
-            &publication,
+            &publication.inclusion,
             &root,
             crate::parameters::UNIQUENESS_WINDOW,
         )
@@ -193,7 +205,7 @@ mod tests {
         check_publication(
             &sigil.published(),
             1,
-            &publication,
+            &publication.inclusion,
             &root,
             crate::parameters::UNIQUENESS_WINDOW,
         )
@@ -225,7 +237,7 @@ mod tests {
             check_publication(
                 &sigil.published(),
                 u64::MAX,
-                &publication,
+                &publication.inclusion,
                 &publication.root,
                 2
             ),
@@ -233,7 +245,14 @@ mod tests {
                 "publication block is not later than the exclusion proof's range"
             ))
         ));
-        check_publication(&sigil.published(), 0, &publication, &publication.root, 2).unwrap();
+        check_publication(
+            &sigil.published(),
+            0,
+            &publication.inclusion,
+            &publication.root,
+            2,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -294,7 +313,7 @@ mod tests {
         let target = target.unwrap();
         let honest = vrpc.inclusion(target.nullifier()).expect("target ingested");
         let ledger_state = honest.root;
-        assert_eq!(honest.block.ordinal, 8);
+        assert_eq!(honest.inclusion.block.ordinal, 8);
 
         // Evidence covers only the genesis block: the real gap is 8 - 0 - 1 = 7,
         // well past `B`, so the honest publication is stale.
@@ -303,7 +322,7 @@ mod tests {
             check_publication(
                 &target.published(),
                 covered_through,
-                &honest,
+                &honest.inclusion,
                 &ledger_state,
                 b
             ),
@@ -316,9 +335,9 @@ mod tests {
         // (ordinal 8 -> 2), the same sibling digests relabelled. The apparent
         // gap becomes 2 - 0 - 1 = 1, inside the window.
         let mut forged = honest.clone();
-        forged.block.ordinal = 2;
-        forged.block.history_proof = honest.block.history_proof.relabelled(2);
-        assert_eq!(forged.block.ordinal - covered_through - 1, 1);
+        forged.inclusion.block.ordinal = 2;
+        forged.inclusion.block.history_proof = honest.inclusion.block.history_proof.relabelled(2);
+        assert_eq!(forged.inclusion.block.ordinal - covered_through - 1, 1);
 
         // The bound root makes the relabelled proof fail verification outright,
         // so the over-window publication is still refused.
@@ -326,7 +345,7 @@ mod tests {
             check_publication(
                 &target.published(),
                 covered_through,
-                &forged,
+                &forged.inclusion,
                 &ledger_state,
                 b
             ),
@@ -349,7 +368,7 @@ mod tests {
         check_publication(
             &bad.published(),
             0,
-            &publication,
+            &publication.inclusion,
             &publication.root,
             crate::parameters::UNIQUENESS_WINDOW,
         )

@@ -45,14 +45,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::coin::{Coin, CoinAccumulatorRoot},
     ledger::{
-        StateRoot,
+        SigilInclusion, StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
     },
     relations::{
         RelationError, ensure,
         prepare_sigil::{PreparedSigil, verify_sigil},
     },
-    vrpc::InclusionResponse,
 };
 
 /// The recursive proof of the coin relation — the PCD stub.
@@ -98,7 +97,7 @@ pub struct CoinProof {
 pub struct CoinWitness {
     pub prepared: PreparedSigil,
     /// The publication proof of `prepared.sigil`.
-    pub publication: InclusionResponse,
+    pub publication: SigilInclusion,
     /// `ℓ_pub`: the root `publication` verifies under, which the prover has
     /// seen the validator attest.
     pub published_at: StateRoot,
@@ -219,7 +218,7 @@ pub(crate) mod tests {
         },
         state::account::account_state::sent_coin_opening,
         testing::{bundle, sigil},
-        vrpc::FullVrpc,
+        vrpc::{FullVrpc, InclusionResponse},
     };
 
     pub(crate) const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
@@ -262,8 +261,16 @@ pub(crate) mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .expect("the exclusion root extends the account's ledger state");
-        let prepared =
-            prepare_sigil(&account, 7, signed, &range, &ledger_consistency.proof, B).unwrap();
+        let prepared = prepare_sigil(
+            &account,
+            7,
+            signed,
+            range.root,
+            &range.range,
+            &ledger_consistency.proof,
+            B,
+        )
+        .unwrap();
         vrpc.ingest_block(2, [bundle(&[signed])]);
         let publication = vrpc
             .inclusion(signed.nullifier())
@@ -285,7 +292,7 @@ pub(crate) mod tests {
         pub(crate) fn witness(&self, index: usize) -> CoinWitness {
             CoinWitness {
                 prepared: self.prepared.clone(),
-                publication: self.publication.clone(),
+                publication: self.publication.inclusion.clone(),
                 published_at: self.publication.root,
                 chain: self.chain.clone(),
                 coin: self.coins[index],
@@ -450,7 +457,8 @@ pub(crate) mod tests {
         ));
 
         let mut other = landed.witness(0);
-        other.publication.commitment = crate::claim::sigil::AccountStateCommitment::dummy(99);
+        other.publication.record.commitment =
+            crate::claim::sigil::AccountStateCommitment::dummy(99);
         assert!(CoinProof::prove(other, B).is_err());
     }
 

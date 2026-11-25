@@ -4,8 +4,8 @@
 //!
 //! That range starts at the account's own finalisation point, which can be
 //! arbitrarily older than one `B`-window, so the witness is the tiled
-//! [`RangeNonInclusionResponse`] rather than a single window tile.
-//! [`RangeNonInclusionResponse::verify_against_root`] checks the tiles
+//! [`RangeNonInclusion`] rather than a single window tile.
+//! [`RangeNonInclusion::verify`] checks the tiles
 //! themselves, hash-only, and locates both ends of the range by proof: the
 //! range starts at the newest block of `Σ.anchor` — the block the previous
 //! sigil landed in, or the genesis leaf for an account that has never
@@ -19,18 +19,18 @@
 //! its statement; [`super::prepare_sigil::verify_sigil`] later ties `ℓ_t` to
 //! the root the sigil's publication verifies under by a consistency proof,
 //! so no root outside the account's history can carry evidence about it.
-//! The response's own signature is ignored, and the sigil's `anchor` field
-//! plays no part here.
+//! The sigil's `anchor` field plays no part here.
 
 use super::{RelationError, ensure};
 use crate::{
-    claim::sigil::Nullifier, ledger::StateRoot, resource::id::PublicKey,
-    vrpc::RangeNonInclusionResponse,
+    claim::sigil::Nullifier,
+    ledger::{RangeNonInclusion, StateRoot},
+    resource::id::PublicKey,
 };
 
 /// Check that `range` proves `nullifier` — the key the sigil exposes —
 /// absent from `finalised_anchor`'s newest block through the newest block of
-/// the range's own root.
+/// `end`, the root the tiles are checked under.
 ///
 /// `uniqueness_window` is the consensus uniqueness window `B` the tiles were
 /// cut to — a public input, held by the verifier as a consensus rule of the
@@ -43,22 +43,20 @@ use crate::{
 pub fn check_exclusion(
     nullifier: PublicKey,
     finalised_anchor: StateRoot,
-    range: &RangeNonInclusionResponse,
+    end: StateRoot,
+    range: &RangeNonInclusion,
     uniqueness_window: u32,
 ) -> Result<u64, RelationError> {
     ensure(
-        range.verify_against_root(
-            &range.root,
+        range.verify(
+            &end.digest(),
             &Nullifier::from(nullifier),
             &finalised_anchor,
             uniqueness_window,
         ),
         "exclusion proof does not verify under its own root",
     )?;
-    Ok(range
-        .range
-        .tip_ordinal()
-        .expect("a verified range has tiles"))
+    Ok(range.tip_ordinal().expect("a verified range has tiles"))
 }
 
 #[cfg(test)]
@@ -80,7 +78,8 @@ mod tests {
         let covered_through = check_exclusion(
             account.pubkey,
             finalised_anchor,
-            &range,
+            range.root,
+            &range.range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -110,7 +109,8 @@ mod tests {
         let covered_through = check_exclusion(
             account.pubkey,
             finalised_anchor,
-            &range,
+            range.root,
+            &range.range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -133,7 +133,8 @@ mod tests {
         let covered_through = check_exclusion(
             account.pubkey,
             StateRoot::genesis(),
-            &range,
+            range.root,
+            &range.range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -159,7 +160,8 @@ mod tests {
         check_exclusion(
             account.pubkey,
             anchor,
-            &range,
+            range.root,
+            &range.range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
@@ -181,7 +183,8 @@ mod tests {
         check_exclusion(
             account.pubkey,
             StateRoot::genesis(),
-            &range,
+            range.root,
+            &range.range,
             crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();

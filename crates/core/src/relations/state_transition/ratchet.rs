@@ -4,8 +4,8 @@
 
 use crate::{
     account::AccountState,
+    ledger::SigilInclusion,
     relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
-    vrpc::InclusionResponse,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -41,7 +41,7 @@ pub fn ratchet(
     ratcheted: AccountState,
     blind: u128,
     prepared: &PreparedSigil,
-    publication: InclusionResponse,
+    publication: &SigilInclusion,
     sigil_chain: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     uniqueness_window: u32,
@@ -55,7 +55,7 @@ pub fn ratchet(
         &finalised.state,
         &ratcheted,
         prepared,
-        &publication,
+        publication,
         blind,
         &sigil_chain.into(),
         &ledger_consistency.into(),
@@ -75,7 +75,7 @@ mod tests {
     use crate::claim::coin::Coin;
     use crate::claim::sigil::{Nullifier, Sigil};
     use crate::relations::prepare_sigil::prepare_sigil;
-    use crate::vrpc::RangeNonInclusionResponse;
+    use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse};
     use crate::{
         ledger::StateRoot,
         resource::id::{ID, IDSeed},
@@ -128,7 +128,16 @@ mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&finalised.state.ledger_state, &range.root)
             .expect("the exclusion root extends the account's ledger state");
-        prepare_sigil(finalised, blind, sigil, range, &ledger_consistency.proof, B).unwrap()
+        prepare_sigil(
+            finalised,
+            blind,
+            sigil,
+            range.root,
+            &range.range,
+            &ledger_consistency.proof,
+            B,
+        )
+        .unwrap()
     }
 
     /// Land `sigil` in block `height` and return its publication proof with
@@ -213,7 +222,7 @@ mod tests {
             claimed.clone(),
             7,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             consistency,
             B,
@@ -258,7 +267,7 @@ mod tests {
         let publication = vrpc
             .inclusion(prepared.sigil.nullifier())
             .expect("sigil was ingested");
-        assert_eq!(publication.block.ordinal, 2);
+        assert_eq!(publication.inclusion.block.ordinal, 2);
         let published_at = publication.root;
         assert_eq!(published_at, after_landing);
         let consistency = vrpc
@@ -276,7 +285,7 @@ mod tests {
             claimed,
             7,
             &prepared,
-            publication,
+            &publication.inclusion,
             consistency.proof.clone(),
             consistency,
             B,
@@ -304,7 +313,7 @@ mod tests {
             claimed,
             7,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
             B,
@@ -391,7 +400,8 @@ mod tests {
             &twin,
             blind,
             twin_sigil,
-            &range,
+            range.root,
+            &range.range,
             &ledger_consistency.proof,
             uniqueness_window,
         )
@@ -430,7 +440,7 @@ mod tests {
             claimed.clone(),
             7,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             chain,
             B,
@@ -482,7 +492,8 @@ mod tests {
                 &finalised,
                 blind,
                 sigil,
-                &range,
+                range.root,
+                &range.range,
                 &ledger_consistency.proof,
                 b,
             )
@@ -508,7 +519,7 @@ mod tests {
             .inclusion(prepared.sigil.nullifier())
             .expect("sigil was ingested");
         assert_eq!(
-            publication.block.ordinal - prepared.end_ordinal,
+            publication.inclusion.block.ordinal - prepared.end_ordinal,
             u64::from(b)
         );
         let publication_root = publication.root;
@@ -528,7 +539,7 @@ mod tests {
             claimed.clone(),
             blind,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             ledger_consistency,
             b,
@@ -572,7 +583,7 @@ mod tests {
             claimed.clone(),
             blind,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             ledger_consistency,
             B,
@@ -632,7 +643,7 @@ mod tests {
             claimed,
             blind,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             ledger_consistency,
             B,
@@ -673,7 +684,7 @@ mod tests {
             claimed,
             7,
             &prepared,
-            publication,
+            &publication.inclusion,
             sigil_chain,
             ledger_consistency,
             B,

@@ -1035,7 +1035,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B).unwrap();
+        let prepared = prepare_sigil(
+            &account,
+            7,
+            signed,
+            range.root,
+            &range.range,
+            &ancestry.proof,
+            B,
+        )
+        .unwrap();
         PendingCoin {
             prepared,
             coin: coins[index],

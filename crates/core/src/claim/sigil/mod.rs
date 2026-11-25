@@ -204,7 +204,7 @@ impl PublishedSigil {
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the
 /// components a server hands back with the proof paths (see
-/// [`InclusionResponse::verify_against_root`](crate::vrpc::InclusionResponse::verify_against_root)).
+/// [`SigilInclusion::verify`](crate::ledger::SigilInclusion::verify)).
 ///
 /// Binding the commitment, anchor and public nonce is what makes an inclusion
 /// proof say "*this transition* was accepted" rather than merely "some

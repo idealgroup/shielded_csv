@@ -334,7 +334,7 @@ mod tests {
         assert!(response.verify(&sigil(1).nullifier()));
         // The response opens the leaf the ledger actually appended.
         assert_eq!(
-            response.record().inclusion_leaf(),
+            response.inclusion.record.inclusion_leaf(),
             sigil(1).inclusion_leaf(&crate::testing::test_publisher().public())
         );
 
@@ -342,11 +342,11 @@ mod tests {
         // different commitment, anchor or public nonce: the leaf it
         // recomputes no longer matches the one under the root.
         let mut tampered = response.clone();
-        tampered.commitment = sigil(2).msg;
+        tampered.inclusion.record.commitment = sigil(2).msg;
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         let mut tampered = response.clone();
-        tampered.nonce = sigil(2).published().nonce;
+        tampered.inclusion.record.nonce = sigil(2).published().nonce;
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         // The tampering survives a wire round-trip as a *failure*, not as a

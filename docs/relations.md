@@ -40,7 +40,7 @@ sigil anchors are rejected; the account anchor remains private.
 
 The publication check matches the sigil's published fields to the compact
 inclusion leaf: key, commitment, anchor and public nonce
-(`InclusionResponse::matches_published`). It reads no signature. Every
+(`SigilInclusion::matches_published`). It reads no signature. Every
 caller that runs a relation over a publication first matches the signed
 sigil to it, BIP340 signature included (`InclusionResponse::matches_sigil`),
 so a different response scalar cannot open the same leaf: `Wallet::ratchet`,
@@ -58,9 +58,13 @@ a consistency proof, and preparation binds the sigil's own `anchor` to `ℓ_t`;
 `prepare_sigil` checks a private `ledger_consistency` proof that the committed
 state's `ledger_state` is a prefix of `ℓ_t`; and
 `check_ledger_state_advance` proves the target root an append-only extension
-of what the account already held. The vRPC response types carry a `verify_against_root` for this; their
-`verify` is the same check under the root the response names, and neither
-involves a signature. Whether a root was ever signed is the wallet's
+of what the account already held. The relations take the protocol objects,
+not the vRPC responses that carry them: the exclusion check takes the
+`RangeNonInclusion` with the root it is checked under, and the publication
+checks take the `SigilInclusion` (record, block-tree path and block), whose
+`verify` checks it under a root its caller names. A response's own `verify`
+is the same check under the root the response names, and neither involves a
+signature. Whether a root was ever signed is the wallet's
 question, settled out of circuit with the validator (`crates/core/src/validator.rs`). The genesis leaf gives a new wallet
 a root from which it can verify extension. Consistency alone does not establish
 consensus validity; the [validator trust boundary](status.md) still applies.
