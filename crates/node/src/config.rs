@@ -79,6 +79,8 @@ pub struct Config {
     pub bitcoind: BitcoindSection,
     #[serde(default)]
     pub faucet: FaucetSection,
+    #[serde(default)]
+    pub lightning: LightningSection,
 }
 
 /// The `bitcoind` JSON-RPC interface the node reaches a regtest chain
@@ -237,13 +239,13 @@ pub struct BridgeSection {
     /// Optional LND transport for exact-amount Lightning payouts; disabled
     /// unless its endpoint is set. Routing fees come from the bridge.
     #[serde(default)]
-    pub lightning: LightningSection,
+    pub lightning: LndSection,
 }
 
 /// `[bridge.lightning]`: a dedicated LND node on the same test chain.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LightningSection {
+pub struct LndSection {
     pub endpoint: Option<String>,
     /// Binary macaroon file; its bytes are never logged.
     pub macaroon_file: Option<PathBuf>,
@@ -327,6 +329,8 @@ pub struct WalletSection {
     pub validator: Option<String>,
     /// Bridge endpoint override; defaults to `[bridge] addr`.
     pub bridge: Option<String>,
+    /// Lightning payout endpoint override; defaults to `[lightning] addr`.
+    pub lightning: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -394,6 +398,42 @@ pub struct FaucetSection {
     pub github: ProviderSection,
     #[serde(default)]
     pub x: ProviderSection,
+}
+
+/// `[lightning]`: `glass lightning`, which pays Lightning for Glass coins paid to a
+/// wallet of its own, and pays the coins back when Lightning fails. Its
+/// wallet talks to the services `[wallet]` and the service sections name,
+/// as `glass wallet` does.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightningSection {
+    /// Address the Lightning payout service binds its HTTP API on.
+    pub addr: Option<String>,
+    /// Directory holding the payout wallet's keyfile and payout log (in
+    /// `wallet/`), any older wallets it set aside, and its start-up lock.
+    pub data_dir: Option<PathBuf>,
+    /// The payout wallet's courier: the one its standing request and refund
+    /// requests must name, where the service takes payments and delivers
+    /// refunds, and where it pulls its mailboxes. Defaults to the network's.
+    pub courier: Option<String>,
+    /// The Bitcoin network LND pays on: `signet` or `regtest`; `bitcoin`
+    /// (mainnet) is refused until launch.
+    pub network: Option<String>,
+    /// Least one payout pays, in sats (default 100).
+    pub min_sats: Option<u64>,
+    /// Most one payout pays, in sats (default 20 000).
+    pub max_sats: Option<u64>,
+    /// Most the coins received in one UTC day are paid out for in all, in
+    /// sats (default 500 000). A coin paid back does not count; one that
+    /// arrives when the day is full is paid back.
+    pub daily_sats: Option<u64>,
+    /// How long, in seconds, a payout keeps retrying a Lightning payment that
+    /// failed before it pays the coins back (default 600). A pasted invoice
+    /// that expires first is paid back at its expiry.
+    pub retry_secs: Option<u64>,
+    /// The LND node that pays. Required.
+    #[serde(default)]
+    pub lnd: LndSection,
 }
 
 /// One social login of the faucet. It is offered once `client_id` and
@@ -497,7 +537,20 @@ impl Config {
             "127.0.0.1:8150",
         )
     }
+
+    /// The Lightning payout service a wallet pays Lightning through.
+    pub fn wallet_lightning(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.lightning,
+            &self.lightning.addr,
+            false,
+            LIGHTNING_ADDR,
+        )
+    }
 }
+
+/// Where `glass lightning` binds when `[lightning] addr` is unset.
+pub const LIGHTNING_ADDR: &str = "127.0.0.1:8160";
 
 /// An explicit endpoint override, else `http://{bind_addr}`, else — when the
 /// service is enabled without an explicit address — its default bind address.

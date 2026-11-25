@@ -1,0 +1,234 @@
+//! Taking coins in: pulling the mailboxes, and deciding on receipt what
+//! each coin is for.
+
+use super::*;
+
+impl Payouts {
+    /// Pull the mailboxes, and record each new coin with what its
+    /// instructions say, deciding there and then whether it pays its
+    /// withdrawal ([`Self::decide`]). A coin is decided once: one already
+    /// recorded is the same coin, whatever note it came with since (only a
+    /// coin not paid to the address its note derives could come with
+    /// another, and such a coin is never a payout). A pending coin that
+    /// came with no note waits to be decided until it has one or is
+    /// credited, so a refund request that reaches the wallet in a later
+    /// handoff of it is the one it goes back to.
+    pub async fn receive(&self) {
+        let mut wallet = self.wallet.lock().await;
+        if let Err(e) = wallet.receive(Origin::Courier).await {
+            eprintln!("lightning: pulling the mailboxes: {e}");
+        }
+        // Credited coins first, in the order the wallet received them, then
+        // those still pending: a coin credited was received before one that
+        // has not landed yet, so the earlier coin is the one that pays. Each
+        // with the address it pays, so whether it is bound to its note is
+        // one hash, asked only of a coin the book does not hold yet, and
+        // with whether it is credited.
+        let coins: Vec<(Digest, u64, Address, bool)> = wallet
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received)
+            .map(|t| (t.coin, t.amount.0, t.counterparty, true))
+            .chain(wallet.wallet().incoming().iter().map(|i| {
+                (
+                    i.pending.coin.identifier,
+                    i.pending.coin.amount.0,
+                    i.pending.coin.recipient,
+                    false,
+                )
+            }))
+            .collect();
+        let now = self.now();
+        let mut book = self.book.lock().unwrap();
+        let mut present = self.present.lock().unwrap();
+        *present = held(&wallet);
+        *self.credited.lock().unwrap() = credited(&wallet);
+        for (coin, amount, paid, credited) in coins {
+            if book.coin(&coin).is_some() {
+                continue;
+            }
+            let note = wallet.wallet().note(&coin);
+            // A pending coin that came with no note is not decided yet: a
+            // coin to the standing address may come first without its note,
+            // which the wallet takes from a later handoff of it, and a coin
+            // decided is decided once. It is decided when it has a note, or
+            // once credited, with or without one.
+            if note.is_none() && !credited {
+                continue;
+            }
+            let derived = note.is_some_and(|note| wallet.wallet().derived_from_note(paid, note));
+            let entry = self.decide(&book, &present, coin, amount, note, derived, now);
+            if let Err(e) = book.record(entry) {
+                eprintln!("lightning: could not log a coin received: {e}");
+                return;
+            }
+            present.insert(coin);
+        }
+    }
+
+    /// What a new coin of `amount` with `note` is for: its instructions read
+    /// and checked, and whether it pays its withdrawal or goes back. Only a
+    /// coin `derived` from its note, paid to the address its note derives
+    /// under the service's identity ([`glass_wallet::Wallet::derived_from_note`]),
+    /// can pay: it is bound to those exact instructions. Any other coin (paid
+    /// to the standing request's own address, say) is no payout, whatever
+    /// its note says: it is returned to the refund request its note names,
+    /// if the service can pay that one, and kept otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decide(
+        &self,
+        book: &Book,
+        present: &HashSet<Digest>,
+        coin: Digest,
+        amount: u64,
+        note: Option<&[u8]>,
+        derived: bool,
+        now: u64,
+    ) -> Entry {
+        let entry = |withdrawal, destination, refund: Option<String>, returned: Option<&str>| {
+            Entry::Received {
+                coin: hex::encode(coin),
+                at: now,
+                amount,
+                network: self.payments.network(),
+                withdrawal,
+                destination,
+                refund,
+                returned: returned.map(str::to_owned),
+            }
+        };
+        let well_formed = |id: &str| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        // Through the service's own courier only: a refund is posted where
+        // its request says, and the service sends nothing to a place a
+        // payer chose.
+        let refundable = |refund: &str| {
+            PaymentRequest::parse(refund, self.chain, self.network_id).is_ok_and(|refund| {
+                refund.amount.is_none() && refund.courier.as_deref() == Some(self.courier.as_str())
+            })
+        };
+        let Some(instructions) = note.and_then(Instructions::decode).filter(|_| derived) else {
+            // Instructions it cannot read (another build's, say), or a coin
+            // not bound to them, that name a refund request it can pay still
+            // send the coin back; without one, the coin cannot go back, and
+            // is kept for the operator. Each field read on its own: a
+            // withdrawal id of the wrong type loses only the id, never the
+            // refund.
+            let why = match note {
+                None => "the coin came with no payout instructions",
+                Some(_) if !derived => {
+                    "the coin was not paid to the address its payout instructions derive"
+                }
+                Some(_) => "the coin's payout instructions could not be read",
+            };
+            let fields =
+                note.and_then(|note| serde_json::from_slice::<serde_json::Value>(note).ok());
+            let field = |name| {
+                fields
+                    .as_ref()
+                    .and_then(|fields| fields.get(name)?.as_str())
+                    .map(str::to_owned)
+            };
+            return match field("refund") {
+                Some(refund) if refundable(&refund) => entry(
+                    field("withdrawal").filter(|id| well_formed(id)),
+                    None,
+                    Some(refund.trim().to_owned()),
+                    Some(why),
+                ),
+                // Kept, under the withdrawal its note names if it names
+                // one, for its payer to see that and why: a coin bound to
+                // instructions that cannot be read as much as one not bound
+                // to its note. A coin with no note names none.
+                _ => entry(
+                    field("withdrawal").filter(|id| well_formed(id)),
+                    None,
+                    None,
+                    Some(why),
+                ),
+            };
+        };
+        let withdrawal = Some(instructions.withdrawal.clone()).filter(|id| well_formed(id));
+        if !refundable(&instructions.refund) {
+            return entry(
+                withdrawal,
+                None,
+                None,
+                Some("the coin came with no refund request"),
+            );
+        }
+        let refund = instructions.refund.trim().to_owned();
+        let Some(withdrawal) = withdrawal else {
+            return entry(
+                None,
+                None,
+                Some(refund),
+                Some("the coin names no withdrawal"),
+            );
+        };
+        let network = self.payments.network();
+        let destination = if let Some((name, domain)) = lnurl::parse_address(&instructions.to) {
+            instructions
+                .metadata_hash
+                .clone()
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .map(|metadata_hash| Destination::Address {
+                    address: format!("{name}@{domain}"),
+                    metadata_hash,
+                })
+        } else {
+            parse_lightning_invoice(&instructions.to, Some(network), now)
+                .ok()
+                .filter(|info| info.check_amount(Value(amount)).is_ok())
+                .map(|info| Destination::Invoice {
+                    invoice: info.invoice,
+                    payment_hash: hex::encode(info.payment_hash),
+                    expires_at: info.expires_at,
+                })
+        };
+        let returned = if instructions.network.parse::<LightningNetwork>().ok() != Some(network) {
+            Some(format!(
+                "the service pays on Lightning {network}, not {}",
+                instructions.network
+            ))
+        } else if destination.is_none() {
+            Some("the coin names no Lightning destination the service can pay".to_owned())
+        } else if book
+            .withdrawal(&withdrawal)
+            .any(|other| other.pays() && other.stands(present.contains(&other.coin)))
+        {
+            Some("another coin was paid for this withdrawal".into())
+        } else if instructions.amount != amount {
+            Some("the coin is not of the amount its instructions name".into())
+        } else if amount < self.policy.min_sats || amount > self.policy.max_sats {
+            Some(format!(
+                "Lightning payments are {} to {} sats",
+                self.policy.min_sats, self.policy.max_sats
+            ))
+        } else if let Some(Destination::Invoice { payment_hash, .. }) = &destination
+            && book.coins.iter().any(|other| {
+                other.pays()
+                    && other.refund_payment.is_none()
+                    && other.stands(present.contains(&other.coin))
+                    && matches!(&other.destination,
+                        Some(Destination::Invoice { payment_hash: held, .. }) if held == payment_hash)
+            })
+        {
+            Some("this Lightning invoice is already being paid".into())
+        } else if book.paid_on(now, present) + u128::from(amount) > u128::from(self.policy.daily_sats) {
+            Some("the Lightning payout service had paid all it pays that day".into())
+        } else {
+            None
+        };
+        entry(
+            Some(withdrawal),
+            destination,
+            Some(refund),
+            returned.as_deref(),
+        )
+    }
+}

@@ -2,9 +2,11 @@
 //!
 //! `glass wallet …` drives an account (see [`wallet`]); `glass node …` runs
 //! the services (see [`glass_node::cli`]); `glass faucet …` pays new users
-//! from a wallet of its own (see [`faucet`]). All take the same
+//! from a wallet of its own (see [`faucet`]); `glass lightning …` pays Lightning
+//! for Glass coins (see [`lightning`]). All take the same
 //! `glass_coins.toml`.
 
 pub mod faucet;
+pub mod lightning;
 mod own_wallet;
 pub mod wallet;

@@ -140,6 +140,7 @@ impl Nodes {
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
+            lightning: None,
         };
         Self {
             da,
@@ -5732,6 +5733,33 @@ async fn a_backup_is_never_ahead_of_the_keyfile() {
     assert_eq!(next.app_data(), b"unsaved");
     next.back_up().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Application data set again after a save that wrote it but could not
+/// confirm it (renamed into place, its directory not synced) is saved again:
+/// a caller that goes ahead on the answer is not told it is saved while no
+/// save of it has succeeded.
+#[tokio::test]
+async fn app_data_set_again_after_an_unconfirmed_save_is_saved_again() {
+    let nodes = Nodes::start().await;
+    let network = nodes.network.clone();
+    let storage = FailNextSaveStorage::default();
+    let mut alice = storage
+        .open(
+            &network,
+            &fresh_wallet(&network).await.wallet().to_keyfile(),
+        )
+        .await;
+    storage.fail_next_written();
+    assert!(alice.set_app_data(b"mark".to_vec()).await.is_err());
+    // Storage holds it, so the running wallet keeps it.
+    assert_eq!(alice.app_data(), b"mark");
+    storage.fail_next_written();
+    assert!(
+        alice.set_app_data(b"mark".to_vec()).await.is_err(),
+        "told saved though no save of it succeeded"
+    );
+    alice.set_app_data(b"mark".to_vec()).await.unwrap();
 }
 
 /// A backup uploads a keyfile only once a save is known to have made it
@@ -13540,6 +13568,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         explorer: None,
         bridge: None,
         bridge_key: None,
+        lightning: None,
     };
     let wallet = || async {
         WalletService::create(
@@ -18162,6 +18191,7 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
         explorer: None,
         bridge: None,
         bridge_key: None,
+        lightning: None,
     };
     let first = offline("5c05", 9);
     let (made, created) = WalletService::create(
@@ -18263,6 +18293,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
         explorer: None,
         bridge: None,
         bridge_key: None,
+        lightning: None,
     };
     for incomplete in [
         network(Sequencing::L1, None, None),

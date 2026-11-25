@@ -82,10 +82,24 @@ pub struct LightningInvoiceInfo {
     pub description_hash: Option<Digest>,
 }
 
+/// The SHA-256 of LNURL-pay `metadata`, which an invoice made under it
+/// commits to as its description hash (LUD-06).
+pub fn lnurl_metadata_hash(metadata: &str) -> [u8; 32] {
+    bitcoin::hashes::sha256::Hash::hash(metadata.as_bytes()).to_byte_array()
+}
+
 impl LightningInvoiceInfo {
     /// Check the Lightning node's success evidence against the signed invoice.
     pub fn verifies_preimage(&self, preimage: &Digest) -> bool {
         bitcoin::hashes::sha256::Hash::hash(preimage).to_byte_array() == self.payment_hash
+    }
+
+    /// Whether this invoice may be one made under LNURL-pay `metadata`: it
+    /// commits to no description by hash, or to that metadata's SHA-256
+    /// (LUD-06).
+    pub fn commits_to_metadata(&self, metadata: &str) -> bool {
+        self.description_hash
+            .is_none_or(|hash| hash == lnurl_metadata_hash(metadata))
     }
 
     /// Whether the invoice has [`MIN_INVOICE_LIFETIME_SECS`] left at `now`:
@@ -827,6 +841,13 @@ mod tests {
             })
             .unwrap()
             .to_string();
+        let parsed = parse_lightning_invoice(&hashed, None, 0).unwrap();
+        assert!(parsed.commits_to_metadata("[]"));
+        assert!(!parsed.commits_to_metadata("[[]]"));
+        assert!(
+            checked.commits_to_metadata("anything"),
+            "no description hash"
+        );
         assert_eq!(
             parse_lightning_invoice(&hashed, None, 0)
                 .unwrap()

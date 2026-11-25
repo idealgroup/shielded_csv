@@ -2,7 +2,8 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
-explorer `:8130`, bridge `:8150`, and `glass faucet`'s own process `:8140`).
+explorer `:8130`, bridge `:8150`, and the own processes of `glass faucet`
+`:8140` and `glass lightning` `:8160`).
 A service closes a connection that takes over 30 s to send the head of a request
 (an idle keep-alive connection included), and answers `503` to a request that
 takes over 60 s: the services share the node's file descriptors, so connections
@@ -768,3 +769,414 @@ enough. The browser still verifies receipt of every returned coin.
 A missing endpoint on an older faucet remains unavailable; inspection never
 falls back to `/welcome` or schedules proof delivery. This additive read-only
 contract changes no signed, keyfile, consensus, or protocol encoding.
+
+## Lightning payout service
+
+`glass lightning` (`[lightning]`, default port `:8160`), a separate process from
+`glass node`: a Glass wallet of its own and an LND node, which pays Lightning
+for coins paid to it. The service publishes one standing payment request,
+naming no amount, on an address of its wallet, carrying the wallet's account
+identity. A wallet pays that request as an ordinary payment through the
+service's courier, with its payout instructions sealed with the coin as the
+coin's note ([courier messages](docs/spec.md#courier-messages)), so the coin
+pays the address those instructions derive
+([notes with coins](docs/wallet.md#notes-with-coins)), and need not stay
+online after that. Nothing is asked of the service, and nothing is kept by it, before
+a coin arrives. Once the service holds the coin preconfirmed (its pending
+handoff, with a receipt under the network's pinned publisher key), it pays the
+Lightning destination; if Lightning keeps failing, it returns the coin to the
+wallet's refund request. The service's operator is trusted with the coins in
+between: in this demo it is the operator who also runs the publisher and the
+bridge.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `OK` while payouts and refunds may be made; `503` with the reason as text while they are held: a pause (below), the wallet not yet known to be current, LND's payments not yet looked through to their end by the last completed pass, or the payout log not writable (from a failed write until restart). `/status` names the same reason as `paused`. |
+| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the routing fee the service pays at most on a payment (never taken from the amount), how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, and the standing request. |
+| `GET /address/{address}` | `{ address, min_msat, max_msat, metadata }`: a Lightning address's terms from its LNURL-pay service (the address lower-cased; its metadata verbatim), for a wallet to check and show before it pays. `422` with the reason as text when it does not resolve; `503` while 8 lookups are already under way, so that public lookups hold up no payment. For wallets that cannot ask the service themselves: a browser reads one only when its CORS headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin` twice. |
+| `GET /payouts/{withdrawal}` | `{ id, state, amount, destination?, invoice?, preimage?, fee_msat?, reason? }`, `Cache-Control: no-store` (on the `404` of a payout not known yet too, whose coin may arrive a moment later), by the coin that pays the withdrawal or else its first coin. `state` is `sending`, `paid` (with the invoice paid, its preimage and the routing fee in millisatoshis), `refunding` (once the coin can go back: credited, and due back, or its refund being made), `refunded` (its coin handed to the courier), `lost` (the payment to the service never landed) or `kept` (it cannot be returned: the operator's). A coin due back while still pending stays `sending`, its `reason` saying it goes back once the payment to the service lands: it may yet never land, and be `lost`, so its payer is not told it is coming back before it can. `reason` is why the coin is being returned or the last attempt failed, while it is not paid. `404` until a coin under the withdrawal arrives. |
+
+**Instructions.** A coin's note is JSON `{ withdrawal, to, amount, network,
+refund, metadata_hash?, salt }` (`glass_wallet::lightning::Instructions`):
+`withdrawal` 16 random bytes in hex, chosen by the wallet, which names the
+payout (the bytes, in whatever letter case: the service keeps and answers the
+id in lower case, and finds it by either spelling); `to` a Lightning address (lower-cased) or a canonical BOLT11 invoice;
+`amount` the sats paid over Lightning, the coin's own amount; `network` the
+Lightning network the payer took the service to pay on, as `/status` names
+it; `refund` a signed payment request of the wallet's, naming no amount,
+through the service's own courier; and, for an address, `metadata_hash`, the
+SHA-256 in hex of its LNURL-pay metadata as the payer took it, which keeps the
+note small whatever the metadata holds; and `salt`, 32 random bytes in hex,
+chosen by the wallet with the withdrawal and sent again on every retry of it,
+so the note, and the address it derives, cannot be guessed from the rest
+however few destinations it could name. Instructions without a salt are not
+read. The status of a withdrawal names its destination, so its id is the
+only thing that reads it.
+
+**Bound coins.** The standing request carries the service wallet's account
+identity (record 15, [payment requests](docs/protocol.md#payment-requests)),
+and its address's mailbox takes note-derived coins, so a coin paid to it
+with instructions pays not the request's own address but
+`Address::of_note(identity, exact note bytes)`, which only those bytes open;
+its handoff still goes to the standing request's mailbox. The service takes
+a coin as a payout only if it pays the address its note derives
+(`Wallet::derived_from_note`, from the address the coin pays and the note
+kept with it, held pending or credited). Any other coin it holds
+(one paid to the standing request's own address with instructions as an
+unbound note, say) is no payout, whatever its note says: it is returned,
+without a Lightning payment, to the refund request its note names if the
+service can pay that one, with the reason "the coin was not paid to the
+address its payout instructions derive", and kept, for the operator,
+otherwise. A coin is decided once, so one held pending that came with no
+note is not decided until it has a note or is credited: a coin to the
+standing address may come first without its note, which the wallet takes
+from a later handoff of it ([notes](docs/wallet.md#notes-with-coins)), and
+the refund request in that note is then the one it goes back to.
+
+What this gives the payer is a record that the coin it paid was committed to
+those exact instructions. Two disclosures check it, apart: revealing the
+coin's blind (the hash of the note) lets a third party verify that the coin's
+recipient opens under the service's published identity; verifying the
+Lightning destination and terms needs the exact note bytes, refund request
+included. Neither establishes that the Lightning payment settled (only the
+preimage the service returns goes as far as that), and the operator still
+controls the Lightning payment: binding the coin to its instructions does not
+make the service pay them.
+
+Publishing the identity has a cost to the service's own privacy. The identity
+enters the identifiers of coins the service's wallet sends, so a recipient of
+one of them (a refund) can verify a guess of the service's balance just after
+that refund, if the relevant public key and balance are known or guessable;
+one who can narrow both down can confirm the pair with their refund coin, and
+may thereby link the service to a ledger key. Publishing the identity alone
+does not reveal a balance at every refund. It reveals nothing of payers'
+identities or balances through this mechanism; a payer who discloses its
+payout note discloses the instructions in it. This is accepted for the payout
+account, which is a public service; a second account making the refunds would
+avoid it at the cost of another Glass payment before each refund, and is not
+built.
+
+**Startup check.** Before it serves, the service reads the standing request
+it will advertise as a payer reads it (its signature verified) and checks it
+against its own wallet: it carries that wallet's identity, its mailbox is of
+an address the wallet issued that takes note-derived coins, and a coin to the
+address the request derives for a test note is one the wallet's own receive
+rule takes at that mailbox. A service wallet whose first address does not yet
+take note-derived coins is opted in, and saved, before the request is signed.
+Any failure stops the service from starting: a request published with
+another identity, or on a mailbox that does not take such coins, would make
+every payout coin one the service's wallet cannot receive, neither paid out
+nor returned.
+
+**Coins.** Each coin is a record of its own, and the service decides on
+receipt, once, what it is for: a coin seen again, with whatever note, is the
+same coin. A coin pays its withdrawal if it pays the address its
+instructions derive (above) and they are well formed and match it: its amount within `min_sats`..`max_sats`; the
+service's Lightning network; an invoice of that network, unexpired, naming
+that amount or none, and not being paid by another withdrawal; an address
+with its metadata's hash; it is the first coin under its withdrawal that
+stands; and it fits under the day's cap. Any other coin is returned at once,
+without a Lightning payment, with the reason as the status's `reason`. A coin
+whose refund request is missing or unusable, or names another courier than
+the service's (a refund is posted only to the service's own courier, never to
+a place a payer names), cannot be returned and is kept, for the operator.
+Instructions the service cannot read (another build's) that name a usable
+refund request are returned, as "the coin's payout instructions could not be
+read"; the refund request is read on its own, so a malformed withdrawal id
+loses only the id. Without one they are kept, under the withdrawal the
+note names if it names a well-formed one, so their payer's status says
+`kept` and why. Coins found by one pull are taken
+in the order they were received, those already credited before those still
+pending, and judged at the time they were seen. A coin the service's wallet
+drops because its sigil can no longer land is `lost`: no new attempt is made
+for it and it is never returned (an attempt already under way is still
+followed), it counts toward no cap, and a later coin under the same
+withdrawal pays in its place. A lost coin found again after all (its handoff
+delivered once more) is returned once another coin of its withdrawal is paid
+or being paid: no attempt is recorded for a coin while another of its
+withdrawal is. The service rechecks the coin and its original UTC day's
+capacity when it records a new attempt. A paid or in-flight owner takes
+precedence in the withdrawal status. The payout log records the accepted Lightning
+network and requires that network on restart before issuing another invoice
+or looking up an in-flight payment. The log's first line names its format,
+the LND node it pays through and the Glass wallet whose coins it records, by
+the wallet's account identity in hex, the one its standing request carries
+(`{"event":"format","version":3,"node":…,"wallet":…}`, a coin's `received`
+record once per coin): a log of another format, node or wallet, one whose
+first line names no wallet (a format-3 log written before the wallet was
+named), or a whole line the service cannot read (the last one too; only a
+last line with no newline is torn and cut off), is refused at startup, before
+the standing request is signed, and neither replayed nor set aside, since it
+records payouts: an operator settles it. The wallet is named because a fresh
+wallet has no checkpoint (below) to hold the log to: opened with another
+wallet, the log's coins, which only its own wallet holds, would read as
+`lost`, any attempt under way would be failed, new payouts taken, and those
+coins never returned. A service wallet
+that holds coins it was paid, over a log that is missing or empty (a wallet
+restored without its log), refuses to start too, rather than take those
+coins for new ones and pay them out again. So does a log older than its
+wallet: each line is hashed onto a chain, and before any payment is sent or
+refund made the wallet is saved with the log's line count and chain head in
+its application data; a log that does not reach that point (an older copy
+restored, another service's) is refused, since it would pay again what it
+no longer records. A refused log, and a log refused for its last line, is
+left as it was, its torn last line too, for the operator to settle it by.
+
+**Restores.** Restoring the service's state (its wallet and payout log, from
+a backup or a snapshot, or a host whose storage lost acknowledged writes)
+is an operator's event, not one the service recovers from by itself: its
+files then remember less than LND and the ledger, which a restore does not
+rewind. The service tells when they are behind, and pauses: it still takes
+coins in and answers status, but makes no Lightning payout and no refund,
+`/health` answers 503 with the reason and `/status` names it (`paused`), so
+that a wallet pays nothing new through it. It pauses when:
+
+- the wallet is an older copy of its account: the ledger holds a sigil
+  under its next key (a refund made after the copy was taken), asked on
+  every pass, so a refund that lands after the service started is found
+  too (while the wallet's own sigil is pending the last answer stands, and
+  a service that starts with one pending waits). Every proof service is
+  asked for such a sigil first, so one that lags behind another proves
+  nothing over it. The wallet is told current only then, and only on
+  proof, a range non-inclusion proof as a payment is signed on, that the
+  key is unspent from the wallet's anchor to a root the validator attests
+  and no older than the newest tip any proof service names: a service
+  that lags (an archive behind a vRPC that has pruned the publication,
+  say), serves nothing, or not that far back proves nothing, and one whose
+  tip cannot be read, or that names none, leaves the newest tip unknown,
+  and the service holds. A service whose tip is behind the wallet's own
+  root, as that root's history shows, holds nothing up.
+  It needs an archive, which
+  keeps the ledger's whole history, so that a wallet whose last payment is
+  older than a vRPC's retention is proven current too;
+- LND holds a payment carrying a coin's tag at a hash the log records the
+  coin's attempt at as failed (a pasted invoice, or an address handing an
+  invoice out again, keeps its hash, so a later attempt's outcome is not in
+  the part of LND's listing still to be read): asked about every hash a
+  coin was attempted at, and a pasted invoice's own, before the coin goes
+  back (outside the wallet's lock, on a loop of its own so the mailboxes are
+  pulled meanwhile, the credited coins due back a few a pass in turn, each
+  judged again once the lock is taken), before each new attempt at the coin,
+  and when an attempt finds an invoice paid;
+- LND holds a payout carrying this service's tag, paid or under way, that
+  the log records as no attempt of the coin the tag names (one made after
+  the log was copied; a hash another coin was attempted at does not
+  account for it, while any attempt of that coin does). Every
+  payout carries a tag of the coin that funds it as a first-hop custom
+  record (type `0x676c6173`, odd, so a peer that does not know it ignores
+  it; a hash of the coin's identifier, so the operator can tell which coin
+  it paid, with or without the log). The record reaches LND's channel peer
+  on the first hop: an intermediary on a routed payment, but the payee
+  itself on a direct channel, which then sees the tag, opaque but the same
+  across the coin's attempts. The service looks through LND's payments
+  (`GET /v1/payments`, by payment index from a cursor the log keeps,
+  starting at LND's first payment, without route data where LND can leave
+  it out, as when asking LND's latest index, and with its route histories
+  skipped while reading where LND cannot, a few pages per pass, each within
+  the response limit, a page too large, with or without its route histories, asked again smaller) and logs each tagged one; a pass that does not
+  read the listing to its end (a failed request, an error envelope even
+  with 200, `payments` of the wrong type) leaves new attempts and refunds
+  waiting until one does.
+
+A pause is kept in the payout log (`{"event":"paused",…}`), so a restart
+is paused at once, and a pause whose evidence a vRPC no longer serves, or
+that LND was asked about once, does not lift with it. Until the wallet is
+known to be current and the last completed pass read LND's payments to
+their end (a pass under way does not hold), and while the payout log
+cannot be written, payouts and refunds are held too, and `/status`
+(`paused`) and `/health` (503) say so, so that a wallet pays nothing new
+meanwhile. Each new attempt and refund is authorised again under the lock
+it is recorded under, so a pause found while it was being prepared stops
+it, and once more at the submission boundary, after the checkpoint is
+saved (below), so a pause or hold that begins while the save waits stops it
+too.
+
+The operator settles a pause by putting back the newer wallet and log, if
+they exist, or by settling the coins with LND and the ledger by hand and
+starting over with a new wallet and log. A new log looks through LND's
+payments from the first, so over the same LND it pauses on the earlier
+wallet's payouts; `glass lightning --skip-lnd-history` goes on from LND's
+latest payment instead (`{"event":"settled","to":…}`), and no payout LND
+made up to it pauses the service: the operator's word that those are
+settled. It is refused over a log that holds a coin, which may have paid
+one of them, and taken over one that holds none, though it has looked and
+paused on them, since no attempt of such a log can account for them; a
+pause the log records (the wallet an older copy of its account) stands. A
+wallet set aside by the service itself (below) needs no such word: the
+wallet made in its place starts its log at LND's latest payment. The service has no
+other command that marks a pause settled. The log is bound to the LND node it pays through, so
+the service refuses to start over another node, whose history says nothing
+of its payouts, and to the wallet whose coins it records, so it refuses to
+start with another wallet, which holds none of them. The service needs LND 0.18.4 or later (first-hop custom
+records), and asks without `omit_hops` (LND 0.21) in smaller pages where
+LND refuses it. Two compound cases are not caught: a wallet restored from
+a backup taken before it was first paid, with its log lost too, over an
+LND node other than the one that paid (nothing then records which node
+that was); and a restore made while a refund the newer state sent is still
+landing, if the payer hands that coin over again before it lands (the
+pause follows once it does). The operator who restores settles these by
+hand.
+
+**Caps.** `[lightning] min_sats` (default 100), `max_sats` (20 000) and
+`daily_sats` (500 000) bound what is paid out. The day's cap counts the coins
+received to pay their withdrawals, by the UTC day they arrive on, a returned
+or lost one not at all; a coin that arrives when the day is full is returned. What LND
+can pay bounds it further: a payment it cannot route is returned. There are no
+quotes, so there is nothing to reserve or flood: the service holds a record
+only for a coin it was paid, and pulls one mailbox. That one mailbox is
+shared by every payer, under the courier's `mailbox_cap`: while it is full
+(more handoffs than the cap between two pulls, or posts by anyone, since a
+courier takes opaque posts), a payment to the service is made but its
+handoff is refused, and the wallet hands it over again later
+(`deliver_completed`, or `wallet withdrawals`), so it is paid late, not lost.
+
+**Paying.** A pasted invoice is paid as it is. A Lightning address's
+service is asked for a fresh invoice of exactly the amount on every attempt,
+checked as `crates/node/src/lnurl.rs` checks one (signature, network, amount,
+description hash against its metadata, a minute of lifetime left), so an
+address never expires. An address is paid only under the metadata its
+instructions name: an invoice fetched under other metadata fails the attempt.
+Before each payment is sent, its invoice and hash are logged with the LND node
+it is sent from and the fee limit it is sent under; after a lost answer or a
+restart the payment is looked up by its hash on that node, under that limit,
+never sent again, and a new invoice is fetched only once LND has said the last
+one failed (or, a minute after the payment was handed to LND, that it never
+saw it: gRPC's
+NOT_FOUND from its payment tracking; any other 404, a proxy's or a missing
+route's, is an error and leaves the attempt under way). LND keeps one payment
+per hash, and a new send of a hash whose payment failed replaces it, so a
+failed payment it holds of the attempt's hash for another amount (an invoice
+naming no amount, tried at another by an earlier coin) is not this
+attempt's: until this attempt reaches LND, if it ever does, that is what LND
+answers, and it counts as LND having never seen the attempt, under the same
+minute's wait. The minute runs from the moment just before the send, after
+every check, not from when the attempt was logged, which can be minutes
+earlier (below); it is not logged, so after a restart an attempt logged as
+under way gets its minute from its first lookup in the new run, which is
+after anything the earlier run handed LND. A failed payment of the very amount may be an earlier
+attempt's too (another coin's, of the same invoice), and nothing ties it to
+this send, so a failure found by looking up waits out that minute as well
+before it stands; one LND answers to the send itself stands at once. A
+payment of another amount that succeeded or is under way is an error, and
+leaves the attempt under way. A payment's record,
+looked up or listed, is read without its route history (`htlcs`, every
+attempt and its hops, still checked as JSON), within the response limit, so a
+payment with many attempts is still looked up and listed. A payment LND finds
+paid settles the attempt only if it carries the coin's payout tag: the
+attempt may never have been sent (a stop between logging it and sending it),
+and a payment of the invoice made through the node outside the service is
+not the coin's, so without the tag the attempt stays under way for the
+operator. The log is bound to
+its node (see above), and a lower fee limit does not hide a payment that
+already succeeded. Before an
+invoice is taken for a new attempt LND is asked whether it holds a payment of
+its hash, paid or under way, of any amount (staging's LND also served the
+bridge): with no payout tag of the withdrawal (one with it was taken for the
+coin's attempt above), such an invoice is not this coin's, and the attempt
+fails without sending. No two coins pay one payment hash. Attempts run one task per coin, so
+a slow payment holds up no other, at most 16 under way at once: a backlog
+(after a restart or a routing outage) is worked through in turn, the coins a
+pass had no room for first in the next, rather than started all together.
+They back off from 5 s, doubling, to two minutes between failures.
+
+An attempt is logged, then the wallet saved with the log's new end, then
+the payment sent. The save waits for the service's wallet, which the
+mailbox pull, the check that the wallet is current (each proof service
+asked) and the refund pass (ratchet, payment, publication and courier
+deliveries) each hold across their network calls. Each call is bounded
+(30 s, after a 10 s connect), but a pass makes several, so a slow or hanging
+courier, publisher or proof service can hold an attempt back for minutes.
+An address's invoice is fetched with only a minute of lifetime required, so
+it may expire while the service waits.
+
+A refund is logged the same way, then the wallet saved, then the payment
+made. Both are authorised at the submission boundary, after the save and
+just before the call that hands them over, by the same judgement that
+allowed them to be logged (`Payouts::authorise`), so no condition is
+checked before the save and forgotten after it. For a payout: its coin is
+still held and still paid by this attempt, its retry window is open, no
+other coin of its withdrawal is paid or being paid, the day's cap holds,
+nothing holds or pauses payouts, its invoice has not expired, and no other
+coin's attempt or payment LND holds has its hash. For a refund: its coin is
+credited, due back and logged as this payment, LND was asked about every
+hash the coin was attempted at, and nothing holds or pauses refunds. A
+payout refused there is failed, never sent, and the next attempt judges the
+coin afresh (an expired invoice is fetched again; a closed window sends the
+coin back once credited). Refunds refused there are not made, none of them,
+since they are the wallet's next payments in the order logged; each is
+recorded as not made (`{"event":"unrefunded",…}`) at once, so its coin goes
+back on a later pass, counted once, when nothing holds refunds.
+
+A window remains between that judgement and LND, or the wallet, taking the
+call, as both are awaited and no lock spans them. The wallet is held
+through a refund's payment, and through a payout's judgement up to its
+send, then let go so that a send, which LND may take half a minute to
+answer, holds up no other loop; whether the wallet is current is decided
+only while the wallet is held. So in that window only a pass through LND's
+payments, or another coin's attempt looking up its own hashes, can record a
+pause, and, for a payout, a pull drop its coin. The call going ahead
+then pays nothing twice: it was logged and the wallet saved before the
+judgement, so a payout sent is one of the log's attempts, looked up by its
+hash and tag and never sent again, its coin never refunded while it is
+under way, and a refund made is the wallet's payment the log names, checked
+against its history. The pause stands, for the operator to settle with a
+log that records what was made. A payout sent for a coin dropped in that
+window is the loss any payout on preconfirmation risks: the coin could as
+well be dropped just after LND took the payment.
+
+**Refunds.** A coin that pays its withdrawal is returned only while no payment
+of it is under way or unknown, once its retry window is over: `[lightning]
+retry_secs` (default 600) from when it was received, or a pasted invoice's
+expiry if that is sooner. A coin is returned only once it is credited (its
+sigil landed): one held only preconfirmed may yet fail to land, and its refund
+is never paid from other coins. The refunds due are made together, as one
+payment of the service's wallet to each refund request, and delivered through
+the courier: the wallet takes the refund the next time it pulls its mailboxes.
+A refund counts as made (`refunded`) only once its coin is handed to the
+courier; until then it is `refunding`, and the delivery is retried.
+Refunds are made on one loop and carried on (published, delivered, ratcheted)
+on another. Before a coin goes back LND is asked about every hash it was
+attempted at, for up to 16 coins a pass, and a lookup that times out holds
+that pass up; carrying on asks LND nothing, so a refund the wallet has
+already signed is published and delivered meanwhile, and a slow LND delays
+only the making of new refunds.
+
+**Persistence.** Each step of each coin is appended to `wallet/payouts.jsonl`
+under `[lightning] data_dir`, and synced, before it takes effect; the log is
+replayed on start. A torn last line, from a crash mid-append, was never in
+effect and is cut off before the log is appended to, so the next record is a
+line of its own. A coin's note is kept with it in the service's wallet, taken
+in the same save as the coin. A refund is logged as the payment of the
+wallet's it will be, before it is made, and checked against the wallet's
+history after, so it is made once. Like the faucet's, the payout wallet set
+aside for a newer keyfile format, or for a network started anew, takes its
+log with it: its coins' refunds are then the operator's to make. The payouts
+LND made before are that wallet's, which no attempt of a new log could
+account for, so the wallet made in its place starts its log at LND's latest
+payment, as `--skip-lnd-history` does, and the service says so, naming
+where the old directory went. This is done only over a wallet the service
+has just set aside: a data directory with no wallet looks through LND's
+payments from the first, and a wallet holding coins without its log refuses
+to start (above). The setting aside is recorded in `lightning.set-aside`
+in the data directory, written and synced before the rename and naming
+where the wallet goes, and removed only once the new log's cursor is
+synced. A start stopped in between (LND unreachable, say) leaves the
+record, and the next start writes the cursor; one stopped before the rename
+leaves the wallet in place, which is set aside again. The record is taken
+up only while it names a directory that is there and the new log has no
+cursor (one that has took it already, and the record is dropped), so it
+lets no later log skip LND's payments. The data directory's lock (`lightning.lock`) is
+held for as long as the service runs, so a second start, of a newer binary say,
+cannot set the running wallet aside. The wallet's courier is `[lightning]
+courier` when set, otherwise the network's: the one the standing request
+names, refunds go through and its mailbox is pulled at.
+
+**Lightning node.** `[lightning.lnd]` takes the same `endpoint`,
+`macaroon_file`, `tls_cert` and `fee_limit_sats` (default 10) as LND does
+for the bridge (see [Lightning payouts](#lightning-payouts) for its TLS and
+Mutinynet setup), and `[lightning] network` names its network. Bitcoin mainnet is
+allowed here, and only here: what is paid for is unbacked demo issuance,
+which mainnet sats are paid for out of the operator's own channels, within
+the caps. On Mutinynet (`da = "mutinynet"` with `network = "signet"`), LND's
+tip is also checked against the DA backend, which tells Mutinynet from other
+signets.

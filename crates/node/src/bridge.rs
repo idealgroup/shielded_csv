@@ -2800,7 +2800,7 @@ mod tests {
             .route("/v2/router/track/{hash}", get(move || {
                 let paid = lookup_paid.clone();
                 async move {
-                    if !paid.load(Ordering::SeqCst) { return StatusCode::NOT_FOUND.into_response(); }
+                    if !paid.load(Ordering::SeqCst) { return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":5,"message":"payment isn't initiated"}))).into_response(); }
                     Json(serde_json::json!({"result":{"payment_hash":hex::encode(hash),"value_msat":"5000000","payment_preimage":hex::encode(preimage),"fee_msat":"1000","status":"SUCCEEDED"}})).into_response()
                 }
             }))

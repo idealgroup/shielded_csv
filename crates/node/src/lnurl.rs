@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::Network;
-use glass_core::claim::withdrawal::parse_lightning_invoice;
+use glass_core::claim::withdrawal::{MIN_INVOICE_LIFETIME_SECS, parse_lightning_invoice};
 use glass_core::resource::value::Value as Sats;
 use serde::Serialize;
 use serde_json::Value;
@@ -135,6 +135,20 @@ impl Lnurl {
         network: Network,
         now: u64,
     ) -> Result<AddressInvoice, String> {
+        self.invoice_lasting(address, sats, network, now, MIN_INVOICE_LIFETIME_SECS)
+            .await
+    }
+
+    /// [`Self::invoice`], with `min_lifetime` seconds of lifetime required
+    /// instead of ten minutes: what a payer that pays at once needs.
+    pub async fn invoice_lasting(
+        &self,
+        address: &str,
+        sats: u64,
+        network: Network,
+        now: u64,
+        min_lifetime: u64,
+    ) -> Result<AddressInvoice, String> {
         let pay = self.pay_request(address).await?;
         let msat = sats.checked_mul(1_000).ok_or("the amount overflows")?;
         if msat < pay.min_msat {
@@ -160,8 +174,13 @@ impl Lnurl {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("{} sent no invoice", pay.address))?;
         let info = parse_lightning_invoice(pr, Some(network), now)
-            .and_then(|info| info.check_lifetime(now).map(|()| info))
             .map_err(|e| format!("{}: {e}", pay.address))?;
+        if info.expires_at.saturating_sub(now) < min_lifetime {
+            return Err(format!(
+                "{}: the Lightning invoice expires too soon",
+                pay.address
+            ));
+        }
         info.check_amount(Sats(sats))
             .map_err(|_| format!("{} sent an invoice for another amount", pay.address))?;
         if info.amount_msat.is_none() {

@@ -2584,7 +2584,7 @@ async fn run_bitcoin(
         .and_then(|bridge| bridge.lightning.as_ref())
     {
         Some(config) => Some(
-            Lnd::connect(config, &backend)
+            Lnd::connect(config, backend.network(), Some(&backend))
                 .await
                 .context("connecting bridge Lightning node")?,
         ),

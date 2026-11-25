@@ -150,6 +150,10 @@ pub struct NetworkArgs {
     /// bridge's acknowledgement against it. Defaults to `[bridge] pubkey`.
     #[arg(long)]
     bridge_key: Option<String>,
+    /// Lightning payout REST endpoint: where `withdraw` pays Lightning
+    /// through. Defaults to `[lightning] addr`.
+    #[arg(long)]
+    lightning: Option<String>,
 }
 
 impl NetworkArgs {
@@ -203,6 +207,7 @@ impl NetworkArgs {
                 .or(file.bridge.pubkey.clone())
                 .map(|key| parse_key("--bridge-key", &key))
                 .transpose()?,
+            lightning: self.lightning.or(file.wallet_lightning()),
         })
     }
 }

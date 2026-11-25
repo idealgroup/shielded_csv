@@ -219,6 +219,9 @@ pub struct Network {
     /// The bridge's x-only key, which its acknowledgements are checked
     /// against. Required to withdraw.
     pub bridge_key: Option<XOnlyPublicKey>,
+    /// The Lightning payout REST endpoint, which pays Lightning for coins paid
+    /// to it (`glass lightning`); `None` pays no Lightning.
+    pub lightning: Option<String>,
 }
 
 impl Network {
@@ -4860,11 +4863,15 @@ impl<P: AccountProver> WalletService<P> {
     /// Replace the application data (at most [`crate::MAX_APP_DATA_BYTES`], else
     /// [`WalletError::AppDataTooLarge`]) and save it, which makes a backup
     /// due like any other change. The backup is encrypted under a key the
-    /// seed derives, as is everything in it.
+    /// seed derives, as is everything in it. Data already held returns once
+    /// storage is known to hold it durably ([`Self::ensure_saved`]): after a
+    /// save that failed, the running wallet may hold data storage does not,
+    /// and a caller that goes ahead on the answer must not be told it is
+    /// saved.
     pub async fn set_app_data(&mut self, data: Vec<u8>) -> Result<(), Error> {
         self.settle().await?;
         if data == self.wallet.app_data() {
-            return Ok(());
+            return self.ensure_saved().await;
         }
         let before = self.wallet.clone();
         self.wallet.set_app_data(data)?;
@@ -7129,6 +7136,48 @@ impl<P: AccountProver> WalletService<P> {
         })
     }
 
+    /// Whether this wallet is an older copy of its account ([`Error::StaleWallet`],
+    /// told without signing anything): the ledger holds a sigil under its next
+    /// key, which only a newer state of the account (a copy that went on, or the
+    /// state a backup was made before) could have published. Every proof
+    /// service is asked for a publication under the key first, so one that
+    /// lags behind another, its tip before the publication, proves nothing
+    /// over it. Told current only then, and only on proof: a range
+    /// non-inclusion proof, as a payment is signed on, that the key is
+    /// unspent from the wallet's anchor through a root the validator attests
+    /// and no older than the newest tip any proof service names (tiled from
+    /// the vRPC, or the archive past its retention). A service that lags,
+    /// serves nothing, or not that far back proves nothing, and one whose
+    /// tip cannot be read leaves the newest tip unknown. Neither is an
+    /// error, which the caller holds on. A wallet with a sigil of its own
+    /// pending is not told stale here, as that sigil may be the one under
+    /// the key; one that conflicts with it is told when it is published or
+    /// ratcheted on ([`Error::SpentByAnotherCopy`]).
+    pub async fn behind_its_account(&self) -> Result<bool, Error> {
+        if self.wallet.ratchet_pending() {
+            return Ok(false);
+        }
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc, validator and validator_url are required to tell whether a wallet is an \
+             older copy of its account",
+        ))?;
+        if Self::account_key_published(&proofs, &self.wallet).await? {
+            return Ok(true);
+        }
+        let window = self.network.consensus.uniqueness_window;
+        let (range, extension) = proofs
+            .range_to_freshest(
+                &self.wallet.next_nullifier(),
+                &self.wallet.anchor(),
+                &self.wallet.ledger_state(),
+                window,
+            )
+            .await?;
+        self.wallet
+            .verify_lifetime_uniqueness(&range, &extension.tip, window)?;
+        Ok(false)
+    }
+
     /// A publication blocks this account only within the lifetime of its key.
     async fn account_key_published<Q: AccountProver>(
         proofs: &Proofs,
@@ -8008,6 +8057,7 @@ mod tests {
             explorer: None,
             bridge: None,
             bridge_key: None,
+            lightning: None,
         };
         let wallet = Wallet::generate_at_with_window(
             &mut rand::make_rng::<StdRng>(),
