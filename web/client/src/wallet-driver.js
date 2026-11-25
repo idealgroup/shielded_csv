@@ -107,7 +107,9 @@ export function createWalletDriver({
           outcome = "made";
           return payment;
         } catch (error) {
-          if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
+          if (error?.reviewPayment) {
+            outcome = "unknown";
+          } else if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
             // WalletService names persisted coins even if reading history
             // has failed, so this attempt must not be made again.
             outcome = "made";

@@ -14,10 +14,10 @@ function sharedWallet({ pay, history } = {}) {
       assert.equal(held, true, "outcome evidence is read under the wallet lock");
       return history ? history(rows) : rows.map((row) => ({ ...row }));
     },
-    pay: async (items) => {
+    pay: async (items, timeout) => {
       assert.equal(held, true);
       calls++;
-      return pay ? pay(items, rows) : { ids: items.map((_, i) => i + 10) };
+      return pay ? pay(items, rows, timeout) : { ids: items.map((_, i) => i + 10) };
     },
   };
   const locked = (operation) => {
@@ -226,4 +226,13 @@ test("the browser defers direct handoffs until sharing", async () => {
   await driver.payMany([{ to: "via-courier", amount: 2 }, { to: "direct", amount: 3 }]);
   assert.deepEqual(seen.map(({ manual }) => manual), [true, false, true]);
   assert.ok(seen.every((item) => !Object.hasOwn(item, "download")));
+});
+
+
+test("a payment requiring reconciliation keeps its intent despite unchanged history", async () => {
+  const b = sharedWallet({ pay: async () => {
+    throw Object.assign(new Error("Review payment history"), { reviewPayment: true });
+  } });
+  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  assert.equal(error.paymentOutcome, "unknown");
 });

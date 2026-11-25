@@ -42,6 +42,89 @@ ever; if the sigil still does not land it fails with why the resend failed,
 else `PublicationPending`. With a zero timeout it sends nothing and fails
 with `PublicationPending`.
 
+An interrupted `pay` can be recovered while its attempt record is still durable. The process can be
+killed, or a browser tab closed, anywhere between the save that holds the
+coins and the return: while the publisher is asked for its consensus, while
+the exclusion range is fetched, or in the pauses before a resend. Nobody was
+then told how the payment stood, and the keyfile may hold coins no sigil
+covers, which the wallet's next sigil would pay together with a repeat's. So
+the save that holds a `pay`'s coins also records the payment as under way
+(`PaymentAttempt`: its payment ids, the account state, blind and proof from
+before the coins, and the paid-request tombstones as they were before it, which an
+unmade payment puts back whole, in their order), and
+the record is dropped,
+with one more save, immediately before returning its result. The running
+wallet keeps the record until storage is known to hold that save
+(`drop_payment_record`), so a caller that stops waiting during the save
+leaves the record for the running wallet to act on, as a reopen of what
+storage holds would. A save that reports failure never counts as made, even
+if storage reads back what it wrote (a keyfile renamed into place whose
+directory could not be synced may come back old after a power loss): the
+record stays and the outcome is uncertain (`Error::PaymentOutcomeUncertain`).
+A caller can also stop after storage wrote that save and before it finished,
+leaving storage with the coins and no record. So a payment the running wallet
+unmade for a caller that stopped waiting is saved, unmade, before the next
+call that can save the wallet or back it up (`settle`: `pay`, `withdraw`,
+`publish`, `ratchet`, `receive`, issuing an address, changing contacts and
+the rest, before it changes anything), and
+storage agrees with it again. A caller can
+also stop while the save of a freshly signed sigil is under way, and storage
+may or may not hold the sigil. The next of those calls reads storage back
+first: a sigil storage holds stands, as after a process killed once its sigil
+was saved, and that call is refused once with `Error::PaymentInterrupted`; a
+sigil storage does not hold went nowhere (it is submitted only after it is
+saved), so the payment is unmade and saved so. Storage is read with the
+configured prover, as a reopen would read it. Storage that cannot be read, or
+holds a keyfile that does not decode, fails the call and leaves the question
+for the next, as does a caller that
+stops waiting for that read. No save writes the sigil while the question is
+open: one that would is refused (`Error::PaymentOutcomeUncertain`) unless
+storage already holds it.
+A caller that loses the result after this save must reconcile its payment history before resending. A
+record found later is of a `pay` that stopped part-way, since a wallet is
+opened only under its storage's lock (the keyfile's lock file, the browser's
+Web Lock across tabs):
+
+- **Nothing was signed.** `WalletService::open` unmakes the coins
+  (`Wallet::unmake_payment`): the account goes back to the recorded state and
+  proof, the transfers and their coins go, and the requests they paid are
+  listed again. The balance and history are then as before the `pay`, and
+  making it again pays once. Dropping the payment future also restores the
+  unsigned account in memory before another operation can use the service. The unmade wallet is a later revision held in memory; the next
+  save stores it, and until then every open unmakes the coins again. Coins
+  are unmade only if the wallet is exactly the recorded state plus those
+  coins: no sigil pending, the payments its newest transfers and newest sent
+  coins, none finalised or a withdrawal, the anchor and received coins
+  unchanged, and the recorded state verifying under its proof and committing
+  to the sent coins that are left. Anything else is treated as signed.
+- **A sigil was signed.** `publish` saves the signed sigil, with the coins
+  and the record, before it submits it, so a sigil that could have reached
+  the publisher is always in the keyfile and its coins are never unmade: no
+  state exists in which a signed sigil is out and the wallet still takes the
+  coins for unsigned. A sigil signed in memory whose save did not happen
+  never left the process. The payment stands, in history as any other, and
+  `publish` and `ratchet` (the browser wallet's cycle) carry it on. The next
+  `pay` is refused once, making nothing, with
+  `Error::PaymentInterrupted { ids }` naming the payments that stand; the
+  refusal drops the record, so a `pay` after it is a deliberate second
+  payment and goes ahead. The refusal is the answer whatever the save that
+  drops the record does: a save that fails leaves the record, and the next
+  `pay` is refused once more, still making nothing. The browser binding's error for it carries no
+  `paymentIds`: this attempt made nothing.
+
+A failure to save the completed attempt reports an uncertain outcome. The browser
+reports the payment's outcome as unknown and offers no retry. Nothing is awaited between that save
+and the return, so a caller cannot be stopped after the record is gone and before
+it has the answer: the paid requests leave the list at once, and their courier
+entries are deleted by the next pull, which finds them tombstoned. A caller
+stopped inside that save itself can still lose the answer with the record gone.
+`pay_deferred` records nothing: the faucet keeps
+its own record of each payout against the wallet's history, and after a
+restart publishes the coins it finds there. `withdraw` records nothing either:
+a withdrawal killed before its sigil was signed is not unmade, and its coin,
+kept with its opening ([Withdrawals](#withdrawals)), is finalised by the
+wallet's next sigil.
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
@@ -1517,7 +1600,8 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 35 for consensus version 21. Older
+format 36, which adds the record of a payment a `pay` is making. Format 35
+is for consensus version 21. Older
 formats are refused and a wallet
 is created anew.
 
@@ -2213,7 +2297,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 35 drops the finalised index from the
+Wallet keyfile and backup format 36 adds the record of a payment a `pay`
+is making, kept until it has returned. Format 35 drops the finalised index from the
 account state, its commitment and the account proof; the wallet reads the
 finalised count off the last finalisation it keeps. Format 34 holds coins and
 history that pay version-20 addresses, the blinded ID alone. Format 33 holds
@@ -2242,7 +2327,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 34.
+record and require format 36.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

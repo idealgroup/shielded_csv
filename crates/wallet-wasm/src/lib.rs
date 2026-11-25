@@ -253,6 +253,13 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
     }
+    if matches!(
+        e,
+        glass_wallet::service::Error::PaymentInterrupted { .. }
+            | glass_wallet::service::Error::PaymentOutcomeUncertain
+    ) {
+        let _ = js_sys::Reflect::set(&value, &"reviewPayment".into(), &true.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
