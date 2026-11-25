@@ -91,15 +91,13 @@ impl<P: AccountProver> WalletService<P> {
         index: u32,
         courier: Option<&String>,
     ) -> Result<PaymentRequest, Error> {
-        Ok(self.wallet.signed_request(
+        Ok(self.wallet.signed_card(
             self.network.chain,
             index,
             courier
                 .or(self.wallet.contacts().courier())
                 .or(self.network.courier.as_ref())
                 .cloned(),
-            None,
-            None,
         )?)
     }
 
@@ -140,7 +138,7 @@ impl<P: AccountProver> WalletService<P> {
             return Err(Error::WrongNetwork);
         }
         self.check_request(card)?;
-        if card.amount.is_some() || card.memo.is_some() {
+        if !card.card {
             return Err(Error::NotACard);
         }
         if self.wallet.index_of_mailbox(card.mailbox()).is_some() {
@@ -775,8 +773,7 @@ impl<P: AccountProver> WalletService<P> {
         if card
             .check_scope(self.network.chain, self.network.id())
             .is_err()
-            || card.amount.is_some()
-            || card.memo.is_some()
+            || !card.card
             || time <= contact.applied_at
             || self.wallet.index_of_mailbox(mailbox).is_some()
             || self

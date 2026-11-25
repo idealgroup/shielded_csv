@@ -438,6 +438,17 @@ fn sealed_message(to: &MailboxOpening, message: &CourierMessage) -> Vec<u8> {
     glass_wallet::message::seal_message(Chain::Local.hrp(), to, None, message).unwrap()
 }
 
+/// `from`'s contact card on its address `index`: a request for any amount,
+/// marked as a card.
+fn card_at(from: &WalletService, index: u32) -> PaymentRequest {
+    PaymentRequest {
+        card: true,
+        ..from.request_at(index, None, None).unwrap()
+    }
+    .signed(&from.wallet().mailbox_key(index))
+    .unwrap()
+}
+
 /// A plain introduction of `from`'s address `index`, carrying its card and no
 /// request, sealed to the public card `to` and authenticated under the card's
 /// key.
@@ -447,7 +458,7 @@ fn sealed_introduction(from: &WalletService, index: u32, to: &MailboxOpening) ->
         to,
         Some(&from.wallet().mailbox_key(index)),
         &CourierMessage::Introduction {
-            card: from.request_at(index, None, None).unwrap(),
+            card: card_at(from, index),
             request: None,
             attribution: Vec::new(),
         },
@@ -3021,13 +3032,66 @@ async fn contacts_introduce_each_other_request_and_pay() {
     let carol = fresh_wallet(&network).await;
     let mut dave = fresh_wallet(&network).await;
     let pending = dave
-        .add_contact("carol".into(), &carol.request_at(0, None, None).unwrap())
+        .add_contact("carol".into(), &card_at(&carol, 0))
         .await
         .unwrap();
     assert!(matches!(
         dave.cancel_contact_request(pending, [0; 32]).await,
         Err(Error::ContactPending(_))
     ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The flow that once lost a request: Alice shows Bob an any-amount request
+/// with no message, which names no more than a card does, and Bob pastes it
+/// into Add contact. It is refused as a card, rather than making a contact
+/// whose requests would go, as introductions, to an address Alice reads none
+/// on. Her public card is the card to add, and Bob's request reaches her.
+#[tokio::test]
+async fn a_payment_request_pasted_as_a_card_is_refused_so_no_request_is_lost() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+
+    let shown = alice.new_request(None, None).await.unwrap();
+    assert!(shown.amount.is_none() && shown.memo.is_none() && !shown.card);
+    assert!(matches!(
+        bob.add_contact("alice".into(), &shown).await,
+        Err(Error::NotACard)
+    ));
+    assert!(bob.contacts().is_empty());
+
+    // What the refusal spares Bob: an introduction posted to the request's
+    // address, as such a contact's request would be, is never listed.
+    bob.new_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 1;
+    glass_wallet::courier::CourierClient::with_transport(
+        shown.courier.as_ref().unwrap(),
+        ReqwestTransport::shared(),
+        Chain::Local.hrp(),
+    )
+    .unwrap()
+    .post(
+        &shown.opening,
+        &sealed_introduction(&bob, index, &shown.opening),
+    )
+    .await
+    .unwrap();
+    let _ = alice.receive(Origin::Courier).await;
+    assert!(alice.introductions().is_empty());
+
+    let card = alice.public_card().await.unwrap();
+    assert!(card.card);
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let asked = bob
+        .send_contact_request(id, Some(Value(3)), Some("tickets".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let [introduction] = alice.introductions() else {
+        panic!("one introduction");
+    };
+    assert_eq!(introduction.requests[0].request, asked);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3137,9 +3201,7 @@ async fn an_introduction_not_authenticated_under_its_card_is_refused() {
     let mut carol = fresh_wallet(&network).await;
     let public = bob.public_card().await.unwrap();
     let id = alice.add_contact("bob".into(), &public).await.unwrap();
-    let hers = alice
-        .request_at(alice.contact(id).unwrap().mine[0], None, None)
-        .unwrap();
+    let hers = card_at(&alice, alice.contact(id).unwrap().mine[0]);
     let asking = carol.new_request(Some(Value(9)), None).await.unwrap();
     let hrp = Chain::Local.hrp();
     let carols_key = carol.wallet().mailbox_key(0);
@@ -3234,7 +3296,7 @@ async fn a_payment_carries_the_payers_card_only_when_sharing_is_on() {
 
     // The same coin posted again with a card authenticated under another key
     // is dropped; under the card's own key it is kept.
-    let card = carol.request_at(0, None, None).unwrap();
+    let card = card_at(&carol, 0);
     let carded = |sender: &glass_core::resource::id::PrivateKey| {
         glass_wallet::message::seal_message(
             hrp,
@@ -4629,7 +4691,7 @@ async fn an_introduction_must_name_a_courier() {
     assert_eq!(carol.wallet().addresses_issued(), issued);
 
     let public = alice.public_card().await.unwrap();
-    let card = carol.request_at(0, None, None).unwrap();
+    let card = card_at(&carol, 0);
     assert_eq!(card.courier, None);
     courier
         .post(
@@ -4694,8 +4756,8 @@ async fn a_courier_url_is_validated_where_it_is_set() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A card names no amount or memo; a request from two contacts is listed for
-/// each.
+/// A card is a request marked as one, naming no amount or memo; a request
+/// from two contacts is listed for each.
 #[tokio::test]
 async fn cards_are_checked_and_requests_are_listed_per_sender() {
     let (_nodes, courier, dir, network) = contact_fixture().await;
@@ -4713,6 +4775,15 @@ async fn cards_are_checked_and_requests_are_listed_per_sender() {
         alice.add_contact("dave".into(), &asking).await,
         Err(Error::NotACard)
     ));
+    // Nor is an any-amount request with no memo, though it names no more
+    // than a card does: an introduction posted to it would go unread.
+    let any = dave.new_request(None, None).await.unwrap();
+    assert!(!any.card);
+    assert!(matches!(
+        alice.add_contact("dave".into(), &any).await,
+        Err(Error::NotACard)
+    ));
+    assert!(dave.public_card().await.unwrap().card);
     let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
     // An update that carries one is not applied.
     let before = bob.contact_card(bobs_id).unwrap();

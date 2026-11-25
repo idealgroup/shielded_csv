@@ -16,6 +16,8 @@
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
 //! 8 nonce     16 bytes, required, random: tells equal requests apart
+//! 9 card      empty: the request is a contact card, which names no amount
+//!             or memo; a wallet takes only a request marked so as a card
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
 //! 12 network   32 bytes, required: the deployment NetworkId
 //! ```
@@ -96,10 +98,13 @@ pub struct PaymentRequest {
     pub amount: Option<Value>,
     pub memo: Option<String>,
     pub nonce: [u8; 16],
+    /// A contact card, not a request to pay: marked under the signature, so
+    /// an any-amount request with no memo cannot pass for a card.
+    pub card: bool,
     /// `opening.key`'s signature over [`Self::request_hash`].
     pub signature: Option<Signature>,
     /// Unrecognized odd record types and their bytes, kept under the signature
-    /// for re-encoding. Courier, amount and memo use their dedicated fields.
+    /// for re-encoding. Courier, amount, memo and card use their dedicated fields.
     pub unknown: Vec<(u64, Vec<u8>)>,
 }
 
@@ -175,6 +180,7 @@ const TYPE_COURIER: u64 = 3;
 const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
 const TYPE_NONCE: u64 = 8;
+const TYPE_CARD: u64 = 9;
 const TYPE_SIGNATURE: u64 = 10;
 const TYPE_NETWORK: u64 = 12;
 
@@ -302,6 +308,7 @@ impl PaymentRequest {
             amount: None,
             memo: None,
             nonce,
+            card: false,
             signature: None,
             unknown: Vec::new(),
         }
@@ -345,9 +352,15 @@ impl PaymentRequest {
         if let Some(memo) = &self.memo {
             records.push((TYPE_MEMO, memo.as_bytes().to_vec()));
         }
+        if self.card {
+            if self.amount.is_some() || self.memo.is_some() {
+                return Err(RequestError::Malformed("a card names no amount or memo"));
+            }
+            records.push((TYPE_CARD, Vec::new()));
+        }
         for &(kind, _) in &self.unknown {
             match kind {
-                TYPE_COURIER | TYPE_AMOUNT | TYPE_MEMO => {
+                TYPE_COURIER | TYPE_AMOUNT | TYPE_MEMO | TYPE_CARD => {
                     return Err(RequestError::Malformed("known type in unknown records"));
                 }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
@@ -407,6 +420,7 @@ impl PaymentRequest {
         let mut signature = None;
         let mut network = None;
         let (mut courier, mut amount, mut memo) = (None, None, None);
+        let mut card = false;
         let mut unknown = Vec::new();
         while !rest.is_empty() {
             let start = rest;
@@ -457,6 +471,12 @@ impl PaymentRequest {
                     amount = Some(Value(u64::from_be_bytes(bytes)));
                 }
                 TYPE_MEMO => memo = Some(utf8(value, "memo is not UTF-8")?),
+                TYPE_CARD => {
+                    if !value.is_empty() {
+                        return Err(RequestError::Malformed("card record is not empty"));
+                    }
+                    card = true;
+                }
                 TYPE_NONCE => {
                     nonce = Some(
                         <[u8; 16]>::try_from(value)
@@ -483,6 +503,9 @@ impl PaymentRequest {
         let nonce = nonce.ok_or(RequestError::Malformed("no nonce"))?;
         let signature = signature.ok_or(RequestError::Malformed("no signature"))?;
         let network = network.ok_or(RequestError::Malformed("no network ID"))?;
+        if card && (amount.is_some() || memo.is_some()) {
+            return Err(RequestError::Malformed("a card names no amount or memo"));
+        }
         if !verify(&opening.key, &signing_hash(chain, &covered), &signature) {
             return Err(RequestError::BadSignature);
         }
@@ -494,6 +517,7 @@ impl PaymentRequest {
             amount,
             memo,
             nonce,
+            card,
             signature: Some(signature),
             unknown,
         })
@@ -891,16 +915,19 @@ mod tests {
         let address = opening_bytes(7);
         let nonce = [0x33; 16];
         let mut unsigned = required(&address, &nonce);
-        unsigned.extend([(9, &[1; 32][..]), (13, b"later")]);
+        unsigned.extend([(11, &[1; 32][..]), (13, b"later")]);
         let s = sealed(Chain::Test, &unsigned, &key(7));
         let request = PaymentRequest::decode(&s).unwrap();
-        assert_eq!(request.unknown, [(9, vec![1; 32]), (13, b"later".to_vec())]);
+        assert_eq!(
+            request.unknown,
+            [(11, vec![1; 32]), (13, b"later".to_vec())]
+        );
         request.verify_for(Chain::Test, DEPLOYMENT).unwrap();
         assert_eq!(request.encode().unwrap(), s);
 
         let signature = request.signature.unwrap().0.serialize();
         for changed in [
-            vec![(9, &[1; 32][..]), (13, b"sooner")],
+            vec![(11, &[1; 32][..]), (13, b"sooner")],
             vec![(13, b"later")],
         ] {
             let mut all = required(&address, &nonce);
@@ -912,6 +939,83 @@ mod tests {
                 Err(RequestError::BadSignature)
             );
         }
+    }
+
+    /// A card is marked by an empty type 9 record under the signature, so an
+    /// any-amount request with no memo is not one, and a card names nothing
+    /// to pay.
+    #[test]
+    fn a_card_is_marked_and_names_no_amount_or_memo() {
+        let card = PaymentRequest {
+            courier: Some("https://89.167.40.38/courier".into()),
+            card: true,
+            ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0x33; 16])
+        }
+        .signed(&key(7))
+        .unwrap();
+        let decoded = PaymentRequest::decode(&card.encode().unwrap()).unwrap();
+        assert_eq!(decoded, card);
+        assert!(decoded.card);
+        assert!(
+            !PaymentRequest::decode(&bare().encode().unwrap())
+                .unwrap()
+                .card
+        );
+
+        // The mark is covered by the signature: a request cannot be made a
+        // card, nor a card a request, without the address key.
+        for request in [
+            PaymentRequest {
+                card: false,
+                ..card.clone()
+            },
+            PaymentRequest {
+                card: true,
+                ..bare()
+            },
+        ] {
+            assert_eq!(
+                PaymentRequest::decode(&request.encode().unwrap()),
+                Err(RequestError::BadSignature)
+            );
+        }
+
+        let error = RequestError::Malformed("a card names no amount or memo");
+        for request in [
+            PaymentRequest {
+                amount: Some(Value(1)),
+                ..card.clone()
+            },
+            PaymentRequest {
+                memo: Some("hi".into()),
+                ..card.clone()
+            },
+        ] {
+            assert_eq!(request.signed(&key(7)), Err(error.clone()));
+        }
+        let address = opening_bytes(7);
+        let nonce = [0x33; 16];
+        let amount = 1u64.to_be_bytes();
+        let mut unsigned = required(&address, &nonce);
+        unsigned.extend([(TYPE_AMOUNT, &amount[..]), (TYPE_CARD, &[][..])]);
+        assert_eq!(
+            PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
+            Err(error)
+        );
+        let mut unsigned = required(&address, &nonce);
+        unsigned.push((TYPE_CARD, &[0]));
+        assert_eq!(
+            PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
+            Err(RequestError::Malformed("card record is not empty"))
+        );
+        let hidden = PaymentRequest {
+            unknown: vec![(TYPE_CARD, Vec::new())],
+            ..bare()
+        };
+        assert_eq!(
+            hidden.encode(),
+            Err(RequestError::Malformed("known type in unknown records"))
+        );
     }
 
     #[test]

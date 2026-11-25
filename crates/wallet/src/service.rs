@@ -870,7 +870,7 @@ pub enum Error {
     AlreadyContact(ContactId),
     /// The card is an address of this wallet's own.
     OwnCard,
-    /// A card names an amount or a memo, which a request does.
+    /// The request is not marked as a contact card: a request to pay is not one.
     NotACard,
     /// No introduction from this card is waiting.
     NoSuchIntroduction,
@@ -1081,7 +1081,7 @@ impl std::fmt::Display for Error {
             ),
             Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
             Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
-            Error::NotACard => write!(f, "a card names no amount or memo; this is a request"),
+            Error::NotACard => write!(f, "not a contact card: this is a payment request"),
             Error::NoSuchIntroduction => write!(f, "no introduction from this card is waiting"),
             Error::NoSuchRequest => write!(f, "no request with this hash was sent to the contact"),
             Error::WrongNetwork => write!(f, "the card is for another network"),
@@ -2167,9 +2167,8 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// A payment request on the already-issued address at `index`, naming
-    /// this wallet's courier, signed by that address's mailbox key. With no amount it
-    /// is a contact card: a request for any amount a contact saves to reach
-    /// this address.
+    /// this wallet's courier, signed by that address's mailbox key. It is never
+    /// a contact card, which is marked as one (see `card_at`).
     pub fn request_at(
         &self,
         index: u32,
@@ -5294,8 +5293,7 @@ impl<P: AccountProver> WalletService<P> {
                 if card
                     .check_scope(self.network.chain, self.network.id())
                     .is_ok()
-                    && card.amount.is_none()
-                    && card.memo.is_none()
+                    && card.card
                     && self.wallet.index_of_mailbox(card.mailbox()).is_none()
                     && self
                         .wallet
@@ -5381,6 +5379,7 @@ impl<P: AccountProver> WalletService<P> {
                 if card
                     .check_scope(self.network.chain, self.network.id())
                     .is_err()
+                    || !card.card
                     || card.courier.is_none()
                     || self.wallet.index_of_mailbox(card.mailbox()).is_some()
                     || !verifies_introduction(

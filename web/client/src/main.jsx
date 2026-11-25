@@ -1129,10 +1129,17 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     try {
       if (introduction) await onAccept(name.trim(), pay);
       else {
+        let parsed;
         try {
-          await wallet.parseRequest(card);
+          parsed = await wallet.parseRequest(card);
         } catch {
           setCardError("Not a contact card");
+          return;
+        }
+        // A payment request, even one for any amount with no message, is not
+        // a card: its payee takes no introductions on it.
+        if (!parsed.card) {
+          setCardError("That is a payment request, not a contact card");
           return;
         }
         await onAdd(name.trim(), card);

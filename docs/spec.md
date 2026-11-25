@@ -476,6 +476,7 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
 | 8 | nonce | 16 bytes, required, random: tells two otherwise equal requests apart |
+| 9 | card | optional, empty: the request is a contact card (below), which names no amount or memo (types 5 and 7 absent) |
 | 10 | signature | 64 bytes, required: BIP340 signature by the key $Q$ of the address in type 2 |
 | 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
 
@@ -1239,7 +1240,7 @@ where $d_{\mathsf{new}}$ is the SHA-256 of the new backup and $d_{\mathsf{old}}$
 
 A post carries the mailbox opening of the address it is posted to, which the courier checks, and no signature, since payers may be anonymous; a bare address found elsewhere, such as in a deposit, does not suffice to post. The courier’s reply to a post does not say whether it already held the same message, which would tell the sender whether an earlier copy had been read and deleted.
 
-**Contact cards.** A contact card is a signed request for any amount on an address its owner keeps for one contact or, for the **public card**, for people it has not yet met. A wallet has one public card at a time and may move it to a fresh address, for instance after spam; cards shared before then go stale. A first message to a public card is an [introduction](#courier-messages); from then on each side gives the other a card of its own for that relationship, so that a card passed on does not identify the wallet’s other cards. Contacts who both hold the public card, or whom the wallet has both paid (see [Security considerations](#security-considerations)), can still link it, as can a courier unusual enough to identify the wallet. A wallet names a sender only by the card of the contact whose key authenticated the message.
+**Contact cards.** A contact card is a signed request for any amount, marked as a card by its type 9 record, on an address its owner keeps for one contact or, for the **public card**, for people it has not yet met. A wallet has one public card at a time and may move it to a fresh address, for instance after spam; cards shared before then go stale. A first message to a public card is an [introduction](#courier-messages); from then on each side gives the other a card of its own for that relationship, so that a card passed on does not identify the wallet’s other cards. Contacts who both hold the public card, or whom the wallet has both paid (see [Security considerations](#security-considerations)), can still link it, as can a courier unusual enough to identify the wallet. A wallet names a sender only by the card of the contact whose key authenticated the message. It takes only a marked request as a card: an any-amount request with no memo names nothing more, and its owner reads no introductions posted to it.
 
 <a id="courier-messages"></a>
 

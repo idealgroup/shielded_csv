@@ -1132,8 +1132,14 @@ is owed an update (`due`), the hashes of the requests it cancelled, the hashes o
 this wallet dismissed whose decline is not yet sent (the newest 64), and `pending` while it has not accepted. Each request sent to it also keeps
 its time and its outcome, and the keyfile keeps the requests listed to this wallet
 (see Request outcomes). A card is a signed
-any-amount request, persisted as its bech32m text, and names no amount or memo: a
-card that does is refused, in an introduction, an update or `add_contact`.
+any-amount request marked as a card (the request's type 9 record, see
+[payment requests](protocol.md)), persisted as its bech32m text, and names no amount
+or memo: a request that is not marked is refused as a card (`Error::NotACard`), in
+an introduction, an update, a card carried with a payment or `add_contact`. An
+any-amount request with no memo names no more than a card, so without the mark a
+payer could add a payee's request as a contact, and its requests, posted as
+introductions to an address that is not the payee's public card, would never be
+read.
 
 **Public card.** `public_card` signs an any-amount request on an issued address
 the wallet marks as its public card, issuing one on first use;

@@ -1497,8 +1497,9 @@ impl GlassWallet {
     }
 
     /// Read a payment request for `network`, checking its signature:
-    /// `{ address, mailbox, courier, amount, memo }`, `address` the blinded
-    /// ID `b` a coin pays and `mailbox` where its handoff goes. Static, so reading one never
+    /// `{ address, mailbox, courier, amount, memo, card }`, `address` the
+    /// blinded ID `b` a coin pays, `mailbox` where its handoff goes and `card`
+    /// whether it is marked as a contact card. Static, so reading one never
     /// waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
@@ -1512,6 +1513,7 @@ impl GlassWallet {
             courier: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
+            card: bool,
         }
         to_js(&View {
             address: hex::encode(request.opening.address().to_bytes()),
@@ -1519,6 +1521,7 @@ impl GlassWallet {
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
+            card: request.card,
         })
     }
 
@@ -1579,8 +1582,9 @@ impl GlassWallet {
             .map_err(service_error)
     }
 
-    /// The contact card on the already-issued address at `index`: a signed
-    /// request for any amount, naming this wallet's courier.
+    /// A signed request for any amount on the already-issued address at
+    /// `index`, naming this wallet's courier. It is not marked as a contact
+    /// card.
     pub fn contact_card(&self, index: u32) -> Result<String, JsValue> {
         let card = self
             .service()?

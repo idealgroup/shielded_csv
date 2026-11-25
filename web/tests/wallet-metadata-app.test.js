@@ -157,7 +157,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
     createRequest: async (amount, memo) => `request-${metadata.identity}-${++issued}`,
-    parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test" }),
+    parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test", card: !String(request).includes("anyamountrequest") }),
     takeIssuedRequest: async () => (await wallet.checkStored()).take(),
     storedOwner: async () => metadata.identity,
     // The request issued ahead, taken without another check of the owner.
@@ -2675,7 +2675,7 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
   app.book.contacts = [alice];
   app.wallet.parseRequest = async value => {
     if (value === "not-a-card") throw new Error("malformed payment request");
-    return { address: value, courier: "https://courier.test" };
+    return { address: value, courier: "https://courier.test", card: true };
   };
   try {
     await contactsMode(app);
@@ -2687,6 +2687,21 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
     await app.click("Add");
     assert.match(app.host.textContent, /Not a contact card/);
     assert.equal(app.contactCalls.some(c => c.name === "add"), false);
+  } finally { await app.close(); }
+});
+
+test("real App: a payment request pasted into Request from is refused as a card, so no request goes unread", async () => {
+  // Alice shows Bob an any-amount request with no message; Bob pastes it
+  // into Request's field, which opens Add contact with it in place.
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await contactsMode(app);
+    await app.fill("Request from", "tscsv1alicesanyamountrequestnomessage00000000");
+    assert.equal(app.host.querySelector('input[aria-label="Their contact card"]').value, "tscsv1alicesanyamountrequestnomessage00000000");
+    await app.fill("Name", "Alice");
+    await app.click("Add");
+    assert.match(app.host.textContent, /That is a payment request, not a contact card/);
+    assert.equal(app.contactCalls.some(c => c.name === "add"), false, "no contact whose requests would never arrive");
   } finally { await app.close(); }
 });
 

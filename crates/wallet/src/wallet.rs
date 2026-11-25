@@ -1009,6 +1009,29 @@ impl<P: AccountProver> Wallet<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, RequestError> {
+        self.sign_request(chain, index, courier, amount, memo, false)
+    }
+
+    /// A contact card for the issued address at `index`: an any-amount
+    /// request marked as a card, signed like [`Self::signed_request`].
+    pub fn signed_card(
+        &self,
+        chain: Chain,
+        index: u32,
+        courier: Option<String>,
+    ) -> Result<PaymentRequest, RequestError> {
+        self.sign_request(chain, index, courier, None, None, true)
+    }
+
+    fn sign_request(
+        &self,
+        chain: Chain,
+        index: u32,
+        courier: Option<String>,
+        amount: Option<Value>,
+        memo: Option<String>,
+        card: bool,
+    ) -> Result<PaymentRequest, RequestError> {
         if index >= self.addresses_issued {
             return Err(RequestError::Malformed("address is not issued"));
         }
@@ -1017,6 +1040,7 @@ impl<P: AccountProver> Wallet<P> {
             courier,
             amount,
             memo,
+            card,
             ..PaymentRequest::new(chain, self.network(), self.opening_at(index), nonce)
         }
         .signed(&self.mailbox_key(index))

@@ -501,6 +501,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
 | 8 | nonce | 16 random bytes, required: tells otherwise equal requests apart |
+| 9 | card | empty: the request is a contact card, which names no amount or memo |
 | 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
 | 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
 
@@ -545,12 +546,18 @@ the request's mailbox key `Q` made it with exactly these fields, and names no
 sender. It does not show who owns the paid address `b`: anyone can pair `b`
 with a key of their own and sign a valid request whose handoff goes to their
 mailbox, so a payer trusts a request for who sent it, not for its signature. A wallet signs requests for its own issued addresses only
-(`Wallet::signed_request`); a contact card is such a request for any amount.
+(`Wallet::signed_request`); a contact card is such a request for any amount,
+marked by the signed type 9 record (`Wallet::signed_card`). Only a marked
+request is taken as a card: an any-amount request with no memo names no more
+than a card, and without the mark a payer could add it as a contact whose
+introductions the payee never reads (a wallet takes introductions on its public
+card only). The record is odd, so a wallet that does not know it still pays a
+card as a request.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`).
 
-A typed request must use the dedicated fields for the courier, amount and
-memo. The wallet rejects those types in the extension records before
+A typed request must use the dedicated fields for the courier, amount,
+memo and card mark. The wallet rejects those types in the extension records before
 debiting so the payment uses the signed terms.
 
 ## Account backups
