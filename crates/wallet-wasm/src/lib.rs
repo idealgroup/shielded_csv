@@ -67,7 +67,7 @@
 mod errors;
 
 use std::cell::{Ref, RefCell, RefMut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -669,6 +669,10 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
     })
 }
 
+/// Least lifetime the Lightning payout service quotes a pasted invoice with
+/// (`glass_cli::lightning::MIN_QUOTE_LIFETIME_SECS`).
+const MIN_QUOTE_LIFETIME_SECS: u64 = 120;
+
 // ---- JS-shaped views of the service's reports.
 
 /// One payout's status as `lightning_statuses` found it.
@@ -688,6 +692,7 @@ struct LightningStatusView {
 #[derive(Serialize)]
 struct LightningView {
     payout: String,
+    intent: Option<String>,
     to: String,
     kind: &'static str,
     amount: u64,
@@ -715,6 +720,7 @@ impl LightningView {
         };
         Self {
             payout: payment.payout.clone(),
+            intent: payment.intent.clone(),
             to: payment.to.text().to_owned(),
             kind: match payment.to {
                 glass_wallet::LightningDestination::Address { .. } => "address",
@@ -781,6 +787,9 @@ struct TransferView {
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
     withdrawal: Option<WithdrawalView>,
+    /// For a payment to the Lightning payout service: the Lightning payment
+    /// it is, as `lightning_payments` lists it.
+    lightning: Option<LightningView>,
 }
 
 #[derive(Serialize)]
@@ -863,6 +872,7 @@ impl From<&Transfer> for TransferView {
             payee: t.payee,
             pay_again_to: None,
             withdrawal: None,
+            lightning: None,
         }
     }
 }
@@ -1030,6 +1040,9 @@ impl From<&Event> for EventView {
 /// than aborting the module.
 #[wasm_bindgen]
 pub struct GlassWallet {
+    /// The JS handle alone owns this token. A detached refresh loses its
+    /// permission to write as soon as the handle is freed.
+    handle: Rc<()>,
     service: Rc<RefCell<WalletService>>,
     turn: Rc<Mutex<()>>,
 }
@@ -1037,6 +1050,7 @@ pub struct GlassWallet {
 impl GlassWallet {
     fn new(service: WalletService) -> Self {
         GlassWallet {
+            handle: Rc::new(()),
             service: Rc::new(RefCell::new(service)),
             turn: Rc::default(),
         }
@@ -1108,12 +1122,16 @@ impl Shared {
         })
     }
 
-    async fn lightning_statuses(&self) -> Result<JsValue, JsValue> {
+    async fn fetch_lightning_statuses(&self) -> Vec<glass_wallet::service::LightningStatusAnswer> {
         let requests = {
             let _turn = self.turn.lock().await;
             self.service.borrow().lightning_status_requests()
         };
-        let statuses = glass_wallet::service::fetch_lightning_statuses(requests).await;
+        glass_wallet::service::fetch_lightning_statuses(requests).await
+    }
+
+    async fn lightning_statuses(&self) -> Result<JsValue, JsValue> {
+        let statuses = self.fetch_lightning_statuses().await;
         let views: Vec<LightningStatusView> = statuses
             .into_iter()
             .map(|answer| {
@@ -1133,7 +1151,11 @@ impl Shared {
         to_js(&views)
     }
 
-    async fn apply_lightning_statuses(&self, statuses: JsValue) -> Result<JsValue, JsValue> {
+    async fn apply_lightning_statuses(
+        &self,
+        statuses: JsValue,
+        handle: Weak<()>,
+    ) -> Result<JsValue, JsValue> {
         let views: Vec<LightningStatusView> =
             serde_wasm_bindgen::from_value(statuses).map_err(error)?;
         let statuses = views
@@ -1152,23 +1174,32 @@ impl Shared {
             .collect();
         let _turn = self.turn.lock().await;
         let service = self.service.clone();
-        let payments = service
-            .borrow_mut()
-            .apply_lightning_statuses(statuses)
-            .await
-            .map_err(service_error)?;
+        let mut service = service.borrow_mut();
+        let payments = if may_apply_lightning(&service, &handle) {
+            service
+                .apply_lightning_statuses(statuses)
+                .await
+                .map_err(service_error)?
+        } else {
+            service.lightning_payments().to_vec()
+        };
         let views: Vec<LightningView> = payments.iter().map(LightningView::new).collect();
         to_js(&views)
     }
 
-    async fn lightning_payments(self, refresh: bool) -> Result<JsValue, JsValue> {
-        // Asked as `lightning_statuses` asks: the wallet read only under its
-        // turn. A failed ask leaves what is known.
-        if refresh && let Ok(statuses) = self.lightning_statuses().await {
-            let _ = self.apply_lightning_statuses(statuses).await;
-        }
+    async fn lightning_payments(self, refresh: bool, handle: Weak<()>) -> Result<JsValue, JsValue> {
+        let statuses = if refresh && handle.upgrade().is_some() {
+            Some(self.fetch_lightning_statuses().await)
+        } else {
+            None
+        };
         let _turn = self.turn.lock().await;
-        let service = self.service.borrow();
+        let mut service = self.service.borrow_mut();
+        if let Some(statuses) = statuses
+            && may_apply_lightning(&service, &handle)
+        {
+            let _ = service.apply_lightning_statuses(statuses).await;
+        }
         let views: Vec<LightningView> = service
             .lightning_payments()
             .iter()
@@ -1176,6 +1207,21 @@ impl Shared {
             .collect();
         to_js(&views)
     }
+}
+
+/// Whether Lightning statuses fetched for `service` may be applied to it:
+/// its JS handle is not freed, and storage holds the exact keyfile this
+/// session last opened or saved. A restore, a removal, or another tab's or
+/// handle's save may supersede the session while the statuses are fetched,
+/// and applying them could then write its older state over the stored
+/// wallet: even an empty batch can save the keyfile to confirm its
+/// durability after opening it.
+fn may_apply_lightning(service: &WalletService, handle: &Weak<()>) -> bool {
+    handle.upgrade().is_some()
+        && matches!(
+            BrowserStorage::load_sync(),
+            Ok(Some(stored)) if service.matches_committed_keyfile(&stored)
+        )
 }
 
 /// Whether `keyfile` parses as a wallet that `network` refuses as made on
@@ -1560,6 +1606,11 @@ impl GlassWallet {
                         .and_then(|script| address_of_script(script, l1)),
                     ..WithdrawalView::from(w)
                 }),
+                lightning: service
+                    .lightning_payments()
+                    .iter()
+                    .find(|p| p.payment == Some(t.id))
+                    .map(LightningView::new),
                 ..t.into()
             })
             .collect();
@@ -2983,8 +3034,8 @@ impl GlassWallet {
             .is_ok_and(|script| service.wallet().withdrawn_to(&script).is_some()))
     }
 
-    /// Inspect a signed BOLT11 invoice with enough lifetime left before
-    /// showing the withdrawal confirmation: `{ invoice, payment_hash,
+    /// Inspect a signed BOLT11 invoice with two minutes of lifetime left,
+    /// what the Lightning payout service quotes, before showing the confirmation: `{ invoice, payment_hash,
     /// expires_at, amount_msat?, description_hash? }`, the last two when the
     /// invoice names an amount or commits to its description by hash (an
     /// LNURL-pay invoice does both). The service rechecks it before spending.
@@ -3010,9 +3061,23 @@ impl GlassWallet {
                 Chain::Test | Chain::Local => None,
             },
         };
+        // Longer, and its instructions would not fit in the note
+        // `pay_lightning` sends: refused before the pad opens, as there.
+        if invoice.trim().len() > glass_wallet::lightning::MAX_INVOICE_CHARS {
+            return Err(error(format!(
+                "a Lightning invoice paid through the payout service is at most {} characters",
+                glass_wallet::lightning::MAX_INVOICE_CHARS
+            )));
+        }
         let now = (js_sys::Date::now() / 1000.0) as u64;
         let info = parse_lightning_invoice(&invoice, network, now).map_err(error)?;
-        info.check_lifetime(now).map_err(error)?;
+        // The Lightning payout service pays within seconds of the payment,
+        // so two minutes left is enough.
+        if info.expires_at.saturating_sub(now) < MIN_QUOTE_LIFETIME_SECS {
+            return Err(error(
+                "the Lightning invoice expires too soon; use one valid for a few more minutes",
+            ));
+        }
         to_js(&View {
             invoice: info.invoice,
             payment_hash: hex::encode(info.payment_hash),
@@ -3119,6 +3184,17 @@ impl GlassWallet {
         wasm_bindgen_futures::future_to_promise(self.shared().lightning_address(address))
     }
 
+    /// Release an unpaid named Lightning attempt after checking the wallet history.
+    pub async fn cancel_unpaid_lightning(&self, intent: String) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        self.service
+            .borrow_mut()
+            .cancel_unpaid_lightning(&intent)
+            .await
+            .map_err(service_error)
+    }
+
     /// Pay `amount` sats to `to`, a Lightning address or BOLT11 invoice,
     /// through the Lightning payout service, asking the ledger for up to `timeout_ms`
     /// as `pay` does. `metadata` is a Lightning address's payment details as
@@ -3160,7 +3236,10 @@ impl GlassWallet {
     /// `address` or `invoice`, `state` one of `recorded`, `sending`, `paid`,
     /// `refunding`, `refunded`.
     pub fn lightning_payments(&self, refresh: bool) -> Promise {
-        wasm_bindgen_futures::future_to_promise(self.shared().lightning_payments(refresh))
+        wasm_bindgen_futures::future_to_promise(
+            self.shared()
+                .lightning_payments(refresh, Rc::downgrade(&self.handle)),
+        )
     }
 
     /// Ask, at the Lightning payout service each open Lightning payment was
@@ -3178,9 +3257,14 @@ impl GlassWallet {
     /// Keep what `lightning_statuses` found, in one short wallet call: a
     /// payment is called paid only on evidence that verifies against what it
     /// paid for, from the service it was made through. Returns the payments
-    /// as `lightning_payments` lists them.
+    /// as `lightning_payments` lists them. As `lightning_payments(true)`
+    /// does, it applies nothing, and returns the payments as they are, when
+    /// storage no longer holds the keyfile this session last opened or
+    /// saved (a restore, a removal, or another tab's save since).
     pub async fn apply_lightning_statuses(&self, statuses: JsValue) -> Result<JsValue, JsValue> {
-        self.shared().apply_lightning_statuses(statuses).await
+        self.shared()
+            .apply_lightning_statuses(statuses, Rc::downgrade(&self.handle))
+            .await
     }
 
     /// Whether `token` (hex) was ever given to one of this wallet's

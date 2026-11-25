@@ -74,6 +74,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name === "./shell.jsx") return { ...shellActions(React), formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`) };
       if (name === "./faucet.jsx") return { faucetLine: () => "Ask for coins", faucetPays: () => false, useFaucetOffers: () => ({}), useFaucetStalled: () => false };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("contact-book")) return require("../client/src/contact-book.js");

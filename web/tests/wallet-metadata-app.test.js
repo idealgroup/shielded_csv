@@ -44,7 +44,7 @@ const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [] } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {} } = {}) {
   const faucetOffers = { providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   const stored = new Map();
   const sessionValues = new Map();
@@ -162,8 +162,9 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     // Every gift claim started, by secret.
     claimed: [],
     claimGift: async (secret) => { wallet.claimed.push(secret); return { alreadyReceived: false }; },
-    // No bridge on this network: Activity offers no withdrawal.
+    // No bridge or payout service on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
+    lightning: { available: false, list: async () => [], ...lightning },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
@@ -429,6 +430,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       };
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./request-history.js") return require("../client/src/request-history.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
@@ -555,6 +557,26 @@ test("real App: identity activation hydrates its stored requests and selected QR
     await app.click("Request");
     assert.match(app.card().getAttribute("aria-label"), /₿ 7, NEW WALLET REQUEST/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+  } finally { await app.close(); }
+});
+
+test("real App: polls an existing Lightning payment with new payouts disabled", async () => {
+  const payment = { state: "sending" };
+  let refreshedView;
+  const app = await harness({ initiallyActive: "wallet-a", lightning: {
+    async list(view, refresh) {
+      if (refresh) {
+        refreshedView = view;
+        return [{ state: "paid" }];
+      }
+      return [payment];
+    },
+  } });
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.deepEqual(refreshedView, app.view());
+    assert.equal(app.wallet.lightning.available, false);
   } finally { await app.close(); }
 });
 

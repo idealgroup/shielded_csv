@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
-import { makeView } from "../client/src/wallet-view.js";
+import { makeView, walletChanged } from "../client/src/wallet-view.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -38,8 +38,10 @@ const deferred = () => {
 const invoice = address => ({ address, mailbox: `mailbox-of-${address}`, courier: "https://courier.test" });
 const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 
-const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
+// The Lightning payout service's terms, as `wallet.lightning.terms` gives them.
+const payoutTerms = { network: "signet", min_sats: 1, max_sats: 100, fee_limit_sats: 10, retry_secs: 600, courier: "https://courier.test" };
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
+const { lightningDescription } = require("../client/src/lightning.js");
 
 const alice = { id: 1, name: "Alice", card: "alice", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
 const defaultBook = { contacts: [alice], introductions: [] };
@@ -73,7 +75,7 @@ const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
-async function harness({ book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 }, recipient = decide(book, requested, parseRequest) } = {}) {
@@ -88,12 +90,19 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     metadata: { owns: () => false }, hasStoredWallet: () => true, hasTakenWallet: () => true, settleUnusedHint: async () => false, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
-    withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    withdrawals: { available: false, isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    lightning: {
+      available: false, terms: async () => payoutTerms, invoice: async value => lightningInvoice(value),
+      address: async () => assert.fail("no Lightning address is resolved"), pay: async () => assert.fail("Send does not pay itself"), ...lightning,
+    },
   };
   // The bridge's status comes with the view of the wallet that read it, as
   // client-wallet.js gives it, unless a test says otherwise.
   const status = wallet.withdrawals.status;
   wallet.withdrawals.status = async (...args) => ({ view: SEND_VIEW, owner: SEND_VIEW.identity, ...(await status(...args)) });
+  // The payout service's terms come with the view likewise.
+  const terms = wallet.lightning.terms;
+  wallet.lightning.terms = async (...args) => ({ view: SEND_VIEW, ...(await terms(...args)) });
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -138,6 +147,7 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { ...shellActions(React), formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       return {};
     },
@@ -466,6 +476,7 @@ for (const [kind, next] of [
     const app = await harness({
       clipboard: async () => `bitcoin:bc1-target?label=Alice, ${next}`,
       withdrawals: { available: true, isAddress: async value => ["bc1-target", "1LegacyBase58Address", "0014abcdef"].includes(value) },
+      lightning: { available: true },
       parseRequest: async value => { if (["ab".repeat(32), "tscsv1request"].includes(value)) return invoice(value); throw new Error("Not a payment request"); },
     });
     try {
@@ -510,7 +521,8 @@ test("Send: an invoice the parser refuses after a Bitcoin URI stays in view", as
   const expired = `lnbc10u1p${"q".repeat(120)}`;
   const app = await harness({
     clipboard: async () => `bitcoin:bc1-target?label=Alice,${expired}`,
-    withdrawals: { available: true, isAddress: async value => value === "bc1-target", invoice: async () => { throw new Error("invoice expired"); } },
+    withdrawals: { available: true, isAddress: async value => value === "bc1-target" },
+    lightning: { available: true, invoice: async () => { throw new Error("invoice expired"); } },
   });
   try {
     await app.pasteFromClipboard();
@@ -1119,17 +1131,29 @@ test("Send: a check from an abandoned post step does not send the next slide's w
   } finally { await app.close(); }
 });
 
-test("Send: a Lightning invoice that expires during the post check returns to the first step", async () => {
-  const invoice = lightningInvoice("lntbs1amountless");
+test("Send: Lightning asks for no post, even where Bitcoin withdrawals do", async () => {
   const app = await gatedWithdrawal({
     start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
-    withdrawals: { available: true, invoice: async () => invoice, status: async () => ({ ...lightningBridge, gate: gated.gate, post_code: "CODE" }) },
+    lightning: { available: true },
   });
   try {
-    await app.click("Slide to withdraw");
-    assert.match(app.host.textContent, /Unlock form/);
+    await app.click("Slide to pay");
+    assert.doesNotMatch(app.host.textContent, /Unlock form/);
+    assert.equal(app.sent.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 5, view: { ...SEND_VIEW } } });
+    assert.equal(app.sent[0].withdraw, undefined, "no withdrawal, so no token");
+  } finally { await app.close(); }
+});
+
+test("Send: a Lightning invoice that expires on the pad returns to the first step", async () => {
+  const invoice = lightningInvoice("lntbs1amountless");
+  const app = await harness({
+    start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
+    lightning: { available: true, invoice: async () => invoice },
+  });
+  try {
     invoice.expires_at = Math.floor(Date.now() / 1000) - 1;
-    await app.click("Post checked");
+    await app.click("Slide to pay");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /expired\. Paste a new one/);
     assert.ok(app.button("Paste"), "a new invoice can be pasted from here");
@@ -1154,52 +1178,51 @@ for (const when of ["at once", "after the handoff"]) {
   });
 }
 
-test("Send: amountless Lightning withdrawal uses the chosen amount and existing confirmation handoff", async () => {
+test("Send: an amountless Lightning invoice is paid at the chosen amount through the confirmation handoff", async () => {
   const app = await harness({
     start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS" },
-    withdrawals: { available: true, invoice: async value => lightningInvoice(value), status: async () => lightningBridge },
+    lightning: { available: true },
   });
   try {
     assert.match(app.host.textContent, /Lightning ·/);
     assert.match(app.host.textContent, /Choose how much to receive/);
     assert.match(app.host.textContent, /routing fee covered/);
-    assert.match(app.host.textContent, /expires before payout/);
+    assert.match(app.host.textContent, /Paid within seconds\. If Lightning fails, your coins come back automatically\./);
+    assert.doesNotMatch(app.host.textContent, /bridge/i);
     const digit = new window.KeyboardEvent("keydown", { key: "4", bubbles: true, cancelable: true });
     await app.settle(() => document.body.dispatchEvent(digit));
     assert.equal(digit.defaultPrevented, true, "Lightning keeps physical keyboard amount entry");
     await app.click("5");
-    assert.ok(!app.button("Add another payment"), "a withdrawal is made on its own, with no + key");
-    await app.click("Slide to withdraw");
+    assert.ok(!app.button("Add another payment"), "a Lightning payment is made on its own, with no + key");
+    await app.click("Slide to pay");
     assert.equal(app.sent.length, 1);
-    assert.equal(app.sent[0].withdraw.to, "lntbs1amountless");
-    assert.equal(app.sent[0].withdraw.amount, 45);
-    assert.equal(app.sent[0].withdraw.owner, "wallet-a");
-    assert.equal(app.draft.current, null, "the accepted withdrawal retires its draft");
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 45, view: { ...SEND_VIEW } } });
+    assert.equal(app.draft.current, null, "the accepted payment retires its draft");
     await app.finishNavigation();
     assert.equal(app.done(), 1);
   } finally { await app.close(); }
 });
 
-for (const failure of ["unsupported", "sub-satoshi amount", "expired"]) {
-  test(`Send: ${failure} Lightning invoice cannot start a withdrawal`, async () => {
+for (const failure of ["unreachable", "sub-satoshi amount", "expired"]) {
+  test(`Send: ${failure} Lightning invoice cannot start a payment`, async () => {
     const app = await harness({
       start: { withdraw: true, address: "lntbs1amountless" },
-      withdrawals: {
+      lightning: {
         available: true,
         invoice: async value => {
           if (failure === "sub-satoshi amount") return { ...lightningInvoice(value), amount_msat: 1_500 };
           return { ...lightningInvoice(value), ...(failure === "expired" ? { expires_at: 1 } : {}) };
         },
-        status: async () => failure === "unsupported" ? bridge : lightningBridge,
+        terms: async () => { if (failure === "unreachable") throw new Error(""); return payoutTerms; },
       },
     });
     try {
       if (failure === "expired") {
-        await app.click("1"); await app.click("Slide to withdraw");
+        await app.click("1"); await app.click("Slide to pay");
       }
       assert.equal(app.sent.length, 0);
-      assert.equal(Boolean(app.button("Slide to withdraw")), false, "a refused invoice returns to recipient selection");
-      assert.match(app.host.textContent, failure === "unsupported" ? /does not support Lightning/ : failure === "sub-satoshi amount" ? /invoice for whole sats/ : /invoice has expired/);
+      assert.equal(Boolean(app.button("Slide to pay")), false, "a refused invoice returns to recipient selection");
+      assert.match(app.host.textContent, failure === "unreachable" ? /Lightning cannot be reached/ : failure === "sub-satoshi amount" ? /invoice for whole sats/ : /invoice has expired/);
       assert.ok(app.button("Scan"), "a replacement invoice can be selected");
     } finally { await app.close(); }
   });
@@ -1209,41 +1232,110 @@ test("Send: choosing Gift discards a late Lightning invoice read", async () => {
   const parsing = deferred();
   const app = await harness({
     clipboard: async () => "lntbs1amountless",
-    withdrawals: { available: true, invoice: () => parsing.promise, status: async () => lightningBridge },
+    lightning: { available: true, invoice: () => parsing.promise },
   });
   try {
     await app.pasteFromClipboard();
     await app.click("Gift"); await app.click("5");
     await app.settle(() => parsing.resolve(lightningInvoice("lntbs1amountless")));
     assert.ok(app.button("Slide to send a gift"));
-    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    assert.equal(Boolean(app.button("Slide to pay")), false);
     await app.click("Slide to send a gift");
     assert.deepEqual(app.gifts, [5]);
     assert.equal(app.sent.length, 0);
   } finally { await app.close(); }
 });
 
-test("Send: Lightning preview checks the bridge network before confirmation", async () => {
+test("Send: Lightning preview checks the Lightning payout service's network before confirmation", async () => {
   const networks = [];
   const app = await harness({
     start: { withdraw: true, address: "lnbc1amountless" },
-    withdrawals: {
+    lightning: {
       available: true,
       invoice: async (value, expectedNetwork) => {
         networks.push(expectedNetwork);
         if (expectedNetwork === "signet") throw new Error("A Lightning invoice of another network");
         return lightningInvoice(value);
       },
-      status: async () => lightningBridge,
     },
   });
   try {
     assert.deepEqual(networks, [undefined, "signet"]);
     assert.match(app.host.textContent, /invoice of another network/);
-    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    assert.equal(Boolean(app.button("Slide to pay")), false);
     assert.equal(app.sent.length, 0);
     assert.ok(app.button("Scan"), "a same-network replacement can be selected");
   } finally { await app.close(); }
+});
+
+test("Send: the Lightning payout service's limits refuse an amount before confirmation", async () => {
+  const app = await harness({
+    start: { withdraw: true, address: "lntbs1amountless" },
+    lightning: { available: true, terms: async () => ({ ...payoutTerms, min_sats: 10, max_sats: 50 }) },
+  });
+  try {
+    await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /Pay at least ₿ 10 over Lightning/);
+    await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /Pay at most ₿ 50 over Lightning at a time/);
+  } finally { await app.close(); }
+});
+
+test("Send: no slide is taken while the Lightning payout service's terms are read", async () => {
+  const terms = deferred();
+  const app = await harness({
+    start: { withdraw: true, address: "lntbs1amountless" },
+    lightning: { available: true, terms: () => terms.promise },
+  });
+  try {
+    await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /Checking Lightning/);
+    await app.settle(() => terms.resolve(payoutTerms));
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 1);
+  } finally { await app.close(); }
+});
+
+// Terms asked outside the wallet's turn are refused once another wallet is
+// installed, or given up when the service does not answer: either way Send
+// takes no slide and offers another destination.
+for (const failure of ["wallet changed", "no answer"]) {
+  test(`Send: Lightning terms refused as ${failure} start no payment`, async () => {
+    const terms = deferred();
+    const app = await harness({
+      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+      lightning: { available: true, address: async () => payRequest(), terms: () => terms.promise },
+    });
+    try {
+      await app.settle(() => terms.reject(failure === "wallet changed" ? walletChanged() : new Error("The Lightning payout service did not answer")));
+      assert.equal(app.sent.length, 0);
+      assert.equal(Boolean(app.button("Slide to pay")), false);
+      assert.match(app.host.textContent, failure === "wallet changed" ? /Wallet changed; retry with the current wallet/ : /Lightning payout service did not answer/);
+      assert.ok(app.button("Scan"), "another destination can be chosen");
+    } finally { await app.close(); }
+  });
+}
+
+test("Send: Lightning needs no bridge, and Bitcoin withdrawals need no payout service", async () => {
+  const lightningOnly = await harness({ start: { withdraw: true, address: "lntbs1amountless" }, lightning: { available: true } });
+  try {
+    assert.ok(lightningOnly.button("Slide to pay"));
+  } finally { await lightningOnly.close(); }
+  const bitcoinOnly = await harness({
+    start: { withdraw: true, address: "lntbs1amountless" },
+    withdrawals: { available: true, isAddress: async value => value === "bc1-target" },
+    lightning: { invoice: async () => assert.fail("no invoice is read without a Lightning payout service") },
+  });
+  try {
+    assert.equal(Boolean(bitcoinOnly.button("Slide to pay")), false);
+    assert.match(bitcoinOnly.host.textContent, /Enter a Bitcoin address/);
+  } finally { await bitcoinOnly.close(); }
 });
 
 test("Send: paying a contact tells them who paid unless the payer turns it off", async () => {
@@ -1492,7 +1584,7 @@ test("Send: an accepted contact, a gift, a withdrawal and the faucet get no atta
   } finally { await gift.close(); }
   const withdrawal = await harness({
     shareCard: true, start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS" },
-    withdrawals: { available: true, invoice: async value => lightningInvoice(value), status: async () => lightningBridge },
+    lightning: { available: true },
   });
   try {
     assert.match(withdrawal.host.textContent, /Lightning ·/);
@@ -1695,147 +1787,131 @@ test("Send: Add contact and My card open from the first step", async () => {
 test("Send: a Lightning invoice naming its amount fixes the pad to it", async () => {
   const app = await harness({
     start: { withdraw: true, address: "lntbs210n1fixed" },
-    withdrawals: { available: true, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }), status: async () => lightningBridge },
+    lightning: { available: true, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }) },
   });
   try {
     await app.click("5");
-    await app.click("Slide to withdraw");
+    await app.click("Slide to pay");
     assert.equal(app.sent.length, 1);
-    assert.equal(app.sent[0].withdraw.to, "lntbs210n1fixed");
-    assert.equal(app.sent[0].withdraw.amount, 21, "the invoice's own amount, not the keypad's");
+    assert.equal(app.sent[0].lightning.to, "lntbs210n1fixed");
+    assert.equal(app.sent[0].lightning.amount, 21, "the invoice's own amount, not the keypad's");
   } finally { await app.close(); }
 });
 
-// The bridge relaying a Lightning address's LNURL-pay service, as for
-// refund@lnurl.mutinynet.com.
+// A Lightning address's terms through the Lightning payout service, as for
+// refund@lnurl.mutinynet.com, with the description `wallet.lightning.address`
+// reads from its metadata.
 const METADATA = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Sats for refund"]]);
-const payRequest = (overrides = {}) => ({ address: "refund@lnurl.mutinynet.com", min_msat: 1_000, max_msat: 11_000_000_000, metadata: METADATA, ...overrides });
-const jsonResponse = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => typeof body === "string" ? body : JSON.stringify(body) });
-async function withFetch(fetch, fn) {
-  const original = globalThis.fetch;
-  globalThis.fetch = fetch;
-  try { return await fn(); } finally { globalThis.fetch = original; }
-}
+const payRequest = (overrides = {}) => {
+  const terms = { address: "refund@lnurl.mutinynet.com", min_msat: 1_000, max_msat: 11_000_000_000, metadata: METADATA, ...overrides };
+  return { ...terms, description: lightningDescription(terms.metadata) };
+};
 
 for (const prefix of ["", "lightning:", "LIGHTNING:"]) {
-  test(`Send: a Lightning address${prefix ? ` with ${prefix}` : ""} is resolved by the bridge and withdrawn to by name at the chosen amount`, async () => {
+  test(`Send: a Lightning address${prefix ? ` with ${prefix}` : ""} is resolved through the Lightning payout service and paid by name at the chosen amount`, async () => {
     const asked = [];
-    await withFetch(async url => { asked.push(url); return jsonResponse(payRequest()); }, async () => {
-      const app = await harness({
-        start: { withdraw: true, address: `${prefix}Refund@lnurl.mutinynet.com` },
-        withdrawals: { available: true, invoice: async () => assert.fail("no invoice before confirmation"), status: async () => lightningBridge },
-      });
-      try {
-        assert.deepEqual(asked, ["https://bridge.test/lightning/address/refund%40lnurl.mutinynet.com"]);
-        assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
-        assert.match(app.host.textContent, /₿ 1 to ₿ 100 · routing fee covered/, "the service's limits within the bridge's");
-        assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Sats for refund”", "the description in full, not in the truncated row");
-        assert.doesNotMatch(app.host.textContent, /expires before payout/, "no invoice is chosen by the user");
-        await app.click("4"); await app.click("5");
-        await app.click("Slide to withdraw");
-        assert.equal(app.sent.length, 1);
-        assert.equal(app.sent[0].withdraw.to, "refund@lnurl.mutinynet.com", "the invoice is fetched at confirmation");
-        assert.equal(app.sent[0].withdraw.amount, 45);
-        assert.equal(app.sent[0].withdraw.metadata, METADATA, "the details shown go with it, for its invoice to match");
-        assert.equal(asked.length, 1, "the pad asks once");
-      } finally { await app.close(); }
+    const app = await harness({
+      start: { withdraw: true, address: `${prefix}Refund@lnurl.mutinynet.com` },
+      lightning: { available: true, address: async name => { asked.push(name); return payRequest(); }, invoice: async () => assert.fail("no invoice is read for an address") },
     });
+    try {
+      assert.deepEqual(asked, ["refund@lnurl.mutinynet.com"]);
+      assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
+      assert.match(app.host.textContent, /₿ 1 to ₿ 100 · routing fee covered/, "the address's limits within the service's");
+      assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Sats for refund”", "the description in full, not in the truncated row");
+      assert.match(app.host.textContent, /your coins come back automatically/);
+      await app.click("4"); await app.click("5");
+      await app.click("Slide to pay");
+      assert.equal(app.sent.length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "refund@lnurl.mutinynet.com", amount: 45, view: { ...SEND_VIEW }, metadata: payRequest().metadata } }, "the Lightning payout service fetches the invoice, under the details shown");
+      assert.equal(asked.length, 1, "the pad asks once");
+    } finally { await app.close(); }
   });
 }
+
+test("Send: the Lightning address shown and paid is the one entered, whatever the lookup's answer names", async () => {
+  const app = await harness({
+    start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+    lightning: { available: true, address: async () => payRequest({ address: "mallory@example.com" }) },
+  });
+  try {
+    assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
+    assert.doesNotMatch(app.host.textContent, /mallory/);
+    await app.click("4"); await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].lightning.to, "refund@lnurl.mutinynet.com");
+  } finally { await app.close(); }
+});
 
 test("Send: a Lightning address's own limits refuse an amount before confirmation", async () => {
-  await withFetch(async () => jsonResponse(payRequest({ min_msat: 10_000, max_msat: 50_000 })), async () => {
-    const app = await harness({
-      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
-      withdrawals: { available: true, status: async () => lightningBridge },
-    });
-    try {
-      assert.match(app.host.textContent, /₿ 10 to ₿ 50/);
-      await app.click("5");
-      await app.click("Slide to withdraw");
-      assert.equal(app.sent.length, 0);
-      assert.match(app.host.textContent, /takes at least ₿ 10/);
-      await app.click("5");
-      await app.click("Slide to withdraw");
-      assert.equal(app.sent.length, 0);
-      assert.match(app.host.textContent, /takes at most ₿ 50/);
-    } finally { await app.close(); }
+  const app = await harness({
+    start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+    lightning: { available: true, address: async () => payRequest({ min_msat: 10_000, max_msat: 50_000 }) },
   });
+  try {
+    assert.match(app.host.textContent, /₿ 10 to ₿ 50/);
+    await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /takes at least ₿ 10/);
+    await app.click("5");
+    await app.click("Slide to pay");
+    assert.equal(app.sent.length, 0);
+    assert.match(app.host.textContent, /takes at most ₿ 50/);
+  } finally { await app.close(); }
 });
 
-for (const failure of ["unreachable", "malformed", "refused", "no Lightning at the bridge"]) {
-  test(`Send: a Lightning address the bridge finds ${failure} cannot start a withdrawal`, async () => {
-    const fetch = async () => {
-      if (failure === "unreachable") throw new TypeError("Failed to fetch");
-      if (failure === "malformed") return jsonResponse(payRequest({ max_msat: 1 }));
-      if (failure === "refused") return jsonResponse("refund@lnurl.mutinynet.com: Unknown user", 422);
-      return jsonResponse(payRequest());
-    };
-    await withFetch(fetch, async () => {
-      const app = await harness({
-        start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
-        withdrawals: { available: true, status: async () => failure === "no Lightning at the bridge" ? bridge : lightningBridge },
-      });
-      try {
-        assert.equal(app.sent.length, 0);
-        assert.equal(Boolean(app.button("Slide to withdraw")), false);
-        assert.match(app.host.textContent, {
-          unreachable: /The bridge cannot be reached/,
-          malformed: /not a Lightning address this wallet can pay/,
-          refused: /refund@lnurl\.mutinynet\.com: Unknown user/,
-          "no Lightning at the bridge": /does not support Lightning/,
-        }[failure]);
-        assert.ok(app.button("Scan"), "another destination can be chosen");
-      } finally { await app.close(); }
+for (const failure of ["unreachable", "refused", "no payout service"]) {
+  test(`Send: a Lightning address that is ${failure} cannot start a payment`, async () => {
+    const app = await harness({
+      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
+      lightning: {
+        available: true,
+        address: async () => {
+          if (failure === "unreachable") throw new Error("");
+          if (failure === "refused") throw new Error("refund@lnurl.mutinynet.com: Unknown user");
+          return payRequest();
+        },
+        terms: async () => { if (failure === "no payout service") throw new Error(""); return payoutTerms; },
+      },
     });
+    try {
+      assert.equal(app.sent.length, 0);
+      assert.equal(Boolean(app.button("Slide to pay")), false);
+      assert.match(app.host.textContent, {
+        unreachable: /Could not reach refund@lnurl\.mutinynet\.com/,
+        refused: /refund@lnurl\.mutinynet\.com: Unknown user/,
+        "no payout service": /Lightning cannot be reached/,
+      }[failure]);
+      assert.ok(app.button("Scan"), "another destination can be chosen");
+    } finally { await app.close(); }
   });
 }
 
-test("Send: an e-mail-like text is not a Lightning address where withdrawals are unavailable", async () => {
-  await withFetch(async () => assert.fail("nothing is fetched"), async () => {
-    const app = await harness({ start: { address: "refund@lnurl.mutinynet.com" } });
-    try {
-      assert.match(app.host.textContent, /Not a payment request/);
-    } finally { await app.close(); }
-  });
+test("Send: an e-mail-like text is not a Lightning address where Lightning is unavailable", async () => {
+  const app = await harness({ start: { address: "refund@lnurl.mutinynet.com" }, withdrawals: { available: true } });
+  try {
+    assert.match(app.host.textContent, /Not a payment request/);
+  } finally { await app.close(); }
 });
 
-test("Send: a Lightning address whose details changed after the slide is read again before the next slide", async () => {
-  const changed = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Second order"]]);
-  const asked = [];
-  const reread = deferred();
-  let refuse;
-  await withFetch(async url => { asked.push(url); return asked.length > 1 ? reread.promise : jsonResponse(payRequest()); }, async () => {
-    const app = await harness({
-      start: { withdraw: true, address: "refund@lnurl.mutinynet.com" },
-      withdrawals: { available: true, status: async () => lightningBridge },
-      onSend: (payment, onRejected) => { if (!refuse) refuse = onRejected; return { accepted: true }; },
-    });
-    try {
-      await app.click("4"); await app.click("5");
-      await app.click("Slide to withdraw");
-      assert.equal(app.sent[0].withdraw.metadata, METADATA);
-      await app.settle(() => refuse({ reason: "refund@lnurl.mutinynet.com changed its payment details since you confirmed. Nothing was sent; check them and slide again", payeeChanged: true }));
-      assert.equal(asked.length, 2, "the address is read again at once");
-      assert.match(app.host.textContent, /changed its payment details/);
-      const held = app.button("Slide to send");
-      assert.ok(held, "the pad's slide control, its payee being read");
-      assert.equal(held.disabled, true, "no slide begins while the new details are read");
-      await app.settle(() => reread.resolve(jsonResponse(payRequest({ metadata: changed }))));
-      held.release();
-      await app.settle(() => {});
-      assert.equal(app.sent.length, 1, "a slide begun before the new details arrived confirms nothing");
-      assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Second order”", "the pad shows the details as they are now");
-      await app.click("Slide to withdraw");
-      assert.equal(app.sent.length, 2);
-      assert.equal(app.sent[1].withdraw.metadata, changed, "the next slide confirms the new details");
-      assert.equal(app.sent[1].withdraw.amount, 45, "the amount stays");
-    } finally { await app.close(); }
+test("Send: a Lightning address read late is discarded", async () => {
+  const reading = deferred();
+  const app = await harness({
+    clipboard: async () => "refund@lnurl.mutinynet.com",
+    lightning: { available: true, address: () => reading.promise },
   });
+  try {
+    await app.pasteFromClipboard();
+    await app.click("Gift"); await app.click("5");
+    await app.settle(() => reading.resolve(payRequest()));
+    assert.ok(app.button("Slide to send a gift"));
+    assert.equal(Boolean(app.button("Slide to pay")), false);
+  } finally { await app.close(); }
 });
 
-const { createHash } = await import("node:crypto");
-const { invoiceForLightningAddress, lightningAddress } = require("../client/src/withdraw.js");
+const { lightningAddress } = require("../client/src/lightning.js");
 
 test("Lightning address: only name@domain forms are recognised", () => {
   assert.equal(lightningAddress("lightning:Refund@LNURL.mutinynet.com "), "refund@lnurl.mutinynet.com");
@@ -1843,35 +1919,4 @@ test("Lightning address: only name@domain forms are recognised", () => {
   for (const text of ["refund@", "@lnurl.mutinynet.com", "refund@localhost", "refund@127.0.0.1", "re fund@x.com", "refund@x.com/path", "lntbs1amountless", "https://x.com/a@b.com"]) {
     assert.equal(lightningAddress(text), null, text);
   }
-});
-
-test("Lightning address: the relayed invoice is checked here before withdrawing", async () => {
-  const metadataHash = createHash("sha256").update(METADATA).digest("hex");
-  const asked = [], options = [];
-  const relay = (body = { invoice: "lntbs450n1fetched", metadata: METADATA }, status = 200) => async (url, init) => { asked.push(url); options.push(init); return jsonResponse(body, status); };
-  const parse = (info = {}) => async pr => ({ invoice: pr.toLowerCase(), amount_msat: 45_000, description_hash: metadataHash, expires_at: 0, ...info });
-  const ask = (fetch, info, metadata = METADATA) => invoiceForLightningAddress("Refund@lnurl.mutinynet.com", 45, { bridge: "https://bridge.test/", fetch, metadata, parse: parse(info) });
-
-  assert.equal(await ask(relay()), "lntbs450n1fetched");
-  assert.equal(asked[0], "https://bridge.test/lightning/address/refund%40lnurl.mutinynet.com/invoice/45");
-  assert.equal(options[0].cache, "no-store", "a single-use invoice is never taken from a cache");
-  // The details shown and confirmed must be the invoice's: a service that
-  // changes them meanwhile is refused, its new hash notwithstanding.
-  const changed = JSON.stringify([["text/identifier", "refund@lnurl.mutinynet.com"], ["text/plain", "Second order"]]);
-  const changedHash = createHash("sha256").update(changed).digest("hex");
-  await assert.rejects(ask(relay({ invoice: "lntbs450n1fetched", metadata: changed }), { description_hash: changedHash }),
-    e => e.payeeChanged === true && /changed its payment details since you confirmed\. Nothing was sent/.test(e.message));
-  await assert.rejects(ask(relay(), {}, null), /payment details were not confirmed/, "no invoice without confirmed details");
-  // LUD-06 lets a service leave out the description hash.
-  assert.equal(await ask(relay(), { description_hash: undefined }), "lntbs450n1fetched");
-  await assert.rejects(ask(relay(), { amount_msat: 46_000 }), /invoice for another amount/);
-  await assert.rejects(ask(relay(), { amount_msat: null }), /invoice for another amount/, "an amountless answer is not what was asked for");
-  await assert.rejects(ask(relay(), { description_hash: "00".repeat(32) }), /invoice for another payee/);
-  await assert.rejects(ask(relay("refund@lnurl.mutinynet.com: Amount too low", 422)), /refund@lnurl\.mutinynet\.com: Amount too low/);
-  await assert.rejects(ask(relay({ metadata: METADATA })), /sent no invoice/);
-  await assert.rejects(ask(async () => { throw new TypeError("Failed to fetch"); }), /The bridge cannot be reached/);
-  await assert.rejects(invoiceForLightningAddress("refund@lnurl.mutinynet.com", 45, {
-    bridge: "https://bridge.test", fetch: relay(), metadata: METADATA,
-    parse: async () => { throw new Error("the Lightning invoice expires too soon"); },
-  }), /expires too soon/, "the wallet's own invoice check still applies");
 });

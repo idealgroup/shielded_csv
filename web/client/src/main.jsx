@@ -45,7 +45,8 @@ import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityFoot, ActivityLayout, BackupWordsButton, BoxFrame, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
@@ -282,7 +283,8 @@ function normalizeScannedPayment(value) {
   if (!raw.toLowerCase().startsWith("bitcoin:")) return raw;
   const [address, query = ""] = raw.replace(/^bitcoin:/i, "").split("?");
   for (const [key, paramValue] of new URLSearchParams(query).entries()) {
-    if (key.toLowerCase() === "lightning" && paramValue) return paramValue.trim();
+    // Its Lightning invoice, where Lightning can be paid; its address otherwise.
+    if (key.toLowerCase() === "lightning" && paramValue && wallet.lightning?.available) return paramValue.trim();
   }
   return address.trim();
 }
@@ -393,6 +395,9 @@ function historyDescription(tx) {
     const to = tx.withdrawal.address ?? tx.withdrawal.invoice;
     return [to && `to ${shortAddress(to)}`, withdrawalMemo(tx.withdrawal)].filter(Boolean).join(" · ");
   }
+  // A payment to the Lightning payout service says where its Lightning
+  // payment stands, once the payment itself is out.
+  if (tx.lightning && tx.status !== "PENDING") return lightningMemo(tx.lightning);
   if (tx.paidRequest) return tx.paidRequest.memo;
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.ownRequest?.memo ? `${tx.ownRequest.memo} · ${tx.memo}` : tx.memo;
   return tx.ownRequest?.memo ?? "";
@@ -403,6 +408,7 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
+  if (tx.lightning) return lightningLabel(tx.lightning);
   const recipient = nameOf?.(tx);
   // A payment the wallet recorded went to nobody (one request several
   // contacts sent, say) names none of them.
@@ -1607,6 +1613,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
   // What the bridge pays, with this wallet's identity as `owner`, once a
   // Bitcoin address is on the pad; null until it answers.
   const [bridge, setBridge] = useState(null);
+  // What the Lightning payout service pays, with `owner` likewise, once a
+  // Lightning destination is on the pad; null until it answers.
+  const [payout, setPayout] = useState(null);
+  // What Withdraw asks for: the destinations this network pays out to.
+  const payoutPrompt = withdrawPrompt({ onchain: wallet.withdrawals.available, lightning: wallet.lightning.available });
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
   const [giftAmount, setGiftAmount] = useState(0);
@@ -1826,66 +1837,47 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
-    if (!normalized) return fail(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
-    // Bitcoin addresses, BOLT11 invoices and Lightning addresses withdraw
-    // through the bridge. An address is resolved to what its service takes
-    // now, and asked for an invoice only once the amount is confirmed.
-    const named = wallet.withdrawals.available ? lightningAddress(normalized) : null;
-    const lightning = !!named || isLightningInvoice(normalized);
-    if (wallet.withdrawals.available && (lightning || (await wallet.withdrawals.isAddress(normalized).catch(() => false)))) {
-      if (read !== reads.current) return;
-      // A Bitcoin address already withdrawn to stops here with a warning,
-      // before an amount is entered: the wallet refuses it at the slide
-      // unless the user asked for it (`reuse`, from Use anyway).
-      const used = !lightning && (await wallet.withdrawals.addressUsed(sendView, normalized).catch(() => false));
-      if (read !== reads.current) return;
-      if (used && !reuse) {
-        setReused(normalized);
-        return fail(ADDRESS_USED_WARNING);
-      }
-      let invoice = null;
-      if (named) {
-        try {
-          invoice = await resolveLightningAddress(named, { bridge: wallet.withdrawals.bridge });
-        } catch (e) {
-          if (read !== reads.current) return;
-          return fail(uiError(e, `Could not reach ${named}`));
-        }
+    if (!normalized) return fail(start.withdraw ? payoutPrompt : "Enter a payment request");
+    // BOLT11 invoices and Lightning addresses are paid through the payout
+    // service, as an ordinary payment to its standing request. An address is resolved
+    // to what its service takes now; the Lightning payout service asks it for a fresh
+    // invoice of the amount on every attempt.
+    const named = wallet.lightning.available ? lightningAddress(normalized) : null;
+    if (named || (wallet.lightning.available && isLightningInvoice(normalized))) {
+      let payee;
+      try {
+        payee = named ? await wallet.lightning.address(named) : await wallet.lightning.invoice(normalized);
+      } catch (e) {
         if (read !== reads.current) return;
-      } else if (lightning) {
-        try {
-          invoice = await wallet.withdrawals.invoice(normalized);
-        } catch (e) {
-          if (read !== reads.current) return;
-          return fail(uiError(e, "Use an unexpired Lightning invoice"));
-        }
-        if (read !== reads.current) return;
-        // An invoice naming its amount fixes it, as a request does. The
-        // bridge pays whole sats.
-        if (invoice.amount_msat != null) {
-          if (invoice.amount_msat % 1000) return fail("Use a Lightning invoice for whole sats, or one with no amount");
-          setRequested(invoice.amount_msat / 1000);
-          amount.set(invoice.amount_msat / 1000);
-        }
+        return fail(uiError(e, named ? `Could not reach ${named}` : "Use an unexpired Lightning invoice"));
       }
-      setRecipient({ withdraw: invoice?.invoice ?? invoice?.address ?? normalized, lightning: invoice, ...(used ? { reuse: true } : {}) });
-      // Details read again (a Lightning address's, after they changed)
-      // replace the slide control, so a slide begun before they arrived
-      // cannot confirm details its holder has not seen.
+      if (read !== reads.current) return;
+      // An invoice naming its amount fixes it, as a request does. The
+      // payout service pays whole sats.
+      if (!named && payee.amount_msat != null) {
+        if (payee.amount_msat % 1000) return fail("Use a Lightning invoice for whole sats, or one with no amount");
+        setRequested(payee.amount_msat / 1000);
+        amount.set(payee.amount_msat / 1000);
+      }
+      // The destination, shown and paid, is the address as entered, never
+      // one an answer names.
+      setRecipient({ withdraw: named ?? payee.invoice, lightning: named ? { ...payee, address: named } : payee });
+      // Details read again replace the slide control, so a slide begun
+      // before they arrived cannot confirm details its holder has not seen.
       setConfirmation((value) => value + 1);
       setStatus("");
       setBridge(null);
+      setPayout(null);
       setReading(false);
       move("pad");
-      wallet.withdrawals.status(sendView).then(
-        async (status) => {
+      wallet.lightning.terms(sendView).then(
+        async (terms) => {
           if (read !== reads.current) return;
-          if (lightning && !status.lightning) {
-            return fail("This bridge does not support Lightning withdrawals");
-          }
-          if (lightning && !named) {
+          // Until the terms arrive a test chain's invoice could be of any
+          // test network: it is checked again against the service's.
+          if (!named) {
             try {
-              const checked = await wallet.withdrawals.invoice(invoice.invoice, status.lightning.network);
+              const checked = await wallet.lightning.invoice(payee.invoice, terms.network);
               if (read !== reads.current) return;
               setRecipient({ withdraw: checked.invoice, lightning: checked });
             } catch (e) {
@@ -1893,6 +1885,40 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
               return fail(uiError(e, "This Lightning invoice is for another network"));
             }
           }
+          // The payment is asked of the wallet that answered, under the
+          // view it answered with, and refused if another has been
+          // installed since.
+          setPayout(terms);
+        },
+        (e) => {
+          if (read !== reads.current) return;
+          fail(uiError(e, "Lightning cannot be reached"));
+        },
+      );
+      return true;
+    }
+    // Bitcoin addresses withdraw through the bridge.
+    if (wallet.withdrawals.available && (await wallet.withdrawals.isAddress(normalized).catch(() => false))) {
+      if (read !== reads.current) return;
+      // A Bitcoin address already withdrawn to stops here with a warning,
+      // before an amount is entered: the wallet refuses it at the slide
+      // unless the user asked for it (`reuse`, from Use anyway).
+      const used = await wallet.withdrawals.addressUsed(sendView, normalized).catch(() => false);
+      if (read !== reads.current) return;
+      if (used && !reuse) {
+        setReused(normalized);
+        return fail(ADDRESS_USED_WARNING);
+      }
+      setRecipient({ withdraw: normalized, lightning: null, ...(used ? { reuse: true } : {}) });
+      setConfirmation((value) => value + 1);
+      setStatus("");
+      setBridge(null);
+      setPayout(null);
+      setReading(false);
+      move("pad");
+      wallet.withdrawals.status(sendView).then(
+        async (status) => {
+          if (read !== reads.current) return;
           // What the wallet that answered knows of the kept tokens is
           // known here before the next one is chosen: those its withdrawals
           // used, and one an earlier withdrawal reserved and never used.
@@ -1911,7 +1937,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     if (read !== reads.current) return;
     // Opened for a withdrawal: only a supported payout destination passes.
     if (start.withdraw) {
-      return fail(WITHDRAW_PROMPT);
+      return fail(payoutPrompt);
     }
     try {
       const request = await wallet.parseRequest(normalized);
@@ -2059,7 +2085,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       return false;
     }
     if (recipient?.withdraw && together) {
-      setStatus("A withdrawal is made on its own");
+      setStatus(recipient.lightning ? "A Lightning payment is made on its own" : "A withdrawal is made on its own");
       shake();
       return false;
     }
@@ -2079,13 +2105,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       return false;
     }
     if (recipient.withdraw) {
-      if (recipient.lightning && Number(recipient.lightning.expires_at) <= Date.now() / 1000) {
+      if (recipient.lightning?.invoice && Number(recipient.lightning.expires_at) <= Date.now() / 1000) {
         failRead("This Lightning invoice has expired. Paste a new one", reads.current);
         return false;
       }
-      // The bridge's limits are checked before any coin is made: a coin it
-      // will not pay is spent all the same.
-      const refusal = bridge ? withdrawalRefusal(bridge, sats, formatBtc) || lightningAddressRefusal(recipient.lightning, sats, formatBtc) : "Checking the bridge";
+      // The bridge's or the Lightning payout service's limits are checked before any
+      // coin is made: a coin outside the service's would only come back, and
+      // a coin the bridge will not pay is spent all the same.
+      const refusal = recipient.lightning
+        ? payout ? lightningRefusal(payout, recipient.lightning, sats, formatBtc) : "Checking Lightning"
+        : bridge ? withdrawalRefusal(bridge, sats, formatBtc) : "Checking the bridge";
       if (refusal) {
         setStatus(refusal);
         shake();
@@ -2222,15 +2251,16 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     try {
       if ((await wallet.parseRequest(piece))?.address) return true;
     } catch {}
-    if (!wallet.withdrawals.available) return false;
-    if (lightningAddress(piece)) return true;
     try {
-      // The prefix only chooses the parser. The parser also refuses an
-      // invoice that has expired or is for another network, which is an
-      // invoice all the same and must stay in view: one it refuses still
-      // counts when it is written as an invoice is, which no name is.
-      if (isLightningInvoice(piece)) return BOLT11_FORM.test(piece) || !!(await wallet.withdrawals.invoice(piece));
-      return !!(await wallet.withdrawals.isAddress(piece));
+      if (wallet.lightning.available) {
+        if (lightningAddress(piece)) return true;
+        // The prefix only chooses the parser. The parser also refuses an
+        // invoice that has expired or is for another network, which is an
+        // invoice all the same and must stay in view: one it refuses still
+        // counts when it is written as an invoice is, which no name is.
+        if (isLightningInvoice(piece)) return BOLT11_FORM.test(piece) || !!(await wallet.lightning.invoice(piece));
+      }
+      return wallet.withdrawals.available && !!(await wallet.withdrawals.isAddress(piece));
     } catch {
       return false;
     }
@@ -2465,7 +2495,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     const reject = (failure) => {
       if (current.closed || attempt.current !== current) return;
       current.closed = true;
-      const { reason, removedQueued, sentPayments, payeeChanged, scriptReused, queue, disclosureChanged, paymentInterrupted } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      const { reason, removedQueued, sentPayments, scriptReused, queue, disclosureChanged, paymentInterrupted } = typeof failure === "string" ? { reason: failure } : failure ?? {};
       // Refused, once, over an earlier payment cut short after it signed:
       // nothing was made now, but another slide would not be refused again
       // and could pay twice. Send closes, as after a handoff, and Activity's
@@ -2485,11 +2515,6 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
         resolve(payment.withdraw.to);
         return;
       }
-      // A Lightning address whose payment details changed since the slide
-      // is read again here, so the pad shows them as they are now, and
-      // the next slide confirms those; until it answers there is nothing
-      // to slide for.
-      if (payeeChanged && payment.withdraw?.metadata != null) resolve(payment.withdraw.to, { preserve: true });
       if (disclosureChanged) decideAgain();
       setSendError(reason || "Could not send payment");
       setQueueOffer(queue ? { error: reason, run: queue } : null);
@@ -2531,9 +2556,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     </div>
   );
 
-  // A Lightning address's payment details (its description among them) go
-  // with it as shown and confirmed here, and its invoice must match them.
-  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, view: bridge.view, ...(recipient.reuse ? { reuse: true } : {}), ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, view: bridge.view, ...(recipient.reuse ? { reuse: true } : {}) } });
+  // Lightning is paid to the Lightning payout service, under the view its
+  // terms were answered with: the address, or the canonical invoice.
+  // A Lightning address goes with its payment details as shown here, and is
+  // paid only while it gives the same.
+  const lightningPayment = () => ({ lightning: { to: recipient.withdraw, amount: sats, view: payout.view, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
 
   // The post checked. Read through a ref when the check answers, so it
   // sees Send as it is then. Only the first answer while the withdrawal
@@ -2570,6 +2598,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     if (control.current !== slide) return false;
     if (!ready()) return false;
     if (!many) {
+      if (recipient.lightning) return dispatch(lightningPayment());
       if (recipient.withdraw) {
         // A bridge with a post gate takes one token with each withdrawal;
         // with none kept, the post that earns them comes first.
@@ -2619,14 +2648,19 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
   // courier its proof goes to and the payee's message.
   const details = (p) => {
     const request = p.recipient;
-    // A withdrawal is made on its own, so the bridge is the pad's.
-    if (request?.withdraw) {
-      if (bridge && request.lightning?.address) {
-        const { min, max } = lightningAddressRange(bridge, request.lightning);
+    // A withdrawal or a Lightning payment is made on its own, so the
+    // bridge and the Lightning payout service are the pad's.
+    if (request?.lightning) {
+      if (!payout) return "Checking Lightning";
+      if (request.lightning.address) {
+        const { min, max } = lightningAddressRange(payout, request.lightning);
         return `${formatBtc(min)} to ${formatBtc(max)} · routing fee covered`;
       }
+      return "Choose how much to receive · routing fee covered";
+    }
+    if (request?.withdraw) {
       return bridge
-        ? request.lightning ? "Choose how much to receive · routing fee covered" : `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
+        ? `${formatBtc(bridge.min_value)}${bridge.max_value != null ? ` to ${formatBtc(bridge.max_value)}` : " or more"}, less the network fee`
         : "Checking the bridge";
     }
     if (!request?.address) return "";
@@ -2646,7 +2680,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
         event.preventDefault();
         if (!typed.trim()) {
           setTyping(false);
-          setRecipientError(start.withdraw ? WITHDRAW_PROMPT : "Enter a payment request");
+          setRecipientError(start.withdraw ? payoutPrompt : "Enter a payment request");
         } else if (start.withdraw) {
           setTyping(false);
           resolve(typed.trim());
@@ -2689,7 +2723,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
           )}
           <textarea
             ref={typedField}
-            aria-label={wallet.withdrawals.available ? "Request or address" : "Payment request"}
+            aria-label={wallet.withdrawals.available || wallet.lightning.available ? "Request or address" : "Payment request"}
             aria-invalid={listErrors?.length ? true : undefined}
             aria-describedby={listErrors?.length ? "send-list-help send-list-errors" : "send-list-help"}
             autoComplete="off"
@@ -3021,15 +3055,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
                 </div>
               )}
               {/* What a Lightning address's service says the payment is
-                  for, in full: the slide confirms it, and its invoice must
-                  carry exactly these details. */}
+                  for, in full: the slide confirms it, and the Lightning payout service
+                  checks each invoice it fetches against these details. */}
               {mode === "pad" && recipient?.lightning?.address && recipient.lightning.description && (
                 <p aria-label="Payment description" className="mb-2 max-h-[4.5em] overflow-y-auto whitespace-pre-wrap break-words text-[12px] leading-snug">
                   “{recipient.lightning.description}”
                 </p>
               )}
               {mode === "pad" && recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
-              {mode === "pad" && recipient?.lightning && !recipient.lightning.address && <p className="pb-2 text-[12px] leading-snug">Use a long-expiry invoice. If it expires before payout, the bridge operator must help recover your unpaid withdrawal.</p>}
+              {mode === "pad" && recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               <AmountLine
                 amount={amount}
                 price={price}
@@ -3059,7 +3093,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
                   // while the wallet decides whom it can tell.
                   disabled={replaced || (mode === "pad" && (reading || deciding))}
                   onConfirm={mode === "gift" ? makeGift : confirm}
-                  label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
+                  label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
                   confirmedLabel={mode === "gift" ? "Made" : "Sending"}
                 />
               </div>
@@ -5226,7 +5260,10 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                   explorer,
                   again && <BarAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
                   // Only the payer hands a proof on.
-                  !tx.withdrawal && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
+                  // A payment to the Lightning payout service carries its
+                  // instructions as the coin's note, which no file handoff
+                  // carries: it is handed over through the courier alone.
+                  !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
                   nameable && <BarAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
                   tx.withdrawal?.needsToken && <BarAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={onUnlockWithdrawals} />,
                 ].filter(Boolean);
@@ -5919,6 +5956,7 @@ export function App() {
       readGiftFunding(view);
       checkGifts();
       checkWithdrawals(view);
+      checkLightning(view);
       readRequestStatus(view);
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
@@ -5999,6 +6037,35 @@ export function App() {
     } catch {}
   };
 
+  // Ask the Lightning payout service where open Lightning payments stand, every
+  // `LIGHTNING_CHECK_MS` while one is recorded, sending or being paid back,
+  // apart from the withdrawals' check. Activity shows a change at once.
+  // For the wallet the history was read under (`view`), as the withdrawals'
+  // check is: if another is installed meanwhile, the rest is refused and
+  // left for the next check.
+  const lightningChecked = useRef(0);
+  // One scan at a time: a slow service's scan is not overlapped by the
+  // next, which would ask again for the same payouts.
+  const lightningScanning = useRef(false);
+  const checkLightning = async (view) => {
+    if (!view || lightningScanning.current) return;
+    lightningScanning.current = true;
+    try {
+      const before = await wallet.lightning.list(view, false);
+      const now = Date.now();
+      if (!before.some((p) => openLightning(p.state)) || now - lightningChecked.current < LIGHTNING_CHECK_MS - 1000) return;
+      lightningChecked.current = now;
+      const after = await wallet.lightning.list(view, true);
+      const changed = after.length !== before.length || after.some((p, i) => p.state !== before[i]?.state || p.reason !== before[i]?.reason);
+      if (changed) setTimeout(() => refreshRef.current?.(), 0);
+    } catch {
+    } finally {
+      lightningScanning.current = false;
+    }
+  };
+  const checkLightningRef = useRef(null);
+  checkLightningRef.current = checkLightning;
+
   useEffect(() => {
     if (screen !== "wallet") return;
     let cancelled = false;
@@ -6053,10 +6120,15 @@ export function App() {
       }, WALLET_EVENT_REFRESH_DELAY_MS);
     });
     const poll = setInterval(refresh, WALLET_FALLBACK_POLL_MS);
+    // An open Lightning payment settles in seconds, sooner than the wallet
+    // has reason to refresh: it is asked about on its own clock, for the
+    // wallet Activity last showed.
+    const lightningPoll = setInterval(() => checkLightningRef.current?.(shownView.current), LIGHTNING_CHECK_MS);
     return () => {
       cancelled = true;
       unsubscribe();
       clearInterval(poll);
+      clearInterval(lightningPoll);
       clearTimeout(timer);
     };
   }, [screen, refresh]);
@@ -6344,13 +6416,15 @@ export function App() {
     setFailure(null);
     // The wallet the payment is made in: the one its review decided its
     // payee under (each intent's `view`; a withdrawal names its bridge
-    // status's, asked of Send's wallet). Never the screen's wallet now: one
-    // installed since the review is not the one the payment was confirmed
-    // in, and the payment is refused in it (`bound`).
-    const view = scheduled[0]?.reviewed?.view ?? payment.withdraw?.view ?? null;
+    // status's and a Lightning payment its payout terms', each asked of
+    // Send's wallet). Never the screen's wallet now: one installed since the
+    // review is not the one the payment was confirmed in, and the payment is
+    // refused in it (`bound`).
+    const view = scheduled[0]?.reviewed?.view ?? payment.withdraw?.view ?? payment.lightning?.view ?? null;
     if (!view) return { accepted: false, reason: "The wallet is still opening" };
     const context = { holder, saved, current, removed, beforePay, rejectRemoved, report, view };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
+      : payment.lightning ? sendLightning(payment.lightning, report)
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
     operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
@@ -6634,21 +6708,16 @@ export function App() {
     if (current()) refresh();
   };
 
-  // Withdraw to a Bitcoin address or Lightning through the bridge, with the next kept
+  // Withdraw to a Bitcoin address through the bridge, with the next kept
   // token the bridge will take (`withdrawWithTokens`). Once the coin is made
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner, view, metadata, reuse }, report) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner, view, reuse }, report) => {
     try {
       await opened;
-      // A Lightning address is asked for an invoice of this amount now,
-      // before any token is taken or coin made; the withdrawal pays that.
-      const destination = lightningAddress(to)
-        ? await invoiceForLightningAddress(to, amount, { bridge: wallet.withdrawals.bridge, metadata, parse: (invoice) => wallet.withdrawals.invoice(invoice) })
-        : to;
       await withdrawWithTokens({
-        withdraw: (token) => wallet.withdrawals.withdraw(view, destination, amount, token, reuse === true),
+        withdraw: (token) => wallet.withdrawals.withdraw(view, to, amount, token, reuse === true),
         used: (token) => wallet.withdrawals.used(view, token),
         tokens: withdrawalTokens,
         owner,
@@ -6673,8 +6742,8 @@ export function App() {
       // (a closed tab, say), and the wallet refuses this one, once, making
       // nothing. The earlier one is in Activity and carries on from there.
       // This attempt is not offered again: the wallet would not refuse it
-      // a second time, and for a Lightning address it would fetch a new
-      // invoice, so both could be paid. Send closes as after a handoff.
+      // a second time, so both could be paid. Send closes as after a
+      // handoff.
       if (e?.paymentInterrupted) {
         refresh();
         report({
@@ -6686,8 +6755,7 @@ export function App() {
       }
       // The wallet could not confirm from storage whether this withdrawal
       // was kept (`reviewPayment`). It may still be in the stored wallet, so
-      // it is not offered again either: for a Lightning address that would
-      // fetch a new invoice, and both could be paid.
+      // it is not offered again either: both could be paid.
       // Any other attempt whose outcome the wallet could not say
       // (`withdrawalOutcome` "unknown": its answer lost, or this tab's turn
       // failing after it was asked) is not offered again either.
@@ -6706,7 +6774,7 @@ export function App() {
       report({
         key: Date.now(),
         landing,
-        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : e?.payeeChanged ? "Payment details changed" : e?.scriptReused ? "Address already used" : `Withdrawing ${formatBtc(amount)} failed`,
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : e?.scriptReused ? "Address already used" : `Withdrawing ${formatBtc(amount)} failed`,
         // The wallet refuses a second withdrawal to one Bitcoin address
         // before it spends anything (`scriptReused`) unless the user
         // chose to reuse it. Send warns of such an address first, so this
@@ -6719,7 +6787,70 @@ export function App() {
           setFailure(null);
           openSend(to, amount);
         },
-      }, "not-made", e?.payeeChanged ? { payeeChanged: true } : e?.scriptReused ? { scriptReused: true } : {});
+      }, "not-made", e?.scriptReused ? { scriptReused: true } : {});
+    }
+  };
+
+  // Pay Lightning through the Lightning payout service: an ordinary payment to the
+  // service's quote, which pays the Lightning address or invoice within
+  // seconds or pays the coins back. Once the payment is made, Activity
+  // follows it (`checkLightning`).
+  const sendLightning = async ({ to, amount, view, metadata }, report) => {
+    try {
+      await opened;
+      const payment = await wallet.lightning.pay(view, to, amount, metadata);
+      if (payment.recovered) {
+        report({ key: Date.now(), title: "Earlier payment found", detail: "Activity shows the earlier payment for this amount. You can start a separate payment from Send." }, "unknown");
+      }
+      lightningChecked.current = 0;
+      refresh().then(() => wallet.deliverPending());
+    } catch (e) {
+      // Another wallet was installed before this one's turn came: nothing
+      // was spent, and the wallet on screen now did not ask for this.
+      if (e?.walletChanged) return;
+      // An earlier attempt of these terms whose outcome was never heard,
+      // asked under address details that changed since: nothing was made
+      // now, and a separate payment is started only on the payer's word.
+      if (e?.earlierIntent) {
+        report({ key: Date.now(), title: "Check the earlier Lightning payment", detail: e.message,
+          actionLabel: "Start a separate payment", action: async () => {
+            try {
+              await wallet.lightning.forgetAttempt(view, e.earlierIntent);
+              setFailure(null);
+              openSend(to, amount);
+            } catch (error) {
+              if (!error?.walletChanged) report({ key: Date.now(), title: "Could not start a separate payment", detail: uiError(error) }, "unknown");
+            }
+          },
+        }, "unknown");
+        refresh();
+        return;
+      }
+      // What this attempt made is the wallet's to say (`paymentOutcome`):
+      // a payment it made is followed from Activity, whatever went wrong
+      // after it, and one whose outcome is unknown is not offered again.
+      const outcome = e?.paymentOutcome ?? "unknown";
+      if (outcome === "made") {
+        refresh();
+        return;
+      }
+      if (outcome !== "not-made") {
+        report({ key: Date.now(), title: "Payment outcome unavailable", detail: uiError(e, "Could not pay over Lightning"), actionLabel: "Refresh", action: () => refresh() }, "unknown");
+        refresh();
+        return;
+      }
+      const landing = /not in the ledger yet/.test(e?.message);
+      report({
+        key: Date.now(),
+        landing,
+        title: landing ? "Last payment still landing" : `Paying ${formatBtc(amount)} over Lightning failed`,
+        detail: landing ? "" : uiError(e, "Could not pay over Lightning"),
+        actionLabel: "Retry",
+        action: () => {
+          setFailure(null);
+          openSend(to, amount);
+        },
+      }, "not-made");
     }
   };
 
@@ -7149,7 +7280,7 @@ export function App() {
                       ) : (
                       <ActivityLayout
                         message={<CardNotice />}
-                        foot={<ActivityFoot backup={activityView === "backup" ? <TextAction icon={CLOSE_ICON} label="Close the backup words" onClick={() => setActivityView("history")}>Close</TextAction> : <BackupWordsButton onClick={() => setActivityView("backup")} />} withdraw={wallet.withdrawals.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />}
+                        foot={<ActivityFoot backup={activityView === "backup" ? <TextAction icon={CLOSE_ICON} label="Close the backup words" onClick={() => setActivityView("history")}>Close</TextAction> : <BackupWordsButton onClick={() => setActivityView("backup")} />} withdraw={wallet.withdrawals.available || wallet.lightning.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />}
                         history={
                           <AnimatePresence initial={false} mode="wait">
                             <motion.div key={activityView === "backup" ? "backup" : transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? "history" : "empty"} {...FADE}>

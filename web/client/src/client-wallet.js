@@ -31,6 +31,7 @@ import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { createWithdrawals } from "./withdraw.js";
+import { createLightning } from "./lightning.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
 import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js";
 import { createAppData, ownedBy } from "./app-data.js";
@@ -1834,7 +1835,13 @@ const faucetTokens = {
 // wallet.md, Withdrawals). `available` is whether this network names a
 // bridge and the key its acknowledgements are checked under. Every
 // operation is bound to the wallet it was begun for (`createWithdrawals`).
-const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
+const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain });
+
+// Lightning payments through the network's payout service (lightning.js;
+// docs/wallet.md, Lightning payments): available wherever network.json
+// names one (`lightning`), with or without a bridge. Each payment is bound to
+// the wallet view it was begun for, as withdrawals are.
+const lightning = createLightning({ serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
@@ -2131,4 +2138,5 @@ export {
   checkStored,
   unlockStored,
   withdrawals,
+  lightning,
 };

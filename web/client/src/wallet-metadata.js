@@ -2,7 +2,7 @@
 // older builds have no reliable owner and are never read into a namespace.
 export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
 export const WALLET_METADATA_KEYS = Object.freeze([
-  "glass_queued", "glass_requests", "glass_payees", "glass_hidden_requests", "glass_removed_gifts", "glass_shown_request", FAUCET_WELCOME_KEY, "glass_accept_cards",
+  "glass_lightning_pending", "glass_queued", "glass_requests", "glass_payees", "glass_hidden_requests", "glass_removed_gifts", "glass_shown_request", FAUCET_WELCOME_KEY, "glass_accept_cards",
 ]);
 // Contacts, their requests and this wallet's card now live in the wallet
 // (keyfile and backup). What older builds kept for them here is dropped,
