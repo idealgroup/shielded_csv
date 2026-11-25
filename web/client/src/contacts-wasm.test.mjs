@@ -75,6 +75,13 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     const [bob] = wallet.contacts();
     assert.deepEqual([bob.id, bob.name, bob.pending, bob.requests.length], [id, "Bob", true, 0]);
     assert.equal(mailboxPosts(), before, "adding a contact posts no introduction");
+    // Whom a payment can tell is the wallet's decision: nobody for a pending
+    // contact's card, which takes anonymous payments only, or for a request
+    // no contact sent.
+    assert.equal(wallet.attribution(othersCard), null);
+    assert.equal(wallet.attribution(request), null);
+    assert.deepEqual(wallet.requests(), []);
+    assert.deepEqual(wallet.received_requests(), []);
     await wallet.rename_contact(id, "Robert");
     assert.equal(wallet.contacts()[0].name, "Robert");
     assert.deepEqual(wallet.introductions(), []);

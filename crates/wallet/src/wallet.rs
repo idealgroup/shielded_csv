@@ -181,7 +181,8 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// The saved courier routes for each restored lookahead window, keyed by
     /// the window's first address index. Retained across later restores.
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     contacts: Contacts,
     /// The sigil [`Self::finalise`] signed over `state`, prepared, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
@@ -252,7 +253,11 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 40 records the courier each card given with a payment names.
+// Format 40 records the courier each card given with a payment names, and
+// keeps one record of each request a contact sent, with where its messages
+// were found, in place of the bounded received history, its decline queue
+// and its tombstones of settled requests; a dropped settled record leaves a
+// tombstone.
 // Format 39 adds the share-card setting and the cards given with payments,
 // and a transfer's attached or received card.
 // Format 38 adds the opaque application data a front end keeps with the
@@ -526,7 +531,8 @@ struct AccountRecord<P: AccountProver> {
     /// The saved courier routes for each restored lookahead window, keyed by
     /// the window's first address index. Retained across later restores.
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending<P>>,
@@ -795,7 +801,9 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Err(WalletError::BadKeyfile);
         }
-        if !p.contacts.valid_rotations(p.addresses_issued) {
+        if !p.contacts.valid_rotations(p.addresses_issued)
+            || !p.contacts.valid_requests(p.addresses_issued)
+        {
             return Err(WalletError::BadKeyfile);
         }
         let mut next_window = 1;
@@ -1077,7 +1085,8 @@ impl<P: AccountProver> Wallet<P> {
         self.address_at(index)
     }
 
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     pub fn contacts(&self) -> &Contacts {
         &self.contacts
     }
@@ -2642,7 +2651,9 @@ impl<P: AccountProver> Wallet<P> {
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address, transfer and
     /// restored routing window it records present in `later` too. The later
-    /// state must preserve contact-card assignments and rotation progress.
+    /// state must preserve contact-card assignments and rotation progress,
+    /// and hold every request a contact sent here, moved on at most: one
+    /// open here open or settled there, one settled here settled there too.
     /// Its pending sigil, if any, must be ratcheted on there or still pending
     /// under the same key, as
     /// itself or re-signed at a newer anchor once it went stale. Two copies of
@@ -2664,6 +2675,7 @@ impl<P: AccountProver> Wallet<P> {
                 .all(|(first, couriers)| later.lookahead_couriers.get(first) == Some(couriers))
             && self.history.len() <= later.history.len()
             && later.contacts.preserves_rotations(&self.contacts)
+            && later.contacts.preserves_requests(&self.contacts)
             && self.pending_sigil().is_none_or(|sigil| {
                 later.ratcheted.contains(&sigil.nullifier())
                     || later
@@ -3191,20 +3203,31 @@ mod tests {
     }
 
     /// Paying a contact's request marks its record paid; a payment unmade
-    /// as interrupted puts the record back open, with its tombstone gone.
+    /// as interrupted puts the record back open, so it is not ignored.
     #[test]
     fn an_unmade_payment_reopens_the_requests_it_paid() {
-        use crate::contacts::RequestState;
+        use crate::contacts::{Arrival, RequestState};
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
-        let hash = [7; 32];
-        w.contacts_mut()
-            .record_received(hash, MailboxId([1; 32]), 0, None, None, 1);
+        let mut payee = wallet(2);
+        payee.new_address();
+        let request = payee
+            .signed_request(Chain::Local, payee.addresses_issued() - 1, None, None, None)
+            .unwrap();
+        let hash = request.request_hash().unwrap();
+        let arrival = Arrival {
+            courier: "http://courier.test".into(),
+            index: 0,
+            entry: [1; 32],
+            posted_at: 1,
+        };
+        assert!(
+            w.contacts_mut()
+                .take_request(&request, hash, 0, request.mailbox(), arrival)
+        );
         let before = w.clone();
-        w.send(wallet(2).address(), Value(3)).unwrap();
-        w.contacts_mut().tombstone(None, hash);
-        w.contacts_mut()
-            .settle_received(&hash, None, RequestState::Paid, 2);
+        w.send(request.opening.address(), Value(3)).unwrap();
+        w.contacts_mut().paid(hash, 2);
         w.begin_payment(&before);
         assert_eq!(w.unmake_payment(), Some(vec![0]));
         assert_eq!(w.contacts().received(), before.contacts().received());

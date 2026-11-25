@@ -1318,19 +1318,25 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Payment requests contacts sent this wallet, as pulled from its
-    /// courier mailboxes, oldest first, each once, none that was paid,
-    /// dismissed or cancelled: `[{ request, hash, from, from_name, address,
-    /// amount, memo, timestamp, paid }]`. `request` is the request to pay
+    /// Payment requests contacts sent this wallet that are open, oldest
+    /// first, from the records the wallet keeps, once for each contact that
+    /// sent it: `[{ id, request, hash, from, from_name, address,
+    /// amount, memo, timestamp, paid }]`. `id` names who asked for what, the
+    /// request hash and the contact (`"<hash>-<contact>"`): the same request
+    /// sent by two contacts is two entries, one `id` each, one `hash`, so a
+    /// view keys them by `id`. `request` is the request to pay
     /// (`pay` with it, and `tell_sender` to tell the contact who paid; it is
     /// then settled), `hash` its request hash in hex (`dismiss_request`),
     /// `from` and `from_name` the contact whose card key authenticated it,
-    /// and `address` the address it pays; its signature by that address's
+    /// and `address` the address `b` it pays; its signature by its mailbox
     /// key was checked when it was read. `paid` whether this wallet has paid
-    /// that address.
+    /// it, through its own mailbox. `contested` whether another contact sent
+    /// a request to the same mailbox while a record to it was kept: whose
+    /// mailbox it is cannot be told, so a payment to it names nobody.
     pub fn requests(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
+            id: String,
             request: String,
             hash: String,
             from: u32,
@@ -1340,13 +1346,16 @@ impl GlassWallet {
             memo: Option<String>,
             timestamp: u64,
             paid: bool,
+            contested: bool,
         }
         let service = self.service()?;
+        let contacts = service.wallet().contacts();
         let views = service
             .requests()
             .iter()
             .map(|r| {
                 Ok(View {
+                    id: r.id().to_string(),
                     request: r.request.encode().map_err(error)?,
                     hash: hex::encode(r.hash()),
                     from: r.from,
@@ -1356,6 +1365,9 @@ impl GlassWallet {
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
                     paid: service.has_paid(&r.request.opening),
+                    contested: contacts
+                        .received_request(r.id())
+                        .is_some_and(|record| record.contested),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -1405,15 +1417,21 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// The requests contacts sent this wallet that it listed, oldest first
-    /// (the newest 100), kept after the courier no longer holds them: `[{
+    /// The requests contacts sent this wallet, one for each request and
+    /// contact, oldest first (every open one, and the newest 100 settled),
+    /// kept after the courier no longer holds them: `[{ id,
     /// contact, contact_name, hash, mailbox, amount, memo, received, state,
-    /// changed_at }]`. `state` is `"open"`, `"paid"` (by this wallet),
+    /// changed_at, contested }]`, `id` and `contested` as in `requests`,
+    /// `mailbox` where a payment of it goes, which names that payment.
+    /// `state` is `"open"`, `"paid"` (by this wallet),
     /// `"dismissed"` (by this wallet) or `"cancelled"` (by the contact).
-    /// `received` and `changed_at` are unix seconds.
+    /// `received` and `changed_at` are unix seconds. `contested` stays set
+    /// after the other contact's record is dropped, so a view names the
+    /// contact a payment of the request answered only when it is not.
     pub fn received_requests(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
+            id: String,
             contact: u32,
             contact_name: Option<String>,
             hash: String,
@@ -1423,24 +1441,50 @@ impl GlassWallet {
             received: u64,
             state: &'static str,
             changed_at: u64,
+            contested: bool,
         }
         let service = self.service()?;
         let views: Vec<View> = service
             .received_requests()
             .iter()
             .map(|r| View {
+                id: r.id().to_string(),
                 contact: r.from,
                 contact_name: service.contact(r.from).ok().map(|c| c.name.clone()),
                 hash: hex::encode(r.hash),
-                mailbox: hex::encode(r.mailbox.0),
-                amount: r.amount.map(|a| a.0),
-                memo: r.memo.clone(),
+                mailbox: hex::encode(r.mailbox().0),
+                amount: r.amount().map(|a| a.0),
+                memo: r.memo().map(str::to_owned),
                 received: r.received_at,
                 state: r.state.as_str(),
                 changed_at: r.changed_at,
+                contested: r.contested,
             })
             .collect();
         to_js(&views)
+    }
+
+    /// The contact a payment to `request` (text) tells who paid, when the
+    /// payer asks (`pay`'s `tell_sender`): `{ contact, name }`, or `null` when
+    /// it goes anonymously. The wallet decides: the contact whose card it is,
+    /// or the one contact that sent a request paying it; none when that
+    /// contact has not accepted or has not confirmed this wallet's acceptance
+    /// yet, or when several sent requests paying it, as the records kept say
+    /// also after one was dropped from the history, since only the address's
+    /// owner could recognise the payer. Name this contact when offering to
+    /// tell, and offer nothing for `null`.
+    pub fn attribution(&self, request: String) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            contact: u32,
+            name: String,
+        }
+        let service = self.service()?;
+        let request = service.parse_request(&request).map_err(error)?;
+        to_js(&service.attribution(&request.opening).map(|c| View {
+            contact: c.id,
+            name: c.name.clone(),
+        }))
     }
 
     /// Whether the publisher's receipt for the pending sigil is held, which
@@ -1793,8 +1837,9 @@ impl GlassWallet {
 
     /// Accept the introduction from the card with mailbox `mailbox` as
     /// contact `name`; they are sent a card of their own, and the requests it
-    /// carried are listed by `requests` as the contact's. Returns the
-    /// contact's id.
+    /// carried are listed by `requests` as the contact's. All of it is saved
+    /// before the card is sent; one the courier refuses is sent by a later
+    /// `receive`. Returns the contact's id.
     pub async fn accept_introduction(&self, mailbox: String, name: String) -> Result<u32, JsValue> {
         let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let turn = self.turn.clone();

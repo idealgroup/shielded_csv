@@ -533,3 +533,82 @@ async fn contacts_and_requests_through_the_binary() {
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
 }
+
+/// `request list` and `request dismiss` go on from the keyfile when the
+/// courier is down: an accepted request is listed and dismissed, the
+/// outage reported on stderr, and the decline is sent by a later pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_are_listed_and_dismissed_through_a_courier_outage() {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::AtomicBool;
+
+    let nodes = Nodes::spawn().await;
+    let dir = scratch("outage");
+    let store_dir = scratch("outage-store");
+    let store = Arc::new(CourierStore::open(store_dir.clone(), CourierLimits::default()).unwrap());
+    let down = Arc::new(AtomicBool::new(false));
+    let flag = down.clone();
+    let url = glass_node::testing::spawn_courier_with(store, move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let down = flag.load(Ordering::SeqCst);
+                async move {
+                    if down {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        ))
+    })
+    .await;
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    for path in [&alice_key, &bob_key] {
+        std::fs::write(path, new_wallet(&mut rng).to_keyfile()).unwrap();
+    }
+    let mut flags = nodes.flags();
+    assert_eq!(flags[0], "--courier");
+    flags[1] = url;
+    let run = async |keyfile: &Path, args: &[&str]| {
+        let (ok, out, err) = glass(&dir, keyfile, &flags, args).await;
+        assert!(ok, "{args:?}: {err}");
+        (out, err)
+    };
+
+    let (card, _) = run(&bob_key, &["contact", "card"]).await;
+    run(&alice_key, &["contact", "add", "bob", &card]).await;
+    let (hash, _) = run(&alice_key, &["request", "send", "0", "--amount", "5"]).await;
+    let (introductions, _) = run(&bob_key, &["contact", "introductions"]).await;
+    let address = introductions.split_whitespace().next().unwrap().to_owned();
+    run(&bob_key, &["contact", "accept", &address, "alice"]).await;
+    run(&alice_key, &["receive"]).await;
+
+    down.store(true, Ordering::SeqCst);
+    let (listed, err) = run(&bob_key, &["request", "list"]).await;
+    assert!(
+        listed.starts_with(&hash) && listed.contains("from alice"),
+        "{listed}"
+    );
+    assert!(err.contains("could not refresh requests"), "{err}");
+    let (_, err) = run(&bob_key, &["request", "dismiss", &hash]).await;
+    assert!(err.contains("could not refresh requests"), "{err}");
+    assert!(err.contains("sent by a later pull"), "{err}");
+    let (listed, _) = run(&bob_key, &["request", "list"]).await;
+    assert_eq!(listed, "no requests waiting");
+
+    // The courier is back: Bob's next pull sends the decline.
+    down.store(false, Ordering::SeqCst);
+    run(&bob_key, &["receive"]).await;
+    run(&alice_key, &["receive"]).await;
+    let (sent, _) = run(&alice_key, &["request", "list", "--all"]).await;
+    assert!(
+        sent.lines()
+            .any(|l| l.starts_with(&hash) && l.contains("to bob") && l.ends_with("declined")),
+        "{sent}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(store_dir).unwrap();
+    std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
+}

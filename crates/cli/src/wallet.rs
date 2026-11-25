@@ -771,6 +771,11 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             wallet.receive(Origin::Courier).await?;
             let id = wallet.accept_introduction(mailbox, name).await?;
             println!("contact {id} added");
+            if wallet.contact(id)?.reply_pending() {
+                eprintln!(
+                    "the acceptance could not be sent now; it is saved and sent by a later pull"
+                );
+            }
         }
         ContactCommand::Dismiss { mailbox } => {
             let mailbox = parse_mailbox(&mailbox)?;
@@ -822,7 +827,9 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
                 .await?
         }
         RequestCommand::List { all } => {
-            wallet.receive(Origin::Courier).await?;
+            // What the keyfile holds is listed whether or not the courier
+            // answers: every request a contact sent that is still open.
+            refresh_requests(wallet).await;
             let name = |id| wallet.contact(id).map_or("?", |c| c.name.as_str());
             let amount = |a: Option<Value>| a.map_or("any amount".to_string(), |a| a.0.to_string());
             let mut listed = false;
@@ -848,8 +855,8 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
                         "{}  from {}  {}  {}  {}",
                         hex::encode(r.hash),
                         name(r.from),
-                        amount(r.amount),
-                        r.memo.as_deref().unwrap_or(""),
+                        amount(r.amount()),
+                        r.memo().unwrap_or(""),
                         r.state.as_str()
                     );
                 }
@@ -873,11 +880,33 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
             }
         }
         RequestCommand::Dismiss { hash } => {
-            wallet.receive(Origin::Courier).await?;
-            wallet.dismiss_request(parse_hash(&hash)?).await?
+            let hash = parse_hash(&hash)?;
+            refresh_requests(wallet).await;
+            wallet.dismiss_request(hash).await?;
+            let contacts = wallet.wallet().contacts();
+            if contacts
+                .list()
+                .iter()
+                .any(|c| contacts.declines(c.id).contains(&hash))
+            {
+                eprintln!(
+                    "dismissed; the decline could not be sent now and is sent by a later pull"
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Pull the courier before listing or dismissing requests. A failure is
+/// reported, not returned: the requests the keyfile holds are still listed
+/// and can be dismissed.
+async fn refresh_requests(wallet: &mut WalletService) {
+    if let Err(e) = wallet.receive(Origin::Courier).await {
+        eprintln!(
+            "warning: could not refresh requests from the courier ({e}); using the requests saved in the keyfile"
+        );
+    }
 }
 
 fn history(wallet: &WalletService) {
