@@ -1261,19 +1261,19 @@ Leaking a sender’s key reveals none of the messages it sent, since the ephemer
 CRLF, so a redirected CLI export can be passed directly to either wallet.
 The salt is 16 fresh random bytes and the selector is the 32-byte BIP340
 tagged SHA-256 hash with tag `scsv/direct-selector/v1` of the 32-byte
-deployment `NetworkId`, the 32-byte recipient address and the salt, in that
+deployment `NetworkId`, the recipient's 32-byte mailbox and the salt, in that
 order. The receiver matches
-the selector against addresses it issued on its current network. Someone who
-already knows an address can test whether the file targets it. The salt prevents
-using the selector as a stable address. The file size and the fact that it
+the selector against the mailboxes it issued on its current network. Someone who
+already knows a mailbox can test whether the file targets it. The salt prevents
+using the selector as a stable mailbox name. The file size and the fact that it
 contains a handoff remain visible.
 
 The cipher suite and plaintext message encoding are those of a courier coin
-handoff. The outer base-mode HPKE `info` uses the same network, address and
+handoff. The outer base-mode HPKE `info` uses the same network, mailbox and
 salt preimage with tag `scsv/direct-handoff/v1`. Optional inner attribution
 uses `scsv/direct-attribution/v1` and the usual hash of the wire-encoded
-handoff. The receiver requires the coin's recipient to equal the address that
-opened the envelope and then checks the coin as usual. The envelope
+handoff. The receiver requires the coin's recipient to equal the address of the
+mailbox that opened the envelope and then checks the coin as usual. The envelope
 `enc ‖ ct` is at most 512 KiB. Direct imports require this sealed format.
 
 The messages are:

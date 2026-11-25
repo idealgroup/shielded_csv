@@ -5139,15 +5139,18 @@ impl WalletService {
 
     async fn receive_detached(&mut self, sealed: &DetachedHandoff) -> Result<Receipts, Error> {
         let network = self.network.id();
-        let (index, address) = (0..self.wallet.addresses_issued())
+        let (index, opening) = (0..self.wallet.addresses_issued())
             .find_map(|index| {
-                let address = self.wallet.address_at(index);
-                sealed.is_to(network, address).then_some((index, address))
+                let opening = self.wallet.opening_at(index);
+                sealed
+                    .is_to(network, opening.mailbox())
+                    .then_some((index, opening))
             })
             .ok_or(Error::BadHandoff)?;
+        let mailbox = opening.mailbox();
         let key = self.wallet.mailbox_key(index);
         let (handoff, attribution) = sealed
-            .open(network, address, &key)
+            .open(network, &opening, &key)
             .ok_or(Error::BadHandoff)?;
         let sender = attribution.as_deref().and_then(|attribution| {
             let contacts = self.wallet.contacts();
@@ -5160,7 +5163,7 @@ impl WalletService {
                 .any(|card| {
                     sealed.verifies_attribution(
                         network,
-                        address,
+                        mailbox,
                         &key,
                         &card.opening.key,
                         &handoff,
@@ -5173,7 +5176,6 @@ impl WalletService {
             CoinHandoff::Pending(pending) => Handoff::Pending(pending),
             CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
-        let mailbox = self.wallet.opening_at(index).mailbox();
         self.receive_by_hand(handoff, Some(mailbox), sender).await
     }
 
