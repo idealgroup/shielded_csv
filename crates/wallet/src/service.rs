@@ -4479,7 +4479,7 @@ impl WalletService {
                         contact.cards().any(|card| {
                             verifies_attribution(
                                 hrp,
-                                mailbox.id(),
+                                mailbox.mailbox(),
                                 &mailbox.key,
                                 &card.opening.key,
                                 &handoff,
@@ -4526,7 +4526,7 @@ impl WalletService {
         match (sender, message) {
             (_, CourierMessage::Handoff { handoff }) => {
                 let mut received = self
-                    .take_handoff(handoff, mailbox.id(), entry.posted_at)
+                    .take_handoff(handoff, mailbox.mailbox(), entry.posted_at)
                     .await?;
                 if let Some(received) = &mut received {
                     received.from = sender;
@@ -4553,7 +4553,7 @@ impl WalletService {
                         request,
                         posted_at: entry.posted_at,
                         from,
-                        mailbox: mailbox.id(),
+                        mailbox: mailbox.mailbox(),
                         courier: courier.to_string(),
                         entry: entry.id,
                     });
@@ -4579,7 +4579,8 @@ impl WalletService {
                         .await
                         .is_ok()
                     {
-                        self.delete_entry(courier, mailbox.id(), &entry.id).await;
+                        self.delete_entry(courier, mailbox.mailbox(), &entry.id)
+                            .await;
                     }
                     // The same envelope may be reposted if its acknowledgement
                     // was lost. Leave it out of the session's seen set.
@@ -4609,7 +4610,7 @@ impl WalletService {
                     self.introductions.push(Introduction {
                         card,
                         posted_at: entry.posted_at,
-                        mailbox: mailbox.id(),
+                        mailbox: mailbox.mailbox(),
                         courier: courier.to_string(),
                         entry: entry.id,
                     });
@@ -5615,6 +5616,35 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    /// A coin is this wallet's to take when it pays an address the wallet
+    /// issued and, if it came through a mailbox, that address's own mailbox:
+    /// not another of the wallet's mailboxes, and not an address it has yet
+    /// to issue.
+    #[tokio::test]
+    async fn a_coin_is_taken_only_from_its_addresss_own_mailbox() {
+        let mut service = service();
+        service.new_address().await.unwrap();
+        let first = service.opening_at(0).unwrap();
+        let second = service.opening_at(1).unwrap();
+        assert!(service.check_payee(first.address(), None).is_ok());
+        assert!(
+            service
+                .check_payee(first.address(), Some(first.mailbox()))
+                .is_ok()
+        );
+        assert!(
+            service
+                .check_payee(first.address(), Some(second.mailbox()))
+                .is_err()
+        );
+        let unissued = service.wallet.opening_at(2);
+        assert!(
+            service
+                .check_payee(unissued.address(), Some(unissued.mailbox()))
+                .is_err()
+        );
     }
 
     #[test]
