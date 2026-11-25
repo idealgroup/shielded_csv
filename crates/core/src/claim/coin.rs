@@ -16,7 +16,10 @@ use crate::{
     hash::{Digest, hash_bytes},
     ledger::{
         StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
+        accumulator::{
+            AppendOnlyAccumulator, History, HistoryExtension, InclusionAccumulator, SentCoins,
+            SentOpening,
+        },
     },
     relations::{
         AccountProver, Mock, RelationError,
@@ -106,16 +109,30 @@ pub struct Coin {
     pub anchor: StateRoot,
 }
 
-/// The root of one of an account's coin accumulators (see
-/// [`AccountState`](crate::account::AccountState)): what `cm(σ)` binds for
-/// each coin set, and, for the sent coins, the public input a coin proof
-/// opens a leaf against.
+/// The root of an account's received coins
+/// ([`ReceivedCoins`](crate::ledger::accumulator::ReceivedCoins)), what
+/// `cm(σ)` binds for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CoinAccumulatorRoot(pub Digest);
+pub struct ReceivedCoinsRoot(pub Digest);
 
-impl CoinAccumulatorRoot {
-    /// The root of an empty accumulator: the all-zero digest, for the MMR
-    /// and the sparse Merkle tree alike.
+/// The root of an account's sent coins ([`SentCoins`]), what `cm(σ)` binds
+/// for them and the public input a coin proof opens a leaf against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SentCoinsRoot(pub Digest);
+
+impl ReceivedCoinsRoot {
+    /// The root of no received coins: the all-zero digest.
+    pub fn empty() -> Self {
+        Self(crate::hash::ZERO_DIGEST)
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.0
+    }
+}
+
+impl SentCoinsRoot {
+    /// The root of no sent coins: the all-zero digest.
     pub fn empty() -> Self {
         Self(crate::hash::ZERO_DIGEST)
     }
@@ -195,6 +212,21 @@ impl Coin {
         hash_bytes(&bytes)
     }
 
+    /// Whether this coin, untimed, opens at `index` under the sent-coin root
+    /// `root` of length `count`, below it: the hash-only check a coin proof's
+    /// statement and a pending coin make of their coin.
+    pub fn opens_at(
+        &self,
+        index: u64,
+        opening: &SentOpening,
+        root: &SentCoinsRoot,
+        count: u64,
+    ) -> bool {
+        !self.is_finalised()
+            && index < count
+            && SentCoins::verify_inclusion_at(&root.digest(), &self.outgoing_leaf(), index, opening)
+    }
+
     /// This coin with its time set to `anchor`: what a receiver credits,
     /// timed at the publication root its coin proof names.
     pub fn anchored(&self, anchor: StateRoot) -> Coin {
@@ -211,12 +243,8 @@ impl<P: AccountProver> CoinProof<P> {
     /// on a validator's attestation, which none of them do. The relations tie
     /// the anchor to the receiving account's own ledger state instead
     /// ([`crate::relations::state_transition::incoming_coin`]).
-    pub fn anchor_is_attested(
-        &self,
-        tip: &AttestedRoot,
-        consistency: &MmrConsistencyProof,
-    ) -> bool {
-        MmrAccumulator::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
+    pub fn anchor_is_attested(&self, tip: &AttestedRoot, consistency: &HistoryExtension) -> bool {
+        History::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
     }
 }
 
@@ -238,7 +266,7 @@ pub struct PendingCoin<P: AccountProver = Mock> {
     /// The coin, untimed, at `index` in the sent coins `prepared` exposes.
     pub coin: Coin,
     pub index: u64,
-    pub opening: MmrInclusionProof,
+    pub opening: SentOpening,
     pub receipt: Signature,
 }
 
@@ -256,15 +284,8 @@ impl<P: AccountProver> PendingCoin<P> {
     /// `count`, at an index below it: the part of [`Self::verify`] that needs
     /// no proof, so a payee holding the `R` and `N` of a prepared sigil it
     /// verified can check another handoff on that sigil against them.
-    pub fn opens_under(&self, root: &CoinAccumulatorRoot, count: u64) -> bool {
-        !self.coin.is_finalised()
-            && self.index < count
-            && MmrAccumulator::verify_inclusion_at(
-                &root.digest(),
-                &self.coin.outgoing_leaf(),
-                self.index,
-                &self.opening,
-            )
+    pub fn opens_under(&self, root: &SentCoinsRoot, count: u64) -> bool {
+        self.coin.opens_at(self.index, &self.opening, root, count)
     }
 
     /// The key the sigil exposes: what the payee looks up on the ledger.
@@ -282,7 +303,7 @@ impl<P: AccountProver> PendingCoin<P> {
         self,
         publication: InclusionResponse,
         published_at: StateRoot,
-        chain: MmrConsistencyProof,
+        chain: HistoryExtension,
         prover: &P,
     ) -> Result<CoinProof<P>, RelationError> {
         if !publication.matches_sigil(&self.prepared.sigil) {
@@ -509,7 +530,7 @@ mod tests {
             .vrpc
             .root_consistency_between(&tip.root, &tip.root)
             .expect("a root chains to itself");
-        assert_eq!(same.proof, MmrConsistencyProof::identity());
+        assert_eq!(same.proof, HistoryExtension::identity());
 
         // A root the ledger never had cannot be chained, and the order is
         // fixed.
@@ -540,7 +561,7 @@ mod tests {
         // The anchor is the signed root itself; a stranger's signature
         // attests nothing.
         assert!(
-            proof.anchor_is_attested(&attested(&key, at_anchor), &MmrConsistencyProof::identity())
+            proof.anchor_is_attested(&attested(&key, at_anchor), &HistoryExtension::identity())
         );
         assert!(
             key.sign(&crate::parameters::NetworkId::unbound(), at_anchor)
@@ -558,7 +579,7 @@ mod tests {
             .vrpc
             .root_consistency_between(&at_anchor, &tip.root())
             .expect("a real gap");
-        let identity = MmrConsistencyProof::identity();
+        let identity = HistoryExtension::identity();
         assert!(proof.anchor_is_attested(&tip, &consistency.proof));
         assert!(!proof.anchor_is_attested(&tip, &identity));
 

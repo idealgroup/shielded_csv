@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::{coin::CoinAccumulatorRoot, sigil::AccountStateCommitment},
-    ledger::{SigilInclusion, StateRoot, mmr::MmrConsistencyProof},
+    claim::{coin::SentCoinsRoot, sigil::AccountStateCommitment},
+    ledger::{SigilInclusion, StateRoot, accumulator::HistoryExtension},
     relations::{AccountProver, Mock, RelationError, ensure, prepare_sigil::PreparedSigil},
 };
 
@@ -66,7 +66,7 @@ pub struct AccountValidityProof<P: AccountProver = Mock> {
     /// The latest ledger root of that same state. Callers authenticate it separately.
     pub ledger_state: StateRoot,
     pub(crate) anchor: StateRoot,
-    pub(crate) sent_root: CoinAccumulatorRoot,
+    pub(crate) sent_root: SentCoinsRoot,
     /// The consensus uniqueness window the proof chain was verified under.
     pub uniqueness_window: u32,
 }
@@ -101,7 +101,7 @@ impl<P: AccountProver> AccountValidityProof<P> {
     }
 
     /// Legacy stub metadata: the output state's sent-coin root.
-    pub fn sent_root(&self) -> CoinAccumulatorRoot {
+    pub fn sent_root(&self) -> SentCoinsRoot {
         self.sent_root
     }
 }
@@ -239,8 +239,8 @@ pub(crate) fn check_advance(
     prepared: &PreparedSigil,
     publication: &SigilInclusion,
     blind: u128,
-    sigil_chain: &MmrConsistencyProof,
-    ledger_consistency: &MmrConsistencyProof,
+    sigil_chain: &HistoryExtension,
+    ledger_consistency: &HistoryExtension,
     prover: &Mock,
 ) -> Result<(), RelationError> {
     // Σ is the state the prepared sigil is about: it opens the commitment

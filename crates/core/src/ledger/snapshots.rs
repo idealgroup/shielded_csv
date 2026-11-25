@@ -240,7 +240,7 @@ impl Held {
                 sigil_root: self.sigil_root,
                 history_proof: self.history_proof,
             },
-            smt_proof: self.snapshot.get_non_inclusion_proof(&key).compile(&key),
+            smt_proof: self.snapshot.get_non_inclusion_proof(&key),
         }
     }
 }
@@ -380,7 +380,7 @@ pub(super) fn tile_source(
                 sigil_root: entry.sigil_root,
                 history_proof: ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?,
             },
-            smt_proof: ctx.live_smt.get_non_inclusion_proof(&key).compile(&key),
+            smt_proof: ctx.live_smt.get_non_inclusion_proof(&key),
         }));
     }
 

@@ -80,7 +80,7 @@ mod tests {
         assert_eq!(account.proof.anchor, account.state.anchor);
         assert_eq!(
             account.proof.sent_root,
-            crate::claim::coin::CoinAccumulatorRoot::empty()
+            crate::claim::coin::SentCoinsRoot::empty()
         );
         assert_eq!(account.proof.uniqueness_window, B);
         assert!(account.verify(&MOCK));
@@ -94,7 +94,7 @@ mod tests {
         }));
 
         let mut restated = account.clone();
-        restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
+        restated.proof.sent_root = crate::claim::coin::SentCoinsRoot([7u8; 32]);
         assert!(!restated.verify(&MOCK));
         let mut moved = account.clone();
         moved.proof.anchor = StateRoot([7u8; 32]);

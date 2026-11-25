@@ -71,7 +71,7 @@ use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_ackno
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
     StateRoot,
-    mmr::{MmrAccumulator, MmrConsistencyProof},
+    accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
 use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::{
@@ -92,7 +92,7 @@ struct LocatedPublication {
     proof: InclusionResponse,
     attested: AttestedRoot,
     provenance: Publication,
-    consistency: MmrConsistencyProof,
+    consistency: HistoryExtension,
 }
 
 enum CandidateExpiry {
@@ -5689,7 +5689,7 @@ impl<P: AccountProver> WalletService<P> {
         // signed candidate intact if either history proof is unavailable.
         let tip = attested.root();
         let (chain, chained_by) = proofs.consistency(&anchor, &tip).await?;
-        if !MmrAccumulator::verify_consistency(&tip.digest(), &anchor.digest(), &chain) {
+        if !History::verify_consistency(&tip.digest(), &anchor.digest(), &chain) {
             return Err(Error::InvalidProof(
                 "invalid finalisation expiry consistency proof",
             ));
@@ -5708,8 +5708,7 @@ impl<P: AccountProver> WalletService<P> {
                 .await?;
             via = from;
             let (chain, chained_by) = proofs.consistency(&account_anchor, &tip).await?;
-            if !MmrAccumulator::verify_consistency(&tip.digest(), &account_anchor.digest(), &chain)
-            {
+            if !History::verify_consistency(&tip.digest(), &account_anchor.digest(), &chain) {
                 return Err(Error::InvalidProof(
                     "invalid account expiry consistency proof",
                 ));
@@ -5806,7 +5805,7 @@ impl<P: AccountProver> WalletService<P> {
             let admitted = root == admitting
                 || matches!(
                     proofs.consistency_within(&root, &admitting, age).await,
-                    Ok(Some((chain, _))) if MmrAccumulator::verified_extension(
+                    Ok(Some((chain, _))) if History::verified_extension(
                         &admitting.digest(),
                         &root.digest(),
                         &chain,
@@ -8053,13 +8052,10 @@ impl<P: AccountProver> WalletService<P> {
         &mut self,
         proof: &CoinProof<P>,
         attested: Option<AttestedRoot>,
-    ) -> Result<(LedgerStateAdvance, MmrConsistencyProof), Error> {
+    ) -> Result<(LedgerStateAdvance, HistoryExtension), Error> {
         let anchor = proof.anchor;
         if self.wallet.ledger_state() == anchor {
-            return Ok((
-                LedgerStateAdvance::Unchanged,
-                MmrConsistencyProof::identity(),
-            ));
+            return Ok((LedgerStateAdvance::Unchanged, HistoryExtension::identity()));
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc and validator_url are required: the coin's anchor is not the root this wallet \
@@ -8082,7 +8078,7 @@ impl<P: AccountProver> WalletService<P> {
         };
         let tip_root = extension.tip.root();
         let consistency = if tip_root == anchor {
-            MmrConsistencyProof::identity()
+            HistoryExtension::identity()
         } else {
             match proofs.consistency(&anchor, &tip_root).await {
                 Ok((consistency, _)) => consistency,
@@ -8115,7 +8111,7 @@ impl<P: AccountProver> WalletService<P> {
         proofs: &Proofs,
         proof: &CoinProof<P>,
         otherwise: Error,
-    ) -> Result<(LedgerStateAdvance, MmrConsistencyProof), Error> {
+    ) -> Result<(LedgerStateAdvance, HistoryExtension), Error> {
         if let Some(chain) = self.chain_from(proofs, &proof.anchor).await {
             return Ok((LedgerStateAdvance::Unchanged, chain));
         }
@@ -8135,15 +8131,15 @@ impl<P: AccountProver> WalletService<P> {
         proof: &CoinProof<P>,
         attested: AttestedRoot,
         otherwise: Error,
-    ) -> Result<(LedgerStateAdvance, MmrConsistencyProof), Error> {
+    ) -> Result<(LedgerStateAdvance, HistoryExtension), Error> {
         let anchor = proof.anchor;
-        if !proof.anchor_is_attested(&attested, &MmrConsistencyProof::identity()) {
+        if !proof.anchor_is_attested(&attested, &HistoryExtension::identity()) {
             return Err(Error::InvalidProof(
                 "the sender's anchor is not a root the validator attested — not crediting",
             ));
         }
         let unadvanced = match self.advance_ledger_state(proofs, anchor).await {
-            Ok(advanced) => return Ok((advanced, MmrConsistencyProof::identity())),
+            Ok(advanced) => return Ok((advanced, HistoryExtension::identity())),
             Err(e) => e,
         };
         if let Some(chain) = self.chain_from(proofs, &anchor).await {
@@ -8160,10 +8156,10 @@ impl<P: AccountProver> WalletService<P> {
     /// The consistency proof from `root` to the root this wallet holds, from
     /// any service and verified: what shows the held root extends `root`.
     /// `None` if no service shows it.
-    async fn chain_from(&self, proofs: &Proofs, root: &StateRoot) -> Option<MmrConsistencyProof> {
+    async fn chain_from(&self, proofs: &Proofs, root: &StateRoot) -> Option<HistoryExtension> {
         let held = self.wallet.ledger_state();
         let (chain, _) = proofs.consistency(root, &held).await.ok()?;
-        MmrAccumulator::verify_consistency(&held.digest(), &root.digest(), &chain).then_some(chain)
+        History::verify_consistency(&held.digest(), &root.digest(), &chain).then_some(chain)
     }
 
     /// The publisher's status.
@@ -8957,7 +8953,7 @@ mod tests {
     use crate::request::Chain;
     use crate::storage::MemoryStorage;
     use crate::transport::ReqwestTransport;
-    use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
+    use glass_core::claim::coin::{Coin, SentCoinsRoot};
     use glass_core::ledger::accumulator::Accumulator;
     use glass_core::relations::prepare_sigil::PrepareSigilProof;
     use rand::rngs::StdRng;
@@ -9820,7 +9816,7 @@ mod tests {
             amount: Value(1),
             anchor: StateRoot::empty(),
         });
-        let mut mmr = MmrAccumulator::new();
+        let mut mmr = glass_core::ledger::mmr::MmrAccumulator::new();
         for coin in &coins {
             mmr.append(coin.outgoing_leaf());
         }
@@ -9829,7 +9825,7 @@ mod tests {
             end,
             end_ordinal: 0,
             uniqueness_window: service.network.consensus.uniqueness_window,
-            sent_root: CoinAccumulatorRoot(mmr.get_root()),
+            sent_root: SentCoinsRoot(mmr.get_root()),
             sent_count: 2,
             proof: PrepareSigilProof,
         };

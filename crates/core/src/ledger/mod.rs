@@ -64,13 +64,15 @@ use crate::claim::sigil::{
     Bundle, PublishedSigil, decode_bundle, publication_order, strictly_ordered,
 };
 use crate::hash::Digest;
-use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
+use crate::ledger::accumulator::{
+    Accumulator, AppendOnlyAccumulator, BlockSigils, History, HistoryOpening, InclusionAccumulator,
+    NonInclusionAccumulator, SigilOpening, Window, WindowAbsence,
+};
 use crate::ledger::batch::{Batch, CarriedBlock, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
-use crate::ledger::block_tree::BlockTreeProof;
-use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
+use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::sigil_log::SigilRecord;
-use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
+use crate::ledger::smt::{SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore};
 use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
@@ -373,7 +375,7 @@ pub struct BlockCommitment {
     pub height: u32,
     /// The block's 0-based leaf index in the history MMR — its position among
     /// all nullifier-bearing blocks, bound by `history_proof` (see
-    /// [`MmrAccumulator::verify_inclusion_at`]).
+    /// [`InclusionAccumulator::verify_inclusion_at`]).
     pub ordinal: u64,
     /// The window SMT root after this block (post-apply, post-expiry).
     pub smt_root: Digest,
@@ -382,7 +384,7 @@ pub struct BlockCommitment {
     /// ([`genesis_leaf`]).
     pub sigil_root: Digest,
     /// Inclusion of the history leaf at `ordinal`.
-    pub history_proof: MmrInclusionProof,
+    pub history_proof: HistoryOpening,
 }
 
 impl BlockCommitment {
@@ -393,7 +395,7 @@ impl BlockCommitment {
 
     /// Verify the leaf sits at `ordinal` under the signed `history_root`.
     pub fn verify(&self, history_root: &Digest) -> bool {
-        MmrAccumulator::verify_inclusion_at(
+        History::verify_inclusion_at(
             history_root,
             &self.leaf(),
             self.ordinal,
@@ -405,7 +407,7 @@ impl BlockCommitment {
     /// leaf under `history_root` — what binds a current-window statement to
     /// the signed root's present, so a stale snapshot cannot pose as current.
     pub fn verify_tip(&self, history_root: &Digest) -> bool {
-        MmrAccumulator::verify_tip_inclusion(
+        History::verify_tip_inclusion(
             history_root,
             &self.leaf(),
             self.ordinal,
@@ -423,7 +425,7 @@ pub struct SigilInclusion {
     /// The block-tree leaf's preimage.
     pub record: SigilRecord,
     /// Path from the record's leaf to `block.sigil_root`.
-    pub block_proof: BlockTreeProof,
+    pub block_proof: SigilOpening,
     /// The accepting block, authenticated at its history ordinal.
     pub block: BlockCommitment,
 }
@@ -438,7 +440,7 @@ impl SigilInclusion {
     /// served under a later root.
     pub fn verify(&self, root: &StateRoot, nullifier: &Nullifier) -> bool {
         &self.record.nullifier == nullifier
-            && block_tree::verify(
+            && BlockSigils::verify_inclusion(
                 &self.block.sigil_root,
                 &self.record.inclusion_leaf(),
                 &self.block_proof,
@@ -2125,7 +2127,7 @@ pub struct HistoricalNonInclusion {
     /// overlap with no gap.
     pub block: BlockCommitment,
     /// Non-inclusion of the nullifier against `block.smt_root`.
-    pub smt_proof: CompiledNonInclusionProof,
+    pub smt_proof: WindowAbsence,
 }
 
 impl HistoricalNonInclusion {
@@ -2144,9 +2146,9 @@ impl HistoricalNonInclusion {
     }
 
     fn verify_smt(&self, nullifier: &Nullifier) -> bool {
-        SmtAccumulator::verify_compiled_non_inclusion(
+        Window::verify_non_inclusion(
             &self.block.smt_root,
-            &key_of(&nullifier.0),
+            &Window::key_of(&nullifier.0),
             &self.smt_proof,
         )
     }
@@ -2372,11 +2374,7 @@ impl<I: SigilStore> Ledger<I> {
             block: self
                 .tip_block_commitment()
                 .expect("a history always has its genesis leaf"),
-            smt_proof: self
-                .window
-                .smt()
-                .get_non_inclusion_proof(&key)
-                .compile(&key),
+            smt_proof: self.window.smt().get_non_inclusion_proof(&key),
         }
     }
 
@@ -2775,7 +2773,7 @@ mod tests {
             .unwrap();
         assert_eq!(record.publisher, bob.public());
         assert!(block_commitment.verify(&node.root().digest()));
-        assert!(block_tree::verify(
+        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof
@@ -2783,7 +2781,7 @@ mod tests {
         // ...and re-attributing it breaks the leaf.
         let mut relabelled = record;
         relabelled.publisher = alice.public();
-        assert!(!block_tree::verify(
+        assert!(!crate::ledger::block_tree::BlockTree::verify_inclusion(
             &block_commitment.sigil_root,
             &relabelled.inclusion_leaf(),
             &block_proof
@@ -3112,12 +3110,12 @@ mod tests {
         assert_eq!(block_commitment.ordinal, 1);
         assert_eq!(block_commitment.height, 1);
         assert!(block_commitment.verify(&root.digest()));
-        assert!(block_tree::verify(
+        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof
         ));
-        assert!(!block_tree::verify(
+        assert!(!crate::ledger::block_tree::BlockTree::verify_inclusion(
             &block_commitment.sigil_root,
             &sigil(1).nullifier().0,
             &block_proof
@@ -4852,7 +4850,7 @@ mod tests {
         );
         assert_eq!(block_commitment.ordinal, 2);
         assert!(block_commitment.verify(&node.root().digest()));
-        assert!(block_tree::verify(
+        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof

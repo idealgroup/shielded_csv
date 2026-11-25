@@ -14,7 +14,7 @@
 use crate::{
     ledger::{
         StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
+        accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
     },
     relations::{RelationError, ensure},
 };
@@ -42,10 +42,10 @@ impl UpdateLedgerStateProof {
 /// hash-only against the history the account already holds.
 ///
 /// `to == from` is the no-move case: `consistency` must then be the identity
-/// ([`MmrConsistencyProof::identity`]), which is what
-/// [`MmrAccumulator::verify_consistency`] accepts between equal roots.
+/// ([`HistoryExtension::identity`]), which is what
+/// [`History::verify_consistency`] accepts between equal roots.
 ///
-/// Otherwise `consistency` must be [`MmrAccumulator::verify_consistency`]
+/// Otherwise `consistency` must be [`History::verify_consistency`]
 /// from `from` to `to`, so the account never moves onto a root that does not
 /// contain what it already knew — which is what makes `to` trustworthy
 /// without checking a signature over it: it is pinned to history the account
@@ -54,17 +54,17 @@ impl UpdateLedgerStateProof {
 pub(crate) fn check_ledger_state_advance(
     from: StateRoot,
     to: StateRoot,
-    consistency: &MmrConsistencyProof,
+    consistency: &HistoryExtension,
 ) -> Result<StateRoot, RelationError> {
     if to == from {
         ensure(
-            MmrAccumulator::verify_consistency(&to.digest(), &from.digest(), consistency),
+            History::verify_consistency(&to.digest(), &from.digest(), consistency),
             "ledger state does not move, but the consistency proof is not the identity",
         )?;
         return Ok(to);
     }
     ensure(
-        MmrAccumulator::verify_consistency(&to.digest(), &from.digest(), consistency),
+        History::verify_consistency(&to.digest(), &from.digest(), consistency),
         "consistency proof does not extend the account's ledger state",
     )?;
     Ok(to)

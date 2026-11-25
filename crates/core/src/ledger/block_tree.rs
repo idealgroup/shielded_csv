@@ -33,6 +33,7 @@
 use merkle_cbt::{CBMT, MerkleProof as CbmtProof, merkle_tree::Merge};
 use serde::{Deserialize, Serialize};
 
+use super::accumulator::{Accumulator, InclusionAccumulator};
 use super::mmr::KeccakMerge;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 use crate::resource::id::tag;
@@ -112,15 +113,57 @@ pub fn prove(leaves: &[Digest], index: usize) -> Option<BlockTreeProof> {
     })
 }
 
-/// Verify that `leaf` sits at `proof.index` among the `proof.leaf_count`
-/// sigils of the block whose sigil root is `root`.
-pub fn verify(root: &Digest, leaf: &Digest, proof: &BlockTreeProof) -> bool {
-    let Some(node) = proof.node_index() else {
-        return false;
-    };
-    CbmtProof::<Digest, KeccakMerge>::new(vec![node], proof.lemmas.clone())
-        .root(&[*leaf])
-        .is_some_and(|tree_root| bound_root(proof.leaf_count, &tree_root) == *root)
+/// One block's sigil tree, over its leaves in accepted order: the
+/// [`Accumulator`] form of [`root`] and [`prove`], so a verifier opens a
+/// sigil ([`InclusionAccumulator::verify_inclusion`]) through the
+/// accumulator traits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockTree(pub Vec<Digest>);
+
+impl Accumulator for BlockTree {
+    type Item = Digest;
+    /// The leaf's position in the block.
+    type Key = u64;
+    type Root = Digest;
+
+    fn append(&mut self, item: Digest) {
+        self.0.push(item);
+    }
+
+    fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
+        self.0.extend(items);
+    }
+
+    fn retrieve(&self, key: &u64) -> Option<Digest> {
+        self.0.get(usize::try_from(*key).ok()?).copied()
+    }
+
+    fn get_root(&self) -> Digest {
+        root(&self.0)
+    }
+}
+
+impl InclusionAccumulator for BlockTree {
+    type InclusionProof = BlockTreeProof;
+
+    fn get_inclusion_proof(&self, key: &u64) -> Option<BlockTreeProof> {
+        prove(&self.0, usize::try_from(*key).ok()?)
+    }
+
+    /// That `leaf` sits at `proof.index` among the `proof.leaf_count` sigils
+    /// of the block whose sigil root is `root`.
+    fn verify_inclusion(root: &Digest, leaf: &Digest, proof: &BlockTreeProof) -> bool {
+        let Some(node) = proof.node_index() else {
+            return false;
+        };
+        CbmtProof::<Digest, KeccakMerge>::new(vec![node], proof.lemmas.clone())
+            .root(&[*leaf])
+            .is_some_and(|tree_root| bound_root(proof.leaf_count, &tree_root) == *root)
+    }
+
+    fn proven_index(proof: &BlockTreeProof) -> Option<u64> {
+        Some(u64::from(proof.index))
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +177,10 @@ mod tests {
     // The module's functions under names a test's locals do not shadow.
     fn leaves_of(n: usize) -> Vec<Digest> {
         leaves(n)
+    }
+
+    fn verify(root: &Digest, leaf: &Digest, proof: &BlockTreeProof) -> bool {
+        BlockTree::verify_inclusion(root, leaf, proof)
     }
 
     fn root_of(leaves: &[Digest]) -> Digest {

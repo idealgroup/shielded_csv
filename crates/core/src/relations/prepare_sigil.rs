@@ -60,10 +60,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
+    claim::{coin::SentCoinsRoot, sigil::Sigil},
     ledger::{
         SigilInclusion, StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
+        accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
     },
     relations::{AccountProver, Mock, RelationError, ensure},
 };
@@ -97,7 +97,7 @@ pub struct PreparedSigil<P: AccountProver = Mock> {
     pub end_ordinal: u64,
     /// The committed state's sent-coin root `R`: what a coin proof opens the
     /// coin against.
-    pub sent_root: CoinAccumulatorRoot,
+    pub sent_root: SentCoinsRoot,
     /// Its length `N`: every leaf below it is finalised once the sigil lands.
     pub sent_count: u64,
     /// Consensus uniqueness window claimed for exclusion coverage.
@@ -128,7 +128,7 @@ pub fn verify_sigil(
     prepared: &PreparedSigil,
     publication: &SigilInclusion,
     published_at: &StateRoot,
-    chain: &MmrConsistencyProof,
+    chain: &HistoryExtension,
     prover: &Mock,
 ) -> Result<(), RelationError> {
     ensure(
@@ -142,9 +142,8 @@ pub fn verify_sigil(
         published_at,
         prover.uniqueness_window,
     )?;
-    let gap =
-        MmrAccumulator::verified_extension(&published_at.digest(), &prepared.end.digest(), chain)
-            .ok_or(RelationError::Violated(
+    let gap = History::verified_extension(&published_at.digest(), &prepared.end.digest(), chain)
+        .ok_or(RelationError::Violated(
             "publication root does not extend the exclusion proof's root",
         ))?;
     ensure(
@@ -302,7 +301,7 @@ mod tests {
                 sigil,
                 range.root,
                 &range.range,
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
             )
             .unwrap();
         assert_eq!(prepared.end, range.root);
@@ -351,7 +350,7 @@ mod tests {
                 .sign_account_state(&divergent.state.commit(7), range.root.digest());
             // The exclusion path itself remains valid. Only the missing
             // account-history binding should reject this preparation.
-            for witness in [&honest_ancestry.proof, &MmrConsistencyProof::identity()] {
+            for witness in [&honest_ancestry.proof, &HistoryExtension::identity()] {
                 assert_eq!(
                     MOCK.prepare_sigil(&divergent, 7, sigil, range.root, &range.range, witness),
                     Err(RelationError::Violated(
@@ -372,7 +371,7 @@ mod tests {
                 sigil,
                 range.root,
                 &range.range,
-                &MmrConsistencyProof::identity()
+                &HistoryExtension::identity()
             ),
             Err(RelationError::Violated(
                 "exclusion root does not extend the account's ledger state"
@@ -518,7 +517,7 @@ mod tests {
                 &prepared,
                 &publication.inclusion,
                 &publication.root,
-                &MmrConsistencyProof::identity(),
+                &HistoryExtension::identity(),
                 &MOCK
             ),
             Err(RelationError::Violated(

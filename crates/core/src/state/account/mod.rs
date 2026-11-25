@@ -218,7 +218,7 @@ mod tests {
             anchor: StateRoot::empty(),
         };
         let mut received = alice.state().clone();
-        received.received = crate::claim::coin::CoinAccumulatorRoot(
+        received.received = crate::claim::coin::ReceivedCoinsRoot(
             crate::ledger::accumulator::Accumulator::get_root(&account_state::received_coins_smt(
                 &[coin],
             )),

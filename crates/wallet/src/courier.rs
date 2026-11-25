@@ -419,7 +419,7 @@ mod tests {
     use crate::request::Chain;
     use crate::transport::ReqwestTransport;
     use glass_core::claim::coin::CoinHandoff;
-    use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
+    use glass_core::claim::coin::{Coin, SentCoinsRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
     use glass_core::relations::coin::{CoinProof, CoinRelationProof};
     use glass_core::resource::id::IDSeed;
@@ -454,7 +454,7 @@ mod tests {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            sent_root: CoinAccumulatorRoot(mmr.get_root()),
+            sent_root: SentCoinsRoot(mmr.get_root()),
             sent_count: 1,
             anchor: StateRoot([3; 32]),
             uniqueness_window: glass_core::parameters::UNIQUENESS_WINDOW,

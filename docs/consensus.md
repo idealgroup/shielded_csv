@@ -65,13 +65,28 @@ Three structures hang off that one root:
    only against the root right after its block, and keeps verifying under
    that root once the ledger has advanced.
 
+Verifiers reach these trees, and an account's two coin sets, by role, through
+the accumulator traits (`ledger/accumulator.rs`): `History` (the history MMR),
+`Window` (one block's window SMT), `BlockSigils` (a block's sigil tree),
+`SentCoins` and `ReceivedCoins`. Each role is an alias of the tree serving it
+and names its proof types through the traits (`HistoryOpening`,
+`HistoryExtension`, `WindowAbsence`, `SigilOpening`, `SentOpening`,
+`SentFrontier`, `ReceivedAbsence`). Verifier-side methods take roots and
+proofs, never a tree: inclusion with the index read from the proof
+(`verify_inclusion_at`, and `verify_tip_inclusion` for the newest leaf), an
+extension between roots (`verified_extension`, or `verify_consistency`
+without the count), absence (`verify_non_inclusion`), and the root after an
+append given the tree's frontier (`root_after_append`) or after an insert
+given an absence proof (`root_after_insert`). The relations, the account
+state and the wallet name the role, so swapping a tree changes an alias.
+
 An inclusion proof is therefore two levels (`ledger::SigilInclusion`, which
 `vrpc::InclusionResponse`, the one inclusion response type the `Claim` seam
 also names, carries with the root it is served under): a
 path from the sigil's leaf to its block's `sigil_root`, then the block's
 `BlockCommitment` — height, ordinal, both roots, and an MMR path. The path is
 bound at that ordinal and the block must be the newest leaf under the root
-(`BlockCommitment::verify_tip`, `MmrAccumulator::verify_tip_inclusion`), so
+(`BlockCommitment::verify_tip`, `History::verify_tip_inclusion`), so
 the proof verifies only under the root right after its block. It attests *which transition*
 landed, *who submitted it*, and *in which block* — the last of which is what the
 account-chain PCD needs and a flat all-sigils MMR cannot express.
@@ -986,7 +1001,7 @@ BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in
 `ledger/mod.rs` — the unbounded `Vec` of window tiles, `verify` opening the
 anchor block under the anchor root, walking every tile, checking overlap
 coverage from the anchor block's ordinal (the tile ordinal is bound via
-`MmrAccumulator::verify_inclusion_at`), and requiring the last tile to be the
+`History::verify_inclusion_at`), and requiring the last tile to be the
 newest leaf of the root the tiles verify under. Produced by
 `Ledger::range_non_inclusion` on every ledger shape; served by the vRPC (within
 B') and the archive (any gap — the dormant-client fallback) as
