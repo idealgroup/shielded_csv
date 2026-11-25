@@ -112,6 +112,16 @@ Web Lock across tabs):
   `pay` is refused once more, still making nothing. The browser binding's error for it carries no
   `paymentIds`: this attempt made nothing.
 
+A browser does not kill a page outright. When a tab is closed, reloaded or
+navigated away, its requests are aborted and the code waiting on them runs on
+for a moment: long enough for a `pay` to take the abort for the publisher's
+failure, return, and save that it had, dropping the record with the coins
+still there for the next open to publish. So the browser binding's transport
+(`TimeoutTransport` in `crates/wallet-wasm`) listens for `pagehide`, and a
+request that finishes once the page is being left suspends: the call
+stops where it was, as a killed process does, and saves nothing more. A
+`pageshow` (a page brought back from the back/forward cache) ends that.
+
 A failure to save the completed attempt reports an uncertain outcome. The browser
 reports the payment's outcome as unknown and offers no retry. Nothing is awaited between that save
 and the return, so a caller cannot be stopped after the record is gone and before

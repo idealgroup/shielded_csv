@@ -3,20 +3,25 @@ import fs from "node:fs/promises";
 import test from "node:test";
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 
-// The compiled wallet, as a page sees a zero-timeout `pay` whose publisher
-// fails before anything is signed.
-test("a failed pay keeps its coin, and a save it cannot confirm is uncertain", async () => {
+// The compiled wallet, as a tab that is closed or reloaded while `pay`
+// waits on the publisher: the next open finds what the call had saved.
+test("a pay cut short before signing is unmade when the wallet is next opened", async () => {
   class BrowserWindow {
     static [Symbol.hasInstance](value) { return value === globalThis; }
   }
   globalThis.Window = BrowserWindow;
   globalThis.window = globalThis;
+  let reloads = 0;
+  globalThis.location = { reload() { reloads++; } };
   const saved = new Map();
   globalThis.localStorage = {
     getItem: (key) => saved.get(key) ?? null,
     setItem: (key, value) => saved.set(key, value),
     removeItem: (key) => saved.delete(key),
   };
+  // The page events the wallet listens for, fired by hand below.
+  const listeners = {};
+  globalThis.addEventListener = (event, listener) => { listeners[event] = listener; };
   const nativeTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (...args) => {
     const timer = nativeTimeout(...args);
@@ -25,8 +30,8 @@ test("a failed pay keeps its coin, and a save it cannot confirm is uncertain", a
   };
   const pause = () => new Promise((resolve) => nativeTimeout(resolve, 50));
   // The publisher is asked for its status after the coins are saved and
-  // before anything is signed. It never answers until `abort` fails the
-  // request.
+  // before anything is signed. It never answers; `abort` fails the request,
+  // as the browser does to the requests of a page being left.
   let abort = null;
   globalThis.fetch = (request) => {
     assert.equal(request.url, "http://publisher.invalid/status");
@@ -70,7 +75,37 @@ test("a failed pay keeps its coin, and a save it cannot confirm is uncertain", a
     await assert.rejects(attempt, (error) => error.reviewPayment === true && !error.paymentIds);
     localStorage.setItem = save;
     assert.equal((await GlassWallet.open(network)).balance(), 5n);
+
+    // A new wallet, whose pay is cut short by the page being left.
+    saved.clear();
+    const { wallet: leaving } = await GlassWallet.create(network);
+    await leaving.mint(5n);
+    const request = await leaving.new_request();
+    let returned = false;
+    leaving.pay([{ to: request, amount: 1, manual: true }], 0).then(() => { returned = true; }, () => { returned = true; });
+    await pause();
+    const left = keyfile();
+    // The page is left: its requests are aborted, and the pay stops there
+    // instead of saving that it failed.
+    listeners.pagehide();
+    abort();
+    await pause();
+    assert.equal(returned, false, "the pay does not return in a page being left");
+    assert.equal(keyfile(), left, "and saves nothing more");
+
+    // The wallet opened next has no such payment, and saves itself without it.
+    listeners.pageshow();
+    assert.equal(reloads, 1);
+    const reopened = await GlassWallet.open(network);
+    assert.equal(reopened.balance(), 5n);
+    assert.deepEqual(sent(reopened), []);
+    await reopened.new_request();
+    assert.ok(keyfile().length < left.length);
+    const again = await GlassWallet.open(network);
+    assert.equal(again.balance(), 5n);
+    assert.deepEqual(sent(again), []);
   } finally {
     globalThis.setTimeout = nativeTimeout;
+    delete globalThis.addEventListener;
   }
 });
