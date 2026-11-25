@@ -328,17 +328,23 @@ The ledger root binds the account to a point in ledger history. The genesis key 
 
 #### Address
 
-An address is a hiding, binding commitment to an account ID and to an **address key** $Q$, a BIP340 public key whose secret the recipient holds:
+An address is a hiding, binding commitment to an account ID, the **blinded ID**:
 
 $$
-\mathsf{addr}=\mathsf{H}_{\mathsf{addr}}(Q,b),\qquad b=\mathsf{H}_{\mathsf{bid}}(\mathsf{id},r),
+\mathsf{addr}=b=\mathsf{H}_{\mathsf{bid}}(\mathsf{id},r),
 $$
 
-where $\mathsf{H}_{\mathsf{addr}}$ and $\mathsf{H}_{\mathsf{bid}}$ are domain-separated hashes and $r$ is secret blinding randomness. Multiple diversified addresses may commit to the same ID using different keys and blinding randomness. An address is 32 bytes.
+where $\mathsf{H}_{\mathsf{bid}}$ is a domain-separated hash and $r$ is secret blinding randomness. Multiple diversified addresses may commit to the same ID using different blinding randomness. An address is 32 bytes. It is what a coin pays.
 
-The pair $(Q,b)$ is the address’s **public opening**. Anyone who holds it can recompute the address and verify that it commits to $Q$. The **blinded ID** $b$ hides the account ID. A BIP340 signature under $Q$ authenticates control of the committed key. A repeated $Q$ can link openings, as described in [Address keys](#address-keys).
+A wallet pairs each address with an **address key** $Q$, a BIP340 public key whose secret the recipient holds. The pair $(Q,b)$ is the address’s **public opening**, and
 
-To receive a coin, the recipient proves that its address opens to the receiving account’s ID. $Q$ is a free witness in that opening: the check is two hash evaluations, and no constraint involves the key as a curve point.
+$$
+\mathsf{mailbox}=\mathsf{H}_{\mathsf{addr}}(Q,b)
+$$
+
+names the address’s mailbox at a courier, where $\mathsf{H}_{\mathsf{addr}}$ is a domain-separated hash. Anyone who holds the opening can recompute the mailbox and verify that it commits to $Q$. A BIP340 signature under $Q$ authenticates control of the key. A repeated $Q$ can link openings, as described in [Address keys](#address-keys). The address key belongs to the wallet and the courier: it is not part of the account state, and no relation reads it. Only the signed request or contact card that carries both binds $Q$ to $b$.
+
+To receive a coin, the recipient proves that the coin’s address opens to the receiving account’s ID: one hash evaluation.
 
 #### Coin
 
@@ -454,7 +460,7 @@ The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messa
 | Type | Field | Value |
 |---|---|---|
 | 0 | version | `u8`, required, `1` |
-| 2 | address | 64 bytes, required: the public opening $Q\,\|\,b$ of the payee's diversified address, $Q$ x-only; the payer pays $\mathsf{H}_{\mathsf{addr}}(Q,b)$ |
+| 2 | address | 64 bytes, required: the public opening $Q\,\|\,b$ of the payee's diversified address, $Q$ x-only; the payer pays $b$ and posts the handoff to the mailbox $\mathsf{H}_{\mathsf{addr}}(Q,b)$ |
 | 3 | courier | optional UTF-8 URL with no userinfo, query or fragment, `https` or, for a loopback host only, `http`, in the form of a courier’s public URL (lowercase, no default port, a path of unreserved characters with no empty or dot segments), since mailbox signatures cover its origin and path as written: where the payer delivers [courier messages](#courier-messages) |
 | 5 | amount | optional `u64` big-endian; absent means the payer chooses |
 | 7 | memo | optional UTF-8 |
@@ -839,7 +845,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 | $\sigma$ | Input state and its commitment opening. |
 | Predecessor proof | Account-validity proof certifying the input state. |
 | $c$, $\pi_c$ | Incoming coin and its coin proof. |
-| Address opening | Address key $Q$ and blinding randomness $r$ of the recipient address. |
+| Address opening | Blinding randomness $r$ of the recipient address. |
 | $\pi_{\mathsf{hist}}$ | Ledger-history proof, when needed. |
 | $\pi_{\mathsf{abs}}$ | Non-inclusion proof for $c.\mathsf{coinID}$. |
 | $\sigma\prime$ | Complete output state and its commitment opening. |
@@ -847,7 +853,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 **Constraints**
 
 1. Recursively verify $\pi_c$, bound to the exact coin and supplied anchor.
-2. Verify that $\mathsf{c.recipient}=\mathsf{H}_{\mathsf{addr}}(Q,\mathsf{H}_{\mathsf{bid}}(\sigma.\mathsf{id},r))$.
+2. Verify that $\mathsf{c.recipient}=\mathsf{H}_{\mathsf{bid}}(\sigma.\mathsf{id},r)$.
 3. Verify that the coin identifier authenticated by $\pi_c$ is absent from $\sigma.\mathsf{receivedCoins}$. A new publication proof or anchor for the same debit uses the same key.
 4. Merge the ledger views:
    * If the account ledger root is a proper prefix of the coin anchor, invoke $\mathsf{updateLedgerState}$ with the coin anchor as target.
@@ -1192,11 +1198,11 @@ The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should deri
 
 #### Address keys
 
-The wallet derives the address secret key $q$ and blinding randomness $r$ from its seed and address index under separate hash domains. $Q$ is the BIP340 x-only public key of $q$. Seed recovery for the same account restores both derivations. Distinct accounts using the same seed and index repeat $Q$ and $r$, even across deployments. Their different account IDs produce different blinded IDs and address commitments. Anyone comparing their public openings can link them by the repeated $Q$. The wallet never uses an address key as a publication key.
+The wallet derives the address secret key $q$ and blinding randomness $r$ from its seed and address index under separate hash domains. $Q$ is the BIP340 x-only public key of $q$. Seed recovery for the same account restores both derivations. Distinct accounts using the same seed and index repeat $Q$ and $r$, even across deployments. Their different account IDs produce different blinded IDs and mailboxes. Anyone comparing their public openings can link them by the repeated $Q$. The wallet never uses an address key as a publication key.
 
 One key serves two purposes, under distinct domain separation: BIP340 signatures, and elliptic-curve Diffie–Hellman (ECDH) whose output is the $x$-coordinate of the shared point, the same for either point with that $x$-coordinate. No circuit enforces either use; both are wallet and service rules.
 
-A party verifying a signature or encrypting to an address learns its public opening $(Q,b)$. The blinded ID $b$ hides the account ID, and $Q$ is visible for comparison with other openings. A signature under $Q$ is transferable evidence that the holder of the address key signed. $b$ is not secret: anyone can form $\mathsf{H}_{\mathsf{addr}}(Q',b)$ for a key $Q'$ of their own, an address whose coins the owner of $b$ could receive but whose messages go to the holder of $Q'$. A wallet therefore treats as its own only the addresses it issued, and never recognises one by $b$.
+A party verifying a signature or encrypting to an address learns its public opening $(Q,b)$. The blinded ID $b$ hides the account ID, and $Q$ is visible for comparison with other openings. A signature under $Q$ is transferable evidence that the holder of the address key signed. $b$ is not secret: anyone can form the mailbox $\mathsf{H}_{\mathsf{addr}}(Q',b)$ for a key $Q'$ of their own. A coin paid through such an opening still pays $b$, which only its owner can receive, but its handoff goes to the holder of $Q'$. A wallet therefore collects only from the mailboxes it issued, and credits a coin only to an address $b$ it issued.
 
 **Mailbox access.** A wallet lists, reads or deletes the contents of its address’s mailbox at a [courier](#courier) with a request carrying the address’s public opening $(Q,b)$, a time $t$ in seconds, and a BIP340 signature by $Q$ over
 

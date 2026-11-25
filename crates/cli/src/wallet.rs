@@ -973,7 +973,10 @@ async fn create_coin(
     let amount = request.amount_to_pay(amount.map(Value))?;
     let sent = wallet.create_outgoing_coin(&request, amount).await?;
     println!("coin created");
-    println!("  to:        {}", hex::encode(request.address().to_bytes()));
+    println!(
+        "  to:        {}",
+        hex::encode(request.opening.pays().to_bytes())
+    );
     println!("  amount:    {}", amount.0);
     match &request.courier {
         Some(courier) => println!("  courier:   {courier} (`deliver` sends the proof there)"),
