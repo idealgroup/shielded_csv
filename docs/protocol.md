@@ -546,15 +546,30 @@ debiting so the payment uses the signed terms.
 ## Account backups
 
 A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
-uses three more tags, all hashed with `hash_bytes` from the seed alone or
-over the upload (`IDSeed::{backup_key, backup_cipher_key}`,
-`glass_core::backup`; pinned in tests):
+uses two more tags, both hashed with `hash_bytes` from the seed alone
+(`IDSeed::{backup_key, backup_cipher_key}`; pinned in tests), and one courier
+hash over the upload (`glass_core::backup`; a test checks that the signature
+binds each field, with no fixed vector for the hash):
 
 ```
 backup key        = H(0x08 ‖ seed)                          // its x-only key names the backup
 backup cipher key = H(0x09 ‖ seed)
-upload message    = H(0x0a ‖ key ‖ previous ‖ H(backup))    // 1 + 3 × 32 bytes, signed BIP340
+upload message    = H_bak(len ‖ origin ‖ d_old ‖ d_new)     // signed BIP340 by the backup key
 ```
+
+`H_bak` is the BIP340 tagged SHA-256 hash with tag `scsv/backup`
+(`glass_core::courier`), like `H_req` above and not a `hash_bytes` preimage.
+It covers the courier's origin, length-prefixed (BigSize), then `d_old`, the
+SHA-256 of the backup the upload replaces, and `d_new`, the SHA-256 of the
+new backup. `d_old` is 32 zero bytes whenever the courier holds no backup
+for the key: on the first upload and again once a held backup has expired.
+The origin is the RFC 6454 one (`scheme://host[:port]`), without any path
+prefix, so it keeps a signed upload from being replayed at a courier on
+another origin; couriers served under different path prefixes of one origin
+are not told apart. `d_old` keeps an upload from being replayed over a newer backup, but
+not onto a courier that has let the backup expire, where the first upload
+and those after it replay in order. Tag `0x0a`, which an earlier upload
+message used, is retired and never reused.
 
 The stored backup is a 24-byte nonce and the XChaCha20-Poly1305 ciphertext,
 with the key as associated data, of the bincode `{ format, account }`: the
@@ -668,9 +683,15 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
   in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
   such as a sparse Merkle tree base node and a sigil's signing message at 65
   bytes each, are then different hashes whatever their contents. Values
-  `0x01` to `0x10` are the account-side derivations, receipts, backups,
-  requests, the MMR root and withdrawals, given where each is described;
-  the ledger-side ones are:
+  `0x01` to `0x15` are the account-side ones, given where each is described:
+  the identity, address and key derivations, a sigil's signing message,
+  receipts, the backup keys, the MMR root, withdrawals and the faucet token
+  key. That range also holds `0x13`, the message a validator's block
+  signature is over (`validator.rs`). `0x0a`, `0x0b` and `0x0c` are retired
+  and never reused: the backup upload message, the per-seed contact key and
+  the request message they tagged moved to the courier's tagged hashes and
+  per-address keys. `0x16` to `0x1f` are unassigned. The ledger-side tags
+  start at `0x20`:
 
   | Tag | Preimage after the tag | Function |
   |---|---|---|

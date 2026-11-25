@@ -74,10 +74,10 @@ fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
 /// The ordinal a batch states is then the validator's word, not the
 /// poster's: a copy of a block under another ordinal fails here.
 ///
-/// The same key signs roots and receipts. A root signature is over an MMR
-/// root, the `hash_bytes` of 41 bytes, and a receipt over the `hash_bytes`
-/// of 193; this message hashes 105 under a tag of its own, so none passes
-/// for another short of a hash collision.
+/// The same key signs roots and receipts. A root signature is over the
+/// `hash_bytes` of 65 bytes ([`signing_message`]), and a receipt over the
+/// `hash_bytes` of 193; this message hashes 105. Each opens with a tag of
+/// its own, so none passes for another short of a hash collision.
 fn block_message(
     network: &NetworkId,
     ordinal: u64,
