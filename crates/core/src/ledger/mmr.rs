@@ -240,6 +240,37 @@ impl Default for MmrAccumulator {
     }
 }
 
+/// An independent in-memory copy, nothing hashed. A disk-backed accumulator
+/// ([`Self::open`]) is read into memory: the copy shares no file with it and
+/// writes none. Panics if those files cannot be read.
+impl Clone for MmrAccumulator {
+    fn clone(&self) -> Self {
+        let read = |file: &DigestFile, count: u64| {
+            file.read_range(0, count as usize)
+                .expect("an open MMR's files are readable")
+        };
+        let store = match &self.store {
+            NodeStore::Mem(store) => store.clone(),
+            NodeStore::File(file) => {
+                let store = MemStore::default();
+                (&store)
+                    .append(0, read(file, self.mmr_size))
+                    .expect("in-memory store");
+                store
+            }
+        };
+        let leaves = match &self.leaves {
+            LeafStore::Mem(leaves) => leaves.clone(),
+            LeafStore::File(file) => read(file, file.count()),
+        };
+        Self {
+            store: NodeStore::Mem(store),
+            leaves: LeafStore::Mem(leaves),
+            mmr_size: self.mmr_size,
+        }
+    }
+}
+
 /// Inclusion proof: a Merkle path from a leaf position to the bagged root.
 /// Plain data (positions + sibling hashes), so it serialises directly for the
 /// wire and verifies standalone via [`MmrAccumulator::verify_inclusion`].

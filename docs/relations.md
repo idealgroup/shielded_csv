@@ -13,9 +13,15 @@ the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `prepare_sigil` holds the spec's PrepareSigil and
 `verifySigil`, `coin` the coin proof, and `exclusion` and `publication` the
 evidence checks they share. The relations hold only the checks a proof system
-will arithmetize. The claimed state they check is built by an `AccountState`
+will arithmetize. The claimed record they check is built by an `AccountRecord`
 method (`send`, `receive`, `update_ledger_state`, `ratchet`), which the ledger-state
-and ratchet relations also build their expected state with. Everything else belongs to
+and ratchet relations also build their expected record with; the wallet reaches
+each through the `AccountState` method of the same name, which moves the state
+to that record in place, adding its coin to the coins and to the trees the state
+keeps over them, and returns the witness the relation takes (the sent coin, or
+the absence proof the receive was inserted under); `AccountState::undo` returns
+it to the record before. The state also supplies the other witnesses
+(`received_absence`, `sent_opening`). Everything else belongs to
 the wallet and its services: the handoffs and the pending coin a payee completes
 (`claim::coin`), signatures, receipts, validator attestations, vRPC responses and
 the mailbox key.

@@ -9,7 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    account::AccountState,
+    account::AccountRecord,
     claim::{coin::SentCoinsRoot, sigil::AccountStateCommitment},
     ledger::{SigilInclusion, StateRoot, accumulator::HistoryExtension},
     relations::{AccountProver, Mock, RelationError, ensure, prepare_sigil::PreparedSigil},
@@ -109,7 +109,7 @@ impl<P: AccountProver> AccountValidityProof<P> {
 /// The private state and opening that a relation uses with its account proof.
 #[derive(Clone)]
 pub struct Account<P: AccountProver = Mock> {
-    pub state: AccountState,
+    pub state: AccountRecord,
     pub proof: AccountValidityProof<P>,
     pub(crate) blind: u128,
 }
@@ -127,7 +127,7 @@ impl<P: AccountProver> fmt::Debug for Account<P> {
 impl<P: AccountProver> Account<P> {
     /// Assemble the private witness and its proof, for example on wallet reload.
     /// The current host checks are in [`Self::verify`].
-    pub fn new(state: AccountState, blind: u128, proof: AccountValidityProof<P>) -> Self {
+    pub fn new(state: AccountRecord, blind: u128, proof: AccountValidityProof<P>) -> Self {
         Self {
             state,
             proof,
@@ -141,7 +141,7 @@ impl<P: AccountProver> Account<P> {
     /// Provers outside this crate build their [`AccountProver`] results with
     /// this.
     pub fn from_transition(
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
         relation: P::AccountProof,
         uniqueness_window: u32,
@@ -234,8 +234,8 @@ impl<P: AccountProver> Account<P> {
 /// never read off a witness.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_advance(
-    finalised: &AccountState,
-    claimed: &AccountState,
+    finalised: &AccountRecord,
+    claimed: &AccountRecord,
     prepared: &PreparedSigil,
     publication: &SigilInclusion,
     blind: u128,
@@ -273,7 +273,7 @@ pub(crate) fn check_advance(
         ledger_consistency,
     )?;
     // σ_{i+1}.pubkey = Σ_i.nullifier and both ledger fields at the
-    // publication root ([`AccountState::ratchet`]). The next
+    // publication root ([`AccountRecord::ratchet`]). The next
     // nullifier key is picked at random: unconstrained, so the claim passes
     // through.
     let mut expected = finalised.clone();

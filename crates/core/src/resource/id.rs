@@ -1,5 +1,5 @@
 use crate::{
-    account::AccountState,
+    account::AccountRecord,
     claim::sigil::Sigil,
     hash::{Digest, hash_bytes},
     resource::Resource,
@@ -136,15 +136,15 @@ pub(crate) mod tag {
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
 
-    /// [`AccountState::commit`] — the account-state commitment a sigil
+    /// [`AccountRecord::commit`] — the account-state commitment a sigil
     /// signs.
     ///
-    /// [`AccountState::commit`]: crate::account::AccountState::commit
+    /// [`AccountRecord::commit`]: crate::account::AccountRecord::commit
     pub const ACCOUNT_COMMITMENT: u8 = 0x20;
-    /// [`AccountState::hash`] — the account-state hash coin identifiers are
+    /// [`AccountRecord::hash`] — the account-state hash coin identifiers are
     /// built on.
     ///
-    /// [`AccountState::hash`]: crate::account::AccountState::hash
+    /// [`AccountRecord::hash`]: crate::account::AccountRecord::hash
     pub const ACCOUNT_STATE_HASH: u8 = 0x21;
     /// [`coin_identifier`] — a coin's identifier.
     ///
@@ -241,9 +241,9 @@ pub fn identity(ledger_accumulator: &Digest, genesis_pubkey: &PublicKey, salt: &
 
 impl Resource for ID {
     type Claim = Sigil;
-    type Owner = AccountState;
-    // `AccountState` no longer implements `State` (`StateTransitionProof` and
-    // its `impl State for AccountState` were removed as redundant with
+    type Owner = AccountRecord;
+    // `AccountRecord` no longer implements `State` (`StateTransitionProof` and
+    // its `impl State for AccountRecord` were removed as redundant with
     // `crate::relations`); `Validator` is the only `State` impl left in this
     // exploratory seam.
     type State = crate::state::ledger::Validator;
@@ -502,7 +502,7 @@ impl PublicKey {
 ///
 /// **Layout is protocol format**: the receiving side re-derives it to check the
 /// spec's "Address belongs to current account" condition — see
-/// [`AccountState::receive`](crate::account::AccountState::receive).
+/// [`AccountRecord::receive`](crate::account::AccountRecord::receive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(pub Digest);
 

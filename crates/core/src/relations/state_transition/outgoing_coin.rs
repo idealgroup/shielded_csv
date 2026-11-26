@@ -4,7 +4,7 @@
 //! [`AccountProver::send`](crate::relations::AccountProver::send) checks that
 //! `claimed` is `state` correctly debited by `coin`. The constraints are
 //! checked directly rather than through
-//! [`AccountState::send`](crate::account::AccountState::send), which would
+//! [`AccountRecord::send`](crate::account::AccountRecord::send), which would
 //! fold the checks and the construction into one opaque call:
 //!
 //! - `σ.balance >= c.value`.
@@ -76,11 +76,10 @@ mod tests {
         assert_eq!(account.state, claimed);
         assert_eq!(claimed.balance, Value(6));
         assert_eq!(claimed.sent_count(), 1);
-        assert_eq!(
-            claimed.sent_root().digest(),
-            crate::ledger::accumulator::Accumulator::get_root(
-                &crate::state::account::account_state::sent_coins_mmr(&[coin])
-            )
+        // The sent root is that of the one coin sent.
+        assert!(
+            crate::state::account::AccountState::new(claimed.clone(), Vec::new(), vec![coin])
+                .is_some()
         );
         assert_eq!(account.proof.sent_root, claimed.sent_root());
         assert_eq!(account.proof.ledger_state, claimed.ledger_state);

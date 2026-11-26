@@ -825,7 +825,7 @@ events, so downgrading also requires a fresh data directory.
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**
 uniqueness is non-inclusion over the whole range from the account's anchor to
 now, where the anchor is the root the account's current key became spendable
-under — the spec's `AccountState` field of the same name (`AccountState::anchor`,
+under — the spec's `AccountState` field of the same name (`AccountRecord::anchor`,
 "the ledger MMR root in which this account was finalised"). For the genesis key
 that is the root the identity binds; for every later
 key it is the root the ledger had right after the block the sigil committing

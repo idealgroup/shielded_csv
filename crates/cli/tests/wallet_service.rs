@@ -5831,7 +5831,7 @@ async fn a_backup_retried_after_its_save_failed_waits_for_a_durable_save() {
 /// It proves and decides a genesis account, all that creating a wallet,
 /// saving it and backing it up ask of it.
 mod tagged {
-    use glass_core::account::AccountState;
+    use glass_core::account::AccountRecord;
     use glass_core::claim::coin::Coin;
     use glass_core::hash::Digest;
     use glass_core::ledger::{
@@ -5861,7 +5861,7 @@ mod tagged {
         fn genesis(
             &self,
             salt: Digest,
-            state: AccountState,
+            state: AccountRecord,
             blind: u128,
         ) -> Result<Account<Self>, RelationError> {
             let account = self.0.genesis(salt, state, blind)?;
@@ -5876,7 +5876,7 @@ mod tagged {
         fn update_ledger(
             &self,
             _: Account<Self>,
-            _: AccountState,
+            _: AccountRecord,
             _: impl Into<MmrConsistencyProof>,
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -5885,7 +5885,7 @@ mod tagged {
         fn send(
             &self,
             _: Account<Self>,
-            _: AccountState,
+            _: AccountRecord,
             _: Coin,
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -5894,7 +5894,7 @@ mod tagged {
         fn receive(
             &self,
             _: Account<Self>,
-            _: AccountState,
+            _: AccountRecord,
             _: CoinProof<Self>,
             _: Digest,
             _: CompiledNonInclusionProof,
@@ -5906,7 +5906,7 @@ mod tagged {
         fn ratchet(
             &self,
             _: Account<Self>,
-            _: AccountState,
+            _: AccountRecord,
             _: u128,
             _: &PreparedSigil<Self>,
             _: &SigilInclusion,

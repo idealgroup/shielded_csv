@@ -2,7 +2,7 @@
 //!
 //! A coin has a unique `identifier` (derived from the sending account state),
 //! a `recipient` [`Address`], and an `amount`. The account-side balance
-//! mechanics live on [`AccountState`](crate::account::AccountState).
+//! mechanics live on [`AccountRecord`](crate::account::AccountRecord).
 //!
 //! The handoffs a sender gives a payee — a [`CoinProof`], or a
 //! [`PendingCoin`] the payee completes into one once the sigil lands — and
@@ -45,7 +45,7 @@ pub type CoinId = Digest;
 /// ```
 ///
 /// This preimage is protocol format. The Send relation recomputes it before
-/// appending the coin. [`AccountState::hash`](crate::account::AccountState::hash)
+/// appending the coin. [`AccountRecord::hash`](crate::account::AccountRecord::hash)
 /// binds the sender identity, balance and current public key. The sender
 /// identity distinguishes accounts and the append index distinguishes sends
 /// along one account history, even when the payment terms match.
@@ -164,7 +164,7 @@ impl Coin {
     ///
     /// **This layout and its ordering are protocol format.** The received
     /// root binds every field of every received coin, time included, so
-    /// [`AccountState::commit`](crate::account::AccountState::commit) does
+    /// [`AccountRecord::commit`](crate::account::AccountRecord::commit) does
     /// too.
     pub fn to_bytes(&self) -> [u8; 104] {
         let mut bytes = [0u8; 104];
@@ -201,7 +201,7 @@ impl Coin {
     /// with no anchor: [`Self::anchor`] is not part of the preimage, and a
     /// coin proof supplies the time instead. **Protocol format.** The sent
     /// root binds every sent coin's terms, so
-    /// [`AccountState::commit`](crate::account::AccountState::commit) does
+    /// [`AccountRecord::commit`](crate::account::AccountRecord::commit) does
     /// too, and a coin proof that opens a leaf pins all three.
     pub fn outgoing_leaf(&self) -> Digest {
         let mut bytes = [0u8; 73];

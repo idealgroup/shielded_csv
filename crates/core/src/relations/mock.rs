@@ -3,7 +3,7 @@
 //! are documented in its module.
 
 use crate::{
-    account::AccountState,
+    account::AccountRecord,
     claim::{
         coin::{Coin, ReceivedCoinsRoot, coin_identifier},
         sigil::Sigil,
@@ -54,7 +54,7 @@ impl AccountProver for Mock {
     fn genesis(
         &self,
         salt: Digest,
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
     ) -> Result<Account, RelationError> {
         ensure(
@@ -87,7 +87,7 @@ impl AccountProver for Mock {
     fn update_ledger(
         &self,
         prior: Account,
-        claimed: AccountState,
+        claimed: AccountRecord,
         consistency: impl Into<HistoryExtension>,
     ) -> Result<Account, RelationError> {
         ensure(
@@ -118,7 +118,7 @@ impl AccountProver for Mock {
     fn send(
         &self,
         state: Account,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin: Coin,
     ) -> Result<Account, RelationError> {
         ensure(state.verify(self), "account validity proof does not verify")?;
@@ -164,7 +164,7 @@ impl AccountProver for Mock {
     fn receive(
         &self,
         state: Account,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin_proof: CoinProof,
         blind: Digest,
         absence: ReceivedAbsence,
@@ -217,7 +217,7 @@ impl AccountProver for Mock {
     fn ratchet(
         &self,
         finalised: Account,
-        ratcheted: AccountState,
+        ratcheted: AccountRecord,
         blind: u128,
         prepared: &PreparedSigil,
         publication: &SigilInclusion,
