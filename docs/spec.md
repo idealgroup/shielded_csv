@@ -397,7 +397,9 @@ $$
 
 Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and sigil anchor, with a protocol-specific domain separator.
 
-Consensus verifies the signature of every published sigil other than the deposit sigil. The publication proof binds the account to the exact sigil accepted by consensus.
+Consensus verifies the signature of every published sigil other than the deposit sigil. The $\mathsf{sigilRoot}$ leaf of an accepted sigil binds its $\mathsf{nullifier}$, $\mathsf{cm}$, $\mathsf{anchor}$ and the nonce $R$, but not the response $s$, which publishers aggregate away (see [Publisher](#publisher)). These four are the **leaf-bound fields**. Wherever a publication proof is said to open the exact sigil, it opens a leaf with the same leaf-bound fields.
+
+No relation verifies a sigil’s signature. For a given key, message and $R$ exactly one $s$ is valid, so $s$ adds nothing the leaf-bound fields do not determine. Consensus accepts a leaf only after verifying the account’s signature, alone or within an aggregate. A sigil whose leaf-bound fields are published therefore differs from the signed one at most in an invalid $s$, which no relation reads. The full signature is verified by the publisher on admission. A [receipt](#receipt) covers it, so a party that checks a receipt for $\xi$ holds the publisher’s promise for that exact signature. A party that runs a relation over a publication first matches its signed sigil to the leaf, signature included, so a different $s$ cannot open the same leaf for it.
 
 #### Receipt
 
@@ -680,7 +682,7 @@ $$
 
 **Checks**
 
-1. $\Pi_{\mathsf{pub}}$ proves inclusion of the exact sigil in the $\mathsf{sigilRoot}$ at height $n$, where $n=h(\ell_{\mathsf{pub}}).$
+1. $\Pi_{\mathsf{pub}}$ proves inclusion of the exact sigil in the $\mathsf{sigilRoot}$ at height $n$, where $n=h(\ell_{\mathsf{pub}}).$ The opened leaf carries $\xi$’s [leaf-bound fields](#signature): $\xi.\mathsf{nullifier}$, $\xi.\mathsf{cm}$, $\xi.\mathsf{anchor}$ and the nonce $R$ of $\xi.\mathsf{sig}$. $\xi.\mathsf{sig}$ is not verified.
 2. The history proof $\pi_t$ shows that $\ell_t$ is a prefix of $\ell_{\mathsf{pub}}$. The authenticated prefix leaf count determines the ordinal $t$ of the exclusion endpoint.
 3. The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ The exclusion interval $\mathsf{PrepareSigil}$ proves and consensus’s uniqueness window then together cover every possible earlier publication, from the account anchor through publication.
 
@@ -936,7 +938,7 @@ Across finalisations, a matching MMR subtree hash at the same position is eviden
 
 | Field | Meaning |
 | --- | --- |
-| $\xi$ | Exact published sigil. |
+| $\xi$ | Published sigil, by its [leaf-bound fields](#signature). |
 | $\ell_{\mathsf{pub}}$ | Root whose newest block contains the sigil. |
 
 **Proof data**
@@ -950,8 +952,10 @@ Across finalisations, a matching MMR subtree hash at the same position is eviden
 
 A publication proof authenticates:
 
-1. the exact sigil as a leaf of a block’s $\mathsf{sigilRoot}$; and
+1. the sigil’s leaf-bound fields as a leaf of a block’s $\mathsf{sigilRoot}$; and
 2. that block’s MMR leaf as the newest leaf under $\ell_{\mathsf{pub}}$.
+
+The check is hash-only. It does not verify $\xi.\mathsf{sig}$, and the response $s$ is no part of the leaf.
 
 A sigil has one as soon as it is L2-confirmed (see [Confirmations](#confirmations)). Under L1 sequencing that is once the DA block carrying it exists. Under validator sequencing it is as soon as the validator signs the block’s root, before it posts the block.
 
